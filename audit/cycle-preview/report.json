@@ -1,0 +1,81 @@
+{
+  "start": 1797146700.0502446,
+  "seconds": 94.64099999999962,
+  "incomplete": true,
+  "hold_hours": 12,
+  "valid_events": 1059,
+  "plans": {
+    "A": {
+      "counts": {
+        "submit": 60,
+        "resting": 60,
+        "cancel_request": 59,
+        "cancelled": 59
+      },
+      "equity": 10000.0,
+      "max_drawdown_usd": 0.0,
+      "closed_pnl": 0.0,
+      "fees": 0.0,
+      "bulk_funding_proxy": 0.0,
+      "derive_funding_proxy": 0.0,
+      "missing_derive_seconds": 0.0,
+      "bulk_qty": 0.0,
+      "derive_qty": 0.0,
+      "peak_unhedged_usd": 0.0,
+      "funding_complete": true,
+      "state": "FLAT",
+      "fills": []
+    },
+    "B": {
+      "counts": {
+        "submit": 59,
+        "resting": 59,
+        "cancel_request": 58,
+        "cancelled": 58
+      },
+      "equity": 10000.0,
+      "max_drawdown_usd": 0.0,
+      "closed_pnl": 0.0,
+      "fees": 0.0,
+      "bulk_funding_proxy": 0.0,
+      "derive_funding_proxy": 0.0,
+      "missing_derive_seconds": 0.0,
+      "bulk_qty": 0.0,
+      "derive_qty": 0.0,
+      "peak_unhedged_usd": 0.0,
+      "funding_complete": true,
+      "state": "FLAT",
+      "fills": []
+    },
+    "C": {
+      "counts": {
+        "dual_entry": 1
+      },
+      "equity": 9999.387520493772,
+      "max_drawdown_usd": 0.6432679989648022,
+      "closed_pnl": 0.0,
+      "fees": 0.471721564288,
+      "bulk_funding_proxy": 0.0,
+      "derive_funding_proxy": 0.0027103780608380176,
+      "missing_derive_seconds": 0.0,
+      "bulk_qty": -0.1,
+      "derive_qty": 0.1,
+      "peak_unhedged_usd": 0.0,
+      "funding_complete": true,
+      "state": "OPEN",
+      "fills": [
+        {
+          "t": 1.2629999999982828,
+          "event": "entry",
+          "bulk_qty": -0.1,
+          "derive_qty": 0.1,
+          "bulk_px": 7103.3215968,
+          "derive_px": 7103.51028,
+          "fee": 0.471721564288,
+          "bulk_funding": 0.0,
+          "derive_funding": 0.0
+        }
+      ]
+    }
+  }
+}

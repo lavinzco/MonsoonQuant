@@ -26,3 +26,7 @@ config.toml
 *.so
 *.dll
 *.dylib
+
+__pycache__/
+*.py[cod]
+/paper-sim/target/

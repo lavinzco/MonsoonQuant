@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn bundled_configs_parse_and_match_risk_limits() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("config");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../arcus-rwa-mm/config");
 
         let w100 = AppConfig::load(&root.join("weekend_100u.toml")).unwrap();
         assert_eq!(w100.runtime.schedule_cancel_ttl_secs, 60);

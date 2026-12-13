@@ -22,6 +22,18 @@ impl VolTracker {
 
     /// 推入最新公允价，返回过去 window_ms 内的绝对变动 (bps)
     pub fn update(&mut self, ts_ms: u64, fair_px: f64) -> f64 {
+        if !fair_px.is_finite()
+            || fair_px <= 0.0
+            || self.samples.back().is_some_and(|&(last, _)| ts_ms < last)
+        {
+            return self
+                .samples
+                .back()
+                .zip(self.samples.front())
+                .map_or(0.0, |((_, last), (_, first))| {
+                    ((last - first) / first).abs() * 10_000.0
+                });
+        }
         self.samples.push_back((ts_ms, fair_px));
         let cutoff = ts_ms.saturating_sub(self.window_ms);
         while let Some(&(t, _)) = self.samples.front() {
@@ -102,6 +114,13 @@ impl MarkoutTracker {
     }
 
     pub fn record_fill(&mut self, ts_ms: u64, side: Side, fill_px: f64, notional_usd: f64) {
+        if !fill_px.is_finite()
+            || fill_px <= 0.0
+            || !notional_usd.is_finite()
+            || notional_usd <= 0.0
+        {
+            return;
+        }
         self.stats.fills += 1;
         self.stats.total_notional += notional_usd;
         self.pending.push_back(PendingFill {
@@ -117,6 +136,9 @@ impl MarkoutTracker {
 
     /// 每次收到新的公允中间价时推进结算
     pub fn on_fair_price(&mut self, now_ms: u64, fair_px: f64) {
+        if !fair_px.is_finite() || fair_px <= 0.0 {
+            return;
+        }
         for f in self.pending.iter_mut() {
             let sign = match f.side {
                 Side::Buy => 1.0,
@@ -124,17 +146,17 @@ impl MarkoutTracker {
             };
             let bps = sign * ((fair_px - f.fill_px) / f.fill_px) * 10_000.0;
 
-            if !f.done_1s && now_ms >= f.ts_ms + 1_000 {
+            if !f.done_1s && now_ms.saturating_sub(f.ts_ms) >= 1_000 {
                 self.stats.w_markout_1s += bps * f.notional_usd;
                 self.stats.notional_1s += f.notional_usd;
                 f.done_1s = true;
             }
-            if !f.done_10s && now_ms >= f.ts_ms + 10_000 {
+            if !f.done_10s && now_ms.saturating_sub(f.ts_ms) >= 10_000 {
                 self.stats.w_markout_10s += bps * f.notional_usd;
                 self.stats.notional_10s += f.notional_usd;
                 f.done_10s = true;
             }
-            if !f.done_60s && now_ms >= f.ts_ms + 60_000 {
+            if !f.done_60s && now_ms.saturating_sub(f.ts_ms) >= 60_000 {
                 self.stats.w_markout_60s += bps * f.notional_usd;
                 self.stats.notional_60s += f.notional_usd;
                 f.done_60s = true;
@@ -230,4 +252,20 @@ mod tests {
         approx(markout.stats.avg_60s_bps(), -15_000.0 / 250.0);
         assert!(markout.pending.is_empty());
     }
+}
+
+#[test]
+fn invalid_ticks_do_not_poison_metrics() {
+    let mut v = VolTracker::new(1000);
+    v.update(10, 100.0);
+    let last = v.update(20, 101.0);
+    assert_eq!(v.update(19, 1.0), last);
+    assert_eq!(v.update(21, f64::NAN), last);
+    let mut m = MarkoutTracker::new();
+    m.record_fill(0, Side::Buy, 0.0, 10.0);
+    m.record_fill(0, Side::Buy, 100.0, 10.0);
+    m.on_fair_price(1000, f64::NAN);
+    m.on_fair_price(1010, 101.0);
+    assert_eq!(m.stats.fills, 1);
+    assert_eq!(m.stats.avg_1s_bps(), 100.0);
 }

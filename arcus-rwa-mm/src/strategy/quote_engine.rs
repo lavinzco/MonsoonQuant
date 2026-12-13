@@ -189,12 +189,11 @@ fn check_hard_halt(
 }
 
 /// 按 0.0001（stepSize=1e-7 整数倍）量化下单量，并强校验 min_order_size 与 min_order_notional。
-/// 当 is_reducing_side=true 且当前仓位在单笔目标量 1.25x 以内时，直接对齐 abs_pos_qty 一次性平干净防灰尘仓。
+/// 当 reduce_only=true 且当前仓位在单笔目标量 1.25x 以内时，直接对齐 abs_pos_qty 一次性平干净防灰尘仓。
 fn compute_order_qty(
     price: Decimal,
     target_notional_usd: Decimal,
     reduce_only: bool,
-    is_reducing_side: bool,
     abs_pos_qty: Decimal,
     spec: &MarketSpec,
 ) -> Option<Decimal> {
@@ -239,18 +238,6 @@ fn compute_order_qty(
         }
     } else {
         let raw = target_notional_usd / price;
-        // 反向挂单且当前净持仓在 1.25x 单笔目标量以内：直接对齐 |pos| 一次性平干净，防每轮残留灰尘仓
-        if is_reducing_side && abs_pos_qty > Decimal::ZERO {
-            let close_all_thresh = raw * Decimal::from_str("1.25").unwrap();
-            if abs_pos_qty <= close_all_thresh {
-                let full_steps = (abs_pos_qty / spec.step_size)
-                    .round_dp_with_strategy(0, RoundingStrategy::ToZero);
-                let full_q = (full_steps * spec.step_size).normalize();
-                if full_q >= spec.min_order_size && full_q * price >= spec.min_order_notional {
-                    return Some(full_q);
-                }
-            }
-        }
         let steps = (raw / qty_unit).round_dp_with_strategy(0, RoundingStrategy::AwayFromZero);
         let mut q = (steps * qty_unit).normalize();
         if q < spec.min_order_size {
@@ -385,38 +372,15 @@ pub fn compute_quotes_dual_anchor(
     // 计算买卖两侧是否允许挂单及是否强制 reduce_only
     let mut allow_bid = !bid_in_cooldown;
     let mut allow_ask = !ask_in_cooldown;
-    let mut bid_reduce_only = false;
-    let mut ask_reduce_only = false;
-
-    // 买侧属于“加仓/开仓”当且仅当当前非空头（>= 0）；卖侧属于“加仓/开仓”当且仅当当前非多头（<= 0）
-    let bid_is_opening = !is_short;
-    let ask_is_opening = !is_long;
-
-    if outside_rth_lock || is_aged || narrow_spread_no_open {
-        if bid_is_opening {
-            allow_bid = false;
-        } else {
-            bid_reduce_only = true;
-        }
-        if ask_is_opening {
-            allow_ask = false;
-        } else {
-            ask_reduce_only = true;
-        }
-    }
-
-    // 单币 70% 单边停挂 / 100% 上限 / 双币 $175 上限
-    let single_halt = abs_inv_notional >= mkt_cfg.one_side_halt_usd
-        || abs_inv_notional >= mkt_cfg.max_net_inventory_usd;
-    if is_long && (single_halt || combined_would_exceed) {
-        allow_bid = false;
-        ask_reduce_only = true;
-    } else if is_short && (single_halt || combined_would_exceed) {
-        allow_ask = false;
-        bid_reduce_only = true;
-    } else if state.position_qty.is_zero() && combined_would_exceed {
-        allow_bid = false;
-        allow_ask = false;
+    let bid_reduce_only = is_short;
+    let ask_reduce_only = is_long;
+    let opening_blocked = outside_rth_lock || is_aged || narrow_spread_no_open
+        || abs_inv_notional >= mkt_cfg.one_side_halt_usd
+        || abs_inv_notional >= mkt_cfg.max_net_inventory_usd
+        || combined_would_exceed;
+    if opening_blocked {
+        allow_bid &= bid_reduce_only;
+        allow_ask &= ask_reduce_only;
     }
 
     // 5. 基础报价定价（MSTR 多 Tick 插队偏斜 vs CRCL 严格 BBO 不插队）
@@ -499,12 +463,17 @@ pub fn compute_quotes_dual_anchor(
 
     // 10. 量化数量并生成最终 DesiredOrder
     let abs_pos = state.position_qty.abs();
+    // Apply caps to the final lot-rounded order, including minimum-size adjustments.
+    let within_limits = |order: &DesiredOrder| {
+        let projected = abs_inv_notional + order.qty * order.price.max(mid);
+        order.reduce_only || (projected <= mkt_cfg.max_net_inventory_usd
+            && state.other_markets_abs_notional_usd + projected <= risk_cfg.max_combined_notional_usd)
+    };
     let bid_order = if allow_bid {
         compute_order_qty(
             bid_px,
             mkt_cfg.order_notional_usd,
             bid_reduce_only,
-            !bid_is_opening,
             abs_pos,
             spec,
         )
@@ -515,14 +484,14 @@ pub fn compute_quotes_dual_anchor(
         })
     } else {
         None
-    };
+    }
+    .filter(within_limits);
 
     let ask_order = if allow_ask {
         compute_order_qty(
             ask_px,
             mkt_cfg.order_notional_usd,
             ask_reduce_only,
-            !ask_is_opening,
             abs_pos,
             spec,
         )
@@ -533,7 +502,8 @@ pub fn compute_quotes_dual_anchor(
         })
     } else {
         None
-    };
+    }
+    .filter(within_limits);
 
     let note = if outside_rth_lock {
         "OUTSIDE_RTH_REDUCE_ONLY"

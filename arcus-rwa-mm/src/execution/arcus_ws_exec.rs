@@ -149,6 +149,7 @@ pub enum OrderSlot {
         updated_ms: u64,
     },
     PendingCancel {
+        reserved: Decimal,
         client_id: Option<String>,
         order_id: Option<String>,
         sent_ms: u64,
@@ -156,6 +157,16 @@ pub enum OrderSlot {
 }
 
 impl OrderSlot {
+    fn reserve(&self, mid: Decimal) -> Decimal {
+        match self {
+            Self::PendingPlace { price, qty, reduce_only: false, .. }
+            | Self::Open { price, remaining_qty: qty, reduce_only: false, .. } =>
+                (*price).max(mid) * *qty,
+            Self::PendingCancel { reserved, .. } => *reserved,
+            _ => Decimal::ZERO,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
@@ -440,29 +451,27 @@ impl AccountExecutionState {
                 total += (pos.qty * px).abs();
             }
         }
+        for (&id, pair) in &self.orders {
+            if id != exclude_market_id {
+                let mid = mids.get(&id).copied().unwrap_or_default();
+                total += pair.bid.reserve(mid).max(pair.ask.reserve(mid));
+            }
+        }
         total
     }
 
-    /// 清理超时的 PendingPlace / PendingCancel 槽位，避免丢帧导致永久锁死
-    pub fn expire_stale_pending(&mut self, now_ms: u64) {
-        for pair in self.orders.values_mut() {
-            for side in [Side::Buy, Side::Sell] {
-                let is_stale = match pair.slot(side) {
-                    OrderSlot::PendingPlace { sent_ms, .. }
-                    | OrderSlot::PendingCancel { sent_ms, .. } => {
-                        now_ms.saturating_sub(*sent_ms) >= PENDING_SLOT_TIMEOUT_MS
-                    }
-                    _ => false,
-                };
-                if is_stale {
-                    warn!(?side, "expiring stale pending order slot");
-                    *pair.slot_mut(side) = OrderSlot::Empty;
-                }
-            }
-        }
+    /// Unconfirmed orders must remain reserved until reconciliation.
+    fn has_stale_pending(&self, now_ms: u64) -> bool {
+        self.orders.values().any(|pair| {
+            [&pair.bid, &pair.ask].into_iter().any(|slot| match slot {
+                OrderSlot::PendingPlace { sent_ms, .. } | OrderSlot::PendingCancel { sent_ms, .. } =>
+                    now_ms.saturating_sub(*sent_ms) >= PENDING_SLOT_TIMEOUT_MS,
+                _ => false,
+            })
+        })
     }
 
-    /// 比对单侧目标订单与当前活单状态，输出精确的执行命令（含 250ms 死区与紧急撤单旁路）
+    /// Reconcile one side, preserving pending exposure until a terminal response.
     #[allow(clippy::too_many_arguments)]
     pub fn reconcile_side(
         &mut self,
@@ -476,7 +485,11 @@ impl AccountExecutionState {
         if !self.is_ready_for_quoting() {
             return None;
         }
-        self.expire_stale_pending(now_ms);
+        if self.halted_reason.is_none() && self.has_stale_pending(now_ms) {
+            let reason = "pending_order_timeout".to_owned();
+            self.halted_reason = Some(reason.clone());
+            return Some(ExecCommand::EmergencyCancelAllAndHalt { reason });
+        }
 
         let market_id = spec.market_id;
         let slot_snapshot = self
@@ -485,6 +498,7 @@ impl AccountExecutionState {
             .map(|p| (p.slot(side).clone(), p.last_action_ms(side)))
             .unwrap_or((OrderSlot::Empty, 0));
         let (slot, last_action_ms) = slot_snapshot;
+        let reserved = slot.reserve(Decimal::ZERO);
         let deadband_ok = now_ms.saturating_sub(last_action_ms) >= min_requote_ms;
 
         // 1. 不需要挂单（desired == None）或触发紧急撤单
@@ -497,6 +511,7 @@ impl AccountExecutionState {
                     }
                     let pair = self.orders.entry(market_id).or_default();
                     *pair.slot_mut(side) = OrderSlot::PendingCancel {
+                        reserved,
                         client_id: Some(client_id.clone()),
                         order_id: None,
                         sent_ms: now_ms,
@@ -519,6 +534,7 @@ impl AccountExecutionState {
                     }
                     let pair = self.orders.entry(market_id).or_default();
                     *pair.slot_mut(side) = OrderSlot::PendingCancel {
+                        reserved,
                         client_id: client_id.clone(),
                         order_id: Some(order_id.clone()),
                         sent_ms: now_ms,
@@ -599,6 +615,7 @@ impl AccountExecutionState {
                 // 改单统一走已实锤的 8.4ms 单笔 cancelOrder(clientId)，终结推送到达后即时以最新价重挂
                 let pair = self.orders.entry(market_id).or_default();
                 *pair.slot_mut(side) = OrderSlot::PendingCancel {
+                    reserved,
                     client_id: client_id.clone(),
                     order_id: Some(order_id.clone()),
                     sent_ms: now_ms,
@@ -1915,6 +1932,17 @@ mod tests {
             min_order_size: dec("0.01"),
             min_order_notional: dec("5"),
         }
+    }
+
+    #[test]
+    fn pending_orders_reserve_budget_until_confirmed() {
+        let mut st = AccountExecutionState::new(dec("2"), dec("5"));
+        st.orders.entry(1).or_default().bid = OrderSlot::PendingPlace {
+            client_id: "a".into(), price: dec("10"), qty: dec("2"), reduce_only: false, sent_ms: 1,
+        };
+        assert!(st.has_stale_pending(PENDING_SLOT_TIMEOUT_MS + 1));
+        assert_eq!(st.other_markets_abs_notional_usd(2, &HashMap::new()), dec("20"));
+        assert_eq!(st.other_markets_abs_notional_usd(1, &HashMap::new()), Decimal::ZERO);
     }
 
     #[test]

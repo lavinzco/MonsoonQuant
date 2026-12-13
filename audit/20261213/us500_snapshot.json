@@ -1,0 +1,365 @@
+[
+  {
+    "type": "contracts",
+    "spec": {
+      "bulk": {
+        "symbol": "US500-USD",
+        "baseAsset": "US500",
+        "quoteAsset": "USD",
+        "status": "TRADING",
+        "pricePrecision": 3,
+        "sizeDecimals": 8,
+        "tickSize": 0.001,
+        "sizeIncrement": 1e-08,
+        "minNotional": 50.0,
+        "maxLeverage": 25,
+        "orderTypes": [
+          "LIMIT",
+          "MARKET",
+          "STOP",
+          "STOP_LIMIT",
+          "TAKE_PROFIT",
+          "RANGE",
+          "TRIGGER",
+          "TRAILING"
+        ],
+        "timeInForces": [
+          "GTC",
+          "IOC",
+          "ALO",
+          "ALO_SLIDE",
+          "ALO_JOIN"
+        ]
+      },
+      "derive": {
+        "instrument_type": "perp",
+        "instrument_name": "US500-PERP",
+        "risk_universe_id": 4,
+        "scheduled_activation": 0,
+        "scheduled_deactivation": 9223372036854775807,
+        "is_active": true,
+        "tick_size": "0.01",
+        "minimum_amount": "0.1",
+        "maximum_amount": "10000",
+        "amount_step": "0.001",
+        "mark_price_fee_rate_cap": "0",
+        "maker_fee_rate": "0.0001",
+        "taker_fee_rate": "0.0003",
+        "base_fee": "0.01",
+        "base_currency": "US500",
+        "quote_currency": "USDC",
+        "option_details": null,
+        "perp_details": {
+          "index": "US500-USD",
+          "max_rate_per_hour": "0.000171232876",
+          "min_rate_per_hour": "-0.000171232876",
+          "aggregate_funding": "-144.66731693464",
+          "funding_rate": "0",
+          "srm_perp_margin_requirements": {
+            "im_perp_req": "0.1",
+            "mm_perp_req": "0.08",
+            "max_leverage": "10"
+          }
+        },
+        "erc20_details": null,
+        "base_asset_address": "0x5410B8986193610ACA7A92DC1ca4Eba68B1FF528",
+        "base_asset_sub_id": "0",
+        "pro_rata_fraction": "0",
+        "fifo_min_allocation": "0",
+        "pro_rata_amount_step": "0.1"
+      },
+      "fetched_utc": "2026-12-13T07:07:49.338290+00:00"
+    }
+  },
+  {
+    "utc": "2026-12-13T07:07:51.350528+00:00",
+    "ts": 1797145671.350528,
+    "state": {
+      "bulk_book": [
+        1797145670.512859,
+        1797145671.3499105,
+        [
+          [
+            [
+              7104.009,
+              0.82712225
+            ],
+            [
+              7104.008,
+              0.422296
+            ],
+            [
+              7103.414,
+              0.01970884
+            ],
+            [
+              7102.247,
+              0.05630963
+            ],
+            [
+              7102.246,
+              0.63340556
+            ],
+            [
+              7101.456,
+              0.85631808
+            ],
+            [
+              7101.22,
+              1.39370418
+            ],
+            [
+              7101.219,
+              14.955178
+            ],
+            [
+              7101.167,
+              3.19905554
+            ],
+            [
+              7100.75,
+              1.12613792
+            ]
+          ],
+          [
+            [
+              7104.333,
+              0.85934379
+            ],
+            [
+              7104.334,
+              0.422277
+            ],
+            [
+              7104.547,
+              0.85631808
+            ],
+            [
+              7105.47,
+              0.20674334
+            ],
+            [
+              7105.844,
+              0.05629169
+            ],
+            [
+              7106.863,
+              0.63319076
+            ],
+            [
+              7106.904,
+              1.39258951
+            ],
+            [
+              7106.935,
+              14.94315
+            ],
+            [
+              7107.144,
+              1.12613792
+            ],
+            [
+              7107.283,
+              3.19630267
+            ]
+          ]
+        ]
+      ],
+      "bulk_rate": [
+        1797145671.6007404,
+        1797145671.302829,
+        [
+          1.25e-05,
+          7104.171,
+          7105.15138337
+        ]
+      ],
+      "derive_book": [
+        1797145671.345,
+        1797145670.8413901,
+        [
+          [
+            [
+              7101.64,
+              0.25
+            ],
+            [
+              7101.43,
+              0.154
+            ],
+            [
+              7100.61,
+              3.669
+            ],
+            [
+              7100.38,
+              1.124
+            ],
+            [
+              7099.93,
+              0.127
+            ],
+            [
+              7099.41,
+              0.148
+            ],
+            [
+              7098.8,
+              0.156
+            ],
+            [
+              7098.74,
+              0.154
+            ],
+            [
+              7098.4,
+              1.686
+            ],
+            [
+              7098.39,
+              0.144
+            ]
+          ],
+          [
+            [
+              7101.65,
+              0.144
+            ],
+            [
+              7101.67,
+              0.181
+            ],
+            [
+              7101.79,
+              0.154
+            ],
+            [
+              7101.84,
+              0.154
+            ],
+            [
+              7101.93,
+              0.142
+            ],
+            [
+              7102.49,
+              0.127
+            ],
+            [
+              7102.95,
+              1.124
+            ],
+            [
+              7103.47,
+              3.669
+            ],
+            [
+              7104.43,
+              0.154
+            ],
+            [
+              7104.49,
+              0.452
+            ]
+          ]
+        ]
+      ],
+      "derive_rate": [
+        1797145671.649,
+        1797145671.1475196,
+        [
+          -0.000153289,
+          7101.3,
+          7114.95
+        ]
+      ]
+    },
+    "status": "RESEARCH_ONLY",
+    "qty": 0.1,
+    "hold_h": 12,
+    "slip_bp_per_taker": 1,
+    "bulk_bp_h": 0.125,
+    "derive_bp_h": -1.53289,
+    "oracle_gap_bp": -13.77186997800317,
+    "min_hedge_usd": 710.165,
+    "first_bulk_h": 0.8690692977772818,
+    "bulk_book_age_ms": 1,
+    "bulk_book_source_age_ms": 838,
+    "bulk_rate_age_ms": 48,
+    "bulk_rate_source_age_ms": -250,
+    "derive_book_age_ms": 509,
+    "derive_book_source_age_ms": 6,
+    "derive_rate_age_ms": 203,
+    "derive_rate_source_age_ms": -298,
+    "scenarios": [
+      {
+        "bulk_side": "short",
+        "bulk_exit": "maker",
+        "maker_entry": 7104.333,
+        "hedge_entry": 7101.65,
+        "bulk_close": 7104.009,
+        "derive_close": 7101.64,
+        "entry_basis_bp": 3.777995254623523,
+        "funding_usd": 1.41533484966,
+        "hourly_usd": 0.11794457080500001,
+        "fees_usd": 0.44609870000000007,
+        "slippage_usd": 0.14203290000000002,
+        "price_pnl_usd": 0.03140000000003056,
+        "cost_usd": 0.5567315999999696,
+        "net_usd": 0.8586032496600304,
+        "first_be_h": 4.77892832336717
+      },
+      {
+        "bulk_side": "short",
+        "bulk_exit": "taker",
+        "maker_entry": 7104.333,
+        "hedge_entry": 7101.65,
+        "bulk_close": 7104.333,
+        "derive_close": 7101.64,
+        "entry_basis_bp": 3.777995254623523,
+        "funding_usd": 1.41533484966,
+        "hourly_usd": 0.11794457080500001,
+        "fees_usd": 0.694750355,
+        "slippage_usd": 0.21307622999999998,
+        "price_pnl_usd": -0.0009999999999308784,
+        "cost_usd": 0.9088265849999309,
+        "net_usd": 0.5065082646600692,
+        "first_be_h": 7.762986108495249
+      },
+      {
+        "bulk_side": "long",
+        "bulk_exit": "maker",
+        "maker_entry": 7104.009,
+        "hedge_entry": 7101.64,
+        "bulk_close": 7104.333,
+        "derive_close": 7101.65,
+        "entry_basis_bp": -3.3358491841317672,
+        "funding_usd": -1.41533484966,
+        "hourly_usd": -0.11794457080500001,
+        "fees_usd": 0.44609870000000007,
+        "slippage_usd": 0.14203290000000002,
+        "price_pnl_usd": 0.03140000000003056,
+        "cost_usd": 0.5567315999999696,
+        "net_usd": -1.9720664496599696,
+        "first_be_h": null
+      },
+      {
+        "bulk_side": "long",
+        "bulk_exit": "taker",
+        "maker_entry": 7104.009,
+        "hedge_entry": 7101.64,
+        "bulk_close": 7104.009000000001,
+        "derive_close": 7101.65,
+        "entry_basis_bp": -3.3358491841317672,
+        "funding_usd": -1.41533484966,
+        "hourly_usd": -0.11794457080500001,
+        "fees_usd": 0.6947390150000001,
+        "slippage_usd": 0.21307299000000002,
+        "price_pnl_usd": -0.000999999999839929,
+        "cost_usd": 0.90881200499984,
+        "net_usd": -2.32414685465984,
+        "first_be_h": null
+      }
+    ]
+  }
+]

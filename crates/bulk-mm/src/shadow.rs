@@ -40,6 +40,11 @@ impl BulkShadowEngine {
 
     /// 收到 Binance 公允价更新：刷新波动率、结算 Markout、重算微网格
     pub fn on_fair_price(&mut self, ts_ms: u64, fair_px: f64) {
+        if !fair_px.is_finite() || fair_px <= 0.0 {
+            self.active_bids.clear();
+            self.active_asks.clear();
+            return;
+        }
         let move_1s = self.vol.update(ts_ms, fair_px);
         self.markout.on_fair_price(ts_ms, fair_px);
 
@@ -60,14 +65,18 @@ impl BulkShadowEngine {
 
         for i in start_lvl..self.cfg.levels {
             let offset = (eff_delta0 + (i as f64) * self.cfg.step_bps) * 1e-4;
-            if self.q_usd + self.cfg.level_usd <= self.cfg.q_max_usd {
+            if self.q_usd + (self.active_bids.len() + 1) as f64 * self.cfg.level_usd
+                <= self.cfg.q_max_usd
+            {
                 self.active_bids.push(SimQuote {
                     side: Side::Buy,
                     price: r * (1.0 - offset),
                     notional_usd: self.cfg.level_usd,
                 });
             }
-            if self.q_usd - self.cfg.level_usd >= -self.cfg.q_max_usd {
+            if self.q_usd - (self.active_asks.len() + 1) as f64 * self.cfg.level_usd
+                >= -self.cfg.q_max_usd
+            {
                 self.active_asks.push(SimQuote {
                     side: Side::Sell,
                     price: r * (1.0 + offset),
@@ -81,6 +90,9 @@ impl BulkShadowEngine {
     pub fn on_bulk_trade(&mut self, ts_ms: u64, trade_px: f64) {
         // 严格穿透：买单仅 trade_px < bid_px，卖单仅 trade_px > ask_px。
         // 成交价等于挂单价不算成交。若改成 <= / >=，打在价上的成交也会被记入，成交率会被抬高。
+        if !trade_px.is_finite() || trade_px <= 0.0 {
+            return;
+        }
         let mut remaining_bids = Vec::with_capacity(self.active_bids.len());
         for q in self.active_bids.drain(..) {
             if trade_px < q.price {
@@ -223,10 +235,15 @@ mod tests {
         engine.q_usd = 100.0;
         engine.on_fair_price(0, 50.0);
         assert!(engine.active_bids.is_empty());
-        assert_eq!(engine.active_asks.len(), 5);
+        assert_eq!(engine.active_asks.len(), 2);
         // 正库存把保留价打到公允价下方。
         let inv_ratio = 100.0 / 200.0;
         let r = 50.0 * (1.0 - 2.0 * inv_ratio * 1e-4);
         approx(engine.active_asks[0].price, r * (1.0 + 1.0e-4));
+        engine.on_bulk_trade(1, 100.0);
+        approx(engine.q_usd, -200.0);
+        engine.on_fair_price(2, 50.0);
+        engine.on_bulk_trade(3, 0.0);
+        approx(engine.q_usd, -200.0);
     }
 }

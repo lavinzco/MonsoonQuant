@@ -1,0 +1,86 @@
+{
+  "continuous": false,
+  "recording_status": {
+    "pid": 32884,
+    "start": 1797146699.3522077,
+    "planned_end": 1797233099.3522077,
+    "updated": 1797146904.6386366,
+    "stage": "recording",
+    "segment": 1,
+    "file": "part-0001.jsonl",
+    "bytes": 903365
+  },
+  "errors": [],
+  "segments": [
+    {
+      "part": "part-0001",
+      "start": 1797146700.0502446,
+      "seconds": 207.46900000000096,
+      "incomplete": true,
+      "hold_hours": 12,
+      "valid_events": 2307,
+      "trade_messages": {
+        "bulk": 6
+      },
+      "plans": {
+        "A": {
+          "counts": {
+            "submit": 135,
+            "resting": 135,
+            "cancel_request": 135,
+            "cancelled": 134
+          },
+          "equity": 10000.0,
+          "max_drawdown_usd": 0.0,
+          "closed_pnl": 0.0,
+          "fees": 0.0,
+          "bulk_funding_proxy": 0.0,
+          "derive_funding_proxy": 0.0,
+          "missing_derive_seconds": 0.0,
+          "bulk_qty": 0.0,
+          "derive_qty": 0.0,
+          "peak_unhedged_usd": 0.0,
+          "funding_complete": true,
+          "state": "FLAT"
+        },
+        "B": {
+          "counts": {
+            "submit": 134,
+            "resting": 134,
+            "cancel_request": 134,
+            "cancelled": 133
+          },
+          "equity": 10000.0,
+          "max_drawdown_usd": 0.0,
+          "closed_pnl": 0.0,
+          "fees": 0.0,
+          "bulk_funding_proxy": 0.0,
+          "derive_funding_proxy": 0.0,
+          "missing_derive_seconds": 0.0,
+          "bulk_qty": 0.0,
+          "derive_qty": 0.0,
+          "peak_unhedged_usd": 0.0,
+          "funding_complete": true,
+          "state": "FLAT"
+        },
+        "C": {
+          "counts": {
+            "dual_entry": 1
+          },
+          "equity": 9999.39214392688,
+          "max_drawdown_usd": 0.6432679989648022,
+          "closed_pnl": 0.0,
+          "fees": 0.471721564288,
+          "bulk_funding_proxy": 0.0,
+          "derive_funding_proxy": 0.005983811167044727,
+          "missing_derive_seconds": 0.0,
+          "bulk_qty": -0.1,
+          "derive_qty": 0.1,
+          "peak_unhedged_usd": 0.0,
+          "funding_complete": true,
+          "state": "OPEN"
+        }
+      }
+    }
+  ]
+}

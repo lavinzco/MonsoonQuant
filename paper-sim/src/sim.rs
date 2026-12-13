@@ -496,11 +496,13 @@ impl PaperExchange {
                     Side::Buy => best_ask.map(|a| o.px >= a - 1e-12).unwrap_or(false),
                     Side::Sell => best_bid.map(|b| o.px <= b + 1e-12).unwrap_or(false),
                 };
-                if crosses {
+                let invalid_reduce = o.reduce_only && self.portfolio.net_size * o.side.sign() >= 0.0;
+                if crosses || invalid_reduce {
+                    let reason = if invalid_reduce { "REDUCE_ONLY" } else { "ALO_WOULD_CROSS" };
                     self.orders.remove(&id);
                     self.stats.rejected += 1;
-                    self.events.push(SimEvent::Rejected { id, side: o.side, ts_ns: o.active_at_ns, reason: "ALO_WOULD_CROSS" });
-                    self.log(json!({"ev":"rejected","ts_ns":o.active_at_ns,"id":id,"reason":"ALO_WOULD_CROSS"}));
+                    self.events.push(SimEvent::Rejected { id, side: o.side, ts_ns: o.active_at_ns, reason });
+                    self.log(json!({"ev":"rejected","ts_ns":o.active_at_ns,"id":id,"reason":reason}));
                     continue;
                 }
                 let ahead = self.level_size(o.side, o.px);
@@ -521,6 +523,9 @@ impl PaperExchange {
 
     /// 公开成交。仅凭价格判断：成交价 <= 我方买价 → 打到我们的买盘；成交价 >= 我方卖价 → 打到卖盘。
     pub fn on_trade(&mut self, ts_ns: u64, px: f64, sz: f64) {
+        if !px.is_finite() || px <= 0.0 || !sz.is_finite() || sz <= 0.0 {
+            return;
+        }
         self.now_ns = self.now_ns.max(ts_ns);
         self.step(ts_ns);
         let tk = pxk(px);
@@ -560,6 +565,16 @@ impl PaperExchange {
 
     fn match_one(&mut self, ts_ns: u64, id: u64, trade_key: i64, vol: &mut f64) {
         let Some(o) = self.orders.get_mut(&id) else { return };
+        // Recheck at match time because earlier fills can exhaust the position.
+        if o.reduce_only {
+            let available = -self.portfolio.net_size * o.side.sign();
+            if available <= 1e-12 {
+                o.cancel_at_ns = Some(ts_ns);
+                self.step(ts_ns);
+                return;
+            }
+            o.remaining = o.remaining.min(available);
+        }
         let through = o.key() != trade_key; // 成交价比我们更差 → 我们所在价位及其前方队列已被扫完
         let fill_sz;
         if through {
@@ -721,6 +736,21 @@ mod tests {
     }
 
     #[test]
+    fn reduce_only_cannot_reverse_or_open() {
+        let mut e = ex(CancelModel::Conservative);
+        seed(&mut e);
+        e.submit(0, Side::Buy, 100.0, 2.0, true);
+        e.step(20 * MS);
+        assert_eq!(e.stats.rejected, 1);
+        e.portfolio.on_fill(Side::Buy, 100.0, 1.0, 21 * MS, 0.0);
+        e.submit(22 * MS, Side::Sell, 101.0, 2.0, true);
+        e.submit(22 * MS, Side::Sell, 102.0, 2.0, true);
+        e.on_trade(40 * MS, 103.0, 5.0);
+        assert_eq!(e.portfolio.net_size, 0.0);
+        assert!(e.orders.is_empty());
+    }
+
+    #[test]
     fn queue_position_then_trade_fill() {
         let mut e = ex(CancelModel::Proportional);
         seed(&mut e);
@@ -753,6 +783,8 @@ mod tests {
         seed(&mut e);
         e.submit(0, Side::Sell, 101.0, 1.0, false);
         e.step(20 * MS);
+        e.on_trade(29 * MS, 101.5, 0.0);
+        assert_eq!(e.portfolio.fills, 0);
         e.on_trade(30 * MS, 101.5, 0.1); // 成交价高于我们的卖价 → 穿价
         assert!((e.portfolio.net_size + 1.0).abs() < 1e-9);
     }
