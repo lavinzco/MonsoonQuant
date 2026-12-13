@@ -194,7 +194,9 @@ def match_start_end_snapshots(
     ordered = sorted(snapshots, key=lambda x: x[0])
     # 在窗口附近匹配最接近 start_ts 与 end_ts 的不同快照
     in_window = [x for x in ordered if (start_ts - timedelta(hours=2)) <= x[0] <= (end_ts + timedelta(hours=2))]
-    pool = in_window if in_window else ordered
+    if len(in_window) < 2:
+        return None, None
+    pool = in_window
     start_snap = min(pool, key=lambda x: abs((x[0] - start_ts).total_seconds()))[1]
     end_snap = min(pool, key=lambda x: abs((x[0] - end_ts).total_seconds()))[1]
     return start_snap, end_snap
@@ -318,7 +320,17 @@ def format_microstructure_attribution(
 
     sections: List[Tuple[str, List[Tuple[str, List[dict]]]]] = []
 
-    role_fills = [f for f in fills if f.get("is_reducing") is not None]
+    # A fill crossing zero has two economic roles. Split only this section;
+    # total fills, volume and all other attribution buckets retain the original row.
+    role_fills = []
+    for f in fills:
+        if f.get("closing_size") is not None and f.get("opening_size") is not None:
+            for field, reducing in (("closing_size", True), ("opening_size", False)):
+                size = float(f[field])
+                if size > 1e-12:
+                    role_fills.append({**f, "size": size, "is_reducing": reducing})
+        elif f.get("is_reducing") is not None:
+            role_fills.append(f)
     if role_fills:
         sections.append(
             (
@@ -505,8 +517,6 @@ def review_day(
     start_ts = day_dt
     end_ts = day_dt + timedelta(days=1) - timedelta(microseconds=1)
 
-    compact_date = report_date.replace("-", "")
-    ledger_file = ledger_dir / f"bulk_us500_{compact_date}.jsonl"
 
     fills: List[dict] = []
     markouts: Dict[int, List[float]] = {1: [], 5: [], 30: []}
@@ -515,7 +525,11 @@ def review_day(
     rtts_p99: List[float] = []
     snapshots: List[Tuple[datetime, Dict[str, float]]] = []
 
-    if ledger_file.exists():
+    # Old processes kept writing to the file named on startup across UTC midnight.
+    # Assign delayed markouts to the fill day, even when written after midnight.
+    seen = set()
+    for ledger_file in sorted(ledger_dir.glob("bulk_us500_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].jsonl")):
+        position = None
         with ledger_file.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 s = line.strip()
@@ -526,15 +540,33 @@ def review_day(
                 except json.JSONDecodeError:
                     continue
                 kind = ev.get("event")
+                ts = parse_iso_utc(str(ev.get("ts_utc") or ""))
+                if ts is None:
+                    continue
+                if kind == "AccountSnapshot" and ev.get("net_size") is not None:
+                    position = float(ev["net_size"])
+                if kind == "Fill" and position is not None:
+                    side = 1 if ev.get("is_buy") else -1
+                    size = abs(float(ev["size"]))
+                    if "closing_size" not in ev:
+                        ev["closing_size"] = min(size, max(-side * position, 0))
+                        ev["opening_size"] = size - ev["closing_size"]
+                    position += side * size
+                if kind not in ("AccountSnapshot", "Markout") and not start_ts <= ts <= end_ts:
+                    continue
                 if kind == "Fill":
+                    tid = str(ev.get("trade_id") or "")
+                    if tid and tid in seen:
+                        continue
+                    if tid:
+                        seen.add(tid)
                     fills.append(ev)
                 elif kind == "Markout":
                     h = int(ev.get("horizon_secs") or 0)
                     if h in markouts and ev.get("markout_bps") is not None:
                         val = float(ev["markout_bps"])
-                        markouts[h].append(val)
                         tid = str(ev.get("trade_id") or "")
-                        if tid:
+                        if tid in seen:
                             markout_by_trade[tid][h] = val
                 elif kind == "LatencySnapshot":
                     if ev.get("p50_ms") is not None:
@@ -542,9 +574,15 @@ def review_day(
                     if ev.get("p99_ms") is not None:
                         rtts_p99.append(float(ev["p99_ms"]))
                 elif kind == "AccountSnapshot":
+                    if not start_ts - timedelta(hours=2) <= ts <= end_ts + timedelta(hours=2):
+                        continue
                     ext = _extract_snapshot_dict(ev)
                     if ext is not None:
                         snapshots.append(ext)
+
+    for horizons in markout_by_trade.values():
+        for horizon, value in horizons.items():
+            markouts[horizon].append(value)
 
     snap_jsonl = snapshots_file or (ledger_dir / "daily_account_snapshots.jsonl")
     if snap_jsonl.exists():
@@ -639,6 +677,12 @@ def review_day(
 
 
 def _run_self_test() -> None:
+    split = format_microstructure_attribution(
+        [dict(trade_id="split", price=100, size=1.5, closing_size=0.5, opening_size=1.0)],
+        {"split": {30: -1.0}},
+    )
+    assert any("Entry (Increasing)" in line and "$100.00" in line for line in split)
+    assert any("Exit (Reducing)" in line and "$50.00" in line for line in split)
     # 1. 验证周一 02:00 HKT (周日 18:00 UTC = 周日 13:00 EST) -> Weekend Closed（绝不误标为美股周一交易时段）
     mon_02_hkt_utc = datetime(2026, 12, 6, 18, 0, tzinfo=timezone.utc)
     assert classify_session_bucket(mon_02_hkt_utc) == "Weekend Closed"
@@ -723,6 +767,16 @@ def _run_self_test() -> None:
             '{"timestamp":"2026-12-08T09:10:00Z","level":"WARN","message":"quote token bucket throttled, skipping cycle"}\n',
             encoding="utf-8",
         )
+        with ledger.open("a", encoding="utf-8") as fh:
+            for obj in [
+                dict(event="Fill", ts_utc="2026-12-09T23:59:59Z", trade_id="overnight",
+                     size=0.01, price=7100, is_buy=True, maker=True),
+                dict(event="Markout", ts_utc="2026-12-10T00:00:29Z", trade_id="overnight",
+                     horizon_secs=30, markout_bps=1.0),
+            ]:
+                fh.write(json.dumps(obj) + "\n")
+        overnight, _ = review_day(tdir, "2026-12-09", [])
+        assert overnight["fills_count"] == 1 and overnight["markout_30s_bps"] == "1.000"
         csv_out = tdir / "daily_summary.csv"
         row, txt = review_day(tdir, "2026-12-08", [live_log])
         upsert_daily_summary_csv(csv_out, row)
@@ -730,6 +784,7 @@ def _run_self_test() -> None:
 
         lines = csv_out.read_text(encoding="utf-8").strip().splitlines()
         assert len(lines) == 2, f"expected header + 1 upserted row, got {len(lines)}"
+        assert row["fills_count"] == 1
         assert row["one_sided_cancel_count"] == 1
         assert row["lighter_ws_reconnect_count"] == 1
         assert row["quote_throttled_count"] == 1

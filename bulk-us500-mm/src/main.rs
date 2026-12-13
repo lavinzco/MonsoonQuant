@@ -702,29 +702,43 @@ fn sync_hysteresis_with_live_orders(
     live_orders: &std::collections::HashMap<String, LiveOrder>,
 ) {
     let mut bid_orders = live_orders.values().filter(|o| o.is_buy);
+    hyst.last_bid_reduce_only = None;
     match (bid_orders.next(), bid_orders.next()) {
         (None, _) => {
             hyst.last_bid_px = None;
             hyst.last_bid_sz = None;
         }
         (Some(single), None) => {
+            hyst.last_bid_reduce_only = single.reduce_only;
             hyst.last_bid_px = Some(single.price);
             hyst.last_bid_sz = Some(single.remaining_abs_sz);
         }
-        _ => {}
+        _ => {
+            // Only normal, homogeneous ladders may be retained. Reduce-only uses one level.
+            if live_orders.values().filter(|o| o.is_buy).all(|o| o.reduce_only == Some(false)) {
+                hyst.last_bid_reduce_only = Some(false);
+            }
+        }
     }
 
     let mut ask_orders = live_orders.values().filter(|o| !o.is_buy);
+    hyst.last_ask_reduce_only = None;
     match (ask_orders.next(), ask_orders.next()) {
         (None, _) => {
             hyst.last_ask_px = None;
             hyst.last_ask_sz = None;
         }
         (Some(single), None) => {
+            hyst.last_ask_reduce_only = single.reduce_only;
             hyst.last_ask_px = Some(single.price);
             hyst.last_ask_sz = Some(single.remaining_abs_sz);
         }
-        _ => {}
+        _ => {
+            // Only normal, homogeneous ladders may be retained. Reduce-only uses one level.
+            if live_orders.values().filter(|o| !o.is_buy).all(|o| o.reduce_only == Some(false)) {
+                hyst.last_ask_reduce_only = Some(false);
+            }
+        }
     }
 }
 
@@ -750,6 +764,43 @@ fn quote_tob_for_cycle(
         None if quote_mode == QuoteMode::ForceReduceOnly => book.top_of_book(),
         None => None,
     }
+}
+
+// Reserve outstanding orders until their cancellations are confirmed. When a
+// replacement cannot coexist with the old orders, cancel first and re-evaluate.
+fn enforce_side_limit(
+    action: &mut SideAction,
+    is_buy: bool,
+    orders: &std::collections::HashMap<String, LiveOrder>,
+    net_size: f64,
+    mid: f64,
+    limit: f64,
+) {
+    let signed = if is_buy { net_size } else { -net_size };
+    let mut projected = signed * mid;
+    for order in orders.values().filter(|o| o.is_buy == is_buy) {
+        if order.reduce_only != Some(true) {
+            projected += order.remaining_abs_sz * order.price.max(mid);
+        }
+    }
+    if let SideAction::Replace(quotes) = action {
+        for q in quotes.iter().filter(|q| !q.reduce_only) {
+            projected += q.size * q.price.max(mid);
+        }
+    }
+    if !projected.is_finite() || projected > limit {
+        *action = SideAction::CancelSide;
+    }
+}
+
+async fn cancel_before_exit(exec: &mut BulkExecutor, reason: &str) -> Result<()> {
+    for delay in [0, 250, 1000] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        if exec.cancel_all_rest(reason).await.is_ok() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("shutdown with unconfirmed orders after three attempts ({reason})")
 }
 
 #[tokio::main]
@@ -784,6 +835,15 @@ async fn main() -> Result<()> {
 
     let (rules, _) = exec.fetch_market_rules().await?;
     let ref_feed = cfg.exchange.effective_ref_feed();
+    use sha2::{Digest, Sha256};
+    let binary_sha256 = std::env::current_exe().and_then(std::fs::read)
+        .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+        .unwrap_or_else(|_| "unavailable".into());
+    tracing::info!(revision = env!("BULK_BUILD_REVISION"), %binary_sha256,
+        version = env!("CARGO_PKG_VERSION"), risk = ?cfg.risk,
+        inventory = ?cfg.inventory, quote = ?cfg.quote,
+        hard_trigger_usd = cfg.inventory.hard_cap_usd * cfg.inventory.hard_cap_buffer_ratio,
+        "BULK build and effective trading parameters");
     tracing::info!(
         ?rules,
         symbol = %cfg.exchange.symbol,
@@ -855,10 +915,9 @@ async fn main() -> Result<()> {
     let mut day_start_equity = init_acct.margin.total_margin;
     let mut last_hour_reset = Instant::now();
     let mut last_day_reset = Instant::now();
-    let mut latest_equity = init_acct.margin.total_margin;
-    let mut last_authoritative_rest_ns: u64 = 0;
+    let mut latest_equity: f64;
+    let mut last_authoritative_rest_ns: u64;
     let mut ws_disconnected_at: Option<Instant> = None;
-    let mut need_pre_connect_clean = true;
 
     // 断线自动重连 + 对账主循环
     loop {
@@ -872,12 +931,10 @@ async fn main() -> Result<()> {
         last_event_ask_cancel = None;
         guard.set_account_reconciled(false);
 
-        if need_pre_connect_clean
-            || !exec.live_orders.is_empty()
-            || exec.observed_exchange_open_orders() > 0
         {
-            if exec.cancel_all_rest("pre_connect_clean").await.is_ok() {
-                need_pre_connect_clean = false;
+            if exec.cancel_all_rest("pre_connect_clean").await.is_err() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
             }
             let rest_sync_start_ns = now_unix_ns();
             if let Ok((acct, _)) = exec.fetch_full_account().await {
@@ -892,7 +949,16 @@ async fn main() -> Result<()> {
                     inv.avg_entry_px,
                     acct.open_orders.len(),
                 );
+                exec.inventory_uncertain = false;
                 last_authoritative_rest_ns = rest_sync_start_ns;
+                exec.inventory_rest_end_ns = now_unix_ns();
+                if !exec.live_orders.is_empty() {
+                    continue;
+                }
+            } else {
+                tracing::error!("startup account verification failed; keeping quotes blocked");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
             }
         }
 
@@ -910,7 +976,7 @@ async fn main() -> Result<()> {
             }
         };
 
-        let (mut ws_tx, mut ws_rx) = ws_conn.split();
+        let (mut ws_tx, mut stream) = ws_conn.split();
         let sub = json!({
             "method": "subscribe",
             "subscription": [
@@ -937,9 +1003,21 @@ async fn main() -> Result<()> {
                 "BULK production WS reconnected and subscribed after disconnect"
             );
         }
-        need_pre_connect_clean = true;
 
+        // Timestamp frames on arrival, even while REST is in flight. Never drop an
+        // account update silently or let a backlog make an old book look fresh.
+        let (frames, mut ws_rx) = tokio::sync::mpsc::channel(4096);
+        let reader = tokio::spawn(async move {
+            while let Some(frame) = stream.next().await {
+                if frames.try_send((Instant::now(), frame)).is_err() {
+                    tracing::error!("BULK receive queue closed or full; forcing reconnect");
+                    break;
+                }
+            }
+        });
+        let mut frame_seq = 0_u64;
         let mut quote_tick = tokio::time::interval(Duration::from_millis(250));
+        quote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ping_tick = tokio::time::interval(Duration::from_secs(15));
         let mut got_account_snapshot = false;
 
@@ -947,7 +1025,7 @@ async fn main() -> Result<()> {
             tokio::select! {
                 _ = shutdown_signal() => {
                     tracing::warn!("shutdown signal received, executing synchronous cancel_all");
-                    let _ = exec.cancel_all_rest("graceful_shutdown").await;
+                    cancel_before_exit(&mut exec, "graceful_shutdown").await?;
                     ledger.flush_latency_quantiles();
                     return Ok(());
                 }
@@ -962,12 +1040,22 @@ async fn main() -> Result<()> {
                         break;
                     }
                 }
-                msg = ws_rx.next() => {
-                    let now = Instant::now();
+                incoming = ws_rx.recv() => {
+                    let (now, msg) = match incoming {
+                        Some((received, frame)) => (received, Some(frame)),
+                        None => (Instant::now(), None),
+                    };
                     match msg {
                         Some(Ok(Message::Text(txt))) => {
                             book.mark_ws_heartbeat(now);
                             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                frame_seq += 1;
+                                if v.get("type").and_then(Value::as_str) == Some("account") {
+                                    tracing::debug!(frame_seq, backlog = ws_rx.len(),
+                                        queue_us = now.elapsed().as_micros() as u64,
+                                        event = ?v.pointer("/data/type"), inventory_before = inv.net_size,
+                                        "processing private WS frame");
+                                }
                                 let fill_telemetry = FillTelemetrySnapshot {
                                     ref_basis,
                                     momentum_state,
@@ -993,12 +1081,14 @@ async fn main() -> Result<()> {
                                     &mut latest_equity,
                                     Some(&fill_telemetry),
                                 );
+                                pending_jump_reconcile |= exec.inventory_uncertain;
+                                exec.inventory_uncertain = pending_jump_reconcile;
                                 if got_account_snapshot && book.is_initialized() {
                                     guard.set_account_reconciled(true);
                                 }
                                 // 0ms 事件驱动防御快撤：在 l2Delta/l2Snapshot/trades 到达瞬间执行，消灭 250ms 轮询盲窗
                                 let msg_ty = v.get("type").and_then(Value::as_str).unwrap_or("");
-                                if matches!(msg_ty, "l2Delta" | "l2Snapshot" | "trades")
+                                if !pending_jump_reconcile && matches!(msg_ty, "l2Delta" | "l2Snapshot" | "trades")
                                     && !in_flatten_mode
                                     && !exec.live_orders.is_empty()
                                 {
@@ -1105,16 +1195,18 @@ async fn main() -> Result<()> {
                 }
                 _ = quote_tick.tick() => {
                     let now = Instant::now();
-                    if last_hour_reset.elapsed() >= Duration::from_secs(3600) {
-                        hour_start_equity = latest_equity;
-                        last_hour_reset = now;
+                    if ws_rx.is_closed() {
+                        let _ = exec.cancel_all_rest("ws_reader_closed").await;
+                        break;
                     }
-                    if last_day_reset.elapsed() >= Duration::from_secs(86_400) {
-                        day_start_equity = latest_equity;
-                        last_day_reset = now;
+                    if exec.cancel_all_pending {
+                        if exec.cancel_all_rest("retry_unconfirmed").await.is_err() {
+                            break;
+                        }
+                        pending_jump_reconcile = true;
                     }
-
-                    if let Some(tob) = book.top_of_book() {
+                    if let Some(tob) = book.top_of_book().filter(|_| !book.l2_stale(now,
+                        Duration::from_millis(cfg.risk.ws_stale_timeout_ms))) {
                         ledger.poll_markouts(now, tob.mid_px);
                         if let Some(rx) = &ref_rx {
                             ref_basis = basis_tracker.update(tob.mid_px, *rx.borrow(), now);
@@ -1140,7 +1232,9 @@ async fn main() -> Result<()> {
                             notional_usd = notional_now,
                             "open orders cap exceeded; triggering immediate REST cancel_all and reconcile"
                         );
-                        let _ = exec.cancel_all_rest("open_orders_cap_exceeded").await;
+                        if exec.cancel_all_rest("open_orders_cap_exceeded").await.is_err() {
+                            continue;
+                        }
                         hyst = HysteresisState::default();
                         last_rest_reconcile_attempt = Some(now);
                         let rest_t0_ns = now_unix_ns();
@@ -1149,7 +1243,10 @@ async fn main() -> Result<()> {
                                 exec.reconcile_open_orders(&acct);
                                 latest_equity = acct.margin.total_margin;
                                 sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "order_cap_reconcile");
+                                ledger.record_account_snapshot("order_cap_reconcile", &cfg.exchange.symbol,
+                                    &acct.margin, inv.net_size, inv.avg_entry_px, acct.open_orders.len());
                                 last_authoritative_rest_ns = rest_t0_ns;
+                                exec.inventory_rest_end_ns = now_unix_ns();
                                 if exec.is_open_order_cap_exceeded() {
                                     tracing::error!(
                                         symbol = %cfg.exchange.symbol,
@@ -1172,8 +1269,9 @@ async fn main() -> Result<()> {
 
                     // [单次快照名义额跳变保护 F] 先全撤再 REST 对账，决定减仓还是恢复
                     if pending_jump_reconcile {
-                        pending_jump_reconcile = false;
-                        let _ = exec.cancel_all_rest("ws_snapshot_notional_jump").await;
+                        if exec.cancel_all_rest("inventory_conflict").await.is_err() {
+                            continue;
+                        }
                         hyst = HysteresisState::default();
                         last_rest_reconcile_attempt = Some(now);
                         let rest_t0_ns = now_unix_ns();
@@ -1181,8 +1279,17 @@ async fn main() -> Result<()> {
                             Ok((acct, _)) => {
                                 exec.reconcile_open_orders(&acct);
                                 latest_equity = acct.margin.total_margin;
+                                if !exec.live_orders.is_empty() {
+                                    continue;
+                                }
+                                pending_jump_reconcile = false;
+                                exec.inventory_uncertain = false;
                                 sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "snapshot_jump_reconcile");
+                                ledger.record_account_snapshot("snapshot_jump_reconcile", &cfg.exchange.symbol,
+                                    &acct.margin, inv.net_size, inv.avg_entry_px, acct.open_orders.len());
                                 last_authoritative_rest_ns = rest_t0_ns;
+                                exec.inventory_rest_end_ns = now_unix_ns();
+                                continue;
                             }
                             Err(e) => {
                                 exec.mark_orders_unsynced("snapshot_jump_reconcile_failed");
@@ -1205,8 +1312,12 @@ async fn main() -> Result<()> {
                                     exec.reconcile_open_orders(&acct);
                                     latest_equity = acct.margin.total_margin;
                                     sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "unsynced_rest_reconcile");
+                                    ledger.record_account_snapshot("unsynced_rest_reconcile", &cfg.exchange.symbol,
+                                        &acct.margin, inv.net_size, inv.avg_entry_px, acct.open_orders.len());
                                     last_authoritative_rest_ns = rest_t0_ns;
+                                    exec.inventory_rest_end_ns = now_unix_ns();
                                     hyst = HysteresisState::default();
+                                    continue;
                                 }
                                 Err(e) => {
                                     tracing::warn!(
@@ -1228,7 +1339,9 @@ async fn main() -> Result<()> {
                     if let RiskVerdict::ReduceOnlyFlatten(reason) = verdict {
                         if !in_flatten_mode {
                             let local_net_before = inv.net_size;
-                            let _ = exec.cancel_all_rest("enter_inventory_hard_cap_flatten").await;
+                            if exec.cancel_all_rest("enter_inventory_hard_cap_flatten").await.is_err() {
+                                continue;
+                            }
                             hyst = HysteresisState::default();
 
                             let rest_t0_ns = now_unix_ns();
@@ -1237,7 +1350,10 @@ async fn main() -> Result<()> {
                                     exec.reconcile_open_orders(&acct);
                                     latest_equity = acct.margin.total_margin;
                                     sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "pre_flatten_reconcile");
+                                    ledger.record_account_snapshot("pre_flatten_reconcile", &cfg.exchange.symbol,
+                                        &acct.margin, inv.net_size, inv.avg_entry_px, acct.open_orders.len());
                                     last_authoritative_rest_ns = rest_t0_ns;
+                                    exec.inventory_rest_end_ns = now_unix_ns();
                                     if (local_net_before - inv.net_size).abs() > 1e-9 {
                                         tracing::warn!(
                                             symbol = %cfg.exchange.symbol,
@@ -1277,6 +1393,16 @@ async fn main() -> Result<()> {
                         let rest_res = exec.fetch_full_account().await;
                         if rest_res.is_ok() {
                             last_authoritative_rest_ns = rest_t0_ns;
+                            exec.inventory_rest_end_ns = now_unix_ns();
+                        }
+                        if let Ok((acct, _)) = &rest_res {
+                            let position = acct.positions.iter()
+                                .filter(|p| p.symbol == cfg.exchange.symbol && !p.iso)
+                                .map(|p| p.size.raw()).sum();
+                            ledger.record_account_snapshot("post_flatten_reconcile", &cfg.exchange.symbol,
+                                &acct.margin, position, acct.positions.iter()
+                                .find(|p| p.symbol == cfg.exchange.symbol && !p.iso)
+                                .map_or(0.0, |p| p.price), acct.open_orders.len());
                         }
                         let exit_decision = match &rest_res {
                             Ok((acct, _)) => resolve_flatten_exit(
@@ -1340,11 +1466,20 @@ async fn main() -> Result<()> {
                         }
                     }
 
+                    if now.saturating_duration_since(last_hour_reset) >= Duration::from_secs(3600) {
+                        hour_start_equity = latest_equity;
+                        last_hour_reset = now;
+                    }
+                    if now.saturating_duration_since(last_day_reset) >= Duration::from_secs(86_400) {
+                        day_start_equity = latest_equity;
+                        last_day_reset = now;
+                    }
+
                     let quote_mode = match verdict {
                         RiskVerdict::CancelAllHardHalt(reason) => {
                             let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(0.0);
                             let notional_usd = (inv.net_size * mid).abs();
-                            let _ = exec.cancel_all_rest(reason).await;
+                            cancel_before_exit(&mut exec, reason).await?;
                             tracing::error!(
                                 reason,
                                 symbol = %cfg.exchange.symbol,
@@ -1449,7 +1584,11 @@ async fn main() -> Result<()> {
                         basis_retreat_trigger_bps: cfg.risk.ref_basis_retreat_trigger_bps,
                         basis_retreat_bps: cfg.risk.ref_basis_retreat_bps,
                     };
-                    let (decision, next_hyst) = compute_quotes_with_defense(
+                    if !ws_rx.is_empty() || ws_rx.is_closed()
+                        || book.l2_stale(Instant::now(), Duration::from_millis(cfg.risk.ws_stale_timeout_ms)) {
+                        continue;
+                    }
+                    let (mut decision, mut next_hyst) = compute_quotes_with_defense(
                         &tob,
                         &ref_basis,
                         &inv,
@@ -1462,6 +1601,19 @@ async fn main() -> Result<()> {
                         now_unix_ns(),
                     );
 
+                    for (buy, action) in [(true, &mut decision.bid_action), (false, &mut decision.ask_action)] {
+                        enforce_side_limit(action, buy, &exec.live_orders, inv.net_size, tob.mid_px,
+                            guard.hard_cap_threshold_usd());
+                        if matches!(action, SideAction::CancelSide) {
+                            if buy {
+                                next_hyst.last_bid_px = None;
+                                next_hyst.last_bid_sz = None;
+                            } else {
+                                next_hyst.last_ask_px = None;
+                                next_hyst.last_ask_sz = None;
+                            }
+                        }
+                    }
                     if decision.reason == "hard_cap_flatten_below_min_notional" {
                         hyst = next_hyst;
                         if !exec.live_orders.is_empty() {
@@ -1528,6 +1680,16 @@ async fn main() -> Result<()> {
                     let combined_cost = bid_cost + ask_cost;
                     let has_any_new_quotes = !bid_new_quotes.is_empty() || !ask_new_quotes.is_empty();
 
+                    if has_any_new_quotes {
+                        tracing::debug!(
+                            symbol = %cfg.exchange.symbol,
+                            inventory = inv.net_size,
+                            snapshot_net = ?inv.snapshot_net_size,
+                            last_authoritative_rest_ns,
+                            bid = ?bid_new_quotes, ask = ?ask_new_quotes,
+                            "quote decision before rate limiting"
+                        );
+                    }
                     if combined_cost == 0 {
                         hyst = next_hyst;
                     } else {
@@ -1574,6 +1736,12 @@ async fn main() -> Result<()> {
                                     presence_stats.throttled_ticks += 1;
                                 }
                                 Err(e) => tracing::error!(error = %e, "split pure-cancel batch failed"),
+                            }
+                            // A fill or a price update may have arrived while awaiting the cancel.
+                            if ws_rx.is_closed() || !ws_rx.is_empty() || !exec.can_submit_new_quotes()
+                                || book.l2_stale(Instant::now(), Duration::from_millis(cfg.risk.ws_stale_timeout_ms))
+                            {
+                                continue;
                             }
                             if exec.quote_bucket_available_tokens() >= (rep_c_oids.len() + rep_qs.len()) as f64 {
                                 match exec
@@ -1744,6 +1912,7 @@ async fn main() -> Result<()> {
             }
         }
 
+        reader.abort();
         ws_disconnected_at = Some(Instant::now());
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -1833,6 +2002,7 @@ fn sync_inventory(
     tracing::info!(
         source,
         symbol,
+        previous_net_size = prev_sz,
         net_size = inv.net_size,
         avg_entry_px = inv.avg_entry_px,
         total_margin = acct.margin.total_margin,
@@ -1866,9 +2036,11 @@ fn apply_ws_order_update(
             } else {
                 let is_buy = ou.is_buy();
                 let mid_at_quote = exec.quote_mid_for_order(&ou.oid);
+                let reduce_only = ou.r.or_else(|| exec.order_meta_for_order(&ou.oid).and_then(|m| m.reduce_only));
                 exec.live_orders.insert(
                     ou.oid.clone(),
                     LiveOrder {
+                        reduce_only,
                         oid: ou.oid,
                         is_buy,
                         price: ou.px,
@@ -1908,7 +2080,7 @@ fn apply_ws_fill_with_guard(
     now: Instant,
     last_authoritative_rest_ns: u64,
     book: &LocalOrderBook,
-    exec: &BulkExecutor,
+    exec: &mut BulkExecutor,
     inv: &mut InventoryState,
     ledger: &mut DualLedger,
     mut post_fill_guard: Option<&mut PostFillSideGuard>,
@@ -1953,7 +2125,14 @@ fn apply_ws_fill_with_guard(
                 (fill.is_buy && pre_notional_signed <= -12.50)
                     || (!fill.is_buy && pre_notional_signed >= 12.50),
             );
+            let fill_ts_ns = normalize_ts_to_ns(fill.timestamp);
+            let already_synced = fill_ts_ns > 0 && fill_ts_ns < last_authoritative_rest_ns;
+            let overlaps_rest = !already_synced && last_authoritative_rest_ns > 0
+                && fill_ts_ns <= exec.inventory_rest_end_ns;
             let micro_ctx = FillMicroContext {
+                position_before: (!already_synced && !overlaps_rest).then_some(inv.net_size),
+                order_reduce_only: order_meta.and_then(|m| m.reduce_only)
+                    .or_else(|| exec.live_orders.get(&fill.order_id).and_then(|o| o.reduce_only)),
                 ref_residual_bps: fill_telemetry
                     .and_then(|s| s.ref_basis.healthy.then_some(s.ref_basis.residual_bps)),
                 lighter_200ms_ret_bps: fill_telemetry.and_then(|s| {
@@ -1975,7 +2154,7 @@ fn apply_ws_fill_with_guard(
                 l1_ext_notional_usd,
                 order_age_ms: order_meta
                     .map(|m| now.saturating_duration_since(m.placed_at).as_millis() as u64),
-                is_reducing,
+                is_reducing: is_reducing.filter(|_| !already_synced && !overlaps_rest),
                 was_1tick_improved: order_meta.map(|m| m.was_1tick_improved),
                 throttled_recently: fill_telemetry.map(|s| {
                     s.last_throttled_at
@@ -1988,11 +2167,14 @@ fn apply_ws_fill_with_guard(
                 if let Some(pfg) = post_fill_guard.as_mut() {
                     pfg.record_fill(fill.is_buy, now);
                 }
-                let fill_ts_ns = normalize_ts_to_ns(fill.timestamp);
-                if last_authoritative_rest_ns > 0
-                    && fill_ts_ns > 0
-                    && fill_ts_ns < last_authoritative_rest_ns
-                {
+                if overlaps_rest {
+                    exec.inventory_uncertain = true;
+                    exec.mark_orders_unsynced("fill_overlaps_rest");
+                    tracing::warn!(trade_id = %fill.trade_id, fill_ts_ns, last_authoritative_rest_ns,
+                        "ambiguous fill during REST snapshot; rechecking inventory");
+                    return;
+                }
+                if already_synced {
                     tracing::warn!(
                         trade_id = %fill.trade_id,
                         fill_ts_ns,
@@ -2029,12 +2211,16 @@ fn apply_ws_fill_with_guard(
                     ref_residual_bps = ?micro_ctx.ref_residual_bps,
                     weighted_obi = ?micro_ctx.weighted_obi,
                     throttled_recently = ?micro_ctx.throttled_recently,
+                    net_size_before = prev,
+                    exchange_ts_ns = fill_ts_ns,
                     net_size_after = inv.net_size,
                     "maker fill recorded"
                 );
             }
         }
         Err(e) => {
+            exec.inventory_uncertain = true;
+            exec.mark_orders_unsynced("ws_fill_parse_error");
             tracing::warn!(
                 error = %e,
                 summary = %summarize_response_redacted(fill_val),
@@ -2051,7 +2237,7 @@ fn apply_ws_fill(
     now: Instant,
     last_authoritative_rest_ns: u64,
     book: &LocalOrderBook,
-    exec: &BulkExecutor,
+    exec: &mut BulkExecutor,
     inv: &mut InventoryState,
     ledger: &mut DualLedger,
 ) {
@@ -2073,6 +2259,7 @@ fn apply_ws_position_update(
     pos_val: &Value,
     symbol: &str,
     inv: &mut InventoryState,
+    pending: &mut bool,
 ) {
     match serde_json::from_value::<WsPositionUpdate>(pos_val.clone()) {
         Ok(pos) => {
@@ -2093,6 +2280,14 @@ fn apply_ws_position_update(
                 pos.size.raw()
             };
             let prev = inv.net_size;
+            tracing::info!(symbol, processed_ns = now_unix_ns(), previous = prev, reported = new_sz,
+                price = pos.price, notional = ?pos.notional, "WS position observation");
+            // An unsequenced absolute update must not replace the fill-derived position.
+            if inv.snapshot_net_size.is_some() && (prev - new_sz).abs() > 1e-12 {
+                *pending = true;
+                tracing::warn!(symbol, previous = prev, reported = new_sz, "position conflict; scheduling REST verification");
+                return;
+            }
             update_inventory_aging_timestamps(inv, prev, new_sz, pos.price);
             inv.net_size = new_sz;
             inv.avg_entry_px = if new_sz == 0.0 { 0.0 } else { pos.price };
@@ -2107,6 +2302,7 @@ fn apply_ws_position_update(
             );
         }
         Err(e) => {
+            *pending = true;
             tracing::warn!(
                 error = %e,
                 summary = %summarize_response_redacted(pos_val),
@@ -2241,6 +2437,15 @@ fn apply_ws_account_snapshot(
 
             // 只读观测 WS openOrders，绝不 clear 本地 live_orders
             exec.observe_ws_open_orders(&acct);
+            let reported: f64 = acct.positions.iter()
+                .filter(|p| p.symbol == symbol && !p.iso).map(|p| p.size.raw()).sum();
+            if inv.snapshot_net_size.is_some() && (reported - prev_net).abs() > 1e-12 {
+                *pending_jump_reconcile = true;
+                *got_account_snapshot = true;
+                *latest_equity = acct.margin.total_margin;
+                tracing::warn!(symbol, prev_net, reported, "WS snapshot conflict; awaiting REST");
+                return;
+            }
             sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
             ledger.record_account_snapshot(
                 "ws_account_snapshot",
@@ -2280,6 +2485,7 @@ fn apply_ws_account_snapshot(
             }
         }
         Err(e) => {
+            *pending_jump_reconcile = true;
             tracing::warn!(
                 error = %e,
                 summary = %summarize_response_redacted(snap),
@@ -2386,7 +2592,9 @@ fn handle_ws_message_with_micro(
         "l2Snapshot" => {
             if let Some(b) = data.and_then(|d| d.get("book")) {
                 if let Ok(payload) = serde_json::from_value::<BookPayload>(b.clone()) {
-                    book.apply_snapshot(&payload, now);
+                    if payload.symbol.as_deref().is_none_or(|s| s == symbol) {
+                        book.apply_snapshot(&payload, now);
+                    }
                 }
             }
         }
@@ -2394,6 +2602,9 @@ fn handle_ws_message_with_micro(
             if let Some(b) = data.and_then(|d| d.get("book")) {
                 if let Ok(payload) = serde_json::from_value::<BookPayload>(b.clone()) {
                     // BULK l2Delta 首帧或重同步帧可能携带 updateType == "snapshot"，须走全量快照初始化/清旧档
+                    if payload.symbol.as_deref().is_some_and(|s| s != symbol) {
+                        return;
+                    }
                     if is_l2_delta_snapshot_frame(v, data, b) {
                         book.apply_snapshot(&payload, now);
                     } else {
@@ -2465,7 +2676,7 @@ fn handle_ws_message_with_micro(
                     }
                     "positionUpdate" => {
                         handled = true;
-                        apply_ws_position_update(d, symbol, inv);
+                        apply_ws_position_update(d, symbol, inv, pending_jump_reconcile);
                     }
                     "marginUpdate" => {
                         handled = true;
@@ -2555,7 +2766,7 @@ fn handle_ws_message_with_micro(
 
                 if let Some(pos_val) = d.get("positionUpdate") {
                     handled = true;
-                    apply_ws_position_update(pos_val, symbol, inv);
+                    apply_ws_position_update(pos_val, symbol, inv, pending_jump_reconcile);
                 }
                 if let Some(m_val) = d.get("marginUpdate") {
                     handled = true;
@@ -2848,6 +3059,59 @@ mod tests {
     }
 
     #[test]
+    fn worst_case_exposure_includes_pending_cancels_and_all_levels() {
+        let mut old = std::collections::HashMap::new();
+        old.insert("a".into(), LiveOrder { reduce_only: Some(false), oid: "a".into(),
+            is_buy: true, price: 100.0, remaining_abs_sz: 1.4, mid_at_quote: None });
+        let q = DesiredQuote { is_buy: true, price: 100.0, size: 1.4, reduce_only: false };
+        let mut a = SideAction::Replace(vec![q]);
+        enforce_side_limit(&mut a, true, &old, 1.4, 100.0, 287.5);
+        assert!(matches!(a, SideAction::CancelSide));
+        let mut a = SideAction::Replace(vec![q, q]);
+        enforce_side_limit(&mut a, true, &Default::default(), 1.4, 100.0, 287.5);
+        assert!(matches!(a, SideAction::CancelSide));
+        let mut a = SideAction::Replace(vec![DesiredQuote { is_buy: false, reduce_only: true, ..q }]);
+        enforce_side_limit(&mut a, false, &old, 4.0, 100.0, 287.5);
+        assert!(matches!(a, SideAction::Replace(_)));
+    }
+
+    #[test]
+    fn absolute_update_before_fill_is_quarantined_until_rest() {
+        let mut inv = InventoryState { snapshot_net_size: Some(0.0), ..Default::default() };
+        let mut pending = false;
+        apply_ws_position_update(&json!({"symbol":"US500-USD","size":0.01,"price":7100.0}),
+            "US500-USD", &mut inv, &mut pending);
+        assert!(pending);
+        assert_eq!(inv.net_size, 0.0);
+        sync_inventory("US500-USD", &mk_rest_acct(0.01, 71.0, 0), &mut inv, "test_rest");
+        assert_eq!(inv.net_size, 0.01);
+    }
+
+    #[test]
+    fn stale_flat_position_cannot_erase_the_live_long() {
+        let mut inv = InventoryState {
+            net_size: 0.01932907,
+            snapshot_net_size: Some(0.00000105),
+            ..Default::default()
+        };
+        let mut pending = false;
+        apply_ws_position_update(&json!({"symbol":"US500-USD","size":0.0,"price":0.0}),
+            "US500-USD", &mut inv, &mut pending);
+        assert!(pending);
+        let (mut exec, _, book, now) = test_components();
+        let path = std::env::temp_dir().join(format!("bulk_replay_{}", now_unix_ns()));
+        let mut ledger = DualLedger::new(path.to_str().unwrap(), 0.5).unwrap();
+        let fill = json!({"tradeId":"1099702830:7","symbol":"US500-USD","orderId":"sell",
+            "price":7088.525,"size":0.00014022,"fee":0.0,"isBuy":false,
+            "timestamp":1797046863875000000_u64,"maker":true});
+        for _ in 0..2 {
+            apply_ws_fill(&fill, "US500-USD", now, 0, &book, &mut exec, &mut inv, &mut ledger);
+        }
+        assert!((inv.net_size - 0.01918885).abs() < 1e-12);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn ws_account_inner_tag_routes_all_seven_mainnet_payloads() {
         let (mut exec, _guard, mut book, now) = test_components();
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -3077,6 +3341,7 @@ mod tests {
         exec.live_orders.insert(
             "own_bid".into(),
             LiveOrder {
+                reduce_only: None,
                 oid: "own_bid".into(),
                 is_buy: true,
                 price: 7266.077,
@@ -3108,6 +3373,8 @@ mod tests {
     fn sync_hysteresis_clears_filled_or_missing_sides_to_prevent_silent_unquoted_strike() {
         let mut live = std::collections::HashMap::new();
         let mut hyst = HysteresisState {
+            last_bid_reduce_only: None,
+            last_ask_reduce_only: None,
             last_bid_px: Some(7350.0),
             last_bid_sz: Some(0.008),
             last_ask_px: Some(7350.5),
@@ -3117,6 +3384,7 @@ mod tests {
         live.insert(
             "ask_1".into(),
             LiveOrder {
+                reduce_only: None,
                 oid: "ask_1".into(),
                 is_buy: false,
                 price: 7350.5,
@@ -3182,7 +3450,7 @@ mod tests {
 
     #[test]
     fn delayed_pre_rest_reconcile_ws_fill_records_ledger_without_double_counting_inventory() {
-        let (exec, _guard, book, now) = test_components();
+        let (mut exec, _guard, book, now) = test_components();
         let tmp_dir = std::env::temp_dir().join("bulk_delayed_fill_dedup_test");
         let mut ledger = DualLedger::new(tmp_dir.to_str().unwrap(), 0.5).unwrap();
         // 假设 t=2000ns 已通过 REST fullAccount 同步出真实仓位 +0.008
@@ -3210,7 +3478,7 @@ mod tests {
             now,
             rest_sync_ns,
             &book,
-            &exec,
+            &mut exec,
             &mut inv,
             &mut ledger,
         );
@@ -3234,11 +3502,20 @@ mod tests {
             now,
             rest_sync_ns,
             &book,
-            &exec,
+            &mut exec,
             &mut inv,
             &mut ledger,
         );
         assert!((inv.net_size - 0.016).abs() < 1e-12);
+        let mut concurrent = fresh_fill.clone();
+        concurrent["tradeId"] = json!("concurrent");
+        concurrent["timestamp"] = json!(rest_sync_ns + 5);
+        exec.inventory_rest_end_ns = rest_sync_ns + 10;
+        apply_ws_fill(&concurrent, "US500-USD", now, rest_sync_ns, &book,
+            &mut exec, &mut inv, &mut ledger);
+        assert!((inv.net_size - 0.016).abs() < 1e-12);
+        assert!(exec.inventory_uncertain);
+        assert!(!exec.can_submit_new_quotes());
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -3289,6 +3566,7 @@ mod tests {
         exec.live_orders.insert(
             "bid_1".into(),
             LiveOrder {
+                reduce_only: None,
                 oid: "bid_1".into(),
                 is_buy: true,
                 price: 7350.0,
@@ -3425,6 +3703,7 @@ mod tests {
         exec.live_orders.insert(
             "ask_1".into(),
             LiveOrder {
+                reduce_only: None,
                 oid: "ask_1".into(),
                 is_buy: false,
                 price: 7350.5,
@@ -3482,6 +3761,7 @@ mod tests {
         live.insert(
             "b1".into(),
             LiveOrder {
+                reduce_only: None,
                 oid: "b1".into(),
                 is_buy: true,
                 price: 7350.20,
@@ -3492,6 +3772,7 @@ mod tests {
         live.insert(
             "a1".into(),
             LiveOrder {
+                reduce_only: None,
                 oid: "a1".into(),
                 is_buy: false,
                 price: 7350.50,

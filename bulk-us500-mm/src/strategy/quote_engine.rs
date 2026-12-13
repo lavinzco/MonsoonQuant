@@ -53,6 +53,8 @@ pub struct DesiredQuote {
 
 #[derive(Debug, Clone, Default)]
 pub struct HysteresisState {
+    pub last_bid_reduce_only: Option<bool>,
+    pub last_ask_reduce_only: Option<bool>,
     pub last_bid_px: Option<f64>,
     pub last_bid_sz: Option<f64>,
     pub last_ask_px: Option<f64>,
@@ -599,7 +601,8 @@ pub fn compute_quotes_with_defense(
         next_hyst.last_bid_px = None;
         next_hyst.last_bid_sz = None;
         SideAction::CancelSide
-    } else if !bid_naked_exposed
+    } else if hyst.last_bid_reduce_only == Some(bid_reduce_only)
+        && !bid_naked_exposed
         && within_hysteresis(
             hyst.last_bid_px,
             hyst.last_bid_sz,
@@ -614,6 +617,7 @@ pub fn compute_quotes_with_defense(
     {
         SideAction::Keep
     } else {
+        next_hyst.last_bid_reduce_only = Some(bid_reduce_only);
         next_hyst.last_bid_px = Some(bid_l1);
         next_hyst.last_bid_sz = Some(bid_sz);
         SideAction::Replace(build_levels(
@@ -631,7 +635,8 @@ pub fn compute_quotes_with_defense(
         next_hyst.last_ask_px = None;
         next_hyst.last_ask_sz = None;
         SideAction::CancelSide
-    } else if !ask_naked_exposed
+    } else if hyst.last_ask_reduce_only == Some(ask_reduce_only)
+        && !ask_naked_exposed
         && within_hysteresis(
             hyst.last_ask_px,
             hyst.last_ask_sz,
@@ -646,6 +651,7 @@ pub fn compute_quotes_with_defense(
     {
         SideAction::Keep
     } else {
+        next_hyst.last_ask_reduce_only = Some(ask_reduce_only);
         next_hyst.last_ask_px = Some(ask_l1);
         next_hyst.last_ask_sz = Some(ask_sz);
         SideAction::Replace(build_levels(
@@ -871,6 +877,13 @@ mod tests {
         );
         assert!(matches!(d2.bid_action, SideAction::Keep));
         assert!(matches!(d2.ask_action, SideAction::Keep));
+        let mut changed = h1;
+        changed.last_ask_reduce_only = Some(true);
+        changed.last_bid_reduce_only = None;
+        let (d3, _) = compute_quotes(&tob2, &RefBasisState::default(),
+            &InventoryState::default(), &rules, &changed, &q_cfg, &i_cfg, QuoteMode::Normal, 0);
+        assert!(matches!(d3.ask_action, SideAction::Replace(_)));
+        assert!(matches!(d3.bid_action, SideAction::Replace(_)));
     }
 
     #[test]

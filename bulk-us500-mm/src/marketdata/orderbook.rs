@@ -34,6 +34,7 @@ pub struct LocalOrderBook {
     last_snap_ex_ns: u64,
     has_delta_since_snap: bool,
     last_ws_recv: Option<Instant>,
+    last_l2_progress: Option<Instant>,
     /// 滚动中价窗口，用于检测短时价格剧烈跳动
     mid_history: VecDeque<(Instant, f64)>,
 }
@@ -48,6 +49,7 @@ impl LocalOrderBook {
             last_snap_ex_ns: 0,
             has_delta_since_snap: false,
             last_ws_recv: None,
+            last_l2_progress: None,
             mid_history: VecDeque::with_capacity(256),
         }
     }
@@ -60,6 +62,7 @@ impl LocalOrderBook {
         self.last_snap_ex_ns = 0;
         self.has_delta_since_snap = false;
         self.last_ws_recv = None;
+        self.last_l2_progress = None;
         self.mid_history.clear();
     }
 
@@ -99,6 +102,9 @@ impl LocalOrderBook {
             }
         }
 
+        if !self.initialized || snap_ex > self.last_ex_ns {
+            self.last_l2_progress = Some(now);
+        }
         self.initialized = true;
         self.last_snap_ex_ns = snap_ex;
         self.last_ex_ns = self.last_ex_ns.max(snap_ex);
@@ -135,6 +141,9 @@ impl LocalOrderBook {
             }
         }
 
+        if payload.timestamp > self.last_ex_ns {
+            self.last_l2_progress = Some(now);
+        }
         self.last_ex_ns = self.last_ex_ns.max(payload.timestamp);
         self.has_delta_since_snap = true;
         self.record_mid(now);
@@ -156,6 +165,10 @@ impl LocalOrderBook {
 
     pub fn is_initialized(&self) -> bool {
         self.initialized
+    }
+
+    pub fn l2_stale(&self, now: Instant, max_age: Duration) -> bool {
+        self.last_l2_progress.is_none_or(|t| now.saturating_duration_since(t) > max_age)
     }
 
     pub fn is_stale(&self, now: Instant, max_age: Duration) -> bool {
@@ -458,6 +471,22 @@ mod tests {
                 vec![RawBookLevel::Arr(ask, 1.0)],
             ],
         }
+    }
+
+    #[test]
+    fn heartbeat_and_replayed_frames_do_not_refresh_l2() {
+        let mut ob = LocalOrderBook::new();
+        let t = Instant::now();
+        let age = Duration::from_secs(1);
+        let later = t + age + age;
+        ob.apply_snapshot(&snap(100, 10.0, 11.0), t);
+        ob.mark_ws_heartbeat(later);
+        ob.apply_snapshot(&snap(99, 10.0, 11.0), later);
+        ob.apply_delta(&snap(100, 10.0, 11.0), later);
+        assert!(!ob.is_stale(later, age));
+        assert!(ob.l2_stale(later, age));
+        ob.apply_snapshot(&snap(101, 10.0, 11.0), later);
+        assert!(!ob.l2_stale(later, age));
     }
 
     #[test]

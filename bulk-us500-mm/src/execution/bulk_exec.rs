@@ -17,11 +17,13 @@ const MAX_RECENT_QUOTE_MIDS: usize = 1024;
 pub struct OrderQuoteMeta {
     pub mid_at_quote: Option<f64>,
     pub placed_at: Instant,
+    pub reduce_only: Option<bool>,
     pub was_1tick_improved: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct LiveOrder {
+    pub reduce_only: Option<bool>,
     pub oid: String,
     pub is_buy: bool,
     pub price: f64,
@@ -146,6 +148,9 @@ pub fn summarize_response_redacted(raw: &Value) -> String {
 }
 
 pub struct BulkExecutor {
+    pub inventory_rest_end_ns: u64,
+    pub cancel_all_pending: bool,
+    pub inventory_uncertain: bool,
     http: Client,
     rest_base: String,
     symbol: String,
@@ -180,6 +185,9 @@ impl BulkExecutor {
             .build()?;
 
         Ok(Self {
+            inventory_rest_end_ns: 0,
+            cancel_all_pending: false,
+            inventory_uncertain: false,
             http,
             rest_base: ex_cfg.rest_base_url.trim_end_matches('/').to_string(),
             symbol: ex_cfg.symbol.clone(),
@@ -232,7 +240,8 @@ impl BulkExecutor {
 
     /// 未同步或挂单超限时严格禁止新挂单
     pub fn can_submit_new_quotes(&self) -> bool {
-        !self.orders_unsynced && !self.is_open_order_cap_exceeded()
+        !self.cancel_all_pending && !self.inventory_uncertain
+            && !self.orders_unsynced && !self.is_open_order_cap_exceeded()
     }
 
     pub fn quote_bucket_available_tokens(&mut self) -> f64 {
@@ -240,7 +249,7 @@ impl BulkExecutor {
     }
 
     pub fn record_quote_mid(&mut self, oid: &str, mid_at_quote: f64) {
-        self.record_order_meta(oid, Some(mid_at_quote), false, Instant::now());
+        self.record_order_meta(oid, Some(mid_at_quote), false, Instant::now(), None);
     }
 
     pub fn record_order_meta(
@@ -249,6 +258,7 @@ impl BulkExecutor {
         mid_at_quote: Option<f64>,
         was_1tick_improved: bool,
         placed_at: Instant,
+        reduce_only: Option<bool>,
     ) {
         if oid.is_empty() {
             return;
@@ -265,6 +275,7 @@ impl BulkExecutor {
             OrderQuoteMeta {
                 mid_at_quote: valid_mid,
                 placed_at,
+                reduce_only,
                 was_1tick_improved,
             },
         );
@@ -342,7 +353,12 @@ impl BulkExecutor {
             "type": "fullAccount",
             "user": self.signer.account_pubkey(),
         });
-        let raw: Value = self.http.post(&url).json(&body).send().await?.json().await?;
+        let raw: Value = self.http.post(&url).json(&body).send().await?.error_for_status()?.json().await?;
+        anyhow::ensure!(
+            raw.pointer("/0/fullAccount/openOrders").is_some_and(Value::is_array)
+                && raw.pointer("/0/fullAccount/positions").is_some_and(Value::is_array),
+            "incomplete REST account snapshot"
+        );
         let envelopes: Vec<FullAccountEnvelope> = serde_json::from_value(raw.clone())
             .with_context(|| format!("failed to parse fullAccount array: {}", raw))?;
         let first = envelopes
@@ -355,13 +371,14 @@ impl BulkExecutor {
     /// 权威重建本地活单缓存（统一将 openOrders[].orderId 映射为内部 oid 键）。
     /// 重要约束：仅允许由 REST `fetch_full_account()` 调用，严禁由 WS `accountSnapshot` 调用！
     pub fn reconcile_open_orders(&mut self, account: &FullAccountData) {
-        self.live_orders.clear();
+        let old = std::mem::take(&mut self.live_orders);
         for o in &account.open_orders {
             if o.symbol == self.symbol {
                 let mid_at_quote = self.recent_quote_mids.get(&o.order_id).copied();
                 self.live_orders.insert(
                     o.order_id.clone(),
                     LiveOrder {
+                        reduce_only: old.get(&o.order_id).and_then(|v| v.reduce_only),
                         oid: o.order_id.clone(),
                         is_buy: !o.size.is_sell(),
                         price: o.price,
@@ -371,6 +388,11 @@ impl BulkExecutor {
                 );
             }
         }
+        tracing::info!(
+            removed = ?old.keys().filter(|k| !self.live_orders.contains_key(*k)).collect::<Vec<_>>(),
+            added = ?self.live_orders.keys().filter(|k| !old.contains_key(*k)).collect::<Vec<_>>(),
+            "REST order reconciliation"
+        );
         self.observed_exchange_open_orders = self.live_orders.len();
         if self.live_orders.len() > self.max_open_orders {
             self.mark_orders_unsynced("open_orders_cap_exceeded_after_reconcile");
@@ -523,14 +545,12 @@ impl BulkExecutor {
                         "cancel action returned error; keeping oid and marking orders_unsynced"
                     );
                 }
-                OrderActionStatus::Cancelled { oid: ack_oid } => {
+                OrderActionStatus::Cancelled { oid: ack_oid } if ack_oid.is_empty() || ack_oid == *oid => {
                     self.live_orders.remove(oid);
-                    if !ack_oid.is_empty() {
-                        self.live_orders.remove(&ack_oid);
-                    }
                 }
                 _ => {
-                    self.live_orders.remove(oid);
+                    self.mark_orders_unsynced("cancel_ack_unconfirmed");
+                    tracing::warn!(%oid, "unexpected cancel acknowledgement; retaining order");
                 }
             }
         }
@@ -559,10 +579,11 @@ impl BulkExecutor {
                         } else {
                             ask_improved_1tick
                         };
-                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
+                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed, Some(q.reduce_only));
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
+                                reduce_only: Some(q.reduce_only),
                                 oid,
                                 is_buy,
                                 price: q.price,
@@ -591,10 +612,11 @@ impl BulkExecutor {
                         } else {
                             ask_improved_1tick
                         };
-                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
+                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed, Some(q.reduce_only));
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
+                                reduce_only: Some(q.reduce_only),
                                 oid,
                                 is_buy,
                                 price: q.price,
@@ -618,10 +640,11 @@ impl BulkExecutor {
                         } else {
                             ask_improved_1tick
                         };
-                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
+                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed, Some(q.reduce_only));
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
+                                reduce_only: Some(q.reduce_only),
                                 oid,
                                 is_buy,
                                 price: q.price,
@@ -641,10 +664,11 @@ impl BulkExecutor {
                         } else {
                             ask_improved_1tick
                         };
-                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
+                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed, Some(q.reduce_only));
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
+                                reduce_only: Some(q.reduce_only),
                                 oid,
                                 is_buy: q.is_buy,
                                 price: q.price,
@@ -688,7 +712,7 @@ impl BulkExecutor {
                     } else {
                         ask_improved_1tick
                     };
-                    self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
+                    self.record_order_meta(&oid, mid_at_quote, improved, now_placed, Some(q.reduce_only));
                     known_non_resting += 1;
                     tracing::debug!(%oid, "order filled immediately");
                 }
@@ -848,27 +872,54 @@ impl BulkExecutor {
             exchange_open_orders = self.observed_exchange_open_orders,
             "triggering REST cancel_all escape hatch"
         );
-        let payload = self.signer.sign_cancel_all(&self.symbol)?;
-        let (resp, raw, rtt_ms) = self.post_order_raw(&payload).await?;
-        if resp.status == "ok" {
-            self.live_orders.clear();
-            self.observed_exchange_open_orders = 0;
-        } else {
-            self.mark_orders_unsynced("cancel_all_status_not_ok");
-            tracing::error!(
-                reason,
-                status = %resp.status,
-                summary = %summarize_response_redacted(&raw),
-                "REST cancel_all returned status != ok; keeping orders_unsynced"
-            );
+        self.cancel_all_pending = true;
+        self.mark_orders_unsynced("cancel_all_pending");
+        let started = Instant::now();
+        let result = async {
+            let payload = self.signer.sign_cancel_all(&self.symbol)?;
+            let (resp, raw, rtt_ms) = self.post_order_raw(&payload).await?;
+            Self::validate_cancel_all(&resp)?;
+            let (account, _) = self.fetch_full_account().await?;
+            self.confirm_cancel_all(&account)?;
+            Ok::<_, anyhow::Error>((resp, raw, rtt_ms))
+        }.await;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match &result {
+            Ok((_, _, rtt_ms)) => tracing::info!(reason, rtt_ms, elapsed_ms, "cancel_all confirmed by REST"),
+            Err(error) => {
+                self.mark_orders_unsynced("cancel_all_unconfirmed");
+                tracing::error!(reason, %error, elapsed_ms, "cancel_all unconfirmed; quotes blocked");
+            }
         }
-        Ok((resp, raw, rtt_ms))
+        result
+    }
+
+    fn confirm_cancel_all(&mut self, account: &FullAccountData) -> Result<()> {
+        anyhow::ensure!(
+            !account.open_orders.iter().any(|o| o.symbol == self.symbol),
+            "REST still reports live orders after cancel_all"
+        );
+        self.reconcile_open_orders(account);
+        self.cancel_all_pending = false;
+        Ok(())
+    }
+
+    fn validate_cancel_all(resp: &OrderResponse) -> Result<()> {
+        anyhow::ensure!(resp.status == "ok" && resp.error.as_ref().is_none_or(Value::is_null),
+            "cancel_all rejected (status {})", resp.status);
+        if let Some(body) = &resp.response {
+            for status in &body.data.statuses {
+                anyhow::ensure!(!matches!(OrderActionStatus::parse_value(status), OrderActionStatus::Error { .. }),
+                    "cancel_all action rejected");
+            }
+        }
+        Ok(())
     }
 
     async fn post_order_raw(&self, payload: &Value) -> Result<(OrderResponse, Value, f64)> {
         let url = format!("{}/order", self.rest_base);
         let t0 = Instant::now();
-        let raw: Value = self.http.post(&url).json(payload).send().await?.json().await?;
+        let raw: Value = self.http.post(&url).json(payload).send().await?.error_for_status()?.json().await?;
         let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let parsed: OrderResponse = serde_json::from_value(raw.clone())
             .with_context(|| format!("failed to parse OrderResponse: {}", raw))?;
@@ -903,6 +954,7 @@ impl BulkExecutor {
             cancel_count = oids.len(),
             "triggering one-sided REST toxicity cancel"
         );
+        let started = Instant::now();
         let payload = self
             .signer
             .sign_batch_cancel_and_quote(&self.symbol, &oids, &[], false)?;
@@ -920,6 +972,9 @@ impl BulkExecutor {
             }
         };
         self.apply_batch_order_response(&oids, &[], &resp, &raw);
+        let confirmed = resp.status == "ok" && oids.iter().all(|id| !self.live_orders.contains_key(id));
+        tracing::info!(reason, side = side_label, ?oids, rtt_ms, elapsed_ms = started.elapsed().as_secs_f64() * 1000.0, confirmed, "one-sided cancel response");
+        anyhow::ensure!(confirmed, "one-sided cancel unconfirmed");
         Ok(Some((resp, raw, rtt_ms)))
     }
 }
@@ -929,6 +984,14 @@ mod tests {
     use super::*;
     use crate::config::{Credentials, RefFeedSource};
     use crate::protocol::types::{AccountMargin, AccountOpenOrder, SignedQty};
+
+    #[test]
+    fn cancel_all_rejects_http_success_with_business_error() {
+        for raw in [json!({"status":"error"}), json!({"status":"ok","error":"failed"}),
+            json!({"status":"ok","response":{"data":{"statuses":[{"error":"failed"}]}}})] {
+            assert!(BulkExecutor::validate_cancel_all(&serde_json::from_value(raw).unwrap()).is_err());
+        }
+    }
 
     fn test_executor(max_open_orders: usize) -> BulkExecutor {
         let ex_cfg = ExchangeConfig {
@@ -1059,11 +1122,40 @@ mod tests {
     }
 
     #[test]
+    fn cancel_failure_blocks_placement_even_if_order_reconcile_succeeds() {
+        let mut exec = test_executor(4);
+        exec.cancel_all_pending = true;
+        exec.reconcile_open_orders(&mk_account(vec![mk_open_order("old", 0.01, 7000.0)]));
+        assert!(!exec.can_submit_new_quotes());
+        assert!(exec.live_orders.contains_key("old"));
+        assert!(exec.confirm_cancel_all(&mk_account(vec![mk_open_order("old", 0.01, 7000.0)])).is_err());
+        assert!(!exec.can_submit_new_quotes());
+        assert!(exec.live_orders.contains_key("old"));
+        exec.confirm_cancel_all(&mk_account(vec![])).unwrap();
+        assert!(exec.can_submit_new_quotes());
+        assert!(exec.live_orders.is_empty());
+    }
+
+    #[test]
+    fn unknown_or_mismatched_cancel_ack_never_releases_order() {
+        for ack in [json!({"unknown":{}}), json!({"cancelled":{"oid":"other"}})] {
+            let mut exec = test_executor(4);
+            exec.reconcile_open_orders(&mk_account(vec![mk_open_order("old", 0.01, 7000.0)]));
+            let raw = json!({"status":"ok","response":{"data":{"statuses":[ack]}}});
+            let resp = serde_json::from_value(raw.clone()).unwrap();
+            exec.apply_batch_order_response(&["old".into()], &[], &resp, &raw);
+            assert!(exec.live_orders.contains_key("old"));
+            assert!(!exec.can_submit_new_quotes());
+        }
+    }
+
+    #[test]
     fn rest_full_account_authoritatively_rebuilds_live_orders_and_clears_unsynced() {
         let mut exec = test_executor(4);
         exec.live_orders.insert(
             "stale_oid".into(),
             LiveOrder {
+                reduce_only: None,
                 oid: "stale_oid".into(),
                 is_buy: true,
                 price: 7349.0,
@@ -1234,6 +1326,7 @@ mod tests {
         exec.live_orders.insert(
             "ask_only".into(),
             LiveOrder {
+                reduce_only: None,
                 oid: "ask_only".into(),
                 is_buy: false,
                 price: 7351.0,

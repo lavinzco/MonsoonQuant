@@ -20,6 +20,8 @@ struct PendingMarkout {
 /// 第一阶段 8 维微观结构归因上下文（可选字段，旧脚本与旧日志 100% 向前向后兼容）
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FillMicroContext {
+    pub position_before: Option<f64>,
+    pub order_reduce_only: Option<bool>,
     pub ref_residual_bps: Option<f64>,
     pub lighter_200ms_ret_bps: Option<f64>,
     pub lighter_1000ms_ret_bps: Option<f64>,
@@ -44,6 +46,10 @@ enum LedgerEvent<'a> {
         price: f64,
         size: f64,
         mid_at_fill: f64,
+        position_before: Option<f64>,
+        closing_size: Option<f64>,
+        opening_size: Option<f64>,
+        order_reduce_only: Option<bool>,
         /// 下单报价瞬间的本地盘口中价（消除 l2Delta 抢跑 fill 导致的 SC=0.00 竞态偏差）
         mid_at_quote: Option<f64>,
         /// 纯交易账本：相对成交瞬时中价的静态点差捕获（bps，保持旧字段口径兼容）
@@ -222,7 +228,12 @@ impl DualLedger {
         self.pure_trading_fee_usd += fill.fee;
         self.est_rebate_total_usd += est_rebate_usd;
 
+        let closing_size = micro.position_before.map(|pos| (-dir * pos).max(0.0).min(fill.size.abs()));
         self.write_line(&LedgerEvent::Fill {
+            position_before: micro.position_before,
+            closing_size,
+            opening_size: closing_size.map(|q| fill.size.abs() - q),
+            order_reduce_only: micro.order_reduce_only,
             ts_utc: Utc::now().to_rfc3339(),
             trade_id: &fill.trade_id,
             order_id: &fill.order_id,
@@ -363,6 +374,8 @@ mod tests {
             ..fill
         };
         let ctx = FillMicroContext {
+            position_before: Some(if fill2.is_buy { -0.001 } else { 0.001 }),
+            order_reduce_only: Some(false),
             ref_residual_bps: Some(-0.85),
             lighter_200ms_ret_bps: Some(-1.12),
             lighter_1000ms_ret_bps: Some(-1.55),
@@ -377,6 +390,8 @@ mod tests {
         let content2 = std::fs::read_to_string(&ledger.log_path).unwrap();
         let line2 = content2.lines().nth(1).unwrap();
         let v2: Value = serde_json::from_str(line2).unwrap();
+        assert_eq!(v2["closing_size"], 0.001);
+        assert!((v2["opening_size"].as_f64().unwrap() + 0.001 - fill2.size.abs()).abs() < 1e-12);
         assert!((v2["ref_residual_bps"].as_f64().unwrap() - (-0.85)).abs() < 1e-9);
         assert!((v2["lighter_200ms_ret_bps"].as_f64().unwrap() - (-1.12)).abs() < 1e-9);
         assert_eq!(v2["order_age_ms"].as_u64().unwrap(), 4_320);

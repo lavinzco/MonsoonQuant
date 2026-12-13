@@ -5,6 +5,7 @@ edition = "2021"
 description = "BULK US500-USD sandbox passive market-making engine (AWS Tokyo ap-northeast-1)"
 
 [dependencies]
+sha2 = "0.10"
 anyhow = "1.0"
 bulk-keychain = "0.1.30"
 chrono = { version = "0.4", features = ["serde"] }

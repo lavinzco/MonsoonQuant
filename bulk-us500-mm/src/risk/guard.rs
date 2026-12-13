@@ -207,6 +207,10 @@ impl RiskGuard {
         }
 
         // 1. 亏损硬熔断（仅用纯交易 PnL，不拿预估返佣遮盖亏损）
+        if !hourly_trading_pnl.is_finite() || !daily_trading_pnl.is_finite() {
+            self.hard_halted = Some("invalid_trading_pnl");
+            return RiskVerdict::CancelAllHardHalt("invalid_trading_pnl");
+        }
         if hourly_trading_pnl <= -self.risk_cfg.hourly_loss_limit_usd {
             self.hard_halted = Some("hourly_loss_limit_breached");
             return RiskVerdict::CancelAllHardHalt("hourly_loss_limit_breached");
@@ -225,6 +229,10 @@ impl RiskGuard {
         let max_stale = Duration::from_millis(self.risk_cfg.ws_stale_timeout_ms);
         if book.is_stale(now, max_stale) {
             return RiskVerdict::CancelAllCooldown("bulk_ws_heartbeat_stale");
+        }
+
+        if book.l2_stale(now, max_stale) {
+            return RiskVerdict::CancelAllCooldown("bulk_l2_stale");
         }
 
         // 4. 订单簿空盘或交叉
@@ -419,7 +427,11 @@ mod tests {
 
         // 减仓至 ~200 USD（0.80 >= 0.70 软上限）仍保持强制减仓状态
         let t1 = t0 + Duration::from_secs(10);
-        ob.mark_ws_heartbeat(t1);
+        ob.apply_delta(&BookPayload {
+            symbol: Some("US500-USD".into()),
+            timestamp: 3000,
+            levels: [vec![], vec![]],
+        }, t1);
         inv.net_size = 0.0272;
         inv.snapshot_net_size = Some(0.0272);
         inv.snapshot_margin_notional_usd = Some(200.0);
@@ -430,7 +442,11 @@ mod tests {
 
         // 回到 ~170 USD（0.68 < 0.70 软上限）恢复正常双边报价
         let t2 = t0 + Duration::from_secs(20);
-        ob.mark_ws_heartbeat(t2);
+        ob.apply_delta(&BookPayload {
+            symbol: Some("US500-USD".into()),
+            timestamp: 3001,
+            levels: [vec![], vec![]],
+        }, t2);
         inv.net_size = 0.0231;
         inv.snapshot_net_size = Some(0.0231);
         inv.snapshot_margin_notional_usd = Some(170.0);
@@ -461,14 +477,22 @@ mod tests {
         );
 
         let t_mid = t0 + Duration::from_secs(60);
-        ob.mark_ws_heartbeat(t_mid);
+        ob.apply_delta(&BookPayload {
+            symbol: Some("US500-USD".into()),
+            timestamp: 3002,
+            levels: [vec![], vec![]],
+        }, t_mid);
         assert_eq!(
             g.evaluate(t_mid, &ob, &inv, &ref_basis, 0.0, 0.0),
             RiskVerdict::ReduceOnlyFlatten("inventory_hard_cap_exceeded")
         );
 
         let t_timeout = t0 + Duration::from_secs(121);
-        ob.mark_ws_heartbeat(t_timeout);
+        ob.apply_delta(&BookPayload {
+            symbol: Some("US500-USD".into()),
+            timestamp: 3003,
+            levels: [vec![], vec![]],
+        }, t_timeout);
         assert_eq!(
             g.evaluate(t_timeout, &ob, &inv, &ref_basis, 0.0, 0.0),
             RiskVerdict::CancelAllHardHalt("inventory_flatten_timeout")
@@ -498,7 +522,11 @@ mod tests {
 
         // 减仓期间收到部分 reduce_only 成交（snapshot_synced 暂为 false），仍应继续减仓而非误触发 HardHalt
         let t1 = t0 + Duration::from_secs(5);
-        ob.mark_ws_heartbeat(t1);
+        ob.apply_delta(&BookPayload {
+            symbol: Some("US500-USD".into()),
+            timestamp: 3004,
+            levels: [vec![], vec![]],
+        }, t1);
         inv.net_size = 0.438;
         inv.snapshot_synced = false;
         assert_eq!(
@@ -557,6 +585,19 @@ mod tests {
     }
 
     #[test]
+    fn invalid_pnl_halts_trading() {
+        let now = Instant::now();
+        let book = book_at(now, 7350.0, 7350.5);
+        let mut guard = test_guard();
+        for pnl in [f64::NAN, 0.0] {
+            assert_eq!(
+                guard.evaluate(now, &book, &InventoryState::default(), &RefBasisState::default(), pnl, 0.0),
+                RiskVerdict::CancelAllHardHalt("invalid_trading_pnl")
+            );
+        }
+    }
+
+    #[test]
     fn preserves_loss_hard_halt_and_volatility_cooldown() {
         let t0 = Instant::now();
         let mut g = test_guard();
@@ -582,13 +623,21 @@ mod tests {
             RiskVerdict::CancelAllCooldown("short_term_volatility_jump")
         );
         let t_cool = t_jump + Duration::from_secs(5);
-        ob.mark_ws_heartbeat(t_cool);
+        ob.apply_delta(&BookPayload {
+            symbol: Some("US500-USD".into()),
+            timestamp: 3005,
+            levels: [vec![], vec![]],
+        }, t_cool);
         assert_eq!(
             g.evaluate(t_cool, &ob, &flat, &ref_basis, 0.0, 0.0),
             RiskVerdict::CancelAllCooldown("volatility_cooldown_active")
         );
         let t_after = t_jump + Duration::from_secs(16);
-        ob.mark_ws_heartbeat(t_after);
+        ob.apply_delta(&BookPayload {
+            symbol: Some("US500-USD".into()),
+            timestamp: 3006,
+            levels: [vec![], vec![]],
+        }, t_after);
         assert_eq!(
             g.evaluate(t_after, &ob, &flat, &ref_basis, 0.0, 0.0),
             RiskVerdict::Allow
