@@ -166,7 +166,6 @@ fn compute_order_qty(
     price: Decimal,
     target_notional_usd: Decimal,
     reduce_only: bool,
-    is_reducing_side: bool,
     abs_pos_qty: Decimal,
     spec: &RefDataInstrument,
 ) -> Option<Decimal> {
@@ -206,14 +205,6 @@ fn compute_order_qty(
         }
     } else {
         let raw = target_notional_usd / price;
-        if is_reducing_side && abs_pos_qty > Decimal::ZERO {
-            let close_all_thresh = raw * Decimal::from_str("1.25").unwrap();
-            if abs_pos_qty <= close_all_thresh {
-                if let Some(full_q) = close_all_qty(abs_pos_qty) {
-                    return Some(full_q);
-                }
-            }
-        }
         let steps = (raw / lot).round_dp_with_strategy(0, RoundingStrategy::AwayFromZero);
         let mut q = (steps * lot).normalize();
         if q < min_qty {
@@ -243,6 +234,9 @@ pub fn evaluate_quote(
     state: &MarketRuntimeState,
     is_rth: bool,
 ) -> QuoteAction {
+    if spec.tick_size <= Decimal::ZERO || spec.lot_size <= Decimal::ZERO {
+        return QuoteAction::CancelAllHalt { reason: "INVALID_MARKET_INCREMENT" };
+    }
     if !spec.supports_alo() {
         return QuoteAction::CancelAllHalt {
             reason: "ALO_NOT_SUPPORTED",
@@ -338,12 +332,18 @@ pub fn evaluate_quote(
         .round_dp_with_strategy(0, RoundingStrategy::ToZero);
 
     // 3. 买侧定价与数量（严格 ALO 不跨盘）
+    // Apply caps to the final lot-rounded order, including minimum-size adjustments.
+    let within_limits = |order: &DesiredOrder| {
+        let projected = abs_pos_notional + order.qty * order.price.max(mid);
+        order.reduce_only || (projected <= mcfg.max_net_inventory_usd
+            && state.other_markets_abs_notional_usd + projected <= risk.max_combined_notional_usd)
+    };
     let bid_order = if emerg_bid || state.now_ms < bid_cd {
         None
     } else if !can_open_long && !need_reduce_short {
         None
     } else {
-        let reduce_only = outside_rth_ro || !can_open_long;
+        let reduce_only = need_reduce_short;
         let is_reducing = need_reduce_short;
         let mut px = book.best_bid;
         if mcfg.allow_pennying && spread_ticks >= Decimal::from(3) && (!is_reducing || state.holding_secs >= mcfg.inventory_aging_secs) {
@@ -366,7 +366,6 @@ pub fn evaluate_quote(
                 px,
                 mcfg.order_notional_usd,
                 reduce_only,
-                is_reducing,
                 abs_pos_qty,
                 spec,
             )
@@ -378,7 +377,8 @@ pub fn evaluate_quote(
         } else {
             None
         }
-    };
+    }
+    .filter(within_limits);
 
     // 4. 卖侧定价与数量（严格 ALO 不跨盘）
     let ask_order = if emerg_ask || state.now_ms < ask_cd {
@@ -386,7 +386,7 @@ pub fn evaluate_quote(
     } else if !can_open_short && !need_reduce_long {
         None
     } else {
-        let reduce_only = outside_rth_ro || !can_open_short;
+        let reduce_only = need_reduce_long;
         let is_reducing = need_reduce_long;
         let mut px = book.best_ask;
         if mcfg.allow_pennying && spread_ticks >= Decimal::from(3) && (!is_reducing || state.holding_secs >= mcfg.inventory_aging_secs) {
@@ -409,7 +409,6 @@ pub fn evaluate_quote(
                 px,
                 mcfg.order_notional_usd,
                 reduce_only,
-                is_reducing,
                 abs_pos_qty,
                 spec,
             )
@@ -421,7 +420,8 @@ pub fn evaluate_quote(
         } else {
             None
         }
-    };
+    }
+    .filter(within_limits);
 
     let note = if outside_rth_ro {
         "OUTSIDE_RTH_REDUCE_ONLY"
@@ -665,7 +665,12 @@ mod tests {
             other => panic!("expected Quote, got {other:?}"),
         }
 
-        // WS 真断流 (ws_age_ms=6000 > 5000) -> 精准报 LIGHTER_WS_OFFLINE
+        let mut limited = risk.clone();
+        limited.max_combined_notional_usd = mcfg.order_notional_usd;
+        let result = evaluate_quote(&spec, &mcfg, &limited, &filter, &book, Some(&quiet_live), &st, true);
+        assert!(matches!(result, QuoteAction::Quote { bid: None, ask: None, .. }));
+
+        // Offline WS must still halt.
         let ws_dead = FastAnchorSignal {
             ws_age_ms: 6000,
             ..quiet_live

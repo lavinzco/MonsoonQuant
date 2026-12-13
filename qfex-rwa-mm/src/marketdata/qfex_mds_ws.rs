@@ -168,6 +168,10 @@ pub fn spawn_qfex_mds_ws_task(
                     warn!(err = %e, backoff_ms, "QFEX MDS WS connect failed");
                 }
             }
+            store.clear_all().await;
+            for symbol in &symbols {
+                let _ = wake_tx.send(MarketWake::QfexBbo { symbol: symbol.clone() });
+            }
             sleep(Duration::from_millis(backoff_ms)).await;
             backoff_ms = (backoff_ms * 2).min(10_000);
         }

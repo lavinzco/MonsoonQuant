@@ -37,6 +37,7 @@ pub struct TrackedOrder {
     pub price: Decimal,
     pub qty: Decimal,
     pub filled_qty: Decimal,
+    seen_trade_ids: HashSet<String>,
     pub reduce_only: bool,
     pub state: LocalOrderState,
     pub place_sent_at: Instant,
@@ -84,7 +85,6 @@ pub struct AccountExecutionState {
     pub balance: Option<BalanceResponseEvent>,
     pub positions: HashMap<String, PositionState>,
     pub active_orders: HashMap<String, TrackedOrder>,
-    pub seen_trade_ids: HashSet<String>,
 }
 
 impl AccountExecutionState {
@@ -96,6 +96,7 @@ impl AccountExecutionState {
             && self.sub_balances
             && self.sub_positions
             && self.balances_synced
+            && self.equity_usd().is_some_and(|eq| eq > Decimal::ZERO)
             && self.positions_sync_ready_at_ms > 0
             && now >= self.positions_sync_ready_at_ms
     }
@@ -122,24 +123,46 @@ impl AccountExecutionState {
     pub fn active_orders_for_side(&self, symbol: &str, side: &str) -> Vec<TrackedOrder> {
         self.active_orders
             .values()
-            .filter(|o| {
-                o.symbol.eq_ignore_ascii_case(symbol) && o.side.eq_ignore_ascii_case(side)
-            })
+            .filter(|o| o.symbol.eq_ignore_ascii_case(symbol) && o.side.eq_ignore_ascii_case(side))
             .cloned()
             .collect()
     }
 
-    /// 清理超时无回包的悬挂 PendingPlace / PendingCancel（防止孤儿状态卡死报价）
-    pub fn prune_stale_pending(&mut self, now: u64, max_pending_ms: u64) -> usize {
-        let before = self.active_orders.len();
-        self.active_orders.retain(|_, o| {
-            let stale = matches!(
-                o.state,
-                LocalOrderState::PendingPlace | LocalOrderState::PendingCancel
-            ) && now.saturating_sub(o.last_update_ms) > max_pending_ms;
-            !stale
-        });
-        before.saturating_sub(self.active_orders.len())
+    pub fn has_stale_pending(&self, now: u64, timeout_ms: u64) -> bool {
+        self.active_orders.values().any(|o| {
+            o.state != LocalOrderState::Open && now.saturating_sub(o.last_update_ms) >= timeout_ms
+        })
+    }
+
+    pub fn exposure(&self, symbol: &str, mid: Decimal) -> Decimal {
+        let mut buy = Decimal::ZERO;
+        let mut sell = Decimal::ZERO;
+        for o in self
+            .active_orders
+            .values()
+            .filter(|o| o.symbol == symbol && !o.reduce_only)
+        {
+            let cost = (o.qty - o.filled_qty).max(Decimal::ZERO) * o.price.max(mid);
+            if o.side == "BUY" {
+                buy += cost;
+            } else {
+                sell += cost;
+            }
+        }
+        self.position_qty(symbol).abs() * mid + buy.max(sell)
+    }
+
+    fn disconnect(&mut self) {
+        self.connected = false;
+        self.authenticated = false;
+        self.sub_orders = false;
+        self.sub_positions = false;
+        self.sub_balances = false;
+        self.positions_sync_ready_at_ms = 0;
+        self.active_orders.clear();
+        self.positions.clear();
+        self.balance = None;
+        self.balances_synced = false;
     }
 }
 
@@ -179,7 +202,7 @@ pub enum ExecEvent {
         symbol: Option<String>,
         reason: String,
     },
-    AccountUpdated,
+    AccountUpdated(Decimal),
 }
 
 #[derive(Clone)]
@@ -189,7 +212,7 @@ pub struct QfexExecHandle {
 }
 
 impl QfexExecHandle {
-    pub fn send_place_alo(
+    pub async fn send_place_alo(
         &self,
         symbol: String,
         side: String,
@@ -198,14 +221,45 @@ impl QfexExecHandle {
         client_order_id: String,
         reduce_only: bool,
     ) {
-        let _ = self.cmd_tx.send(ExecCommand::PlaceAlo {
-            symbol,
-            side,
-            price,
-            qty,
-            client_order_id,
-            reduce_only,
-        });
+        let mut st = self.state.write().await;
+        let now = now_ms();
+        if !st.is_ready_to_quote(now) || !st.active_orders_for_side(&symbol, &side).is_empty() {
+            return;
+        }
+        // Reserve before enqueueing so subsequent markets see this order immediately.
+        st.active_orders.insert(
+            client_order_id.clone(),
+            TrackedOrder {
+                client_order_id: client_order_id.clone(),
+                order_id: None,
+                symbol: symbol.clone(),
+                side: side.clone(),
+                price,
+                qty,
+                filled_qty: Decimal::ZERO,
+                seen_trade_ids: HashSet::new(),
+                reduce_only,
+                state: LocalOrderState::PendingPlace,
+                place_sent_at: Instant::now(),
+                cancel_sent_at: None,
+                last_update_ms: now,
+            },
+        );
+        let key = client_order_id.clone();
+        if self
+            .cmd_tx
+            .send(ExecCommand::PlaceAlo {
+                symbol,
+                side,
+                price,
+                qty,
+                client_order_id,
+                reduce_only,
+            })
+            .is_err()
+        {
+            st.active_orders.remove(&key);
+        }
     }
 
     pub fn send_cancel_order(
@@ -253,20 +307,8 @@ pub fn spawn_qfex_trade_ws_task(
         let mut backoff_ms: u64 = 500;
         let mut shutdown = false;
 
-        while !shutdown {
-            {
-                let mut st = state.write().await;
-                st.connected = false;
-                st.authenticated = false;
-                st.sub_orders = false;
-                st.sub_balances = false;
-                st.sub_positions = false;
-                st.balances_synced = false;
-                st.positions_sync_ready_at_ms = 0;
-                // COD 开启时断连后交易所自动撤单，清空本地挂单防止幽灵单
-                st.active_orders.clear();
-            }
-
+        'session: while !shutdown {
+            state.write().await.disconnect();
             let connect_url = build_trade_ws_url(&base_ws_url, &creds.api_key);
             info!(
                 url = %base_ws_url,
@@ -285,18 +327,14 @@ pub fn spawn_qfex_trade_ws_task(
                     // 1. 立即发送 HMAC-SHA256 auth
                     let nonce = generate_nonce();
                     let ts = now_unix_secs();
-                    let auth_msg = match build_auth_message(
-                        &creds.api_key,
-                        &creds.api_secret,
-                        &nonce,
-                        ts,
-                    ) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            warn!(err = %e, "failed to build auth message");
-                            break;
-                        }
-                    };
+                    let auth_msg =
+                        match build_auth_message(&creds.api_key, &creds.api_secret, &nonce, ts) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                warn!(err = %e, "failed to build auth message");
+                                break;
+                            }
+                        };
                     if let Err(e) = ws.send(Message::Text(auth_msg.to_string())).await {
                         warn!(err = %e, "failed to send auth frame");
                         sleep(Duration::from_millis(backoff_ms)).await;
@@ -305,17 +343,30 @@ pub fn spawn_qfex_trade_ws_task(
 
                     // 2. 立即开启 Cancel-on-Disconnect 死人开关（红线 4）
                     let cod_msg = build_cancel_on_disconnect_msg(true);
-                    let _ = ws.send(Message::Text(cod_msg.to_string())).await;
+                    if let Err(err) = ws.send(Message::Text(cod_msg.to_string())).await {
+                        warn!(%err, "COD setup failed");
+                        state.write().await.disconnect();
+                        sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
 
                     // 3. 订阅私有频道（orders / balances / positions）
                     let sub_msg =
                         build_trade_subscribe_msg(&["order_responses", "balances", "positions"]);
-                    let _ = ws.send(Message::Text(sub_msg.to_string())).await;
+                    if ws.send(Message::Text(sub_msg.to_string())).await.is_err() {
+                        state.write().await.disconnect();
+                        sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
 
                     // 4. 启动前全撤目标标的可能遗留的历史挂单
                     for sym in &target_symbols {
                         let ca = build_cancel_all_orders_msg(sym);
-                        let _ = ws.send(Message::Text(ca.to_string())).await;
+                        if ws.send(Message::Text(ca.to_string())).await.is_err() {
+                            state.write().await.disconnect();
+                            sleep(Duration::from_millis(backoff_ms)).await;
+                            continue 'session;
+                        }
                     }
 
                     let rotate_sleep = tokio::time::sleep(Duration::from_secs(22 * 3600));
@@ -353,40 +404,54 @@ pub fn spawn_qfex_trade_ws_task(
                                         for sym in &target_symbols {
                                             let _ = ws.send(Message::Text(build_cancel_all_orders_msg(sym).to_string())).await;
                                         }
-                                        sleep(Duration::from_millis(250)).await;
+                                        // Keep consuming private responses while cancellation is in flight.
+                                        let deadline = tokio::time::sleep(Duration::from_secs(2));
+                                        tokio::pin!(deadline);
+                                        while !state.read().await.active_orders.is_empty() {
+                                            tokio::select! {
+                                                _ = &mut deadline => break,
+                                                frame = ws.next() => match frame {
+                                                    Some(Ok(Message::Text(text))) => {
+                                                        if let Ok(value) = serde_json::from_str(&text) {
+                                                            handle_trade_ws_message(&value, &state, &counters, &event_tx).await;
+                                                        }
+                                                    }
+                                                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        let outstanding = state.read().await.active_orders.len();
+                                        if outstanding > 0 {
+                                            warn!(outstanding, "shutdown cancellation unconfirmed");
+                                        }
                                         let _ = ws.close(None).await;
                                         shutdown = true;
                                         break;
                                     }
                                     Some(ExecCommand::PlaceAlo { symbol, side, price, qty, client_order_id, reduce_only }) => {
-                                        match build_add_alo_order_msg(&symbol, &side, price, qty, &client_order_id, reduce_only) {
-                                            Ok(msg) => {
-                                                let now = now_ms();
-                                                {
-                                                    let mut st = state.write().await;
-                                                    st.active_orders.insert(client_order_id.clone(), TrackedOrder {
-                                                        client_order_id: client_order_id.clone(),
-                                                        order_id: None,
-                                                        symbol: symbol.clone(),
-                                                        side: side.clone(),
-                                                        price,
-                                                        qty,
-                                                        filled_qty: Decimal::ZERO,
-                                                        reduce_only,
-                                                        state: LocalOrderState::PendingPlace,
-                                                        place_sent_at: Instant::now(),
-                                                        cancel_sent_at: None,
-                                                        last_update_ms: now,
-                                                    });
-                                                }
-                                                if let Err(e) = ws.send(Message::Text(msg.to_string())).await {
-                                                    warn!(err = %e, "failed to send add_order");
-                                                    break;
+                                        let msg = {
+                                            let mut st = state.write().await;
+                                            // Disconnect invalidates reservations. Never replay an old quote.
+                                            let Some(order) = st.active_orders.get(&client_order_id) else { continue };
+                                            if !st.is_ready_to_quote(now_ms())
+                                                || order.place_sent_at.elapsed() > Duration::from_millis(250)
+                                            {
+                                                st.active_orders.remove(&client_order_id);
+                                                continue;
+                                            }
+                                            match build_add_alo_order_msg(&symbol, &side, price, qty, &client_order_id, reduce_only) {
+                                                Ok(msg) => msg,
+                                                Err(e) => {
+                                                    st.active_orders.remove(&client_order_id);
+                                                    warn!(err = %e, symbol = %symbol, "invalid ALO order params");
+                                                    continue;
                                                 }
                                             }
-                                            Err(e) => {
-                                                warn!(err = %e, symbol = %symbol, "invalid ALO order params");
-                                            }
+                                        };
+                                        if let Err(e) = ws.send(Message::Text(msg.to_string())).await {
+                                            warn!(err = %e, "failed to send add_order");
+                                            break;
                                         }
                                     }
                                     Some(ExecCommand::CancelOrder { symbol, order_id, client_order_id }) => {
@@ -437,12 +502,13 @@ pub fn spawn_qfex_trade_ws_task(
                                                 &event_tx,
                                             )
                                             .await;
-                                            // 红线 1：收到 REDUCE_ONLY 拒单立即触发仓位重同步 + 查单
-                                            if let Some(sym) = need_resync_sym {
-                                                let resub = build_trade_subscribe_msg(&["positions"]);
-                                                let _ = ws.send(Message::Text(resub.to_string())).await;
-                                                let q = build_get_user_orders_msg(&sym, 50, 0);
-                                                let _ = ws.send(Message::Text(q.to_string())).await;
+                                            if need_resync_sym.is_some() {
+                                                // A flat account may not receive a position frame on resubscribe.
+                                                // Cancel and restart the full initial sync instead.
+                                                for sym in &target_symbols {
+                                                    let _ = ws.send(Message::Text(build_cancel_all_orders_msg(sym).to_string())).await;
+                                                }
+                                                break;
                                             }
                                         }
                                     }
@@ -475,6 +541,7 @@ pub fn spawn_qfex_trade_ws_task(
                 }
             }
 
+            state.write().await.disconnect();
             if !shutdown {
                 sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = (backoff_ms * 2).min(10_000);
@@ -483,6 +550,13 @@ pub fn spawn_qfex_trade_ws_task(
     });
 
     (handle, task)
+}
+
+fn is_reduce_rejection(reason: &str) -> bool {
+    reason
+        .to_ascii_uppercase()
+        .replace(' ', "_")
+        .contains("REDUCE_ONLY")
 }
 
 async fn handle_trade_ws_message(
@@ -522,7 +596,7 @@ async fn handle_trade_ws_message(
             st.balances_synced = true;
             st.balance = Some(bal);
             debug!(equity_usd = ?eq, "updated QFEX balance snapshot");
-            let _ = event_tx.send(ExecEvent::AccountUpdated);
+            let _ = event_tx.send(ExecEvent::AccountUpdated(eq.unwrap_or_default()));
             None
         }
         TradeWsEvent::PositionResponse(pos) => {
@@ -536,7 +610,6 @@ async fn handle_trade_ws_message(
                 open_orders = ?pos.open_orders,
                 "updated QFEX position snapshot"
             );
-            let _ = event_tx.send(ExecEvent::AccountUpdated);
             None
         }
         TradeWsEvent::ParseWarning(msg) => {
@@ -546,34 +619,61 @@ async fn handle_trade_ws_message(
         }
         TradeWsEvent::OrderResponse(ord) => {
             apply_order_response(&ord, state, event_tx, now).await;
+            if ord.status.to_ascii_uppercase().contains("REJECT")
+                && ord
+                    .rejection_reason
+                    .as_deref()
+                    .is_some_and(is_reduce_rejection)
+            {
+                counters.reduce_only_resyncs.fetch_add(1, Ordering::Relaxed);
+                state.write().await.sub_positions = false;
+                return Some(ord.symbol.unwrap_or_default());
+            }
             None
         }
         TradeWsEvent::UserOrdersSnapshot(orders) => {
-            let mut st = state.write().await;
-            let live_ids: HashSet<String> = orders
-                .iter()
-                .filter_map(|o| o.client_order_id.clone().or_else(|| o.order_id.clone()))
-                .collect();
-            let before = st.active_orders.len();
-            st.active_orders.retain(|cid, o| {
-                // 刚发出的 2s 内 Pending 单不误删，其余以交易所快照为准
-                if now.saturating_sub(o.last_update_ms) < 2_000 {
-                    return true;
+            // A scoped, paginated response cannot prove absence for any other order.
+            // Only process positive matches, including terminal and partial-fill updates.
+            for order in orders {
+                let known = {
+                    let st = state.read().await;
+                    st.active_orders.values().any(|o| {
+                        order.client_order_id.as_ref() == Some(&o.client_order_id)
+                            || (order.order_id.is_some() && o.order_id == order.order_id)
+                    })
+                };
+                if known {
+                    apply_order_response(&order, state, event_tx, now).await;
+                } else if matches!(
+                    order.status.to_ascii_uppercase().as_str(),
+                    "OPEN" | "NEW" | "PARTIALLY_FILLED"
+                ) && order
+                    .client_order_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("qf-"))
+                {
+                    warn!("untracked active bot order; cancelling and resyncing");
+                    state.write().await.sub_orders = false;
+                    return Some(order.symbol.unwrap_or_default());
                 }
-                live_ids.contains(cid)
-                    || o.order_id
-                        .as_ref()
-                        .map(|oid| live_ids.contains(oid))
-                        .unwrap_or(false)
-            });
-            let pruned = before.saturating_sub(st.active_orders.len());
-            if pruned > 0 {
-                info!(pruned, exchange_open = orders.len(), "reconciled orphan local orders via get_user_orders");
             }
             None
         }
         TradeWsEvent::Error(err) => {
             let combined = format!("{}: {}", err.code, err.message);
+            let operation = val
+                .get("err")
+                .or_else(|| val.get("error"))
+                .and_then(|e| e.pointer("/incoming_message/type"))
+                .and_then(Value::as_str);
+            if matches!(
+                operation,
+                Some("cancel_on_disconnect" | "cancel_all_orders")
+            ) {
+                warn!(?operation, %combined, "protective command rejected; blocking quotes");
+                state.write().await.sub_orders = false;
+                return Some(err.incoming_symbol.unwrap_or_default());
+            }
             warn!(
                 code = %err.code,
                 message = %err.message,
@@ -589,24 +689,19 @@ async fn handle_trade_ws_message(
             // 清理对应挂单
             if let Some(cid) = &err.incoming_client_order_id {
                 let mut st = state.write().await;
-                st.active_orders.remove(cid);
+                if st
+                    .active_orders
+                    .get(cid)
+                    .is_some_and(|o| o.state == LocalOrderState::PendingPlace)
+                {
+                    st.active_orders.remove(cid);
+                }
             }
 
-            // 红线 1：收到 REDUCE_ONLY 拒单立即归零本地仓位并触发重同步
-            let up = combined.to_ascii_uppercase();
-            if up.contains("REDUCE_ONLY") || up.contains("REDUCE ONLY") {
+            if is_reduce_rejection(&combined) {
                 counters.reduce_only_resyncs.fetch_add(1, Ordering::Relaxed);
-                if let Some(sym) = err.incoming_symbol {
-                    let mut st = state.write().await;
-                    let entry = st.positions.entry(sym.clone()).or_default();
-                    warn!(
-                        symbol = %sym,
-                        prev_qty = %entry.qty,
-                        "REDUCE_ONLY reject detected; forcing local position reset to FLAT and triggering resync"
-                    );
-                    entry.update_qty(Decimal::ZERO, now);
-                    return Some(sym);
-                }
+                state.write().await.sub_positions = false;
+                return Some(err.incoming_symbol.unwrap_or_default());
             }
             None
         }
@@ -643,13 +738,14 @@ async fn apply_order_response(
 
     if let Some(ref k) = key {
         let st_inner = &mut *st;
-        let seen_ids = &st_inner.seen_trade_ids;
         let active_orders = &mut st_inner.active_orders;
         if let Some(tracked) = active_orders.get_mut(k) {
             if let Some(oid) = &ord.order_id {
                 tracked.order_id = Some(oid.clone());
             }
-            tracked.last_update_ms = now;
+            if tracked.state == LocalOrderState::Open {
+                tracked.last_update_ms = now;
+            }
 
             // 检测成交增量（quantity - quantity_remaining 或 FILLED）
             let total_q = ord.quantity.unwrap_or(tracked.qty);
@@ -671,16 +767,21 @@ async fn apply_order_response(
                     let tid = ord.trade_id.clone().unwrap_or_else(|| {
                         format!(
                             "{}-{}",
-                            tracked.order_id.as_deref().unwrap_or(&tracked.client_order_id),
+                            tracked
+                                .order_id
+                                .as_deref()
+                                .unwrap_or(&tracked.client_order_id),
                             cum_filled.normalize()
                         )
                     });
-                    if !seen_ids.contains(&tid) {
+                    if tracked.seen_trade_ids.insert(tid.clone()) {
                         tracked.filled_qty = cum_filled.max(tracked.filled_qty + fill_qty);
                         let is_maker = ord
                             .order_type
                             .as_deref()
-                            .map(|t| t.eq_ignore_ascii_case("ALO") || t.eq_ignore_ascii_case("LIMIT"))
+                            .map(|t| {
+                                t.eq_ignore_ascii_case("ALO") || t.eq_ignore_ascii_case("LIMIT")
+                            })
                             .unwrap_or(true);
                         emit_fill = Some(FillRecord {
                             trade_id: tid,
@@ -698,13 +799,20 @@ async fn apply_order_response(
                 }
             }
 
-            if matches!(status_up.as_str(), "ACK" | "NEW" | "OPEN" | "ACCEPTED") {
+            if matches!(
+                status_up.as_str(),
+                "ACK" | "NEW" | "OPEN" | "ACCEPTED" | "PARTIALLY_FILLED"
+            ) {
                 if tracked.state == LocalOrderState::PendingPlace {
                     let rtt_ms = tracked.place_sent_at.elapsed().as_secs_f64() * 1000.0;
                     emit_rtt = Some((ExecOpKind::AddOrder, true, rtt_ms));
                     tracked.state = LocalOrderState::Open;
+                    tracked.last_update_ms = now;
                 }
-            } else if status_up.contains("CANCEL") {
+            } else if matches!(
+                status_up.as_str(),
+                "CANCELED" | "CANCELLED" | "EXPIRED" | "CANCEL"
+            ) {
                 if let Some(t_c) = tracked.cancel_sent_at {
                     let rtt_ms = t_c.elapsed().as_secs_f64() * 1000.0;
                     emit_rtt = Some((ExecOpKind::CancelOrder, true, rtt_ms));
@@ -712,7 +820,7 @@ async fn apply_order_response(
                 remove_key = true;
             } else if status_up == "FILLED" {
                 remove_key = true;
-            } else if status_up.contains("REJECT") {
+            } else if status_up.contains("REJECT") && !status_up.contains("CANCEL") {
                 if tracked.state == LocalOrderState::PendingPlace {
                     let rtt_ms = tracked.place_sent_at.elapsed().as_secs_f64() * 1000.0;
                     emit_rtt = Some((ExecOpKind::AddOrder, false, rtt_ms));
@@ -723,7 +831,6 @@ async fn apply_order_response(
     }
 
     if let Some(fill) = emit_fill {
-        st.seen_trade_ids.insert(fill.trade_id.clone());
         // 乐观更新本地仓位，随后由交易所 position_response 精确覆盖
         let signed_delta = if fill.side.eq_ignore_ascii_case("BUY") {
             fill.qty
@@ -763,5 +870,130 @@ async fn apply_order_response(
                 .clone()
                 .unwrap_or_else(|| ord.status.clone()),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn fixture() -> (QfexExecHandle, mpsc::UnboundedReceiver<ExecCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(RwLock::new(AccountExecutionState {
+            connected: true,
+            authenticated: true,
+            sub_orders: true,
+            sub_positions: true,
+            sub_balances: true,
+            positions_sync_ready_at_ms: 1,
+            ..Default::default()
+        }));
+        let (tx, _) = broadcast::channel(8);
+        handle_trade_ws_message(
+            &json!({"balance_response":{"available_balance":100}}),
+            &state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        let handle = QfexExecHandle { state, cmd_tx };
+        for symbol in ["MSTR", "NBIS"] {
+            handle
+                .send_place_alo(
+                    symbol.into(),
+                    "BUY".into(),
+                    10.into(),
+                    2.into(),
+                    format!("qf-{symbol}"),
+                    false,
+                )
+                .await;
+        }
+        (handle, cmd_rx)
+    }
+
+    #[tokio::test]
+    async fn scoped_snapshot_never_prunes_other_markets() {
+        let (handle, _rx) = fixture().await;
+        let (tx, _) = broadcast::channel(8);
+        for o in handle.state.write().await.active_orders.values_mut() {
+            o.last_update_ms = 1;
+        }
+        for value in [
+            json!({"user_orders_response":[]}),
+            json!({"orders":[{"client_order_id":"qf-MSTR","status":"OPEN"}]}),
+        ] {
+            handle_trade_ws_message(&value, &handle.state, &Arc::default(), &tx).await;
+        }
+        let st = handle.state.read().await;
+        assert_eq!(st.active_orders.len(), 2);
+        assert_eq!(st.active_orders["qf-MSTR"].state, LocalOrderState::Open);
+        assert!(st.has_stale_pending(now_ms(), 5000));
+        assert_eq!(st.exposure("NBIS", 10.into()), Decimal::from(20));
+    }
+
+    #[tokio::test]
+    async fn disconnect_invalidates_queued_orders_and_snapshot_window() {
+        let (handle, mut rx) = fixture().await;
+        let mut st = handle.state.write().await;
+        assert!(st.is_ready_to_quote(now_ms()));
+        st.positions
+            .entry("NBIS".into())
+            .or_default()
+            .update_qty(1.into(), 1);
+        st.disconnect();
+        assert!(!st.is_ready_to_quote(now_ms()));
+        assert!(st.positions.is_empty());
+        assert_eq!(st.positions_sync_ready_at_ms, 0);
+        let ExecCommand::PlaceAlo {
+            client_order_id, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert!(!st.active_orders.contains_key(&client_order_id));
+    }
+
+    #[tokio::test]
+    async fn rejected_disconnect_protection_blocks_quotes() {
+        let (handle, _rx) = fixture().await;
+        let (tx, _) = broadcast::channel(8);
+        let resync = handle_trade_ws_message(
+            &json!({"err":{"code":"FAIL",
+            "incoming_message":{"type":"cancel_on_disconnect"}}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        assert!(resync.is_some());
+        assert!(!handle.state.read().await.is_ready_to_quote(now_ms()));
+    }
+
+    #[tokio::test]
+    async fn reduce_reject_blocks_quotes_without_assuming_flat() {
+        let (handle, _rx) = fixture().await;
+        handle
+            .state
+            .write()
+            .await
+            .positions
+            .entry("MSTR".into())
+            .or_default()
+            .update_qty(2.into(), 1);
+        let (tx, _) = broadcast::channel(8);
+        let resync = handle_trade_ws_message(
+            &json!({"err":{"code":"REDUCE_ONLY",
+            "incoming_message":{"params":{"symbol":"MSTR"}}}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        assert_eq!(resync.as_deref(), Some("MSTR"));
+        let st = handle.state.read().await;
+        assert!(!st.is_ready_to_quote(now_ms()));
+        assert_eq!(st.position_qty("MSTR"), Decimal::from(2));
     }
 }

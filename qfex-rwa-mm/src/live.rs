@@ -14,9 +14,7 @@ use crate::strategy::quote_engine::{
     evaluate_quote, is_us_rth_epoch_secs, update_basis_ema, DesiredOrder, MarketRuntimeState,
     QuoteAction,
 };
-use crate::telemetry::ledger::{
-    append_ledger_jsonl, DualLedger, StrategyTelemetryCounters,
-};
+use crate::telemetry::ledger::{append_ledger_jsonl, DualLedger, StrategyTelemetryCounters};
 use anyhow::{anyhow, bail, Context, Result};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -43,6 +41,7 @@ struct StopLossGuard {
     start_equity: Option<Decimal>,
     hour_start_equity: Option<Decimal>,
     hour_start_ms: u64,
+    day_start_ms: u64,
     tripped_reason: Option<String>,
 }
 
@@ -52,6 +51,7 @@ impl StopLossGuard {
             start_equity: None,
             hour_start_equity: None,
             hour_start_ms: now,
+            day_start_ms: now,
             tripped_reason: None,
         }
     }
@@ -67,18 +67,17 @@ impl StopLossGuard {
             return Some(r.clone());
         }
         if equity <= Decimal::ZERO {
-            return None;
+            let reason = "INVALID_OR_NONPOSITIVE_EQUITY".to_owned();
+            self.tripped_reason = Some(reason.clone());
+            return Some(reason);
         }
         if self.start_equity.is_none() {
             self.start_equity = Some(equity);
             self.hour_start_equity = Some(equity);
             self.hour_start_ms = now;
+            self.day_start_ms = now;
             info!(start_equity_usd = %equity.round_dp(4), "initialized hard stop-loss baseline");
             return None;
-        }
-        if now.saturating_sub(self.hour_start_ms) >= 3_600_000 {
-            self.hour_start_equity = Some(equity);
-            self.hour_start_ms = now;
         }
         let hour_dd = self.hour_start_equity.unwrap() - equity;
         if hour_dd >= hourly_limit {
@@ -97,6 +96,15 @@ impl StopLossGuard {
             );
             self.tripped_reason = Some(reason.clone());
             return Some(reason);
+        }
+        // Check the first observation across a boundary before advancing the baseline.
+        if now.saturating_sub(self.hour_start_ms) >= 3_600_000 {
+            self.hour_start_equity = Some(equity);
+            self.hour_start_ms = now;
+        }
+        if now.saturating_sub(self.day_start_ms) >= 86_400_000 {
+            self.start_equity = Some(equity);
+            self.day_start_ms = now;
         }
         None
     }
@@ -123,7 +131,11 @@ async fn fetch_refdata_map(env: NetworkEnv) -> Result<HashMap<String, RefDataIns
 }
 
 fn next_client_order_id(symbol: &str, side: &str) -> String {
-    let base = symbol.split('-').next().unwrap_or("qf").to_ascii_lowercase();
+    let base = symbol
+        .split('-')
+        .next()
+        .unwrap_or("qf")
+        .to_ascii_lowercase();
     let s = if side.eq_ignore_ascii_case("BUY") {
         "b"
     } else {
@@ -201,7 +213,8 @@ async fn reconcile_side(
                 target.qty,
                 cid,
                 target.reduce_only,
-            );
+            )
+            .await;
         }
     }
 }
@@ -220,10 +233,20 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         let key = mcfg.symbol.to_ascii_uppercase();
         let spec = refdata
             .get(&key)
-            .ok_or_else(|| anyhow!("symbol {} not found in /refdata on {}", mcfg.symbol, env.as_str()))?
+            .ok_or_else(|| {
+                anyhow!(
+                    "symbol {} not found in /refdata on {}",
+                    mcfg.symbol,
+                    env.as_str()
+                )
+            })?
             .clone();
         if !spec.supports_alo() {
-            bail!("symbol {} does not support ALO on {}", spec.symbol, env.as_str());
+            bail!(
+                "symbol {} does not support ALO on {}",
+                spec.symbol,
+                env.as_str()
+            );
         }
         info!(
             symbol = %spec.symbol,
@@ -301,10 +324,12 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
     );
 
     let mut tick_interval = tokio::time::interval(Duration::from_millis(250));
-    let mut reconcile_interval =
-        tokio::time::interval(Duration::from_secs(runtime_cfg.reconcile_interval_secs.max(5)));
-    let mut summary_interval =
-        tokio::time::interval(Duration::from_secs(runtime_cfg.summary_interval_secs.max(10)));
+    let mut reconcile_interval = tokio::time::interval(Duration::from_secs(
+        runtime_cfg.reconcile_interval_secs.max(5),
+    ));
+    let mut summary_interval = tokio::time::interval(Duration::from_secs(
+        runtime_cfg.summary_interval_secs.max(10),
+    ));
     // 跳过第 0 秒立即触发的空摘要（避免首条 equity_usd=null 干扰复盘）
     summary_interval.tick().await;
     let mut markout_interval = tokio::time::interval(Duration::from_millis(500));
@@ -364,45 +389,39 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                             symbols_to_eval.push(sym);
                         }
                     }
-                    Ok(ExecEvent::AccountUpdated) => {
-                        let eq = {
-                            let st = exec_handle.state.read().await;
-                            st.equity_usd()
-                        };
-                        if let Some(equity) = eq {
-                            if let Some(reason) = stop_loss.update_and_check(
-                                equity,
-                                now_ms(),
-                                risk_cfg.hourly_stop_loss_usd,
-                                risk_cfg.daily_stop_loss_usd,
-                            ) {
-                                error!(reason = %reason, equity_usd = %equity, "HARD STOP LOSS triggered; cancelling all & halting");
-                                for sym in &symbols {
-                                    exec_handle.send_cancel_all(sym.clone());
-                                }
-                                exec_handle.send_shutdown();
-                                let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
-                                break;
+                    Ok(ExecEvent::AccountUpdated(equity)) => {
+                        if let Some(reason) = stop_loss.update_and_check(
+                            equity,
+                            now_ms(),
+                            risk_cfg.hourly_stop_loss_usd,
+                            risk_cfg.daily_stop_loss_usd,
+                        ) {
+                            error!(reason = %reason, equity_usd = %equity, "HARD STOP LOSS triggered; cancelling all & halting");
+                            for sym in &symbols {
+                                exec_handle.send_cancel_all(sym.clone());
                             }
+                            exec_handle.send_shutdown();
+                            let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
+                            break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        exec_handle.send_shutdown();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
+                        bail!("missed {n} execution events; stopped for reconciliation");
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
             _ = tick_interval.tick() => {
+                if exec_handle.state.read().await.has_stale_pending(now_ms(), runtime_cfg.pending_order_timeout_ms) {
+                    exec_handle.send_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
+                    bail!("unconfirmed order timed out; stopped for reconciliation");
+                }
                 symbols_to_eval.extend(symbols.iter().cloned());
             }
             _ = reconcile_interval.tick() => {
-                // 红线 1 & 2：15s 定时兜底对账（清理超时 Pending + get_user_orders 校对孤儿单）
-                let now = now_ms();
-                let pruned = {
-                    let mut st = exec_handle.state.write().await;
-                    st.prune_stale_pending(now, runtime_cfg.pending_order_timeout_ms)
-                };
-                if pruned > 0 {
-                    warn!(pruned, "pruned stale pending orders during periodic reconcile");
-                }
                 for sym in &symbols {
                     exec_handle.send_query_user_orders(sym.clone());
                 }
@@ -473,14 +492,10 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         let is_rth = is_us_rth_epoch_secs(unix_secs);
 
         // 计算各标的当前绝对名义敞口用于组合上限检查
-        let mut abs_notionals: HashMap<String, Decimal> = HashMap::new();
-        {
-            let st = exec_handle.state.read().await;
-            for sym in &symbols {
-                let qty = st.position_qty(sym);
-                if let Some(b) = qfex_store.get(sym).await {
-                    abs_notionals.insert(sym.clone(), (qty * b.mid()).abs());
-                }
+        let mut mids = HashMap::new();
+        for sym in &symbols {
+            if let Some(book) = qfex_store.get(sym).await {
+                mids.insert(sym.clone(), book.mid());
             }
         }
 
@@ -489,6 +504,12 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 continue;
             };
             let Some(book) = qfex_store.get(&sym).await else {
+                for (side, last) in [
+                    ("BUY", &mut tracker.last_bid_quote_ms),
+                    ("SELL", &mut tracker.last_ask_quote_ms),
+                ] {
+                    reconcile_side(&exec_handle, &sym, side, None, true, 0, last, now).await;
+                }
                 continue;
             };
             let lighter_sig = lighter_store.get_signal(&sym, now).await;
@@ -514,15 +535,23 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 }
             }
 
-            let (pos_qty, holding_secs) = {
+            let (pos_qty, holding_secs, other_notional) = {
                 let st = exec_handle.state.read().await;
-                (st.position_qty(&sym), st.position_holding_secs(&sym, now))
+                let other = symbols
+                    .iter()
+                    .filter(|s| *s != &sym)
+                    .map(|s| match mids.get(s) {
+                        Some(&mid) => st.exposure(s, mid),
+                        None if !st.position_qty(s).is_zero() => risk_cfg.max_combined_notional_usd,
+                        None => st.exposure(s, Decimal::ZERO),
+                    })
+                    .sum();
+                (
+                    st.position_qty(&sym),
+                    st.position_holding_secs(&sym, now),
+                    other,
+                )
             };
-            let other_notional: Decimal = abs_notionals
-                .iter()
-                .filter(|(k, _)| k.as_str() != sym.as_str())
-                .map(|(_, &v)| v)
-                .sum();
 
             let mstate = MarketRuntimeState {
                 position_qty: pos_qty,
@@ -546,8 +575,12 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
             ) {
                 QuoteAction::CancelAllHalt { reason } => {
                     if reason.starts_with("LIGHTER_") {
-                        counters.lighter_invalid_ticks.fetch_add(1, Ordering::Relaxed);
-                        counters.lighter_offline_halts.fetch_add(1, Ordering::Relaxed);
+                        counters
+                            .lighter_invalid_ticks
+                            .fetch_add(1, Ordering::Relaxed);
+                        counters
+                            .lighter_offline_halts
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     if tracker.last_halt_reason != Some(reason) {
                         warn!(symbol = %sym, reason = reason, "per-market halt active; cancelling open orders");
@@ -595,10 +628,14 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     if lighter_valid {
                         counters.lighter_valid_ticks.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        counters.lighter_invalid_ticks.fetch_add(1, Ordering::Relaxed);
+                        counters
+                            .lighter_invalid_ticks
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     if lighter_jump_triggered {
-                        counters.lighter_jump_cancels.fetch_add(1, Ordering::Relaxed);
+                        counters
+                            .lighter_jump_cancels
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     if basis_defend_triggered {
                         counters.basis_defends.fetch_add(1, Ordering::Relaxed);
@@ -633,4 +670,33 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
 
     info!("qfex-rwa-mm live engine stopped cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_loss_is_latched_and_checks_boundary_before_reset() {
+        let mut g = StopLossGuard::new(0);
+        let mut check = |eq: i64, now| g.update_and_check(eq.into(), now, 2.into(), 5.into());
+        assert!(check(100, 0).is_none());
+        assert!(check(98, 3_600_000).unwrap().contains("HOURLY"));
+        assert!(check(101, 3_600_001).is_some());
+        let mut g = StopLossGuard::new(0);
+        assert!(g
+            .update_and_check(0.into(), 0, 2.into(), 5.into())
+            .is_some());
+    }
+
+    #[test]
+    fn daily_baseline_advances_after_24_hours() {
+        let mut g = StopLossGuard::new(0);
+        for (now, eq) in [(0, 100), (86_400_000, 96), (86_400_001, 94)] {
+            assert!(g
+                .update_and_check(eq.into(), now, 10.into(), 5.into())
+                .is_none());
+        }
+        assert_eq!(g.start_equity, Some(96.into()));
+    }
 }

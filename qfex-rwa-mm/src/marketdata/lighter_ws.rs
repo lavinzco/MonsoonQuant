@@ -522,6 +522,10 @@ pub fn spawn_lighter_ws_task(
                 }
             }
 
+            store.reset_all().await;
+            for symbol in &symbols {
+                let _ = wake_tx.send(MarketWake::LighterTick { symbol: symbol.clone() });
+            }
             sleep(Duration::from_millis(backoff_ms)).await;
             backoff_ms = (backoff_ms * 2).min(10_000);
         }

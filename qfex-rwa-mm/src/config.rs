@@ -265,6 +265,18 @@ impl AppConfig {
         if risk.hourly_stop_loss_usd <= Decimal::ZERO || risk.daily_stop_loss_usd <= Decimal::ZERO {
             bail!("stop loss thresholds must be positive");
         }
+        if runtime.pending_order_timeout_ms == 0 || risk.max_combined_notional_usd <= Decimal::ZERO {
+            bail!("pending timeout and combined notional limit must be positive");
+        }
+        let mut symbols = std::collections::HashSet::new();
+        for market in &self.live_markets {
+            if market.symbol.trim().is_empty() || !symbols.insert(market.symbol.to_ascii_uppercase()) {
+                bail!("empty or duplicate live symbol: {}", market.symbol);
+            }
+            if market.order_notional_usd <= Decimal::ZERO || market.max_net_inventory_usd <= Decimal::ZERO {
+                bail!("order and inventory limits must be positive for {}", market.symbol);
+            }
+        }
         Ok((runtime, risk, filter, &self.live_markets))
     }
 }
@@ -311,7 +323,7 @@ mod tests {
     fn loads_stage1_and_sandbox_100u_configs() {
         let p1 = AppConfig::load(Path::new("config/stage1_probe.toml")).unwrap();
         assert!(!p1.markets.is_empty());
-        let p2 = AppConfig::load(Path::new("config/sandbox_100u.toml")).unwrap();
+        let mut p2 = AppConfig::load(Path::new("config/sandbox_100u.toml")).unwrap();
         let (_, risk, _, live_mkts) = p2.require_live_sections().unwrap();
         assert_eq!(risk.total_capital_usd, Decimal::from(100));
         assert_eq!(risk.hourly_stop_loss_usd, Decimal::from_str("2.5").unwrap());
@@ -320,5 +332,7 @@ mod tests {
         assert_eq!(live_mkts.len(), 2);
         assert_eq!(live_mkts[0].symbol, "MSTR-USD");
         assert_eq!(live_mkts[1].symbol, "NBIS-USD");
+        p2.live_markets[1].symbol = "mstr-usd".into();
+        assert!(p2.require_live_sections().is_err());
     }
 }
