@@ -336,6 +336,10 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
 
     let mut stop_loss = StopLossGuard::new(now_ms());
     let mut ready_logged = false;
+    // 在线自愈重连滑窗：5 分钟内最多允许 5 次 stale-pending 自愈，避免偶发竞态杀进程，同时防死循环
+    let mut resync_timestamps_ms: std::collections::VecDeque<u64> =
+        std::collections::VecDeque::new();
+    let mut last_resync_trigger_ms: u64 = 0;
 
     loop {
         let mut symbols_to_eval: Vec<String> = Vec::new();
@@ -414,10 +418,34 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 }
             }
             _ = tick_interval.tick() => {
-                if exec_handle.state.read().await.has_stale_pending(now_ms(), runtime_cfg.pending_order_timeout_ms) {
-                    exec_handle.send_shutdown();
-                    let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
-                    bail!("unconfirmed order timed out; stopped for reconciliation");
+                let now = now_ms();
+                let stale = exec_handle
+                    .state
+                    .read()
+                    .await
+                    .stale_pending_details(now, runtime_cfg.pending_order_timeout_ms);
+                if !stale.is_empty() && now.saturating_sub(last_resync_trigger_ms) >= 3_000 {
+                    last_resync_trigger_ms = now;
+                    while let Some(&ts) = resync_timestamps_ms.front() {
+                        if now.saturating_sub(ts) > 300_000 {
+                            resync_timestamps_ms.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    resync_timestamps_ms.push_back(now);
+                    warn!(
+                        stale = ?stale,
+                        recent_resyncs_5m = resync_timestamps_ms.len(),
+                        "unconfirmed pending order timed out; triggering cancel-all & Trade WS resync"
+                    );
+                    if resync_timestamps_ms.len() > 5 {
+                        exec_handle.send_shutdown();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
+                        bail!("repeated unconfirmed order timeouts (>5 in 5m); stopped for reconciliation");
+                    }
+                    ready_logged = false;
+                    exec_handle.send_force_resync("stale_pending_order_timeout".to_string());
                 }
                 symbols_to_eval.extend(symbols.iter().cloned());
             }

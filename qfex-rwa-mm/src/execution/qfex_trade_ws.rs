@@ -128,10 +128,35 @@ impl AccountExecutionState {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn has_stale_pending(&self, now: u64, timeout_ms: u64) -> bool {
         self.active_orders.values().any(|o| {
             o.state != LocalOrderState::Open && now.saturating_sub(o.last_update_ms) >= timeout_ms
         })
+    }
+
+    pub fn stale_pending_details(
+        &self,
+        now: u64,
+        timeout_ms: u64,
+    ) -> Vec<(String, String, Option<String>, LocalOrderState, u64)> {
+        self.active_orders
+            .values()
+            .filter_map(|o| {
+                let age = now.saturating_sub(o.last_update_ms);
+                if o.state != LocalOrderState::Open && age >= timeout_ms {
+                    Some((
+                        o.symbol.clone(),
+                        o.client_order_id.clone(),
+                        o.order_id.clone(),
+                        o.state,
+                        age,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn exposure(&self, symbol: &str, mid: Decimal) -> Decimal {
@@ -186,6 +211,9 @@ pub enum ExecCommand {
     },
     QueryUserOrders {
         symbol: String,
+    },
+    ForceResync {
+        reason: String,
     },
     Shutdown,
 }
@@ -281,6 +309,10 @@ impl QfexExecHandle {
 
     pub fn send_query_user_orders(&self, symbol: String) {
         let _ = self.cmd_tx.send(ExecCommand::QueryUserOrders { symbol });
+    }
+
+    pub fn send_force_resync(&self, reason: String) {
+        let _ = self.cmd_tx.send(ExecCommand::ForceResync { reason });
     }
 
     pub fn send_shutdown(&self) {
@@ -488,6 +520,15 @@ pub fn spawn_qfex_trade_ws_task(
                                             break;
                                         }
                                     }
+                                    Some(ExecCommand::ForceResync { reason }) => {
+                                        warn!(reason = %reason, "QFEX Trade WS forcing cancel-all & reconnect resync");
+                                        for sym in &target_symbols {
+                                            let _ = ws.send(Message::Text(build_cancel_all_orders_msg(sym).to_string())).await;
+                                        }
+                                        sleep(Duration::from_millis(250)).await;
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
                                 }
                             }
                             msg = ws.next() => {
@@ -495,13 +536,26 @@ pub fn spawn_qfex_trade_ws_task(
                                 match msg {
                                     Some(Ok(Message::Text(txt))) => {
                                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                                            let need_resync_sym = handle_trade_ws_message(
+                                            let (need_resync_sym, retry_cancel) = handle_trade_ws_message(
                                                 &val,
                                                 &state,
                                                 &counters,
                                                 &event_tx,
                                             )
                                             .await;
+                                            if let Some((sym, oid, cid)) = retry_cancel {
+                                                info!(
+                                                    symbol = %sym,
+                                                    order_id = %oid,
+                                                    client_order_id = %cid,
+                                                    "order ACK arrived while PendingCancel; resending cancel_order by order_id"
+                                                );
+                                                let cancel_msg = build_cancel_order_msg(&oid, &sym, false);
+                                                if let Err(e) = ws.send(Message::Text(cancel_msg.to_string())).await {
+                                                    warn!(err = %e, "failed to resend cancel_order after late ACK");
+                                                    break;
+                                                }
+                                            }
                                             if need_resync_sym.is_some() {
                                                 // A flat account may not receive a position frame on resubscribe.
                                                 // Cancel and restart the full initial sync instead.
@@ -564,14 +618,14 @@ async fn handle_trade_ws_message(
     state: &Arc<RwLock<AccountExecutionState>>,
     counters: &Arc<StrategyTelemetryCounters>,
     event_tx: &broadcast::Sender<ExecEvent>,
-) -> Option<String> {
+) -> (Option<String>, Option<(String, String, String)>) {
     let now = now_ms();
     match parse_trade_ws_event(val) {
         TradeWsEvent::Authenticated(ok) => {
             let mut st = state.write().await;
             st.authenticated = ok;
             info!(authenticated = ok, "QFEX Trade WS auth response");
-            None
+            (None, None)
         }
         TradeWsEvent::Subscribed(ch) => {
             let mut st = state.write().await;
@@ -588,7 +642,7 @@ async fn handle_trade_ws_message(
                 _ => {}
             }
             info!(channel = %ch, "QFEX Trade WS subscribed");
-            None
+            (None, None)
         }
         TradeWsEvent::BalanceResponse(bal) => {
             let eq = bal.total_equity_usd();
@@ -597,7 +651,7 @@ async fn handle_trade_ws_message(
             st.balance = Some(bal);
             debug!(equity_usd = ?eq, "updated QFEX balance snapshot");
             let _ = event_tx.send(ExecEvent::AccountUpdated(eq.unwrap_or_default()));
-            None
+            (None, None)
         }
         TradeWsEvent::PositionResponse(pos) => {
             let mut st = state.write().await;
@@ -610,15 +664,15 @@ async fn handle_trade_ws_message(
                 open_orders = ?pos.open_orders,
                 "updated QFEX position snapshot"
             );
-            None
+            (None, None)
         }
         TradeWsEvent::ParseWarning(msg) => {
             // 红线 1：解析失败显式打 WARN，绝不静默丢弃
             warn!(detail = %msg, "QFEX Trade WS payload parse warning");
-            None
+            (None, None)
         }
         TradeWsEvent::OrderResponse(ord) => {
-            apply_order_response(&ord, state, event_tx, now).await;
+            let retry_cancel = apply_order_response(&ord, state, event_tx, now).await;
             if ord.status.to_ascii_uppercase().contains("REJECT")
                 && ord
                     .rejection_reason
@@ -627,9 +681,9 @@ async fn handle_trade_ws_message(
             {
                 counters.reduce_only_resyncs.fetch_add(1, Ordering::Relaxed);
                 state.write().await.sub_positions = false;
-                return Some(ord.symbol.unwrap_or_default());
+                return (Some(ord.symbol.unwrap_or_default()), retry_cancel);
             }
-            None
+            (None, retry_cancel)
         }
         TradeWsEvent::UserOrdersSnapshot(orders) => {
             // A scoped, paginated response cannot prove absence for any other order.
@@ -643,7 +697,7 @@ async fn handle_trade_ws_message(
                     })
                 };
                 if known {
-                    apply_order_response(&order, state, event_tx, now).await;
+                    let _ = apply_order_response(&order, state, event_tx, now).await;
                 } else if matches!(
                     order.status.to_ascii_uppercase().as_str(),
                     "OPEN" | "NEW" | "PARTIALLY_FILLED"
@@ -654,10 +708,10 @@ async fn handle_trade_ws_message(
                 {
                     warn!("untracked active bot order; cancelling and resyncing");
                     state.write().await.sub_orders = false;
-                    return Some(order.symbol.unwrap_or_default());
+                    return (Some(order.symbol.unwrap_or_default()), None);
                 }
             }
-            None
+            (None, None)
         }
         TradeWsEvent::Error(err) => {
             let combined = format!("{}: {}", err.code, err.message);
@@ -672,7 +726,7 @@ async fn handle_trade_ws_message(
             ) {
                 warn!(?operation, %combined, "protective command rejected; blocking quotes");
                 state.write().await.sub_orders = false;
-                return Some(err.incoming_symbol.unwrap_or_default());
+                return (Some(err.incoming_symbol.unwrap_or_default()), None);
             }
             warn!(
                 code = %err.code,
@@ -701,11 +755,11 @@ async fn handle_trade_ws_message(
             if is_reduce_rejection(&combined) {
                 counters.reduce_only_resyncs.fetch_add(1, Ordering::Relaxed);
                 state.write().await.sub_positions = false;
-                return Some(err.incoming_symbol.unwrap_or_default());
+                return (Some(err.incoming_symbol.unwrap_or_default()), None);
             }
-            None
+            (None, None)
         }
-        TradeWsEvent::Other => None,
+        TradeWsEvent::Other => (None, None),
     }
 }
 
@@ -714,7 +768,7 @@ async fn apply_order_response(
     state: &Arc<RwLock<AccountExecutionState>>,
     event_tx: &broadcast::Sender<ExecEvent>,
     now: u64,
-) {
+) -> Option<(String, String, String)> {
     let status_up = ord.status.to_ascii_uppercase();
     let mut st = state.write().await;
 
@@ -735,6 +789,7 @@ async fn apply_order_response(
     let mut emit_fill: Option<FillRecord> = None;
     let mut emit_rtt: Option<(ExecOpKind, bool, f64)> = None;
     let mut remove_key = false;
+    let mut retry_cancel: Option<(String, String, String)> = None;
 
     if let Some(ref k) = key {
         let st_inner = &mut *st;
@@ -808,11 +863,18 @@ async fn apply_order_response(
                     emit_rtt = Some((ExecOpKind::AddOrder, true, rtt_ms));
                     tracked.state = LocalOrderState::Open;
                     tracked.last_update_ms = now;
+                } else if tracked.state == LocalOrderState::PendingCancel {
+                    // PendingPlace 期间已发过撤单，现在晚到 ACK 拿到真实 order_id，立即补发一次按 order_id 撤单
+                    if let Some(oid) = tracked.order_id.clone() {
+                        tracked.cancel_sent_at = Some(Instant::now());
+                        tracked.last_update_ms = now;
+                        retry_cancel =
+                            Some((tracked.symbol.clone(), oid, tracked.client_order_id.clone()));
+                    }
                 }
-            } else if matches!(
-                status_up.as_str(),
-                "CANCELED" | "CANCELLED" | "EXPIRED" | "CANCEL"
-            ) {
+            } else if (status_up.contains("CANCEL") && !status_up.contains("REJECT"))
+                || status_up == "EXPIRED"
+            {
                 if let Some(t_c) = tracked.cancel_sent_at {
                     let rtt_ms = t_c.elapsed().as_secs_f64() * 1000.0;
                     emit_rtt = Some((ExecOpKind::CancelOrder, true, rtt_ms));
@@ -871,6 +933,7 @@ async fn apply_order_response(
                 .unwrap_or_else(|| ord.status.clone()),
         });
     }
+    retry_cancel
 }
 
 #[cfg(test)]
@@ -959,7 +1022,7 @@ mod tests {
     async fn rejected_disconnect_protection_blocks_quotes() {
         let (handle, _rx) = fixture().await;
         let (tx, _) = broadcast::channel(8);
-        let resync = handle_trade_ws_message(
+        let (resync, _) = handle_trade_ws_message(
             &json!({"err":{"code":"FAIL",
             "incoming_message":{"type":"cancel_on_disconnect"}}}),
             &handle.state,
@@ -983,7 +1046,7 @@ mod tests {
             .or_default()
             .update_qty(2.into(), 1);
         let (tx, _) = broadcast::channel(8);
-        let resync = handle_trade_ws_message(
+        let (resync, _) = handle_trade_ws_message(
             &json!({"err":{"code":"REDUCE_ONLY",
             "incoming_message":{"params":{"symbol":"MSTR"}}}}),
             &handle.state,
@@ -995,5 +1058,36 @@ mod tests {
         let st = handle.state.read().await;
         assert!(!st.is_ready_to_quote(now_ms()));
         assert_eq!(st.position_qty("MSTR"), Decimal::from(2));
+    }
+
+    #[tokio::test]
+    async fn late_ack_while_pending_cancel_triggers_retry_cancel_by_order_id() {
+        let (handle, _rx) = fixture().await;
+        {
+            let mut st = handle.state.write().await;
+            let ord = st.active_orders.get_mut("qf-MSTR").unwrap();
+            ord.state = LocalOrderState::PendingCancel;
+            ord.order_id = None;
+        }
+        let (tx, _) = broadcast::channel(8);
+        let (resync, retry) = handle_trade_ws_message(
+            &json!({
+                "order_response": {
+                    "client_order_id": "qf-MSTR",
+                    "order_id": "ex-oid-999",
+                    "symbol": "MSTR",
+                    "status": "ACK"
+                }
+            }),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        assert!(resync.is_none());
+        assert_eq!(
+            retry,
+            Some(("MSTR".to_string(), "ex-oid-999".to_string(), "qf-MSTR".to_string()))
+        );
     }
 }
