@@ -81,6 +81,7 @@ hourly_loss_limit_usd = 10.0
 daily_loss_limit_usd = 20.0
 # BULK WS 本地收包超时（严禁用 l2Snapshot 的 recv - ex 判断）
 ws_stale_timeout_ms = 1500
+l2_stale_timeout_ms = 15000
 # 1 秒短时价格跳动熔断阈值（bps）与冷却时间（秒）
 vol_jump_window_ms = 1000
 vol_jump_halt_bps = 5.0

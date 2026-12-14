@@ -231,7 +231,7 @@ impl RiskGuard {
             return RiskVerdict::CancelAllCooldown("bulk_ws_heartbeat_stale");
         }
 
-        if book.l2_stale(now, max_stale) {
+        if book.l2_stale(now, Duration::from_millis(self.risk_cfg.l2_stale_timeout_ms)) {
             return RiskVerdict::CancelAllCooldown("bulk_l2_stale");
         }
 
@@ -325,6 +325,7 @@ mod tests {
             hourly_loss_limit_usd: 10.0,
             daily_loss_limit_usd: 20.0,
             ws_stale_timeout_ms: 1500,
+            l2_stale_timeout_ms: 15_000,
             vol_jump_window_ms: 1000,
             vol_jump_halt_bps: 5.0,
             vol_jump_cooldown_secs: 15,
@@ -402,6 +403,26 @@ mod tests {
             now,
         );
         ob
+    }
+
+    #[test]
+    fn quiet_l2_and_missing_heartbeats_have_independent_deadlines() {
+        let start = Instant::now();
+        let mut book = book_at(start, 7350.0, 7350.5);
+        let mut guard = test_guard();
+        let mut check = |ms, heartbeat| {
+            let now = start + Duration::from_millis(ms);
+            if heartbeat {
+                book.mark_ws_heartbeat(now);
+            }
+            guard.evaluate(now, &book, &InventoryState::default(),
+                &RefBasisState::default(), 0.0, 0.0)
+        };
+        assert_eq!(check(1501, false), RiskVerdict::CancelAllCooldown("bulk_ws_heartbeat_stale"));
+        for ms in [2000, 5000, 10000, 14999] {
+            assert_eq!(check(ms, true), RiskVerdict::Allow);
+        }
+        assert_eq!(check(15001, true), RiskVerdict::CancelAllCooldown("bulk_l2_stale"));
     }
 
     #[test]

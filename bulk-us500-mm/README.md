@@ -32,4 +32,10 @@ cargo run --release -- --config config.toml --probe-once
 cargo run --release -- --config config.toml
 ```
 
-> 注：若 `bulk-keychain` 随小版本更新导致方法名微调，只需按 `cargo check` 提示调整 `src/execution/signer.rs`（约 30 行），其余模块无需改动。
+## Tokyo2 兼容性
+
+同步业务源码时保留服务器的 `src/execution/signer.rs`、`Cargo.toml`、`Cargo.lock` 和实盘配置。生产依赖固定为 `bulk-keychain = "=0.1.34"`。不要整目录覆盖。构建时可通过环境变量 `BULK_BUILD_REVISION` 记录源码版本，省略时启动日志显示 `unknown`。可在构建后单独运行 `sha256sum target/release/bulk-us500-mm` 核对二进制文件。
+
+旧配置可直接加载。`[risk]` 下的 `ws_stale_timeout_ms` 检查 WS 心跳，示例值为 1500 毫秒。`l2_stale_timeout_ms` 独立检查盘口时间戳是否推进，默认 15000 毫秒。重复快照不能延长该期限。
+
+普通仓位差异会暂停新单最多 350 毫秒，等待成交或一致的仓位消息。重复冲突不会延长等待。超时、明显反向或达到硬上限的冲突会触发全撤和 REST 核验。断线后已确认清空且没有新增风险时，连续 WS 重试会复用清理结果。

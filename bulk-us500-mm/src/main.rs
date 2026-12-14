@@ -793,6 +793,11 @@ fn enforce_side_limit(
     }
 }
 
+fn retry_delay(failures: u32, entropy: u64) -> Duration {
+    let base = (1_000_u64 << failures.saturating_sub(1).min(5)).min(30_000);
+    Duration::from_millis((base + entropy % 251).min(30_000))
+}
+
 async fn cancel_before_exit(exec: &mut BulkExecutor, reason: &str) -> Result<()> {
     for delay in [0, 250, 1000] {
         tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -835,11 +840,9 @@ async fn main() -> Result<()> {
 
     let (rules, _) = exec.fetch_market_rules().await?;
     let ref_feed = cfg.exchange.effective_ref_feed();
-    use sha2::{Digest, Sha256};
-    let binary_sha256 = std::env::current_exe().and_then(std::fs::read)
-        .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
-        .unwrap_or_else(|_| "unavailable".into());
-    tracing::info!(revision = env!("BULK_BUILD_REVISION"), %binary_sha256,
+    anyhow::ensure!(rules.step_size.is_finite() && rules.step_size > 0.0, "invalid lot size");
+    exec.position_tolerance = rules.step_size * 0.5;
+    tracing::info!(revision = option_env!("BULK_BUILD_REVISION").unwrap_or("unknown"),
         version = env!("CARGO_PKG_VERSION"), risk = ?cfg.risk,
         inventory = ?cfg.inventory, quote = ?cfg.quote,
         hard_trigger_usd = cfg.inventory.hard_cap_usd * cfg.inventory.hard_cap_buffer_ratio,
@@ -915,8 +918,10 @@ async fn main() -> Result<()> {
     let mut day_start_equity = init_acct.margin.total_margin;
     let mut last_hour_reset = Instant::now();
     let mut last_day_reset = Instant::now();
-    let mut latest_equity: f64;
-    let mut last_authoritative_rest_ns: u64;
+    let mut latest_equity = day_start_equity;
+    let mut last_authoritative_rest_ns = 0;
+    let mut failures = 0_u32;
+    let mut cleanup_reason = "pre_connect_clean";
     let mut ws_disconnected_at: Option<Instant> = None;
 
     // 断线自动重连 + 对账主循环
@@ -931,35 +936,43 @@ async fn main() -> Result<()> {
         last_event_ask_cancel = None;
         guard.set_account_reconciled(false);
 
-        {
-            if exec.cancel_all_rest("pre_connect_clean").await.is_err() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-            let rest_sync_start_ns = now_unix_ns();
-            if let Ok((acct, _)) = exec.fetch_full_account().await {
-                exec.reconcile_open_orders(&acct);
-                latest_equity = acct.margin.total_margin;
-                sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "pre_connect_rest");
-                ledger.record_account_snapshot(
-                    "pre_connect_rest",
-                    &cfg.exchange.symbol,
-                    &acct.margin,
-                    inv.net_size,
-                    inv.avg_entry_px,
-                    acct.open_orders.len(),
-                );
-                exec.inventory_uncertain = false;
-                last_authoritative_rest_ns = rest_sync_start_ns;
-                exec.inventory_rest_end_ns = now_unix_ns();
-                if !exec.live_orders.is_empty() {
-                    continue;
+        // Verify immediately on disconnect. Only a failed verification or fresh
+        // exposure requires another cancel during a run of failed WS attempts.
+        let mut verified = true;
+        if exec.needs_connection_cleanup() {
+            match exec.cancel_all_verified(cleanup_reason).await {
+                Ok((_, acct, start_ns)) => {
+                    last_authoritative_rest_ns = start_ns;
+                    exec.inventory_rest_end_ns = now_unix_ns();
+                    latest_equity = acct.margin.total_margin;
+                    sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "pre_connect_rest");
+                    ledger.record_account_snapshot("pre_connect_rest", &cfg.exchange.symbol,
+                        &acct.margin, inv.net_size, inv.avg_entry_px, acct.open_orders.len());
+                    exec.inventory_uncertain = false;
+                    exec.position_grace = None;
                 }
-            } else {
-                tracing::error!("startup account verification failed; keeping quotes blocked");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+                Err(_) => {
+                    verified = false;
+                    failures = failures.saturating_add(1);
+                }
             }
+        }
+        if failures > 0 {
+            let delay = retry_delay(failures, now_unix_ns());
+            tracing::warn!(failures, ?delay, verified, "backing off before retry");
+            tokio::select! {
+                _ = shutdown_signal() => {
+                    if !verified {
+                        cancel_before_exit(&mut exec, "shutdown_during_retry").await?;
+                    }
+                    ledger.flush_latency_quantiles();
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        if !verified {
+            continue;
         }
 
         let ws_conn = match connect_async(&cfg.exchange.ws_url).await {
@@ -969,9 +982,9 @@ async fn main() -> Result<()> {
                 tracing::warn!(
                     error = %e,
                     symbol = %cfg.exchange.symbol,
-                    "BULK production WS connect failed; retrying in 1s"
+                    "BULK production WS connect failed; retrying"
                 );
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                failures = failures.saturating_add(1);
                 continue;
             }
         };
@@ -994,6 +1007,7 @@ async fn main() -> Result<()> {
                 symbol = %cfg.exchange.symbol,
                 "BULK production WS subscribe send failed; reconnecting"
             );
+            failures = failures.saturating_add(1);
             continue;
         }
         if let Some(t_disc) = ws_disconnected_at.take() {
@@ -1021,8 +1035,14 @@ async fn main() -> Result<()> {
         let mut ping_tick = tokio::time::interval(Duration::from_secs(15));
         let mut got_account_snapshot = false;
 
-        loop {
+        let connected_at = Instant::now();
+        cleanup_reason = loop {
+            let deadline = exec.position_grace.map(|(deadline, _)| deadline);
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now).into()), if deadline.is_some() => {
+                    pending_jump_reconcile |= expire_position_grace(&mut exec, Instant::now());
+                    quote_tick.reset_immediately();
+                }
                 _ = shutdown_signal() => {
                     tracing::warn!("shutdown signal received, executing synchronous cancel_all");
                     cancel_before_exit(&mut exec, "graceful_shutdown").await?;
@@ -1036,8 +1056,7 @@ async fn main() -> Result<()> {
                             symbol = %cfg.exchange.symbol,
                             "BULK WS ping send failed (disconnected) -> REST cancel_all"
                         );
-                        let _ = exec.cancel_all_rest("ws_ping_send_error").await;
-                        break;
+                        break "ws_ping_send_error";
                     }
                 }
                 incoming = ws_rx.recv() => {
@@ -1081,6 +1100,9 @@ async fn main() -> Result<()> {
                                     &mut latest_equity,
                                     Some(&fill_telemetry),
                                 );
+                                if exec.inventory_uncertain || pending_jump_reconcile {
+                                    quote_tick.reset_immediately();
+                                }
                                 pending_jump_reconcile |= exec.inventory_uncertain;
                                 exec.inventory_uncertain = pending_jump_reconcile;
                                 if got_account_snapshot && book.is_initialized() {
@@ -1160,8 +1182,7 @@ async fn main() -> Result<()> {
                                     symbol = %cfg.exchange.symbol,
                                     "BULK WS pong send failed (disconnected) -> REST cancel_all"
                                 );
-                                let _ = exec.cancel_all_rest("ws_pong_send_error").await;
-                                break;
+                                break "ws_pong_send_error";
                             }
                         }
                         Some(Err(e)) => {
@@ -1170,8 +1191,7 @@ async fn main() -> Result<()> {
                                 symbol = %cfg.exchange.symbol,
                                 "BULK WS read error (disconnected) -> REST cancel_all"
                             );
-                            let _ = exec.cancel_all_rest("ws_read_error").await;
-                            break;
+                            break "ws_read_error";
                         }
                         Some(Ok(Message::Close(frame))) => {
                             tracing::warn!(
@@ -1179,16 +1199,14 @@ async fn main() -> Result<()> {
                                 symbol = %cfg.exchange.symbol,
                                 "BULK WS closed by peer -> REST cancel_all"
                             );
-                            let _ = exec.cancel_all_rest("ws_closed").await;
-                            break;
+                            break "ws_closed";
                         }
                         None => {
                             tracing::warn!(
                                 symbol = %cfg.exchange.symbol,
                                 "BULK WS stream EOF -> REST cancel_all"
                             );
-                            let _ = exec.cancel_all_rest("ws_eof").await;
-                            break;
+                            break "ws_eof";
                         }
                         _ => {}
                     }
@@ -1196,17 +1214,12 @@ async fn main() -> Result<()> {
                 _ = quote_tick.tick() => {
                     let now = Instant::now();
                     if ws_rx.is_closed() {
-                        let _ = exec.cancel_all_rest("ws_reader_closed").await;
-                        break;
+                        break "ws_reader_closed";
                     }
-                    if exec.cancel_all_pending {
-                        if exec.cancel_all_rest("retry_unconfirmed").await.is_err() {
-                            break;
-                        }
-                        pending_jump_reconcile = true;
-                    }
-                    if let Some(tob) = book.top_of_book().filter(|_| !book.l2_stale(now,
-                        Duration::from_millis(cfg.risk.ws_stale_timeout_ms))) {
+                    if let Some(tob) = book.top_of_book().filter(|_| {
+                        !book.is_stale(now, Duration::from_millis(cfg.risk.ws_stale_timeout_ms))
+                            && !book.l2_stale(now, Duration::from_millis(cfg.risk.l2_stale_timeout_ms))
+                    }) {
                         ledger.poll_markouts(now, tob.mid_px);
                         if let Some(rx) = &ref_rx {
                             ref_basis = basis_tracker.update(tob.mid_px, *rx.borrow(), now);
@@ -1232,75 +1245,35 @@ async fn main() -> Result<()> {
                             notional_usd = notional_now,
                             "open orders cap exceeded; triggering immediate REST cancel_all and reconcile"
                         );
-                        if exec.cancel_all_rest("open_orders_cap_exceeded").await.is_err() {
-                            continue;
-                        }
-                        hyst = HysteresisState::default();
+                    }
+                    let reconcile = if exec.cancel_all_pending {
+                        Some(("retry_unconfirmed", "retry_reconcile"))
+                    } else if exec.is_open_order_cap_exceeded() {
+                        Some(("open_orders_cap_exceeded", "order_cap_reconcile"))
+                    } else if pending_jump_reconcile {
+                        Some(("inventory_conflict", "snapshot_jump_reconcile"))
+                    } else {
+                        None
+                    };
+                    if let Some((reason, source)) = reconcile {
                         last_rest_reconcile_attempt = Some(now);
-                        let rest_t0_ns = now_unix_ns();
-                        match exec.fetch_full_account().await {
-                            Ok((acct, _)) => {
-                                exec.reconcile_open_orders(&acct);
-                                latest_equity = acct.margin.total_margin;
-                                sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "order_cap_reconcile");
-                                ledger.record_account_snapshot("order_cap_reconcile", &cfg.exchange.symbol,
-                                    &acct.margin, inv.net_size, inv.avg_entry_px, acct.open_orders.len());
-                                last_authoritative_rest_ns = rest_t0_ns;
-                                exec.inventory_rest_end_ns = now_unix_ns();
-                                if exec.is_open_order_cap_exceeded() {
-                                    tracing::error!(
-                                        symbol = %cfg.exchange.symbol,
-                                        local_live_orders = exec.live_orders.len(),
-                                        exchange_open_orders = exec.observed_exchange_open_orders(),
-                                        cap = exec.max_open_orders(),
-                                        net_size = inv.net_size,
-                                        notional_usd = (inv.net_size * mid_now).abs(),
-                                        "exchange open orders still exceed cap after cancel_all; keeping new quotes halted"
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                exec.mark_orders_unsynced("order_cap_reconcile_failed");
-                                tracing::error!(error = %e, "REST fullAccount failed after order-cap cancel_all");
-                            }
-                        }
+                        let Ok((_, acct, start_ns)) = exec.cancel_all_verified(reason).await else {
+                            break "retry_unconfirmed";
+                        };
+                        last_authoritative_rest_ns = start_ns;
+                        exec.inventory_rest_end_ns = now_unix_ns();
+                        latest_equity = acct.margin.total_margin;
+                        sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, source);
+                        ledger.record_account_snapshot(source, &cfg.exchange.symbol,
+                            &acct.margin, inv.net_size, inv.avg_entry_px, acct.open_orders.len());
+                        hyst = HysteresisState::default();
+                        pending_jump_reconcile = false;
+                        exec.inventory_uncertain = false;
+                        exec.position_grace = None;
                         continue;
                     }
 
-                    // [单次快照名义额跳变保护 F] 先全撤再 REST 对账，决定减仓还是恢复
-                    if pending_jump_reconcile {
-                        if exec.cancel_all_rest("inventory_conflict").await.is_err() {
-                            continue;
-                        }
-                        hyst = HysteresisState::default();
-                        last_rest_reconcile_attempt = Some(now);
-                        let rest_t0_ns = now_unix_ns();
-                        match exec.fetch_full_account().await {
-                            Ok((acct, _)) => {
-                                exec.reconcile_open_orders(&acct);
-                                latest_equity = acct.margin.total_margin;
-                                if !exec.live_orders.is_empty() {
-                                    continue;
-                                }
-                                pending_jump_reconcile = false;
-                                exec.inventory_uncertain = false;
-                                sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "snapshot_jump_reconcile");
-                                ledger.record_account_snapshot("snapshot_jump_reconcile", &cfg.exchange.symbol,
-                                    &acct.margin, inv.net_size, inv.avg_entry_px, acct.open_orders.len());
-                                last_authoritative_rest_ns = rest_t0_ns;
-                                exec.inventory_rest_end_ns = now_unix_ns();
-                                continue;
-                            }
-                            Err(e) => {
-                                exec.mark_orders_unsynced("snapshot_jump_reconcile_failed");
-                                tracing::error!(error = %e, "REST fullAccount failed after snapshot notional jump");
-                                continue;
-                            }
-                        }
-                    }
-
-                    // [回执/快照未同步门控 A & C] unsynced 期间禁止发新单，节流拉 REST fullAccount 自愈
-                    if exec.is_orders_unsynced() {
+                    if exec.is_orders_unsynced() && exec.position_grace.is_none() {
                         let due = last_rest_reconcile_attempt
                             .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500))
                             .unwrap_or(true);
@@ -1339,15 +1312,10 @@ async fn main() -> Result<()> {
                     if let RiskVerdict::ReduceOnlyFlatten(reason) = verdict {
                         if !in_flatten_mode {
                             let local_net_before = inv.net_size;
-                            if exec.cancel_all_rest("enter_inventory_hard_cap_flatten").await.is_err() {
-                                continue;
-                            }
                             hyst = HysteresisState::default();
-
-                            let rest_t0_ns = now_unix_ns();
-                            match exec.fetch_full_account().await {
-                                Ok((acct, _)) => {
-                                    exec.reconcile_open_orders(&acct);
+                            match exec.cancel_all_verified("enter_inventory_hard_cap_flatten").await {
+                                Ok((_, acct, rest_t0_ns)) => {
+                                    exec.position_grace = None;
                                     latest_equity = acct.margin.total_margin;
                                     sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "pre_flatten_reconcile");
                                     ledger.record_account_snapshot("pre_flatten_reconcile", &cfg.exchange.symbol,
@@ -1389,6 +1357,9 @@ async fn main() -> Result<()> {
 
                     // [退出 flatten 恢复双边前强制 REST 对账闸门 D]
                     if matches!(verdict, RiskVerdict::Allow) && in_flatten_mode {
+                        if exec.position_grace.is_some() {
+                            continue;
+                        }
                         let rest_t0_ns = now_unix_ns();
                         let rest_res = exec.fetch_full_account().await;
                         if rest_res.is_ok() {
@@ -1585,7 +1556,8 @@ async fn main() -> Result<()> {
                         basis_retreat_bps: cfg.risk.ref_basis_retreat_bps,
                     };
                     if !ws_rx.is_empty() || ws_rx.is_closed()
-                        || book.l2_stale(Instant::now(), Duration::from_millis(cfg.risk.ws_stale_timeout_ms)) {
+                        || book.is_stale(Instant::now(), Duration::from_millis(cfg.risk.ws_stale_timeout_ms))
+                        || book.l2_stale(Instant::now(), Duration::from_millis(cfg.risk.l2_stale_timeout_ms)) {
                         continue;
                     }
                     let (mut decision, mut next_hyst) = compute_quotes_with_defense(
@@ -1739,7 +1711,8 @@ async fn main() -> Result<()> {
                             }
                             // A fill or a price update may have arrived while awaiting the cancel.
                             if ws_rx.is_closed() || !ws_rx.is_empty() || !exec.can_submit_new_quotes()
-                                || book.l2_stale(Instant::now(), Duration::from_millis(cfg.risk.ws_stale_timeout_ms))
+                                || book.is_stale(Instant::now(), Duration::from_millis(cfg.risk.ws_stale_timeout_ms))
+                                || book.l2_stale(Instant::now(), Duration::from_millis(cfg.risk.l2_stale_timeout_ms))
                             {
                                 continue;
                             }
@@ -1910,11 +1883,14 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-        }
+        };
 
         reader.abort();
+        if got_account_snapshot && book.is_initialized() && connected_at.elapsed() >= Duration::from_secs(30) {
+            failures = 0;
+        }
+        failures = failures.saturating_add(1);
         ws_disconnected_at = Some(Instant::now());
-        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -1956,6 +1932,16 @@ fn sync_inventory(
     inv: &mut InventoryState,
     source: &'static str,
 ) {
+    sync_inventory_with_position(symbol, acct, inv, source, None);
+}
+
+fn sync_inventory_with_position(
+    symbol: &str,
+    acct: &FullAccountData,
+    inv: &mut InventoryState,
+    source: &'static str,
+    normalized_position: Option<f64>,
+) {
     let mut cross_sum = 0.0_f64;
     let mut cross_entry_px = 0.0_f64;
     let mut found_cross = false;
@@ -1980,6 +1966,15 @@ fn sync_inventory(
         }
     }
 
+    // Normalize sub-step WS rounding before updating both snapshot and local
+    // inventory, so the hard-cap plausibility check sees the same quantity.
+    if let Some(qty) = normalized_position {
+        if !found_cross {
+            cross_entry_px = inv.avg_entry_px;
+        }
+        found_cross = true;
+        cross_sum = qty;
+    }
     let prev_sz = inv.net_size;
     if found_cross && cross_sum.abs() > 1e-12 {
         update_inventory_aging_timestamps(inv, prev_sz, cross_sum, cross_entry_px);
@@ -2191,6 +2186,12 @@ fn apply_ws_fill_with_guard(
                 let prev = inv.net_size;
                 let updated = prev + delta;
                 inv.net_size = if updated.abs() < 1e-12 { 0.0 } else { updated };
+                expire_position_grace(exec, now);
+                if exec.position_grace.is_some_and(|(_, expected)|
+                    (inv.net_size - expected).abs() <= exec.position_tolerance)
+                {
+                    exec.position_grace = None;
+                }
                 inv.snapshot_synced = false;
                 update_inventory_aging_timestamps(inv, prev, inv.net_size, fill.price);
 
@@ -2255,7 +2256,65 @@ fn apply_ws_fill(
     );
 }
 
+const POSITION_GRACE: Duration = Duration::from_millis(350);
+
+fn expire_position_grace(exec: &mut BulkExecutor, now: Instant) -> bool {
+    if exec.position_grace.is_some_and(|(deadline, _)| now >= deadline) {
+        exec.position_grace = None;
+        exec.inventory_uncertain = true;
+        return true;
+    }
+    false
+}
+
+// Absolute WS positions have no sequence shared with fills. Keep the local
+// inventory immutable until a fill, matching observation or REST resolves it.
+fn quarantine_position(
+    exec: &mut BulkExecutor,
+    inv: &InventoryState,
+    reported: f64,
+    now: Instant,
+    price: f64,
+    hard_cap: f64,
+    jump_limit: f64,
+    pending: &mut bool,
+) -> bool {
+    *pending |= expire_position_grace(exec, now);
+    let local = inv.net_size;
+    let diff = (reported - local).abs();
+    if !reported.is_finite() || !local.is_finite() {
+        *pending = true;
+        exec.inventory_uncertain = true;
+        return true;
+    }
+    if inv.snapshot_net_size.is_none() || diff <= exec.position_tolerance {
+        exec.position_grace = None;
+        return false;
+    }
+    let reversal = local * reported < 0.0
+        && local.abs().min(reported.abs()) > exec.position_tolerance;
+    if reversal || !price.is_finite() || price <= 0.0
+        || reported.abs().max(local.abs()) * price >= hard_cap
+        || diff * price > jump_limit || *pending || exec.inventory_uncertain
+    {
+        *pending = true;
+        exec.inventory_uncertain = true;
+        exec.position_grace = None;
+        tracing::warn!(local, reported, "high-risk position conflict; scheduling REST");
+    } else {
+        let deadline = exec.position_grace.map_or(now + POSITION_GRACE, |(d, _)| d);
+        exec.position_grace = Some((deadline, reported));
+        tracing::debug!(local, reported, "waiting for matching position or fill");
+    }
+    true
+}
+
 fn apply_ws_position_update(
+    now: Instant,
+    exec: &mut BulkExecutor,
+    book: &LocalOrderBook,
+    hard_cap: f64,
+    jump_limit: f64,
     pos_val: &Value,
     symbol: &str,
     inv: &mut InventoryState,
@@ -2282,12 +2341,16 @@ fn apply_ws_position_update(
             let prev = inv.net_size;
             tracing::info!(symbol, processed_ns = now_unix_ns(), previous = prev, reported = new_sz,
                 price = pos.price, notional = ?pos.notional, "WS position observation");
-            // An unsequenced absolute update must not replace the fill-derived position.
-            if inv.snapshot_net_size.is_some() && (prev - new_sz).abs() > 1e-12 {
-                *pending = true;
-                tracing::warn!(symbol, previous = prev, reported = new_sz, "position conflict; scheduling REST verification");
+            let price = book.top_of_book().map_or(pos.price, |t| t.mid_px);
+            let price = if new_sz != 0.0 {
+                price.max(pos.notional.unwrap_or_default().abs() / new_sz.abs())
+            } else {
+                price.max(inv.avg_entry_px)
+            };
+            if quarantine_position(exec, inv, new_sz, now, price, hard_cap, jump_limit, pending) {
                 return;
             }
+            let new_sz = if inv.snapshot_net_size.is_some() { prev } else { new_sz };
             update_inventory_aging_timestamps(inv, prev, new_sz, pos.price);
             inv.net_size = new_sz;
             inv.avg_entry_px = if new_sz == 0.0 { 0.0 } else { pos.price };
@@ -2418,6 +2481,7 @@ fn apply_ws_cancel_all_rejected(val: &Value, exec: &mut BulkExecutor) {
 
 #[allow(clippy::too_many_arguments)]
 fn apply_ws_account_snapshot(
+    now: Instant,
     snap: &Value,
     symbol: &str,
     snapshot_jump_limit_usd: f64,
@@ -2439,14 +2503,16 @@ fn apply_ws_account_snapshot(
             exec.observe_ws_open_orders(&acct);
             let reported: f64 = acct.positions.iter()
                 .filter(|p| p.symbol == symbol && !p.iso).map(|p| p.size.raw()).sum();
-            if inv.snapshot_net_size.is_some() && (reported - prev_net).abs() > 1e-12 {
-                *pending_jump_reconcile = true;
+            let price = book.top_of_book().map_or_else(|| acct.positions.iter()
+                .find(|p| p.symbol == symbol && !p.iso).map_or(inv.avg_entry_px, |p| p.price), |t| t.mid_px);
+            if quarantine_position(exec, inv, reported, now, price, hard_cap_threshold_usd,
+                snapshot_jump_limit_usd, pending_jump_reconcile) {
                 *got_account_snapshot = true;
                 *latest_equity = acct.margin.total_margin;
-                tracing::warn!(symbol, prev_net, reported, "WS snapshot conflict; awaiting REST");
                 return;
             }
-            sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
+            let normalized = inv.snapshot_net_size.map(|_| prev_net);
+            sync_inventory_with_position(symbol, &acct, inv, "ws_account_snapshot", normalized);
             ledger.record_account_snapshot(
                 "ws_account_snapshot",
                 symbol,
@@ -2642,6 +2708,7 @@ fn handle_ws_message_with_micro(
                         handled = true;
                         let snap = d.get("accountSnapshot").unwrap_or(d);
                         apply_ws_account_snapshot(
+                            now,
                             snap,
                             symbol,
                             snapshot_jump_limit_usd,
@@ -2676,7 +2743,8 @@ fn handle_ws_message_with_micro(
                     }
                     "positionUpdate" => {
                         handled = true;
-                        apply_ws_position_update(d, symbol, inv, pending_jump_reconcile);
+                        apply_ws_position_update(now, exec, book, hard_cap_threshold_usd,
+                            snapshot_jump_limit_usd, d, symbol, inv, pending_jump_reconcile);
                     }
                     "marginUpdate" => {
                         handled = true;
@@ -2706,6 +2774,7 @@ fn handle_ws_message_with_micro(
                 if let Some(snap) = snap_opt {
                     handled = true;
                     apply_ws_account_snapshot(
+                        now,
                         snap,
                         symbol,
                         snapshot_jump_limit_usd,
@@ -2766,7 +2835,8 @@ fn handle_ws_message_with_micro(
 
                 if let Some(pos_val) = d.get("positionUpdate") {
                     handled = true;
-                    apply_ws_position_update(pos_val, symbol, inv, pending_jump_reconcile);
+                    apply_ws_position_update(now, exec, book, hard_cap_threshold_usd,
+                            snapshot_jump_limit_usd, pos_val, symbol, inv, pending_jump_reconcile);
                 }
                 if let Some(m_val) = d.get("marginUpdate") {
                     handled = true;
@@ -2822,6 +2892,7 @@ mod tests {
             hourly_loss_limit_usd: 10.0,
             daily_loss_limit_usd: 20.0,
             ws_stale_timeout_ms: 1500,
+            l2_stale_timeout_ms: 15_000,
             vol_jump_window_ms: 1000,
             vol_jump_halt_bps: 5.0,
             vol_jump_cooldown_secs: 15,
@@ -3076,14 +3147,109 @@ mod tests {
     }
 
     #[test]
-    fn absolute_update_before_fill_is_quarantined_until_rest() {
+    fn retry_delay_grows_and_is_bounded() {
+        for (i, secs) in [1, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
+            assert_eq!(retry_delay(i as u32 + 1, 0), Duration::from_secs(secs));
+        }
+        assert_eq!(retry_delay(1, 123), Duration::from_millis(1123));
+        assert_eq!(retry_delay(u32::MAX, 250), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn snapshot_grace_does_not_slide_on_repeated_frames() {
+        let (mut exec, _, mut book, now) = test_components();
+        let path = std::env::temp_dir().join(format!("bulk_snap_{}", now_unix_ns()));
+        let mut ledger = DualLedger::new(path.to_str().unwrap(), 0.5).unwrap();
+        let mut inv = InventoryState { net_size: 0.01, snapshot_net_size: Some(0.01),
+            ..Default::default() };
+        let (mut got, mut pending, mut equity) = (false, false, 300.0);
+        let snap = json!({"type":"account","data":{"type":"accountSnapshot",
+            "margin":{"totalMargin":300.0,"availableMargin":300.0,
+                "transferableBalance":300.0,"marginUsed":0.0,"notional":0.0},
+            "positions":[], "openOrders":[]}});
+        for ms in [0, 200, 349] {
+            handle_ws_message(&snap, "US500-USD", now + Duration::from_millis(ms),
+                180.0, 287.5, &mut book, &mut exec, &mut inv, &mut ledger,
+                &mut got, &mut pending, &mut equity);
+            assert!(got && !pending && !exec.can_submit_new_quotes());
+            assert_eq!(inv.net_size, 0.01);
+        }
+        assert!(expire_position_grace(&mut exec, now + Duration::from_millis(350)));
+        assert!(!exec.can_submit_new_quotes());
+        drop(ledger);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn snapshot_roundoff_preserves_consistent_inventory_and_does_not_unblock_hard_pause() {
+        let (mut exec, _, book, now) = test_components();
+        let path = std::env::temp_dir().join(format!("bulk_roundoff_{}", now_unix_ns()));
+        let mut ledger = DualLedger::new(path.to_str().unwrap(), 0.5).unwrap();
+        let mut inv = InventoryState { net_size: 0.04, snapshot_net_size: Some(0.04),
+            ..Default::default() };
+        let (mut got, mut pending, mut equity) = (true, false, 300.0);
+        let snap = json!({"margin":{"totalMargin":300.0,"availableMargin":300.0,
+            "transferableBalance":300.0,"marginUsed":0.0,"notional":294.0},
+            "positions":[{"symbol":"US500-USD","size":0.040000003,"price":7350.0}],
+            "openOrders":[]});
+        for hard in [false, true] {
+            exec.inventory_uncertain = hard;
+            apply_ws_account_snapshot(now, &snap, "US500-USD", 180.0, 287.5, &book,
+                &mut exec, &mut inv, &mut ledger, &mut got, &mut pending, &mut equity);
+            assert!(!pending && inv.snapshot_synced);
+            assert_eq!(inv.net_size, 0.04);
+            assert_eq!(inv.snapshot_net_size, Some(inv.net_size));
+            assert_eq!(exec.can_submit_new_quotes(), !hard);
+        }
+        drop(ledger);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn matching_observation_releases_only_soft_pause_and_dust_does_not_drift() {
+        let (mut exec, _, book, now) = test_components();
+        let mut inv = InventoryState { net_size: 0.01, snapshot_net_size: Some(0.01),
+            ..Default::default() };
+        let mut pending = false;
+        for size in [0.012, 0.0100000001, 0.0100000002] {
+            apply_ws_position_update(now, &mut exec, &book, 287.5, 180.0,
+                &json!({"symbol":"US500-USD","size":size,"price":7100.0}),
+                "US500-USD", &mut inv, &mut pending);
+            assert_eq!(exec.can_submit_new_quotes(), size != 0.012);
+            assert_eq!(inv.net_size, 0.01);
+            assert!(!pending);
+        }
+        for size in [-0.001, 0.05] {
+            let (mut exec, _, _, _) = test_components();
+            let mut pending = false;
+            for reported in [size, 0.01] {
+                apply_ws_position_update(now, &mut exec, &book, 287.5, 180.0,
+                    &json!({"symbol":"US500-USD","size":reported,"price":7100.0}),
+                    "US500-USD", &mut inv, &mut pending);
+                assert!(pending && !exec.can_submit_new_quotes());
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_update_before_fill_is_resolved_without_cancel() {
         let mut inv = InventoryState { snapshot_net_size: Some(0.0), ..Default::default() };
         let mut pending = false;
-        apply_ws_position_update(&json!({"symbol":"US500-USD","size":0.01,"price":7100.0}),
+        let (mut exec, _, book, now) = test_components();
+        apply_ws_position_update(now, &mut exec, &book, 287.5, 180.0, &json!({"symbol":"US500-USD","size":0.01,"price":7100.0}),
             "US500-USD", &mut inv, &mut pending);
-        assert!(pending);
+        assert!(!pending && !exec.can_submit_new_quotes());
         assert_eq!(inv.net_size, 0.0);
-        sync_inventory("US500-USD", &mk_rest_acct(0.01, 71.0, 0), &mut inv, "test_rest");
+        let path = std::env::temp_dir().join(format!("bulk_early_{}", now_unix_ns()));
+        let mut ledger = DualLedger::new(path.to_str().unwrap(), 0.5).unwrap();
+        let fill = json!({"tradeId":"early:1","symbol":"US500-USD","orderId":"buy",
+            "price":7100.0,"size":0.01,"fee":0.0,"isBuy":true,
+            "timestamp":1797046863875000000_u64,"maker":true});
+        apply_ws_fill(&fill, "US500-USD", now + Duration::from_millis(1), 0,
+            &book, &mut exec, &mut inv, &mut ledger);
+        assert!(exec.can_submit_new_quotes());
+        drop(ledger);
+        let _ = std::fs::remove_dir_all(path);
         assert_eq!(inv.net_size, 0.01);
     }
 
@@ -3095,10 +3261,10 @@ mod tests {
             ..Default::default()
         };
         let mut pending = false;
-        apply_ws_position_update(&json!({"symbol":"US500-USD","size":0.0,"price":0.0}),
-            "US500-USD", &mut inv, &mut pending);
-        assert!(pending);
         let (mut exec, _, book, now) = test_components();
+        apply_ws_position_update(now, &mut exec, &book, 287.5, 180.0, &json!({"symbol":"US500-USD","size":0.0,"price":0.0}),
+            "US500-USD", &mut inv, &mut pending);
+        assert!(!pending && !exec.can_submit_new_quotes());
         let path = std::env::temp_dir().join(format!("bulk_replay_{}", now_unix_ns()));
         let mut ledger = DualLedger::new(path.to_str().unwrap(), 0.5).unwrap();
         let fill = json!({"tradeId":"1099702830:7","symbol":"US500-USD","orderId":"sell",
@@ -3108,6 +3274,8 @@ mod tests {
             apply_ws_fill(&fill, "US500-USD", now, 0, &book, &mut exec, &mut inv, &mut ledger);
         }
         assert!((inv.net_size - 0.01918885).abs() < 1e-12);
+        assert!(expire_position_grace(&mut exec, now + POSITION_GRACE));
+        assert!(!exec.can_submit_new_quotes());
         let _ = std::fs::remove_dir_all(path);
     }
 

@@ -151,6 +151,10 @@ pub struct BulkExecutor {
     pub inventory_rest_end_ns: u64,
     pub cancel_all_pending: bool,
     pub inventory_uncertain: bool,
+    pub position_tolerance: f64,
+    pub position_grace: Option<(Instant, f64)>,
+    // Set before sending a quote, including requests with ambiguous acknowledgements.
+    exposure_since_clean: bool,
     http: Client,
     rest_base: String,
     symbol: String,
@@ -188,6 +192,9 @@ impl BulkExecutor {
             inventory_rest_end_ns: 0,
             cancel_all_pending: false,
             inventory_uncertain: false,
+            position_tolerance: 0.5e-8,
+            position_grace: None,
+            exposure_since_clean: true,
             http,
             rest_base: ex_cfg.rest_base_url.trim_end_matches('/').to_string(),
             symbol: ex_cfg.symbol.clone(),
@@ -239,8 +246,14 @@ impl BulkExecutor {
     }
 
     /// 未同步或挂单超限时严格禁止新挂单
+    pub fn needs_connection_cleanup(&self) -> bool {
+        self.exposure_since_clean || self.cancel_all_pending || self.orders_unsynced
+            || !self.live_orders.is_empty() || self.observed_exchange_open_orders > 0
+            || self.inventory_uncertain || self.position_grace.is_some()
+    }
+
     pub fn can_submit_new_quotes(&self) -> bool {
-        !self.cancel_all_pending && !self.inventory_uncertain
+        !self.cancel_all_pending && !self.inventory_uncertain && self.position_grace.is_none()
             && !self.orders_unsynced && !self.is_open_order_cap_exceeded()
     }
 
@@ -827,6 +840,7 @@ impl BulkExecutor {
             &new_quotes,
             allow_alo_slide,
         )?;
+        self.exposure_since_clean |= !new_quotes.is_empty();
         let (resp, raw, rtt_ms) = match self.post_order_raw(&payload).await {
             Ok(res) => res,
             Err(e) => {
@@ -864,6 +878,13 @@ impl BulkExecutor {
 
     /// 独立 REST 逃生舱全撤（走专享 cancel_bucket，用于风控/断流/超挂单上限/优雅退出）
     pub async fn cancel_all_rest(&mut self, reason: &str) -> Result<(OrderResponse, Value, f64)> {
+        self.cancel_all_verified(reason).await.map(|(response, _, _)| response)
+    }
+
+    pub async fn cancel_all_verified(
+        &mut self,
+        reason: &str,
+    ) -> Result<((OrderResponse, Value, f64), FullAccountData, u64)> {
         let _ = self.cancel_bucket.try_acquire(1.0);
         tracing::warn!(
             reason,
@@ -879,13 +900,14 @@ impl BulkExecutor {
             let payload = self.signer.sign_cancel_all(&self.symbol)?;
             let (resp, raw, rtt_ms) = self.post_order_raw(&payload).await?;
             Self::validate_cancel_all(&resp)?;
+            let snapshot_start_ns = crate::now_unix_ns();
             let (account, _) = self.fetch_full_account().await?;
             self.confirm_cancel_all(&account)?;
-            Ok::<_, anyhow::Error>((resp, raw, rtt_ms))
+            Ok::<_, anyhow::Error>(((resp, raw, rtt_ms), account, snapshot_start_ns))
         }.await;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         match &result {
-            Ok((_, _, rtt_ms)) => tracing::info!(reason, rtt_ms, elapsed_ms, "cancel_all confirmed by REST"),
+            Ok(((_, _, rtt_ms), _, _)) => tracing::info!(reason, rtt_ms, elapsed_ms, "cancel_all confirmed by REST"),
             Err(error) => {
                 self.mark_orders_unsynced("cancel_all_unconfirmed");
                 tracing::error!(reason, %error, elapsed_ms, "cancel_all unconfirmed; quotes blocked");
@@ -901,6 +923,7 @@ impl BulkExecutor {
         );
         self.reconcile_open_orders(account);
         self.cancel_all_pending = false;
+        self.exposure_since_clean = false;
         Ok(())
     }
 
@@ -1010,6 +1033,7 @@ mod tests {
             hourly_loss_limit_usd: 10.0,
             daily_loss_limit_usd: 20.0,
             ws_stale_timeout_ms: 1500,
+            l2_stale_timeout_ms: 15_000,
             vol_jump_window_ms: 1000,
             vol_jump_halt_bps: 5.0,
             vol_jump_cooldown_secs: 15,
@@ -1119,6 +1143,26 @@ mod tests {
         exec.observe_ws_open_orders(&mk_account(vec![mk_open_order("oid_bid_1", 0.01, 7350.0)]));
         assert_eq!(exec.live_orders.len(), 2);
         assert!(exec.is_orders_unsynced());
+    }
+
+    #[test]
+    fn ws_only_retries_reuse_verified_cleanup_until_exposure_changes() {
+        let mut exec = test_executor(4);
+        let mut cleanups = 0;
+        for _ in 0..2541 {
+            if exec.needs_connection_cleanup() {
+                cleanups += 1;
+                exec.confirm_cancel_all(&mk_account(vec![])).unwrap();
+            }
+        }
+        assert_eq!(cleanups, 1);
+        exec.exposure_since_clean = true;
+        assert!(exec.needs_connection_cleanup());
+        assert!(exec.confirm_cancel_all(&mk_account(vec![mk_open_order("old", 0.01, 7000.0)])).is_err());
+        assert!(exec.needs_connection_cleanup());
+        exec.confirm_cancel_all(&mk_account(vec![])).unwrap();
+        exec.cancel_all_pending = true;
+        assert!(exec.needs_connection_cleanup());
     }
 
     #[test]

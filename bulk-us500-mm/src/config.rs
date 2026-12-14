@@ -395,11 +395,17 @@ pub struct InventoryConfig {
     pub post_fill_max_step_back_bps: f64,
 }
 
+fn default_l2_stale_timeout_ms() -> u64 {
+    15_000
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RiskConfig {
     pub hourly_loss_limit_usd: f64,
     pub daily_loss_limit_usd: f64,
     pub ws_stale_timeout_ms: u64,
+    #[serde(default = "default_l2_stale_timeout_ms")]
+    pub l2_stale_timeout_ms: u64,
     pub vol_jump_window_ms: u64,
     pub vol_jump_halt_bps: f64,
     pub vol_jump_cooldown_secs: u64,
@@ -509,6 +515,10 @@ impl AppConfig {
             .with_context(|| format!("failed to read config file: {}", path.display()))?;
         let cfg: Self = toml::from_str(&raw).context("failed to parse TOML config")?;
         anyhow::ensure!(
+            cfg.risk.ws_stale_timeout_ms > 0 && cfg.risk.l2_stale_timeout_ms > 0,
+            "WS and L2 timeouts must be positive"
+        );
+        anyhow::ensure!(
             cfg.risk.quote_actions_per_sec + cfg.risk.cancel_reserve_actions_per_sec <= 4.01,
             "total write rate budget must not exceed 4.0 actions/s"
         );
@@ -572,6 +582,7 @@ mod tests {
         assert!((cfg.quote.price_hysteresis_bps - 0.10).abs() < 1e-9);
         assert!((cfg.inventory.hard_cap_usd - 450.0).abs() < 1e-9);
         assert!((cfg.inventory.hard_cap_buffer_ratio - 1.15).abs() < 1e-9);
+        assert_eq!(cfg.risk.l2_stale_timeout_ms, 15_000);
         assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);
         assert!((cfg.quote.min_spread_bps - 0.12).abs() < 1e-9);
         assert!((cfg.quote.spread_exit_ratio - 0.50).abs() < 1e-9);
@@ -667,6 +678,7 @@ est_maker_rebate_bps = 0.5
         let cfg: AppConfig = toml::from_str(raw).unwrap();
         assert!((cfg.inventory.hard_cap_usd - 250.0).abs() < 1e-9);
         assert!((cfg.inventory.hard_cap_buffer_ratio - 1.15).abs() < 1e-9);
+        assert_eq!(cfg.risk.l2_stale_timeout_ms, 15_000);
         assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);
         assert!(!cfg.quote.allow_improve_bbo_in_normal);
         assert!(cfg.quote.open_hour_defense_enabled);
