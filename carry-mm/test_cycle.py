@@ -80,8 +80,12 @@ class CycleTests(unittest.TestCase):
     def test_dual_cost(self):
         self.assertLess(c_net(self.spec,self.state,0),-1)
         e=Ledger('C',self.spec,3599,12)
+        self.assertIsNone(e.check_exit(0,self.state))
         e.execute(0,self.state,False,takers(self.state,False))
+        projected=e.check_exit(0,self.state)
+        self.assertEqual(e.stats['closed'],0)
         e.execute(0,self.state,True,takers(self.state,True))
+        self.assertAlmostEqual(projected,e.realized)
         self.assertAlmostEqual(e.cash,c_net(self.spec,self.state,0),places=4)
 
 

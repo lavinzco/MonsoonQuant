@@ -1,0 +1,35 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>跨所模拟 · Bulk × Lighter</title>
+<style>
+*{box-sizing:border-box}body{background:#101923;color:#eaf2f8;margin:4vh auto;padding:0 3%;max-width:1260px;font:14px system-ui;font-variant-numeric:tabular-nums}
+header,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}h1{font-size:26px;margin:9px 0}h2{font-size:16px}small,p,th{color:#9eafc2;font-weight:400}
+section{background:#172432;border:1px solid #2a3948;border-radius:12px;margin:18px 0;padding:17px;overflow:auto}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:20px}strong{font:600 21px system-ui;display:block;margin-top:7px}table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{text-align:right;padding:13px 9px;border-bottom:1px solid #293947}td:first-child,th:first-child{text-align:left}button{background:#263747;border:0;padding:7px 13px;color:white;border-radius:6px;cursor:pointer}button.on,.ok{color:#5ce3bc}.bad{color:#ffac81}svg{width:100%;height:145px}input{width:100%;accent-color:#5ce3bc}#state{color:#99bce1}p{line-height:1.7}
+</style>
+<header><div><small>BULK × LIGHTER　 /　 PAPER TRADING</small><h1>跨所模拟账户</h1></div><div id="state"></div></header>
+<section id="cards"></section>
+<section><div class="line"><h2>账户净值 · USD</h2><span id="read"></span></div><svg viewBox="0 0 1000 150" preserveAspectRatio="none"><path d="M0 20H1000 M0 75H1000 M0 130H1000" stroke="#33475a"/><path id="plot" fill="none" stroke="#5ce3bc" stroke-width="2.5"/><path id="cursor" stroke="#97b2c8"/></svg><input id="index" type="range" min="0"><div class="line"><small id="start"></small><small id="end"></small></div></section>
+<section><div class="line"><h2 id="heading"></h2><div><button class="on" id="all">全部</button> <button id="held">持仓与挂单</button></div></div>
+<table><thead><tr><th>市场</th><th>状态</th><th>Bulk 候选方向</th><th>预计资金费</th><th>交易成本</th><th>预计净值变化</th><th>Bulk 仓位</th><th>Lighter 仓位</th><th>成交笔数</th><th>模拟损益</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="notice"></p></section>
+<p>只读模拟 · 时间为香港时间。预计值假设费率和盘口不变，未计入真实排队等待及基差变化。成交笔数仅统计模拟 Maker 成交。曲线最多显示最近 900 次采样，拖动滑块查看历史权益。行情缺失处留空。</p>
+<script>
+const data=__PAYLOAD__,a=data.account,c=data.curve,$=id=>document.getElementById(id),fmt=(v,n=4)=>v==null?'—':v.toFixed(n),clock=t=>new Date(t*1000).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false});
+if(data.live)setTimeout(()=>location.reload(),5200);
+$('state').textContent=(data.live?'公开行情 · 模拟中':'离线回放')+'　'+clock(a.epoch);
+for(const [label,val] of [['账户权益',fmt(a.equity)],['已平仓损益',fmt(a.closed)],['资金费估算',fmt(a.funding)],['手续费',fmt(a.fees)],['最大回撤',fmt(a.dd)],['占用组数',a.slots+' / '+data.slots]]){
+const cell=document.createElement('div');cell.textContent=label;cell.appendChild(document.createElement('strong')).textContent=val;$('cards').appendChild(cell)}
+const v=c.map(e=>e[1]).filter(e=>e!=null),lo=Math.min(10000,...v),hi=Math.max(10000,...v),x=i=>i*1000/Math.max(1,c.length-1);
+let path='',move=true;c.forEach(([t,y],i)=>{if(y==null){move=true;return}path+=(move?'M':'L')+x(i)+' '+(hi==lo?75:130-110*(y-lo)/(hi-lo));move=false});$('plot').setAttribute('d',path);
+$('index').max=c.length-1;$('index').value=c.length-1;$('index').oninput=()=>{let i=+$('index').value;$('read').textContent=clock(c[i][0])+'　'+fmt(c[i][1]);$('cursor').setAttribute('d','M'+x(i)+' 0v150')};$('index').oninput();
+$('start').textContent=clock(c[0][0]);$('end').textContent=clock(c.at(-1)[0]);
+$('heading').textContent='候选排序 · '+data.hours+' 小时 · 每组目标 $'+data.usd;
+$('notice').textContent=(a.paused?'已暂停新增风险':'模拟运行记录')+'　单边预留 $'+fmt(a.reserved,2)+'　未对冲 $'+fmt(a.unhedged,2)+'　峰值 $'+fmt(a.peak,2)+'　缺失计费 '+a.missing_rates+' 次';
+if(a.paused)$('notice').className='bad';
+function render(only){$('rows').replaceChildren();$('held').classList.toggle('on',only);$('all').classList.toggle('on',!only);
+for(let m of data.markets){if(only&&!m.holding)continue;const tr=$('rows').insertRow();
+let state={EXPOSED:'未对冲',PAIRED:'配对中',WAIT:'观察',ORDER:'挂单中',NO_DATA:'无有效报价'}[m.status];
+[m.symbol,state,m.candidate?(m.candidate.endsWith('long')?'多':'空'):'—',fmt(m.carry),fmt(m.cost),fmt(m.net),fmt(m.bulk,6),fmt(m.lighter,6),m.fills,fmt(m.pnl)].forEach((val,i)=>{let td=tr.insertCell();td.textContent=val;if(i===5||i===9)td.className=+val>0?'ok':+val<0?'bad':'';if(i===1&&m.status==='EXPOSED')td.className='bad'})}
+if(!$('rows').children.length){const td=$('rows').insertRow().insertCell();td.colSpan=10;td.textContent='当前没有持仓或挂单'}}
+$('all').onclick=()=>render(false);$('held').onclick=()=>render(true);render(false)
+</script></html>

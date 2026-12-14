@@ -46,6 +46,8 @@ class Ledger:
         self.trades=[]
         self.stats=Counter()
         self.peak=0.
+        self.exit_check=None
+        self.best_exit=None
 
     def accrue(self,t,state):
         require(t>=self.clock-1e-8,'time reversed')
@@ -185,8 +187,23 @@ class Ledger:
         self.high=max(self.high,self.equity)
         self.dd=max(self.dd,self.high-self.equity)
 
+    def check_exit(self,t,state):
+        """Instant book liquidation estimate. Never changes simulated positions."""
+        if self.opened is None:
+            return None
+        b,d=takers(state,True)
+        b*=1+SLIP
+        d*=1-SLIP
+        fee=taker_fees(self.spec,b,d)
+        net=self.cash+self.bf+self.df+Q*(d-b)-fee
+        self.exit_check=dict(t=t,bulk_buy=b,derive_sell=d,exit_fee=fee,net_usd=net)
+        if self.best_exit is None or net>self.best_exit['net_usd']:
+            self.best_exit=self.exit_check
+        return net
+
     def summary(self):
         return dict(counts=dict(self.stats),equity=self.equity,max_drawdown_usd=self.dd,
+                    last_paired_exit_estimate=self.exit_check,best_paired_exit_estimate=self.best_exit,
                     closed_pnl=self.realized,fees=self.fees,bulk_funding_proxy=self.bf,
                     derive_funding_proxy=self.df,missing_derive_seconds=self.unpriced,
                     bulk_qty=self.b,derive_qty=self.d,peak_unhedged_usd=self.peak,
@@ -208,13 +225,14 @@ def run(path,hours,out):
     with (gzip.open(path,'rt',encoding='utf8') if path.suffix=='.gz' else path.open(encoding='utf8')) as f, \
          (out/'equity.csv').open('w',encoding='utf8',newline='') as curve:
         writer=csv.writer(curve)
-        writer.writerow(['utc_epoch','A_usd','B_usd','C_usd'])
+        writer.writerow(['utc_epoch','A_usd','B_usd','C_usd','A_exit_pnl','B_exit_pnl','C_exit_pnl'])
         for line in f:
             if not line.endswith('\n'):
                 break
-            t,wall,v,kind,data=json.loads(line)
+            event_time,wall,v,kind,data=json.loads(line)
             if kind=='gap':
                 break
+            t=event_time
             if kind=='spec':
                 spec=data
                 epoch=wall-t
@@ -248,8 +266,9 @@ def run(path,hours,out):
                 if kind!='end':
                     p.decision(t,state,rows,trade)
                 p.mark(t,state)
+            estimates=[p.check_exit(t,state) if rows else None for p in plans]
             if int(t)>last or kind=='end':
-                writer.writerow([wall,*[p.equity for p in plans]])
+                writer.writerow([wall,*[p.equity for p in plans],*estimates])
                 last=int(t)
         require(valid,'no aligned market data')
     result=dict(start=epoch,seconds=t,incomplete=incomplete,hold_hours=hours,valid_events=valid,
