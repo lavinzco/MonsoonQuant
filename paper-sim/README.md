@@ -13,7 +13,7 @@ No keys are needed and no orders are sent. It only reads public market data.
 
 ## Queue model
 1. An order becomes active `submit_latency_ms` after submission. If it would cross the book at that moment it is rejected as ALO (post-only); otherwise it joins the back of the queue and `ahead` is set to the visible size at that price.
-2. A public trade at our price first reduces `ahead`; once `ahead` is 0 we are filled. A trade through our price fills us in full.
+2. Same-price orders share external queue progress and consume remaining trade volume in FIFO order. By default the observed volume also bounds trade-through fills across levels. BULK supports an optional `--sweep-all` sensitivity scenario.
 3. A level size decrease that trades do not explain is treated as cancels and moves us forward, per `--cancel-model`:
    - `conservative`: cancels never move us forward (pessimistic).
    - `proportional`: cancels move us forward in proportion to `ahead` over the level size (default).
@@ -41,10 +41,37 @@ cargo build --release
 cargo test --lib   # queue-model unit tests
 ```
 
+## BULK 录制和历史回放
+
+从 `paper-sim` 目录运行。录制仅使用公开行情。默认使用相邻的 `bulk-us500-mm/config.example.toml`，比较实盘时用 `--config` 指定同版本的脱敏配置，并核对 tick、数量步长、最小名义额和延迟。默认按零返佣和 250ms 报价周期运行。录制与模拟日志均拒绝覆盖已有文件。
+
+```bash
+cargo build --locked --release --bin paper_bulk
+./target/release/paper_bulk --mode record --duration-secs 28800 --tape logs/us500-01.jsonl
+./target/release/paper_bulk --mode replay --tape logs/us500-01.jsonl --log logs/run-01.jsonl
+```
+
+录制保留 BULK 快照、增量、逐笔成交和 ticker，以及 Lighter 订单簿和成交。每行有全局序号、接收墙钟、单调时钟和公开帧内容。每秒刷新缓冲区，正常计时结束或 Ctrl+C 写入结束标记。录制遇到断线会写 gap，重连并等待新快照，最终返回非零状态提示分段。HTTP 永久拒绝时停止重试该源。仅采集 BULK 时明确使用 `--bulk-only`，回放必须加 `--approximate`。录制不检查私有订单，不能替代账户账本。
+
+### 断档和旧文件
+
+```bash
+python prepare_tape.py logs/us500-01.jsonl logs/split-01
+./target/release/paper_bulk --mode replay --tape logs/split-01/segment-0001.jsonl
+python prepare_tape.py ../audit/us500-24h-1213/part-0001.jsonl logs/legacy-01
+./target/release/paper_bulk --mode replay --approximate --tape logs/legacy-01/segment-0001.jsonl
+```
+
+转换器要求全新输出目录，支持原生格式、carry-mm 五列及七列 JSONL 和 gzip。每段独立从零库存启动，缺失的成交、L2 增量和排队历史无法补回。禁止跨断档拼接收益。旧七列文件没有结束标记，边界记录为 `legacy_eof`。仅有分钟聚合、个人账本或最优价量的文件不支持队列回放。
+
+严格模式要求双源数据、连续序号、有效的 Lighter nonce 和结束标记。盘口或成交时间领先接收时间超过 5ms、墙钟与单调时钟偏离 100ms 或以上时中止。近似模式按接收时间处理成交，允许缺失参考源或使用只有快照的历史数据。两种模式都拒绝直接跨过 gap。末行 summary 的 complete 表示该段处理完成，approximate 表示放宽了数据要求。应同时检查 prints、negative_lag、reference_updates、ignored_books、net_size、pending_orders。期末不强平，持仓缺少有效中价时 total 为 null。策略成交使用模拟排队，未以个人订单回执校准。
+
+运行 `cargo test --locked` 及 `python tests/test_prepare.py` 验证撮合、断档、双源本地录制和离线回放。
+
 ## Limitations
-- `paper_bulk` reuses only the pure quoting function (`compute_quotes_with_defense`). It does not include the reference-feed (Lighter/HL) defenses, post-fill cooldown, token buckets or `RiskGuard`.
+- BULK live and replay reuse the quote engine, Lighter basis and momentum trackers and RiskGuard. Post-fill cooldown, imbalance and trade-flow adjustments are simulated on the quote timer. Token buckets, network acknowledgements, private account reconciliation, funding and the full set of event-driven cancels are outside this model.
 - Arcus public data has only the top of book, and its trades carry no size. Queue modelling is therefore at the top level only, and trade volume is inferred from BBO size drops that coincide with trades.
-- BULK's trade `side` flag is unverified, so fills are decided by price only.
+- BULK replay treats public trade side true as buyer-initiated based on a limited paired sample. The exchange timestamp filters out prints before activation. Delayed prints received after a completed cancellation cannot recover that order.
 - If a delta arrives before its matching trade, that decrease is briefly counted as a cancel, which slightly overstates queue advance.
 - Our own orders do not impact the simulated market.
 - The synthetic market is only for checking the pipeline. Its PnL numbers mean nothing.

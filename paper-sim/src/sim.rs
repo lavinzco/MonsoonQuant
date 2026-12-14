@@ -4,8 +4,7 @@
 //! ---------
 //! * 下单后经过 `submit_latency_ms` 才在撮合侧"生效"；生效时若价格会吃单则按 ALO 拒单，
 //!   否则排在该价位**当前可见深度的队尾**（`ahead = 该价位镜像盘口数量`）；
-//!   价位在盘口之内（改善 BBO）则 `ahead = 0`。
-//! * 公开成交（trade）先消耗 `ahead`，耗尽后才轮到我们成交；成交价穿过我们的价格则直接全部成交。
+//! * Prints consume shared queue volume. Full trade-through is an opt-in scenario.
 //! * 盘口某价位数量减少：先扣除"已被成交解释"的部分（trade_accum），剩余视为撤单，
 //!   按 `CancelModel` 分摊到我们前面的队列：
 //!     - Conservative：撤单不使我们前移（最悲观）
@@ -95,7 +94,7 @@ impl Default for SimConfig {
             submit_latency_ms: 15,
             cancel_latency_ms: 15,
             cancel_model: CancelModel::Proportional,
-            maker_fee_bps: -0.5,
+            maker_fee_bps: 0.0,
             markout_secs: vec![1.0, 5.0, 30.0],
             log_path: None,
         }
@@ -143,10 +142,23 @@ pub struct Fill {
 
 #[derive(Debug, Clone)]
 pub enum SimEvent {
-    Accepted { id: u64, ts_ns: u64, ahead: f64 },
-    Rejected { id: u64, side: Side, ts_ns: u64, reason: &'static str },
+    Accepted {
+        id: u64,
+        ts_ns: u64,
+        ahead: f64,
+    },
+    Rejected {
+        id: u64,
+        side: Side,
+        ts_ns: u64,
+        reason: &'static str,
+    },
     Fill(Fill),
-    Canceled { id: u64, ts_ns: u64, remaining: f64 },
+    Canceled {
+        id: u64,
+        ts_ns: u64,
+        remaining: f64,
+    },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -240,13 +252,16 @@ pub struct PaperExchange {
     next_id: u64,
     bids: BTreeMap<i64, f64>,
     asks: BTreeMap<i64, f64>,
-    trade_accum: HashMap<i64, f64>,
+    trade_accum: HashMap<(Side, i64), f64>,
     events: Vec<SimEvent>,
     pub portfolio: Portfolio,
     pub stats: Stats,
     markouts: Vec<PendingMarkout>,
     log: Option<BufWriter<File>>,
     pub now_ns: u64,
+    /// If false, even a trade through our price is bounded by observed volume.
+    pub sweep_all: bool,
+    log_error: Option<std::io::Error>,
 }
 
 impl PaperExchange {
@@ -258,7 +273,9 @@ impl PaperExchange {
                         std::fs::create_dir_all(parent)?;
                     }
                 }
-                Some(BufWriter::new(File::create(p)?))
+                Some(BufWriter::new(
+                    File::options().write(true).create_new(true).open(p)?,
+                ))
             }
             None => None,
         };
@@ -270,6 +287,8 @@ impl PaperExchange {
             cfg,
             orders: BTreeMap::new(),
             next_id: 1,
+            sweep_all: false,
+            log_error: None,
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
             trade_accum: HashMap::new(),
@@ -282,16 +301,25 @@ impl PaperExchange {
         })
     }
 
-    fn log(&mut self, v: Value) {
+    pub fn log(&mut self, v: Value) {
         if let Some(w) = self.log.as_mut() {
-            let _ = writeln!(w, "{v}");
+            if let Err(e) = writeln!(w, "{v}") {
+                self.log_error = Some(e);
+            }
         }
     }
 
     pub fn flush(&mut self) {
         if let Some(w) = self.log.as_mut() {
-            let _ = w.flush();
+            if let Err(e) = w.flush() {
+                self.log_error = Some(e);
+            }
         }
+    }
+
+    pub fn finish_log(&mut self) -> std::io::Result<()> {
+        self.flush();
+        self.log_error.take().map_or(Ok(()), Err)
     }
 
     pub fn drain_events(&mut self) -> Vec<SimEvent> {
@@ -307,7 +335,8 @@ impl PaperExchange {
         self.asks.iter().next().map(|(k, s)| (pxf(*k), *s))
     }
     pub fn mid(&self) -> Option<f64> {
-        Some((self.best_bid()?.0 + self.best_ask()?.0) / 2.0)
+        let (bid, ask) = (self.best_bid()?.0, self.best_ask()?.0);
+        (bid < ask).then_some((bid + ask) / 2.0)
     }
     pub fn level_size(&self, side: Side, px: f64) -> f64 {
         let k = pxk(px);
@@ -318,7 +347,13 @@ impl PaperExchange {
     }
 
     pub fn apply_snapshot(&mut self, ts_ns: u64, bids: &[(f64, f64)], asks: &[(f64, f64)]) {
-        self.now_ns = self.now_ns.max(ts_ns);
+        if ts_ns < self.now_ns {
+            return;
+        }
+        if ts_ns > 0 {
+            self.step(ts_ns - 1);
+        }
+        self.now_ns = ts_ns;
         self.bids.clear();
         self.asks.clear();
         self.trade_accum.clear();
@@ -337,8 +372,13 @@ impl PaperExchange {
     }
 
     pub fn apply_delta(&mut self, ts_ns: u64, bids: &[(f64, f64)], asks: &[(f64, f64)]) {
-        self.now_ns = self.now_ns.max(ts_ns);
-        self.step(ts_ns);
+        if ts_ns < self.now_ns {
+            return;
+        }
+        if ts_ns > 0 {
+            self.step(ts_ns - 1);
+        }
+        self.now_ns = ts_ns;
         for &(p, s) in bids {
             self.update_level(Side::Buy, p, s);
         }
@@ -364,7 +404,7 @@ impl PaperExchange {
         }
         if new_sz < old {
             let dec = old - new_sz;
-            let accum = self.trade_accum.remove(&k).unwrap_or(0.0);
+            let accum = self.trade_accum.remove(&(side, k)).unwrap_or(0.0);
             let unexplained = (dec - accum).max(0.0);
             let base = (old - accum).max(1e-18);
             let model = self.cfg.cancel_model;
@@ -384,8 +424,8 @@ impl PaperExchange {
                 }
                 o.ahead = o.ahead.min(new_sz);
             }
-        } else if new_sz > old {
-            self.trade_accum.remove(&k);
+        } else {
+            self.trade_accum.remove(&(side, k));
         }
     }
 
@@ -413,7 +453,7 @@ impl PaperExchange {
     pub fn submit(&mut self, now_ns: u64, side: Side, px: f64, sz: f64, reduce_only: bool) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let active = now_ns + self.cfg.submit_latency_ms * 1_000_000;
+        let active = now_ns.max(self.now_ns) + self.cfg.submit_latency_ms * 1_000_000;
         self.orders.insert(
             id,
             SimOrder {
@@ -441,7 +481,7 @@ impl PaperExchange {
         let lat = self.cfg.cancel_latency_ms * 1_000_000;
         if let Some(o) = self.orders.get_mut(&id) {
             if o.cancel_at_ns.is_none() {
-                o.cancel_at_ns = Some(now_ns + lat);
+                o.cancel_at_ns = Some(now_ns.max(self.now_ns) + lat);
                 let v = json!({"ev":"cancel_req","ts_ns":now_ns,"id":id});
                 self.log(v);
             }
@@ -465,18 +505,30 @@ impl PaperExchange {
     /// 推进时钟：生效到期的订单、执行到期的撤单。
     pub fn step(&mut self, now_ns: u64) {
         self.now_ns = self.now_ns.max(now_ns);
-        let now = self.now_ns;
+        let until = self.now_ns;
+        // Process every deadline, even when a sparse feed skips past both
+        // activation and cancellation. At a tie cancellation wins.
+        let mut due = Vec::new();
+        for o in self.orders.values() {
+            if !o.live && o.active_at_ns <= until {
+                due.push((o.active_at_ns, o.id));
+            }
+            if let Some(c) = o.cancel_at_ns.filter(|&c| c <= until) {
+                due.push((c, o.id));
+            }
+        }
+        due.sort_unstable();
         let best_bid = self.best_bid().map(|x| x.0);
         let best_ask = self.best_ask().map(|x| x.0);
 
-        let ids: Vec<u64> = self.orders.keys().copied().collect();
-        for id in ids {
-            let Some(o) = self.orders.get(&id).cloned() else { continue };
+        for (now, id) in due {
+            let Some(o) = self.orders.get(&id).cloned() else {
+                continue;
+            };
 
             // 撤单优先于生效（若撤单到期时订单还没生效，则订单从未上盘）
             if let Some(c) = o.cancel_at_ns {
                 if c <= now {
-                    // 先让订单在 c 之前生效（如果适用）——此处近似：未生效则直接取消
                     self.orders.remove(&id);
                     self.stats.canceled += 1;
                     if o.filled <= 0.0 {
@@ -484,7 +536,11 @@ impl PaperExchange {
                     } else {
                         self.stats.canceled_partial += 1;
                     }
-                    self.events.push(SimEvent::Canceled { id, ts_ns: c, remaining: o.remaining });
+                    self.events.push(SimEvent::Canceled {
+                        id,
+                        ts_ns: c,
+                        remaining: o.remaining,
+                    });
                     self.log(json!({"ev":"canceled","ts_ns":c,"id":id,"remaining":o.remaining,"filled":o.filled,"ahead":o.ahead}));
                     continue;
                 }
@@ -496,16 +552,36 @@ impl PaperExchange {
                     Side::Buy => best_ask.map(|a| o.px >= a - 1e-12).unwrap_or(false),
                     Side::Sell => best_bid.map(|b| o.px <= b + 1e-12).unwrap_or(false),
                 };
-                let invalid_reduce = o.reduce_only && self.portfolio.net_size * o.side.sign() >= 0.0;
-                if crosses || invalid_reduce {
-                    let reason = if invalid_reduce { "REDUCE_ONLY" } else { "ALO_WOULD_CROSS" };
+                let invalid_reduce =
+                    o.reduce_only && self.portfolio.net_size * o.side.sign() >= 0.0;
+                if crosses || invalid_reduce || self.mid().is_none() {
+                    let reason = if invalid_reduce {
+                        "REDUCE_ONLY"
+                    } else if self.mid().is_none() {
+                        "INVALID_BOOK"
+                    } else {
+                        "ALO_WOULD_CROSS"
+                    };
                     self.orders.remove(&id);
                     self.stats.rejected += 1;
-                    self.events.push(SimEvent::Rejected { id, side: o.side, ts_ns: o.active_at_ns, reason });
-                    self.log(json!({"ev":"rejected","ts_ns":o.active_at_ns,"id":id,"reason":reason}));
+                    self.events.push(SimEvent::Rejected {
+                        id,
+                        side: o.side,
+                        ts_ns: o.active_at_ns,
+                        reason,
+                    });
+                    self.log(
+                        json!({"ev":"rejected","ts_ns":o.active_at_ns,"id":id,"reason":reason}),
+                    );
                     continue;
                 }
-                let ahead = self.level_size(o.side, o.px);
+                let ahead = (self.level_size(o.side, o.px)
+                    - self
+                        .trade_accum
+                        .get(&(o.side, o.key()))
+                        .copied()
+                        .unwrap_or_default())
+                .max(0.0);
                 if let Some(m) = self.orders.get_mut(&id) {
                     m.live = true;
                     m.ahead = ahead;
@@ -513,7 +589,11 @@ impl PaperExchange {
                 }
                 self.stats.accepted += 1;
                 self.stats.initial_ahead_sum += ahead;
-                self.events.push(SimEvent::Accepted { id, ts_ns: o.active_at_ns, ahead });
+                self.events.push(SimEvent::Accepted {
+                    id,
+                    ts_ns: o.active_at_ns,
+                    ahead,
+                });
                 self.log(json!({"ev":"accepted","ts_ns":o.active_at_ns,"id":id,"side":o.side.as_str(),"px":o.px,"ahead":ahead}));
             }
         }
@@ -523,48 +603,107 @@ impl PaperExchange {
 
     /// 公开成交。仅凭价格判断：成交价 <= 我方买价 → 打到我们的买盘；成交价 >= 我方卖价 → 打到卖盘。
     pub fn on_trade(&mut self, ts_ns: u64, px: f64, sz: f64) {
+        self.on_print(ts_ns, ts_ns, px, sz, None);
+    }
+
+    /// Receive time drives the strategy; the print cannot match orders activated later.
+    pub fn on_print(
+        &mut self,
+        ts_ns: u64,
+        source_ns: u64,
+        px: f64,
+        sz: f64,
+        aggressor_buy: Option<bool>,
+    ) {
         if !px.is_finite() || px <= 0.0 || !sz.is_finite() || sz <= 0.0 {
             return;
         }
-        self.now_ns = self.now_ns.max(ts_ns);
+        if ts_ns < self.now_ns || source_ns > ts_ns {
+            return;
+        }
         self.step(ts_ns);
         let tk = pxk(px);
-        *self.trade_accum.entry(tk).or_insert(0.0) += sz;
+        let mut vol = sz;
 
         // 买单：价格高者优先，同价按生效时间
         let mut bid_ids: Vec<u64> = self
             .orders
             .values()
-            .filter(|o| o.live && o.side == Side::Buy && o.key() >= tk)
+            .filter(|o| {
+                o.live
+                    && o.active_at_ns <= source_ns
+                    && aggressor_buy != Some(true)
+                    && o.side == Side::Buy
+                    && o.key() >= tk
+            })
             .map(|o| o.id)
             .collect();
         bid_ids.sort_by(|a, b| {
             let (oa, ob) = (&self.orders[a], &self.orders[b]);
-            ob.key().cmp(&oa.key()).then(oa.active_at_ns.cmp(&ob.active_at_ns))
+            ob.key()
+                .cmp(&oa.key())
+                .then(oa.active_at_ns.cmp(&ob.active_at_ns))
         });
-        let mut vol = sz;
-        for id in bid_ids {
-            self.match_one(ts_ns, id, tk, &mut vol);
-        }
 
         let mut ask_ids: Vec<u64> = self
             .orders
             .values()
-            .filter(|o| o.live && o.side == Side::Sell && o.key() <= tk)
+            .filter(|o| {
+                o.live
+                    && o.active_at_ns <= source_ns
+                    && aggressor_buy != Some(false)
+                    && o.side == Side::Sell
+                    && o.key() <= tk
+            })
             .map(|o| o.id)
             .collect();
         ask_ids.sort_by(|a, b| {
             let (oa, ob) = (&self.orders[a], &self.orders[b]);
-            oa.key().cmp(&ob.key()).then(oa.active_at_ns.cmp(&ob.active_at_ns))
+            oa.key()
+                .cmp(&ob.key())
+                .then(oa.active_at_ns.cmp(&ob.active_at_ns))
         });
-        let mut vol = sz;
-        for id in ask_ids {
+        for id in bid_ids.into_iter().chain(ask_ids) {
+            if !self.sweep_all && vol <= 1e-12 {
+                break;
+            }
+            let Some(o) = self.orders.get(&id) else {
+                continue;
+            };
+            let side = o.side;
+            let at_price = o.key() == tk;
+            let before = vol;
+            let ahead = o.ahead;
             self.match_one(ts_ns, id, tk, &mut vol);
+            if at_price {
+                // All same-price orders see the same external lots leave once.
+                // Own fills use up volume, but are not external queue progress.
+                let progressed = (before - vol).min(ahead);
+                if progressed > 0.0 {
+                    for other in self.orders.values_mut() {
+                        if other.id != id
+                            && other.live
+                            && other.side == side
+                            && other.key() == tk
+                            && other.active_at_ns <= source_ns
+                        {
+                            other.ahead = (other.ahead - progressed).max(0.0);
+                        }
+                    }
+                }
+            }
+        }
+        for side in [Side::Buy, Side::Sell] {
+            if aggressor_buy != Some(side == Side::Buy) && self.level_size(side, px) > 0.0 {
+                *self.trade_accum.entry((side, tk)).or_insert(0.0) += sz;
+            }
         }
     }
 
     fn match_one(&mut self, ts_ns: u64, id: u64, trade_key: i64, vol: &mut f64) {
-        let Some(o) = self.orders.get_mut(&id) else { return };
+        let Some(o) = self.orders.get_mut(&id) else {
+            return;
+        };
         // Recheck at match time because earlier fills can exhaust the position.
         if o.reduce_only {
             let available = -self.portfolio.net_size * o.side.sign();
@@ -579,7 +718,12 @@ impl PaperExchange {
         let fill_sz;
         if through {
             o.ahead = 0.0;
-            fill_sz = o.remaining;
+            if self.sweep_all {
+                fill_sz = o.remaining;
+            } else {
+                fill_sz = o.remaining.min(*vol);
+                *vol -= fill_sz;
+            }
         } else {
             if o.ahead > 0.0 {
                 let d = o.ahead.min(*vol);
@@ -617,15 +761,25 @@ impl PaperExchange {
     }
 
     fn record_fill(&mut self, fill: Fill, while_cancelling: bool) {
-        self.portfolio
-            .on_fill(fill.side, fill.px, fill.sz, fill.ts_ns, self.cfg.maker_fee_bps);
+        self.portfolio.on_fill(
+            fill.side,
+            fill.px,
+            fill.sz,
+            fill.ts_ns,
+            self.cfg.maker_fee_bps,
+        );
         self.stats.fill_events += 1;
         if while_cancelling {
             self.stats.filled_while_cancelling += 1;
         }
         self.stats.queue_wait_sum_ms += fill.queue_wait_ns as f64 / 1e6;
         self.stats.queue_wait_n += 1;
-        self.markouts.push(PendingMarkout { ts_ns: fill.ts_ns, side: fill.side, px: fill.px, next_idx: 0 });
+        self.markouts.push(PendingMarkout {
+            ts_ns: fill.ts_ns,
+            side: fill.side,
+            px: fill.px,
+            next_idx: 0,
+        });
         self.log(json!({
             "ev":"fill","ts_ns":fill.ts_ns,"id":fill.order_id,"side":fill.side.as_str(),"px":fill.px,"sz":fill.sz,
             "queue_wait_ms":fill.queue_wait_ns as f64/1e6,"initial_ahead":fill.initial_ahead,
@@ -688,10 +842,17 @@ impl PaperExchange {
     }
 
     pub fn report(&self, label: &str) -> String {
+        self.report_at(label, self.mid())
+    }
+
+    pub fn report_at(&self, label: &str, mid: Option<f64>) -> String {
         let s = &self.stats;
         let p = &self.portfolio;
-        let mid = self.mid().unwrap_or(0.0);
-        let fill_rate = if s.accepted > 0 { (s.fully_filled + s.canceled_partial) as f64 / s.accepted as f64 } else { 0.0 };
+        let fill_rate = if s.accepted > 0 {
+            (s.fully_filled + s.canceled_partial) as f64 / s.accepted as f64
+        } else {
+            0.0
+        };
         let mut out = String::new();
         out.push_str(&format!("===== paper-sim report [{label}] =====\n"));
         out.push_str(&format!(
@@ -700,21 +861,45 @@ impl PaperExchange {
         ));
         out.push_str(&format!(
             "fills: events={} filled_while_cancel_in_flight={} order_fill_rate={:.1}%\n",
-            s.fill_events, s.filled_while_cancelling, fill_rate * 100.0
+            s.fill_events,
+            s.filled_while_cancelling,
+            fill_rate * 100.0
         ));
         if s.accepted > 0 {
-            out.push_str(&format!("avg initial queue ahead at accept: {:.4}\n", s.initial_ahead_sum / s.accepted as f64));
+            out.push_str(&format!(
+                "avg initial queue ahead at accept: {:.4}\n",
+                s.initial_ahead_sum / s.accepted as f64
+            ));
         }
         if s.queue_wait_n > 0 {
-            out.push_str(&format!("avg queue wait to fill: {:.1} ms\n", s.queue_wait_sum_ms / s.queue_wait_n as f64));
+            out.push_str(&format!(
+                "avg queue wait to fill: {:.1} ms\n",
+                s.queue_wait_sum_ms / s.queue_wait_n as f64
+            ));
         }
+        let valuation = match mid {
+            Some(m) => format!(
+                "unrealized={:.4} TOTAL={:.4}",
+                p.unrealized(m),
+                p.total_pnl(m)
+            ),
+            None if p.net_size == 0.0 => {
+                format!("unrealized=0 TOTAL={:.4}", p.realized_pnl - p.fees)
+            }
+            None => "unrealized=N/A TOTAL=N/A".to_owned(),
+        };
         out.push_str(&format!(
-            "position: net={:.5} avg_entry={:.4} | realized={:.4} fees(neg=rebate)={:.4} unrealized={:.4} TOTAL={:.4} USD | volume=${:.1}\n",
-            p.net_size, p.avg_entry_px, p.realized_pnl, p.fees, p.unrealized(mid), p.total_pnl(mid), p.volume_notional
+            "position: net={:.8} avg_entry={:.4} | realized={:.4} fees(neg=rebate)={:.4} {} USD | volume=${:.1}\n",
+            p.net_size, p.avg_entry_px, p.realized_pnl, p.fees, valuation, p.volume_notional
         ));
         for (h, sum, n) in &s.markout {
             if *n > 0 {
-                out.push_str(&format!("markout {:>4.0}s: avg {:+.3} bps (n={})\n", h, sum / *n as f64, n));
+                out.push_str(&format!(
+                    "markout {:>4.0}s: avg {:+.3} bps (n={})\n",
+                    h,
+                    sum / *n as f64,
+                    n
+                ));
             }
         }
         out
@@ -726,13 +911,23 @@ mod tests {
     use super::*;
 
     fn ex(model: CancelModel) -> PaperExchange {
-        PaperExchange::new(SimConfig { submit_latency_ms: 10, cancel_latency_ms: 10, cancel_model: model, ..Default::default() }).unwrap()
+        PaperExchange::new(SimConfig {
+            submit_latency_ms: 10,
+            cancel_latency_ms: 10,
+            cancel_model: model,
+            ..Default::default()
+        })
+        .unwrap()
     }
 
     const MS: u64 = 1_000_000;
 
     fn seed(e: &mut PaperExchange) {
-        e.apply_snapshot(0, &[(100.0, 10.0), (99.0, 5.0)], &[(101.0, 8.0), (102.0, 5.0)]);
+        e.apply_snapshot(
+            0,
+            &[(100.0, 10.0), (99.0, 5.0)],
+            &[(101.0, 8.0), (102.0, 5.0)],
+        );
     }
 
     #[test]
@@ -780,6 +975,7 @@ mod tests {
     #[test]
     fn trade_through_fills_without_queue() {
         let mut e = ex(CancelModel::Conservative);
+        e.sweep_all = true;
         seed(&mut e);
         e.submit(0, Side::Sell, 101.0, 1.0, false);
         e.step(20 * MS);

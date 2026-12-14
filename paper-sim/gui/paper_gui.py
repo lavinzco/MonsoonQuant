@@ -5,6 +5,7 @@ and watch live queue-position progress, BBO, fills, PnL curve and stats.
 """
 import json
 import os
+import time
 import queue
 import re
 import subprocess
@@ -23,7 +24,7 @@ ARCUS_CFGS = [
 
 # Default synthetic parameters: (start_mid, tick, step)
 BULK_SYMBOLS = {
-    "US500-USD": (7200.0, 0.001, 0.0001),
+    "US500-USD": (7200.0, 0.001, 0.00000001),
     "BTC-USD": (95000.0, 0.1, 0.0001),
     "ETH-USD": (3300.0, 0.01, 0.001),
     "SOL-USD": (180.0, 0.001, 0.01),
@@ -100,11 +101,11 @@ class App(tk.Tk):
                 cancel_model="proportional",
                 submit_lat="15",
                 cancel_lat="15",
-                fee="-0.5",
+                fee="0.0",
                 seed="42",
                 start_mid="7200",
                 tick="0.001",
-                step="0.0001",
+                step="0.00000001",
                 config=BULK_CFG,
             ).items()
         }
@@ -256,7 +257,7 @@ class App(tk.Tk):
             self.sym_cb["values"] = list(BULK_SYMBOLS)
             self.sym_cb.configure(state="normal")
             self.v["symbol"].set("US500-USD")
-            self.v["fee"].set("-0.5")
+            self.v["fee"].set("0.0")
             self.v["submit_lat"].set("15")
             self.v["cancel_lat"].set("15")
         else:
@@ -334,7 +335,7 @@ class App(tk.Tk):
             "--step", g("step"),
             "--status-secs", "2",
             "--speed", g("speed"),
-            "--log", os.path.join(ROOT, "logs", "paper_%s_%s.jsonl" % ("bulk" if bulk else "arcus", safe_sym)),
+            "--log", os.path.join(ROOT, "logs", "paper_%s_%s_%d.jsonl" % ("bulk" if bulk else "arcus", safe_sym, time.time_ns())),
         ]
         if not bulk:
             args += ["--env", g("env")]
