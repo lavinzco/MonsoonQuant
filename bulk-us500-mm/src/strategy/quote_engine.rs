@@ -81,6 +81,7 @@ pub enum SideAction {
 /// 开盘防毒、Lighter 单侧暂停与基差退避参数。`Default` 关闭开盘标记与暂停，基差退避用方案 1.5 默认阈值。
 #[derive(Debug, Clone, Copy)]
 pub struct QuoteDefense {
+    pub is_premarket: bool,
     pub is_open_hour: bool,
     pub is_close_hour: bool,
     pub pause_bid: bool,
@@ -101,6 +102,7 @@ pub struct QuoteDefense {
 impl Default for QuoteDefense {
     fn default() -> Self {
         Self {
+            is_premarket: false,
             is_open_hour: false,
             is_close_hour: false,
             pause_bid: false,
@@ -185,15 +187,19 @@ pub fn compute_quotes_with_defense(
     let net_notional = inv.net_size * tob.mid_px;
     let inv_ratio = (net_notional / i_cfg.hard_cap_usd).clamp(-1.5, 1.5);
     let force_flatten = mode == QuoteMode::ForceReduceOnly;
+    let premarket_active = !force_flatten && defense.is_premarket && q_cfg.premarket_defense_enabled;
     let open_hour_active = defense.is_open_hour && q_cfg.open_hour_defense_enabled;
     let session_reduce_only = !force_flatten
         && q_cfg.open_close_reduce_only
         && (defense.is_open_hour || defense.is_close_hour);
-    let eff_min_spread_bps = if open_hour_active {
+    let mut eff_min_spread_bps = if open_hour_active {
         q_cfg.min_spread_bps.max(q_cfg.open_hour_min_spread_bps)
     } else {
         q_cfg.min_spread_bps
     };
+    if premarket_active {
+        eff_min_spread_bps = eff_min_spread_bps.max(q_cfg.premarket_min_spread_bps);
+    }
     let exit_ratio = if q_cfg.spread_exit_ratio > 0.0 && q_cfg.spread_exit_ratio <= 1.0 {
         q_cfg.spread_exit_ratio
     } else {
@@ -358,6 +364,17 @@ pub fn compute_quotes_with_defense(
     } else {
         0.0
     };
+    // 美股盘前（07:00–09:30 ET）额外外退仅作用于加仓侧，减仓侧保持 0 外退快速出清
+    let premarket_bid_edge = if premarket_active && net_notional > -dust_cutoff_usd {
+        q_cfg.premarket_extra_edge_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let premarket_ask_edge = if premarket_active && net_notional < dust_cutoff_usd {
+        q_cfg.premarket_extra_edge_bps.max(0.0)
+    } else {
+        0.0
+    };
     let (raw_basis_bid_retreat, raw_basis_ask_retreat) = if force_flatten {
         (0.0, 0.0)
     } else {
@@ -410,6 +427,7 @@ pub fn compute_quotes_with_defense(
     } else {
         q_cfg.base_edge_offset_bps
             + open_hour_edge
+            + premarket_bid_edge
             + asym_bid_retreat
             + basis_bid_retreat
             + lighter_bid
@@ -422,6 +440,7 @@ pub fn compute_quotes_with_defense(
     } else {
         q_cfg.base_edge_offset_bps
             + open_hour_edge
+            + premarket_ask_edge
             + asym_ask_retreat
             + basis_ask_retreat
             + lighter_ask
@@ -772,6 +791,9 @@ mod tests {
                 open_hour_min_spread_bps: 0.80,
                 open_hour_extra_edge_bps: 0.20,
                 open_close_reduce_only: false,
+                premarket_defense_enabled: true,
+                premarket_min_spread_bps: 0.55,
+                premarket_extra_edge_bps: 0.15,
                 spread_exit_ratio: 0.55,
                 same_px_keep_min_size_ratio: 0.40,
                 enable_dust_netting: true,
@@ -1701,5 +1723,94 @@ mod tests {
                 other => panic!("expected reduce-only Replace on ask, got {:?}", other),
             }
         }
+    }
+
+    #[test]
+    fn premarket_defense_raises_min_spread_and_widens_only_entry_sides() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        let defense = QuoteDefense {
+            is_premarket: true,
+            ..QuoteDefense::default()
+        };
+
+        // 1. 点差 0.48 bps >= 常态 0.40 但 < 盘前 0.55 -> 空仓不开新单，但持多仓时减仓卖单正常放行
+        let narrow_premkt = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 5.0,
+            ask_px: 7350.35,
+            ask_sz: 5.0,
+            mid_px: 7350.175,
+            spread_bps: 0.476,
+        };
+        let (flat_gated, _) = compute_quotes_with_defense(
+            &narrow_premkt,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &defense,
+            0,
+        );
+        assert_eq!(flat_gated.reason, "spread_gate_reduce_only");
+        assert!(matches!(flat_gated.bid_action, SideAction::CancelSide));
+        assert!(matches!(flat_gated.ask_action, SideAction::CancelSide));
+
+        let long_inv = InventoryState {
+            net_size: 100.0 / narrow_premkt.mid_px,
+            avg_entry_px: narrow_premkt.mid_px,
+            ..Default::default()
+        };
+        let (long_exit_ok, _) = compute_quotes_with_defense(
+            &narrow_premkt,
+            &RefBasisState::default(),
+            &long_inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &defense,
+            0,
+        );
+        assert!(matches!(long_exit_ok.bid_action, SideAction::CancelSide));
+        assert!(matches!(long_exit_ok.ask_action, SideAction::Replace(_)));
+
+        // 2. 宽点差 1.09 bps >= 0.55 -> 持多仓时，仅买侧（加仓侧）叠加 premarket_extra_edge_bps 外退，卖侧（减仓侧）零额外退避
+        let wide = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 5.0,
+            ask_px: 7350.80,
+            ask_sz: 5.0,
+            mid_px: 7350.40,
+            spread_bps: 1.09,
+        };
+        let (plain_long, _) = compute_quotes(
+            &wide,
+            &RefBasisState::default(),
+            &long_inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+        let (premkt_long, _) = compute_quotes_with_defense(
+            &wide,
+            &RefBasisState::default(),
+            &long_inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &defense,
+            0,
+        );
+        assert!(l1_px(&premkt_long.bid_action) < l1_px(&plain_long.bid_action));
+        assert!((l1_px(&premkt_long.ask_action) - l1_px(&plain_long.ask_action)).abs() < 1e-9);
     }
 }

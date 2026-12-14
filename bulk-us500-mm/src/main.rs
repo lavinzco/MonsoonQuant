@@ -11,8 +11,8 @@ use anyhow::Result;
 use chrono::Utc;
 use clap::Parser;
 use config::{
-    is_us_market_close_hour_utc, is_us_market_open_hour_utc, AppConfig, Credentials,
-    InventoryConfig, RefFeedSource, RiskConfig,
+    is_us_market_close_hour_utc, is_us_market_open_hour_utc, is_us_premarket_utc, AppConfig,
+    Credentials, InventoryConfig, RefFeedSource, RiskConfig,
 };
 use execution::{
     bulk_exec::{redact_pubkey_in_text, summarize_response_redacted, BulkExecutor, LiveOrder},
@@ -1541,6 +1541,7 @@ async fn main() -> Result<()> {
 
                     let now_utc = Utc::now();
                     let defense = QuoteDefense {
+                        is_premarket: is_us_premarket_utc(now_utc),
                         is_open_hour: is_us_market_open_hour_utc(now_utc),
                         is_close_hour: is_us_market_close_hour_utc(now_utc),
                         pause_bid: momentum_state.pause_bid || local_micro.pause_bid,

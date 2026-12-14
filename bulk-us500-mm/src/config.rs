@@ -51,16 +51,28 @@ fn default_open_close_reduce_only() -> bool {
     true
 }
 
+fn default_premarket_defense_enabled() -> bool {
+    true
+}
+
+fn default_premarket_min_spread_bps() -> f64 {
+    0.45
+}
+
+fn default_premarket_extra_edge_bps() -> f64 {
+    0.15
+}
+
 fn default_asym_retreat_start_ratio() -> f64 {
-    0.35
+    0.15
 }
 
 fn default_asym_retreat_min_bps() -> f64 {
-    0.20
+    0.25
 }
 
 fn default_asym_retreat_max_bps() -> f64 {
-    0.60
+    0.80
 }
 
 fn default_ref_basis_ema_secs() -> f64 {
@@ -116,7 +128,7 @@ fn default_event_naked_expose_bps() -> f64 {
 }
 
 fn default_spread_exit_ratio() -> f64 {
-    0.50
+    0.65
 }
 
 fn default_same_px_keep_min_size_ratio() -> f64 {
@@ -132,7 +144,7 @@ fn default_allow_reduce_1tick_improve() -> bool {
 }
 
 fn default_reduce_improve_min_spread_bps() -> f64 {
-    0.20
+    0.35
 }
 
 fn default_short_aging_start_secs() -> u64 {
@@ -232,6 +244,21 @@ pub fn is_us_eastern_dst(now_utc: DateTime<Utc>) -> bool {
         .and_utc();
 
     now_utc >= dst_start_utc && now_utc < dst_end_utc
+}
+
+/// 美东工作日 07:00–09:30（不含 09:30）为美股盘前宏观数据与异动高发时段（冬令时 20:00–22:30 HKT，夏令时 19:00–21:30 HKT）。周末恒为 false。
+pub fn is_us_premarket_utc(now_utc: DateTime<Utc>) -> bool {
+    let offset = if is_us_eastern_dst(now_utc) {
+        FixedOffset::west_opt(4 * 3600).expect("EDT offset")
+    } else {
+        FixedOffset::west_opt(5 * 3600).expect("EST offset")
+    };
+    let et = now_utc.with_timezone(&offset);
+    if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
+        return false;
+    }
+    let mins = et.hour() * 60 + et.minute();
+    (7 * 60..9 * 60 + 30).contains(&mins)
 }
 
 /// 美东工作日 09:30–10:30（不含 10:30）为开盘首小时。周末恒为 false。
@@ -339,6 +366,13 @@ pub struct QuoteConfig {
     /// Phase 2：美东开盘首小时（09:30–10:30 ET）与尾盘（15:00–16:00 ET）切换为只减不加（切除 81% 亏损源）
     #[serde(default = "default_open_close_reduce_only")]
     pub open_close_reduce_only: bool,
+    /// 美东盘前（07:00–09:30 ET）防毒：抬高最小开仓点差并仅对加仓侧附加外退 edge，不拖慢减仓。
+    #[serde(default = "default_premarket_defense_enabled")]
+    pub premarket_defense_enabled: bool,
+    #[serde(default = "default_premarket_min_spread_bps")]
+    pub premarket_min_spread_bps: f64,
+    #[serde(default = "default_premarket_extra_edge_bps")]
+    pub premarket_extra_edge_bps: f64,
     /// 点差门控退出迟滞系数（默认 0.55）：已在场挂单仅在外部点差跌破 `eff_min_spread * spread_exit_ratio` 时才撤单，
     /// 根治点差在 0.38~0.42 bps 临界闪烁导致的 `oo: 0<->2` 频繁撤挂、丢排位与令牌桶耗尽。
     #[serde(default = "default_spread_exit_ratio")]
@@ -584,17 +618,20 @@ mod tests {
         assert!((cfg.inventory.hard_cap_buffer_ratio - 1.15).abs() < 1e-9);
         assert_eq!(cfg.risk.l2_stale_timeout_ms, 15_000);
         assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);
-        assert!((cfg.quote.min_spread_bps - 0.12).abs() < 1e-9);
-        assert!((cfg.quote.spread_exit_ratio - 0.50).abs() < 1e-9);
+        assert!((cfg.quote.min_spread_bps - 0.34).abs() < 1e-9);
+        assert!((cfg.quote.spread_exit_ratio - 0.65).abs() < 1e-9);
         assert!(cfg.quote.open_hour_defense_enabled);
         assert!((cfg.quote.open_hour_min_spread_bps - 0.35).abs() < 1e-9);
         assert!((cfg.quote.open_hour_extra_edge_bps - 0.0).abs() < 1e-9);
         assert!(cfg.quote.open_close_reduce_only);
+        assert!(cfg.quote.premarket_defense_enabled);
+        assert!((cfg.quote.premarket_min_spread_bps - 0.45).abs() < 1e-9);
+        assert!((cfg.quote.premarket_extra_edge_bps - 0.15).abs() < 1e-9);
         assert!(cfg.quote.allow_reduce_1tick_improve);
-        assert!((cfg.quote.reduce_improve_min_spread_bps - 0.20).abs() < 1e-9);
-        assert!((cfg.inventory.asym_retreat_start_ratio - 0.35).abs() < 1e-9);
-        assert!((cfg.inventory.asym_retreat_min_bps - 0.20).abs() < 1e-9);
-        assert!((cfg.inventory.asym_retreat_max_bps - 0.60).abs() < 1e-9);
+        assert!((cfg.quote.reduce_improve_min_spread_bps - 0.35).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_start_ratio - 0.15).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_min_bps - 0.25).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_max_bps - 0.80).abs() < 1e-9);
         assert!((cfg.risk.quote_burst - 14.0).abs() < 1e-9);
         assert!((cfg.risk.ref_basis_ema_secs - 120.0).abs() < 1e-9);
         assert_eq!(cfg.risk.ref_basis_warmup_secs, 60);
@@ -685,7 +722,10 @@ est_maker_rebate_bps = 0.5
         assert!((cfg.quote.open_hour_min_spread_bps - 0.35).abs() < 1e-9);
         assert!((cfg.quote.open_hour_extra_edge_bps - 0.0).abs() < 1e-9);
         assert!(cfg.quote.allow_reduce_1tick_improve);
-        assert!((cfg.inventory.asym_retreat_start_ratio - 0.35).abs() < 1e-9);
+        assert!(cfg.quote.premarket_defense_enabled);
+        assert!((cfg.quote.premarket_min_spread_bps - 0.45).abs() < 1e-9);
+        assert!((cfg.quote.premarket_extra_edge_bps - 0.15).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_start_ratio - 0.15).abs() < 1e-9);
         assert!((cfg.risk.ref_basis_ema_secs - 60.0).abs() < 1e-9);
         assert_eq!(cfg.risk.ref_basis_warmup_secs, 60);
         assert!((cfg.risk.ref_basis_retreat_bps - 0.8).abs() < 1e-9);
@@ -729,5 +769,18 @@ est_maker_rebate_bps = 0.5
         assert!(is_us_market_close_hour_utc(utc(2026, 7, 6, 19, 0)));
         assert!(is_us_market_close_hour_utc(utc(2026, 7, 6, 19, 59)));
         assert!(!is_us_market_close_hour_utc(utc(2026, 7, 6, 20, 0)));
+
+        // Premarket (07:00–09:30 ET):
+        // EST (UTC-5): 12:00–14:30 UTC (HKT 20:00–22:30)
+        assert!(!is_us_premarket_utc(utc(2026, 12, 4, 11, 59)));
+        assert!(is_us_premarket_utc(utc(2026, 12, 4, 12, 0)));
+        assert!(is_us_premarket_utc(utc(2026, 12, 4, 14, 29)));
+        assert!(!is_us_premarket_utc(utc(2026, 12, 4, 14, 30)));
+        assert!(!is_us_premarket_utc(utc(2026, 12, 5, 13, 0)));
+        // EDT (UTC-4): 11:00–13:30 UTC (HKT 19:00–21:30)
+        assert!(!is_us_premarket_utc(utc(2026, 7, 6, 10, 59)));
+        assert!(is_us_premarket_utc(utc(2026, 7, 6, 11, 0)));
+        assert!(is_us_premarket_utc(utc(2026, 7, 6, 13, 29)));
+        assert!(!is_us_premarket_utc(utc(2026, 7, 6, 13, 30)));
     }
 }
