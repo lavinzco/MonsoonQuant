@@ -806,4 +806,24 @@ est_maker_rebate_bps = 0.5
         assert!(is_us_premarket_utc(utc(2026, 7, 6, 13, 29)));
         assert!(!is_us_premarket_utc(utc(2026, 7, 6, 13, 30)));
     }
+
+    #[test]
+    fn ant_small_capital_example_config_parses_and_satisfies_invariants() {
+        let raw = include_str!("../config.ant.example.toml");
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.exchange.symbol, "ANT-USD");
+        assert_eq!(cfg.exchange.effective_ref_feed(), RefFeedSource::Lighter);
+        assert_eq!(cfg.exchange.lighter_ref_symbol, "ANT");
+        assert!(!cfg.quote.allow_improve_bbo_in_normal);
+        assert!(!cfg.quote.open_close_reduce_only);
+        assert!(!cfg.quote.premarket_defense_enabled);
+        assert!((cfg.quote.level_notional_usd - 60.0).abs() < 1e-9);
+        assert!((cfg.quote.min_spread_bps - 1.80).abs() < 1e-9);
+        assert!((cfg.inventory.hard_cap_usd - 180.0).abs() < 1e-9);
+        assert!((cfg.risk.hourly_loss_limit_usd - 5.0).abs() < 1e-9);
+        assert!((cfg.risk.daily_loss_limit_usd - 10.0).abs() < 1e-9);
+        assert!((cfg.risk.ref_basis_dev_halt_bps - 15.0).abs() < 1e-9);
+        assert!(cfg.risk.quote_actions_per_sec + cfg.risk.cancel_reserve_actions_per_sec <= 4.01);
+        assert_eq!(cfg.telemetry.ledger_dir, "logs_ant");
+    }
 }

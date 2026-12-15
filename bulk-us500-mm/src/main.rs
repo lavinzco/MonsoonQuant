@@ -1883,9 +1883,16 @@ async fn main() -> Result<()> {
                         }
                         let state = momentum.observe(Some(sample), now);
                         momentum_state = state;
-                        // 只撤毒侧。强制减仓期间不打断卸仓单，也不碰另一侧。
+                        // 只撤非减仓毒侧：强制减仓期间或该侧为减仓侧时不打断卸仓单，避免与 quote_engine 互搏空耗令牌桶。
                         if !in_flatten_mode {
-                            if state.cancel_bid {
+                            let dust_cutoff_usd = (rules.min_notional * 0.25).max(10.0);
+                            let net_notional = book
+                                .top_of_book()
+                                .map(|t| inv.net_size * t.mid_px)
+                                .unwrap_or(0.0);
+                            let bid_is_reducing = net_notional <= -dust_cutoff_usd;
+                            let ask_is_reducing = net_notional >= dust_cutoff_usd;
+                            if state.cancel_bid && !bid_is_reducing {
                                 match exec.cancel_side_rest(true, state.bid_cancel_reason).await {
                                     Ok(Some(_)) => {
                                         momentum.mark_cancel(true, now);
@@ -1898,7 +1905,7 @@ async fn main() -> Result<()> {
                                     }
                                 }
                             }
-                            if state.cancel_ask {
+                            if state.cancel_ask && !ask_is_reducing {
                                 match exec.cancel_side_rest(false, state.ask_cancel_reason).await {
                                     Ok(Some(_)) => {
                                         momentum.mark_cancel(false, now);

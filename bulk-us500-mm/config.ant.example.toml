@@ -1,0 +1,120 @@
+# BULK ANT-USD 小资金纯被动 ALO 试跑配置（适配 4.3–6.5 bps 宽点差、$300 薄 L1、Lighter ANT 高频快锚）
+# 注意：严禁与 US500-USD 同时在同一个 BULK 账户运行（共享全账户挂单上限与 cancel_all 逃生舱）。
+
+[exchange]
+symbol = "ANT-USD"
+rest_base_url = "https://mainnet-api1.bulk.trade/api/v1"
+ws_url = "wss://mainnet-ws1.bulk.trade"
+# Lighter ANT 盘口实测点差 ~1.7 bps、成交活跃（~3 笔/秒），作为只读快锚动态查 market_id
+ref_feed_source = "lighter"
+lighter_rest_details_url = "https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails"
+lighter_ws_url = "wss://mainnet.zklighter.elliot.ai/stream"
+lighter_ref_symbol = "ANT"
+enable_hl_ref = false
+hl_ws_url = "wss://api.hyperliquid.xyz/ws"
+hl_ref_coin = "ANT"
+
+[quote]
+# ANT-USD 实测中位点差 4.3–6.5 bps（P10 ~3.1 bps），1.80 bps 准入 / 1.17 bps 退出，只吃肥点差
+min_spread_bps = 1.80
+levels_per_side = 1
+# 小资金试跑：略高于 $50 minNotional，单笔 $60（2 笔内不触 $126 软上限）
+level_notional_usd = 60.0
+level_step_bps = 1.00
+base_edge_offset_bps = 0.0
+# 适配 ~$118 合约与 4–6 bps 点差：0.35 bps (~$0.004 / 4 ticks) 减少无效撤改
+price_hysteresis_bps = 0.35
+size_hysteresis_ratio = 0.15
+allow_alo_slide = false
+allow_improve_bbo_in_normal = false
+ref_basis_skew_weight = 0.0
+# ANT 为 24/7 Pre-IPO 永续而非美股正股指数，关闭美股盘前/开尾盘硬门控
+open_hour_defense_enabled = false
+open_hour_min_spread_bps = 1.80
+open_hour_extra_edge_bps = 0.0
+open_close_reduce_only = false
+premarket_defense_enabled = false
+premarket_min_spread_bps = 1.80
+premarket_extra_edge_bps = 0.0
+spread_exit_ratio = 0.65
+same_px_keep_min_size_ratio = 0.40
+enable_dust_netting = true
+# 点差 >= 1.50 bps 且持整手 (>= $52.5) 时，减仓侧内缩 1 Tick ($0.001 ≈ 0.085 bps) 直接跳过 ~$300 深度排队头
+allow_reduce_1tick_improve = true
+reduce_improve_min_spread_bps = 1.50
+
+[inventory]
+# 小资金严格风控：硬上限 $180（强平触发线 $207），70% 软上限 $126（最多吃 2 笔 $60 即停加仓）
+hard_cap_usd = 180.0
+hard_cap_buffer_ratio = 1.15
+soft_cap_ratio = 0.70
+# 宽点差薄盘口加大库存偏斜与非对称退避，加速往返出清
+base_skew_bps_at_full = 2.00
+flatten_extra_skew_bps = 0.80
+asym_retreat_start_ratio = 0.20
+asym_retreat_min_bps = 0.80
+asym_retreat_max_bps = 2.50
+# 5 分钟开始对称老化衰减，防薄盘口持仓卡死
+long_aging_start_secs = 300
+long_aging_skew_bps_per_min = 0.15
+long_aging_max_extra_skew_bps = 3.00
+short_aging_start_secs = 300
+short_aging_skew_bps_per_min = 0.15
+short_aging_max_extra_skew_bps = 3.00
+post_fill_same_side_cooldown_ms = 1500
+post_fill_window_secs = 30
+post_fill_step_back_bps = 0.80
+post_fill_max_step_back_bps = 2.50
+
+[risk]
+# 小资金紧止损：小时 -$5 / 日 -$10 触发硬停机全撤
+hourly_loss_limit_usd = 5.0
+daily_loss_limit_usd = 10.0
+ws_stale_timeout_ms = 1500
+l2_stale_timeout_ms = 15000
+# 适配 ANT 4–6 bps 正常点差波动，避免 5 bps 误熔断
+vol_jump_window_ms = 1000
+vol_jump_halt_bps = 15.0
+vol_jump_cooldown_secs = 15
+# ANT BULK-Lighter 静态基差约 -6 bps（120s EMA 自动扣除均值），正常残差带宽 ~2.5 bps
+ref_basis_ema_secs = 120.0
+ref_basis_warmup_secs = 60
+ref_basis_deadband_bps = 0.80
+ref_basis_retreat_trigger_bps = 2.00
+ref_basis_retreat_bps = 1.50
+ref_basis_dev_halt_bps = 15.0
+# Lighter ANT 脉冲单侧门控（仅撤/停开仓加仓侧，绝不阻断减仓侧）
+lighter_fast_window_ms = 200
+lighter_fast_cancel_bps = 2.50
+lighter_slow_window_ms = 1000
+lighter_slow_retreat_bps = 2.00
+lighter_slow_retreat_edge_bps = 1.50
+lighter_slow_cancel_bps = 4.00
+lighter_one_sided_cooldown_ms = 1200
+# 0ms 裸露快撤门槛（bps）
+event_naked_expose_bps = 1.00
+# 薄盘口本地微结构防御（按 $300 L1 深度下调扫盘/TWAP 名义额门槛）
+obi_levels = 5
+obi_retreat_trigger = 0.75
+obi_max_retreat_bps = 1.00
+obi_pause_trigger = 0.92
+local_vol_widen_start_bps = 4.00
+local_vol_widen_max_bps = 2.50
+trade_sweep_window_ms = 2000
+trade_sweep_pause_notional_usd = 5000.0
+twap_window_secs = 60
+twap_min_notional_usd = 10000.0
+twap_imbalance_trigger = 0.65
+twap_retreat_bps = 1.00
+flatten_timeout_secs = 120
+flatten_log_interval_secs = 30
+max_plausible_notional_to_equity_ratio = 5.0
+quote_actions_per_sec = 3.0
+quote_burst = 14.0
+cancel_reserve_actions_per_sec = 1.0
+cancel_reserve_burst = 16.0
+
+[telemetry]
+# 独立日志目录，与 US500-USD 账本完全隔离
+ledger_dir = "logs_ant"
+est_maker_rebate_bps = 0.5
