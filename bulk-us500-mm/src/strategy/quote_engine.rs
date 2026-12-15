@@ -84,8 +84,12 @@ pub struct QuoteDefense {
     pub is_premarket: bool,
     pub is_open_hour: bool,
     pub is_close_hour: bool,
+    /// 本地微结构毒性暂停（PostFill 900ms 冷却 / OBI / 扫盘），仅作用于非减仓侧
     pub pause_bid: bool,
     pub pause_ask: bool,
+    /// Lighter 快/慢窗单侧暂停：常规未老化持仓下同时保护减仓侧免遭顺风截胡（ForceReduceOnly 或老化持仓豁免）
+    pub lighter_pause_bid: bool,
+    pub lighter_pause_ask: bool,
     /// 当前买/卖侧是否已有真实在场活单（用于点差退出迟滞，避免 0.39<->0.41 bps 临界闪烁撤挂）
     pub has_resting_bid: bool,
     pub has_resting_ask: bool,
@@ -107,6 +111,8 @@ impl Default for QuoteDefense {
             is_close_hour: false,
             pause_bid: false,
             pause_ask: false,
+            lighter_pause_bid: false,
+            lighter_pause_ask: false,
             has_resting_bid: false,
             has_resting_ask: false,
             lighter_extra_bid_edge_bps: 0.0,
@@ -207,15 +213,38 @@ pub fn compute_quotes_with_defense(
     };
     let exit_min_spread_bps = eff_min_spread_bps * exit_ratio;
     let dust_cutoff_usd = (rules.min_notional * 0.25).max(10.0);
+    let aging_cutoff_usd = rules.min_notional.max(dust_cutoff_usd);
+    let long_is_aged = net_notional >= aging_cutoff_usd
+        && inv
+            .long_held_since_ns
+            .map(|since_ns| {
+                now_ns.saturating_sub(since_ns) / 1_000_000_000 > i_cfg.long_aging_start_secs
+            })
+            .unwrap_or(false);
+    let short_is_aged = net_notional <= -aging_cutoff_usd
+        && inv
+            .short_held_since_ns
+            .map(|since_ns| {
+                now_ns.saturating_sub(since_ns) / 1_000_000_000 > i_cfg.short_aging_start_secs
+            })
+            .unwrap_or(false);
 
-    // 1. 决定允许挂单的方向与 reduce_only 标记（带点差进出迟滞，根治临界闪烁耗尽令牌桶）
+    // 1. 决定允许挂单的方向与 reduce_only 标记（带点差进出迟滞，根治临界闪烁耗尽令牌桶）。
+    // 对不可直平碎仓（$12.5 <= |net_notional| < minNotional=$50），在非尾盘/开盘只减时段允许
+    // dust_netting 翻转侧按 exit_min_spread_bps（0.221 bps）优先入场，避免拖进 1 小时闭市盲区裸奔。
     let enter_spread_ok = tob.spread_bps >= eff_min_spread_bps;
-    let bid_spread_ok = if defense.has_resting_bid {
+    let sub_lot_long_netting = q_cfg.enable_dust_netting
+        && net_notional >= dust_cutoff_usd
+        && net_notional < rules.min_notional;
+    let sub_lot_short_netting = q_cfg.enable_dust_netting
+        && net_notional <= -dust_cutoff_usd
+        && net_notional > -rules.min_notional;
+    let bid_spread_ok = if defense.has_resting_bid || sub_lot_short_netting {
         tob.spread_bps >= exit_min_spread_bps
     } else {
         enter_spread_ok
     };
-    let ask_spread_ok = if defense.has_resting_ask {
+    let ask_spread_ok = if defense.has_resting_ask || sub_lot_long_netting {
         tob.spread_bps >= exit_min_spread_bps
     } else {
         enter_spread_ok
@@ -282,7 +311,17 @@ pub fn compute_quotes_with_defense(
             }
         }
 
-        // Lighter 快/慢窗或本地微结构极端毒性：只停毒侧（加仓侧），不阻断强制减仓。
+        // Lighter 快/慢窗脉冲：常规未老化持仓下同时暂停顺风减仓侧（例如持空遇 Lighter 暴跌时暂停买单 1s），
+        // 避免死钉落后 BBO 被跨所套利客截胡且消除与 main.rs 0ms 事件快撤的循环互搏；
+        // 逆风时脉冲在加仓侧，天然绝不阻断逆风减仓。仅 ForceReduceOnly 或已超老化阈值的持仓豁免。
+        if defense.lighter_pause_bid && !short_is_aged {
+            allow_bid = false;
+        }
+        if defense.lighter_pause_ask && !long_is_aged {
+            allow_ask = false;
+        }
+
+        // 本地微结构极端毒性（如 PostFillSideGuard 900ms 冷却 / OBI 暂停）：只停非减仓侧，不阻断减仓。
         if defense.pause_bid && !bid_reduce_only {
             allow_bid = false;
         }
@@ -296,7 +335,6 @@ pub fn compute_quotes_with_defense(
     // - 不可直平碎仓（< minNotional = $50.0，如 12-09 凌晨卡死 5 小时的 +$15.4 / +$37.9 残仓）：
     //   物理上无法直接挂单平掉，必须 100% 豁免 15 分钟 `aging_skew`（否则保底 0.35 * 1.20 = 0.42 bps = $3.40
     //   会把接单侧踢到盘口下方 3400 ticks 导致长达数小时单边假死），交由下方两步净额归零机制快速消化！
-    let aging_cutoff_usd = rules.min_notional.max(dust_cutoff_usd);
     let abs_q = inv_ratio.abs();
     let aging_scale = (abs_q / i_cfg.soft_cap_ratio.max(0.10)).clamp(0.35, 1.0);
     let eff_skew_ratio = if !force_flatten && net_notional.abs() < dust_cutoff_usd {
@@ -385,23 +423,26 @@ pub fn compute_quotes_with_defense(
             defense.basis_retreat_bps,
         )
     };
-    // Phase 2：Lighter 基差残差退避与慢窗退边同样仅作用于非减仓侧（Exit 已验证为正 Markout，绝不拖慢出清！）
-    let basis_bid_retreat = if net_notional <= -dust_cutoff_usd {
+    // 2026-12-15 实盘与 12-14 样本外双重验证：常规未老化持仓下，减仓侧严禁豁免 Lighter 基差残差退避与慢窗退边！
+    // 原因：逆风时（如持空遇 Lighter 暴涨）退避的是加仓侧，绝不拖慢出清；
+    // 顺风时（如持空遇 Lighter 暴跌 RefRes < -0.60 bps）退避减仓侧可躲开跨所套利截胡（原占 79-92% 减仓 Markout 亏损），
+    // 待 BULK 跟随回落后以更优价格止盈。仅 ForceReduceOnly 或已超老化阈值的陈旧持仓豁免。
+    let basis_bid_retreat = if short_is_aged {
         0.0
     } else {
         raw_basis_bid_retreat
     };
-    let basis_ask_retreat = if net_notional >= dust_cutoff_usd {
+    let basis_ask_retreat = if long_is_aged {
         0.0
     } else {
         raw_basis_ask_retreat
     };
-    let lighter_bid = if force_flatten || net_notional <= -dust_cutoff_usd {
+    let lighter_bid = if force_flatten || short_is_aged {
         0.0
     } else {
         defense.lighter_extra_bid_edge_bps.max(0.0)
     };
-    let lighter_ask = if force_flatten || net_notional >= dust_cutoff_usd {
+    let lighter_ask = if force_flatten || long_is_aged {
         0.0
     } else {
         defense.lighter_extra_ask_edge_bps.max(0.0)
@@ -462,12 +503,16 @@ pub fn compute_quotes_with_defense(
     let min_reduce_lot_usd = rules.min_notional * 1.05;
     let wide_enough_for_1tick = tob.spread_bps >= q_cfg.reduce_improve_min_spread_bps
         && (tob.ask_px - tob.bid_px) >= rules.tick_size * 3.0;
+    let bid_ref_defended = basis_bid_retreat > 0.0 || lighter_bid > 0.0;
+    let ask_ref_defended = basis_ask_retreat > 0.0 || lighter_ask > 0.0;
     let can_bid_reduce_1tick = q_cfg.allow_reduce_1tick_improve
         && wide_enough_for_1tick
-        && net_notional <= -min_reduce_lot_usd;
+        && net_notional <= -min_reduce_lot_usd
+        && !bid_ref_defended;
     let can_ask_reduce_1tick = q_cfg.allow_reduce_1tick_improve
         && wide_enough_for_1tick
-        && net_notional >= min_reduce_lot_usd;
+        && net_notional >= min_reduce_lot_usd
+        && !ask_ref_defended;
 
     let bid_upper_bound = if force_flatten || q_cfg.allow_improve_bbo_in_normal {
         tob.ask_px - rules.tick_size
@@ -696,7 +741,11 @@ pub fn compute_quotes_with_defense(
         "spread_gate_reduce_only"
     } else if inv_ratio.abs() >= i_cfg.soft_cap_ratio {
         "soft_inventory_cap"
-    } else if defense.pause_bid || defense.pause_ask {
+    } else if defense.pause_bid
+        || defense.pause_ask
+        || defense.lighter_pause_bid
+        || defense.lighter_pause_ask
+    {
         "lighter_momentum_one_sided"
     } else {
         "normal_two_sided"
@@ -1812,5 +1861,290 @@ mod tests {
         );
         assert!(l1_px(&premkt_long.bid_action) < l1_px(&plain_long.bid_action));
         assert!((l1_px(&premkt_long.ask_action) - l1_px(&plain_long.ask_action)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reducing_side_respects_lighter_basis_retreat_and_pause_unless_aged_or_flatten() {
+        let (mut q_cfg, mut i_cfg, rules) = test_cfgs();
+        q_cfg.min_spread_bps = 0.34;
+        q_cfg.reduce_improve_min_spread_bps = 0.35;
+        q_cfg.level_notional_usd = 140.0;
+        i_cfg.hard_cap_usd = 450.0;
+
+        let wide = TopOfBook {
+            bid_px: 7030.000,
+            bid_sz: 5.0,
+            ask_px: 7030.800,
+            ask_sz: 5.0,
+            mid_px: 7030.400,
+            spread_bps: 1.138,
+        };
+        let narrow = TopOfBook {
+            bid_px: 7030.000,
+            bid_sz: 5.0,
+            ask_px: 7030.050,
+            ask_sz: 5.0,
+            mid_px: 7030.025,
+            spread_bps: 0.071,
+        };
+
+        let now_ns = 2_000 * 1_000_000_000_u64;
+        let fresh_short = InventoryState {
+            net_size: -140.0 / 7030.0,
+            avg_entry_px: 7030.0,
+            short_held_since_ns: Some(now_ns - 60 * 1_000_000_000), // held 60s (< 900s)
+            ..Default::default()
+        };
+        let aged_short = InventoryState {
+            net_size: -140.0 / 7030.0,
+            avg_entry_px: 7030.0,
+            short_held_since_ns: Some(now_ns - 1_200 * 1_000_000_000), // held 20m (> 900s)
+            ..Default::default()
+        };
+
+        let tailwind_drop = RefBasisState {
+            ref_mid: Some(7028.70),
+            raw_basis_bps: -1.85,
+            ema_basis_bps: 0.0,
+            residual_bps: -1.85,
+            healthy: true,
+        };
+        let headwind_rally = RefBasisState {
+            ref_mid: Some(7031.30),
+            raw_basis_bps: 1.85,
+            ema_basis_bps: 0.0,
+            residual_bps: 1.85,
+            healthy: true,
+        };
+
+        // 1. 常规空仓在窄点差（bid_reduce_only=true）遇 Lighter 顺风暴跌（RefRes=-1.85）：
+        //    减仓买单必须退开到外部买一以下，严禁死钉 tob.bid_px 被跨所套利客抢跑截胡！
+        let (dec_narrow_drop, _) = compute_quotes_with_defense(
+            &narrow,
+            &tailwind_drop,
+            &fresh_short,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &QuoteDefense::default(),
+            now_ns,
+        );
+        assert!(
+            l1_px(&dec_narrow_drop.bid_action) < narrow.bid_px - rules.tick_size * 5.0,
+            "fresh short reducing bid must retreat below stale BBO on tailwind Lighter drop"
+        );
+
+        // 2. 宽点差下顺风退避激活时，同步关闭减仓侧 1-tick 抢队（不可迎着 Lighter 暴跌贴内买）
+        let (dec_wide_drop, _) = compute_quotes_with_defense(
+            &wide,
+            &tailwind_drop,
+            &fresh_short,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &QuoteDefense::default(),
+            now_ns,
+        );
+        assert!(l1_px(&dec_wide_drop.bid_action) < wide.bid_px);
+
+        // 3. 逆风时（持空遇 Lighter 暴涨 RefRes=+1.85）：退避的是卖侧（加仓侧），减仓买单零退避并保留 1-tick 抢队！
+        let (dec_wide_rally, _) = compute_quotes_with_defense(
+            &wide,
+            &headwind_rally,
+            &fresh_short,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &QuoteDefense::default(),
+            now_ns,
+        );
+        assert!(
+            (l1_px(&dec_wide_rally.bid_action) - (wide.bid_px + rules.tick_size)).abs() < 1e-9,
+            "headwind Lighter rally must never slow down or block reducing bid 1-tick queue jump"
+        );
+        assert!(l1_px(&dec_wide_rally.ask_action) > wide.ask_px);
+
+        // 4. Lighter 单侧脉冲暂停（lighter_pause_bid）在常规空仓下同步暂停减仓买单（哪怕窄点差 reduce_only），
+        //    而本地微结构暂停（pause_bid）仍豁免减仓侧。
+        let (dec_lighter_pause, _) = compute_quotes_with_defense(
+            &narrow,
+            &RefBasisState::default(),
+            &fresh_short,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &QuoteDefense {
+                lighter_pause_bid: true,
+                ..QuoteDefense::default()
+            },
+            now_ns,
+        );
+        assert!(
+            matches!(dec_lighter_pause.bid_action, SideAction::CancelSide),
+            "Lighter momentum pause must hold reducing bid paused during cooldown"
+        );
+        let (dec_local_pause, _) = compute_quotes_with_defense(
+            &narrow,
+            &RefBasisState::default(),
+            &fresh_short,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &QuoteDefense {
+                pause_bid: true,
+                ..QuoteDefense::default()
+            },
+            now_ns,
+        );
+        assert!(
+            matches!(dec_local_pause.bid_action, SideAction::Replace(_)),
+            "local micro pause must still exempt reduce-only exit"
+        );
+
+        // 5. 超老化空仓（>900s）与 ForceReduceOnly 硬上限强平必须豁免 Lighter 暂停与残差退避
+        let (dec_aged, _) = compute_quotes_with_defense(
+            &narrow,
+            &tailwind_drop,
+            &aged_short,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &QuoteDefense {
+                lighter_pause_bid: true,
+                lighter_extra_bid_edge_bps: 0.80,
+                ..QuoteDefense::default()
+            },
+            now_ns,
+        );
+        assert!(
+            (l1_px(&dec_aged.bid_action) - narrow.bid_px).abs() < 1e-9,
+            "aged short must remain exempted from Lighter pause/retreat to exit promptly"
+        );
+
+        let (dec_flatten, _) = compute_quotes_with_defense(
+            &narrow,
+            &tailwind_drop,
+            &fresh_short,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::ForceReduceOnly,
+            &QuoteDefense {
+                lighter_pause_bid: true,
+                lighter_extra_bid_edge_bps: 0.80,
+                ..QuoteDefense::default()
+            },
+            now_ns,
+        );
+        assert!(matches!(dec_flatten.bid_action, SideAction::Replace(_)));
+    }
+
+    #[test]
+    fn sub_lot_dust_netting_unlocks_at_exit_spread_without_opening_in_close_hour() {
+        let (mut q_cfg, mut i_cfg, mut rules) = test_cfgs();
+        rules.step_size = 1e-8;
+        q_cfg.min_spread_bps = 0.34;
+        q_cfg.spread_exit_ratio = 0.65; // exit_min_spread_bps = 0.221
+        q_cfg.level_notional_usd = 140.0;
+        q_cfg.open_close_reduce_only = true;
+        i_cfg.hard_cap_usd = 450.0;
+
+        // 复现 2026-12-15 03:45 HKT +$19.23 不可直平多头碎仓
+        let sub_lot_long = InventoryState {
+            net_size: 19.23 / 7030.0,
+            avg_entry_px: 7030.0,
+            ..Default::default()
+        };
+
+        // 1. 中等点差 0.26 bps（>= 0.221 但 < 0.34）：普通时段允许卖侧 dust_netting 翻转清仓，买侧保持暂停不加仓
+        let mid_spread = TopOfBook {
+            bid_px: 7030.000,
+            bid_sz: 5.0,
+            ask_px: 7030.183,
+            ask_sz: 5.0,
+            mid_px: 7030.0915,
+            spread_bps: 0.260,
+        };
+        let (dec_mid, _) = compute_quotes_with_defense(
+            &mid_spread,
+            &RefBasisState::default(),
+            &sub_lot_long,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &QuoteDefense::default(),
+            0,
+        );
+        assert!(matches!(dec_mid.bid_action, SideAction::CancelSide));
+        match &dec_mid.ask_action {
+            SideAction::Replace(qs) => {
+                assert!(!qs[0].reduce_only);
+                let ask_notional = qs[0].size * qs[0].price;
+                assert!(
+                    (ask_notional - 159.23).abs() < 0.50,
+                    "expected dust-netting flip ~$159.23, got {ask_notional}"
+                );
+            }
+            other => panic!("expected dust-netting ask Replace, got {:?}", other),
+        }
+
+        // 2. 极窄点差 0.10 bps（< 0.221）：仍拒绝低质翻转
+        let tight_spread = TopOfBook {
+            bid_px: 7030.000,
+            bid_sz: 5.0,
+            ask_px: 7030.070,
+            ask_sz: 5.0,
+            mid_px: 7030.035,
+            spread_bps: 0.100,
+        };
+        let (dec_tight, _) = compute_quotes_with_defense(
+            &tight_spread,
+            &RefBasisState::default(),
+            &sub_lot_long,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &QuoteDefense::default(),
+            0,
+        );
+        assert!(matches!(dec_tight.bid_action, SideAction::CancelSide));
+        assert!(matches!(dec_tight.ask_action, SideAction::CancelSide));
+
+        // 3. 尾盘只减不加时段：严禁为碎仓翻转开新整手仓位
+        let (dec_close, _) = compute_quotes_with_defense(
+            &mid_spread,
+            &RefBasisState::default(),
+            &sub_lot_long,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &QuoteDefense {
+                is_close_hour: true,
+                ..QuoteDefense::default()
+            },
+            0,
+        );
+        assert_eq!(dec_close.reason, "open_close_reduce_only");
+        assert!(matches!(dec_close.bid_action, SideAction::CancelSide));
+        assert!(matches!(dec_close.ask_action, SideAction::CancelSide));
     }
 }

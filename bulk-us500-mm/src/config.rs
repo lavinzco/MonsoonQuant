@@ -276,7 +276,7 @@ pub fn is_us_market_open_hour_utc(now_utc: DateTime<Utc>) -> bool {
     (9 * 60 + 30..10 * 60 + 30).contains(&mins)
 }
 
-/// 美东工作日 15:00–16:00（不含 16:00）为美股尾盘 MOC 毒流高发小时。周末恒为 false。
+/// 美东工作日 15:00–16:02（不含 16:02）为美股尾盘 MOC 毒流与 16:00 收盘撮合余震高发时段。周末恒为 false。
 pub fn is_us_market_close_hour_utc(now_utc: DateTime<Utc>) -> bool {
     let offset = if is_us_eastern_dst(now_utc) {
         FixedOffset::west_opt(4 * 3600).expect("EDT offset")
@@ -288,7 +288,7 @@ pub fn is_us_market_close_hour_utc(now_utc: DateTime<Utc>) -> bool {
         return false;
     }
     let mins = et.hour() * 60 + et.minute();
-    (15 * 60..16 * 60).contains(&mins)
+    (15 * 60..16 * 60 + 2).contains(&mins)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -363,7 +363,7 @@ pub struct QuoteConfig {
     pub open_hour_min_spread_bps: f64,
     #[serde(default = "default_open_hour_extra_edge_bps")]
     pub open_hour_extra_edge_bps: f64,
-    /// Phase 2：美东开盘首小时（09:30–10:30 ET）与尾盘（15:00–16:00 ET）切换为只减不加（切除 81% 亏损源）
+    /// Phase 2：美东开盘首小时（09:30–10:30 ET）与尾盘含余震（15:00–16:02 ET）切换为只减不加（切除 81% 亏损源）
     #[serde(default = "default_open_close_reduce_only")]
     pub open_close_reduce_only: bool,
     /// 美东盘前（07:00–09:30 ET）防毒：抬高最小开仓点差并仅对加仓侧附加外退 edge，不拖慢减仓。
@@ -757,18 +757,22 @@ est_maker_rebate_bps = 0.5
         assert!(is_us_market_open_hour_utc(utc(2026, 7, 6, 14, 29)));
         assert!(!is_us_market_open_hour_utc(utc(2026, 7, 6, 14, 30)));
 
-        // Close hour (15:00–16:00 ET):
-        // EST (UTC-5): 20:00–21:00 UTC (HKT 04:00–05:00)
+        // Close hour + 2min post-close aftershock (15:00–16:02 ET):
+        // EST (UTC-5): 20:00–21:02 UTC (HKT 04:00–05:02)
         assert!(!is_us_market_close_hour_utc(utc(2026, 12, 4, 19, 59)));
         assert!(is_us_market_close_hour_utc(utc(2026, 12, 4, 20, 0)));
         assert!(is_us_market_close_hour_utc(utc(2026, 12, 4, 20, 59)));
-        assert!(!is_us_market_close_hour_utc(utc(2026, 12, 4, 21, 0)));
+        assert!(is_us_market_close_hour_utc(utc(2026, 12, 4, 21, 0)));
+        assert!(is_us_market_close_hour_utc(utc(2026, 12, 4, 21, 1)));
+        assert!(!is_us_market_close_hour_utc(utc(2026, 12, 4, 21, 2)));
         assert!(!is_us_market_close_hour_utc(utc(2026, 12, 5, 20, 30)));
-        // EDT (UTC-4): 19:00–20:00 UTC (HKT 03:00–04:00)
+        // EDT (UTC-4): 19:00–20:02 UTC (HKT 03:00–04:02)
         assert!(!is_us_market_close_hour_utc(utc(2026, 7, 6, 18, 59)));
         assert!(is_us_market_close_hour_utc(utc(2026, 7, 6, 19, 0)));
         assert!(is_us_market_close_hour_utc(utc(2026, 7, 6, 19, 59)));
-        assert!(!is_us_market_close_hour_utc(utc(2026, 7, 6, 20, 0)));
+        assert!(is_us_market_close_hour_utc(utc(2026, 7, 6, 20, 0)));
+        assert!(is_us_market_close_hour_utc(utc(2026, 7, 6, 20, 1)));
+        assert!(!is_us_market_close_hour_utc(utc(2026, 7, 6, 20, 2)));
 
         // Premarket (07:00–09:30 ET):
         // EST (UTC-5): 12:00–14:30 UTC (HKT 20:00–22:30)

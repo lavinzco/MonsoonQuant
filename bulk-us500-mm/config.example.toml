@@ -33,7 +33,7 @@ allow_alo_slide = false
 allow_improve_bbo_in_normal = false
 # 慢基差公允价偏移权重（0.0 = 纯作熔断不偏移，初期建议 0.0~0.25）
 ref_basis_skew_weight = 0.0
-# 美东开盘首小时（09:30-10:30 ET）与尾盘（15:00-16:00 ET，自动 EST/EDT）：Phase 2 默认只减不加，切除 81% 毒流亏损
+# 美东开盘首小时（09:30-10:30 ET）与尾盘含余震（15:00-16:02 ET，自动 EST/EDT）：默认只减不加，切除 81% 毒流与收盘撮合余震亏损
 open_hour_defense_enabled = true
 open_hour_min_spread_bps = 0.35
 open_hour_extra_edge_bps = 0.0
