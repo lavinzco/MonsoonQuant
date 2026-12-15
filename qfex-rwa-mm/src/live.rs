@@ -34,7 +34,18 @@ struct PerMarketTracker {
     ask_cooldown_until_ms: u64,
     last_bid_quote_ms: u64,
     last_ask_quote_ms: u64,
+    halt_since_ms: Option<u64>,
+    halted_ms: u64,
     last_halt_reason: Option<&'static str>,
+}
+
+impl PerMarketTracker {
+    fn end_halt(&mut self, now: u64) {
+        if let Some(start) = self.halt_since_ms.take() {
+            self.halted_ms += now.saturating_sub(start);
+        }
+        self.last_halt_reason = None;
+    }
 }
 
 struct StopLossGuard {
@@ -270,6 +281,8 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 ask_cooldown_until_ms: 0,
                 last_bid_quote_ms: 0,
                 last_ask_quote_ms: 0,
+                halt_since_ms: None,
+                halted_ms: 0,
                 last_halt_reason: None,
             },
         );
@@ -374,16 +387,17 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     Ok(ExecEvent::Fill(fill)) => {
                         let now = now_ms();
                         // 同所 QFEX mid 优先作为点差捕获基准，剥离 Lighter-QFEX 静态跨所基差
-                        let qfex_mid = qfex_store.get(&fill.symbol).await.map(|b| b.mid());
+                        let qfex_mid = qfex_store.get(&fill.symbol).await
+                            .filter(|b| b.age_ms(now) <= risk_cfg.qfex_bbo_max_age_ms)
+                            .map(|b| b.mid());
                         let lighter_mid = lighter_store
                             .get_signal(&fill.symbol, now)
                             .await
                             .filter(|sig| sig.ws_age_ms <= filter_cfg.max_ws_age_ms)
                             .map(|sig| sig.mid);
-                        let ref_mid = qfex_mid.or(lighter_mid);
                         let ev_json = {
                             let mut l = ledger.write().await;
-                            l.record_fill(&fill, ref_mid, lighter_mid, now)
+                            l.record_fill(&fill, qfex_mid, lighter_mid, now)
                         };
                         append_ledger_jsonl(&ledger_path, &ev_json);
                         symbols_to_eval.push(fill.symbol);
@@ -460,22 +474,19 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
             }
             _ = markout_interval.tick() => {
                 let now = now_ms();
-                let mut mids: HashMap<String, Decimal> = HashMap::new();
+                let mut mids = HashMap::new();
                 for sym in &symbols {
-                    // Markout 优先使用同所 QFEX mid，避免跨所静态基差污染 1s/5s/30s 统计
-                    if let Some(b) = qfex_store.get(sym).await {
-                        mids.insert(sym.clone(), b.mid());
-                        continue;
-                    }
-                    if let Some(sig) = lighter_store.get_signal(sym, now).await {
-                        if sig.ws_age_ms <= filter_cfg.max_ws_age_ms {
-                            mids.insert(sym.clone(), sig.mid);
-                        }
-                    }
+                    let qfex = qfex_store.get(sym).await
+                        .filter(|b| b.age_ms(now) <= risk_cfg.qfex_bbo_max_age_ms)
+                        .map(|b| b.mid());
+                    let lighter = lighter_store.get_signal(sym, now).await
+                        .filter(|s| s.ws_age_ms <= filter_cfg.max_ws_age_ms)
+                        .map(|s| s.mid);
+                    mids.insert(sym.clone(), (qfex, lighter));
                 }
                 let emitted = {
                     let mut l = ledger.write().await;
-                    l.drain_due_markouts(now, |sym| mids.get(sym).copied())
+                    l.drain_due_markouts(now, |sym| mids.get(sym).copied().unwrap_or_default())
                 };
                 for ev in emitted {
                     append_ledger_jsonl(&ledger_path, &ev);
@@ -493,10 +504,17 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         st.positions_snapshot(&symbols),
                     )
                 };
-                let summary = {
+                let mut summary = {
                     let l = ledger.read().await;
                     l.build_summary(now, eq, rpnl, upnl, fund, pos_snap, &counters)
                 };
+                for (sym, tracker) in &trackers {
+                    let elapsed = tracker.halt_since_ms.map_or(0, |start| now.saturating_sub(start));
+                    summary["market_halts"][sym.as_str()] = serde_json::json!({
+                        "reason": tracker.last_halt_reason,
+                        "total_ms": tracker.halted_ms + elapsed,
+                    });
+                }
                 append_ledger_jsonl(&ledger_path, &summary);
                 info!(summary = %summary, "ledger_summary");
             }
@@ -512,6 +530,12 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
             st.is_ready_to_quote(now)
         };
         if !is_ready {
+            if ready_logged {
+                ready_logged = false;
+                for tracker in trackers.values_mut() {
+                    tracker.end_halt(now);
+                }
+            }
             continue;
         }
         if !ready_logged {
@@ -622,6 +646,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     }
                     if tracker.last_halt_reason != Some(reason) {
                         warn!(symbol = %sym, reason = reason, "per-market halt active; cancelling open orders");
+                        tracker.halt_since_ms.get_or_insert(now);
                         tracker.last_halt_reason = Some(reason);
                     }
                     reconcile_side(
@@ -659,7 +684,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     new_ask_cooldown_until_ms,
                     ..
                 } => {
-                    tracker.last_halt_reason = None;
+                    tracker.end_halt(now);
                     tracker.bid_cooldown_until_ms = new_bid_cooldown_until_ms;
                     tracker.ask_cooldown_until_ms = new_ask_cooldown_until_ms;
 

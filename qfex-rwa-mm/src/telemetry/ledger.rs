@@ -29,6 +29,7 @@ impl ExecOpKind {
 
 #[derive(Debug, Clone)]
 pub struct FillRecord {
+    pub from_snapshot: bool,
     pub trade_id: String,
     pub order_id: String,
     pub client_order_id: String,
@@ -153,6 +154,8 @@ pub struct DualLedger {
     pub total_fees_usd: Decimal,
     pub markout_usd_by_horizon: HashMap<u64, Decimal>,
     pub markout_count_by_horizon: HashMap<u64, u64>,
+    pub missing_markouts: HashMap<u64, u64>,
+    pub missing_spread_samples: u64,
     pub pending_markouts: Vec<PendingMarkout>,
     pub rtt_windows: HashMap<&'static str, VecDeque<f64>>,
     pub op_total_counts: HashMap<&'static str, u64>,
@@ -204,12 +207,25 @@ impl DualLedger {
         self.total_notional_usd += notional;
         self.total_fees_usd += fill.fee_usd;
 
+        // Query receive time is not execution time. Keep volume, skip price attribution.
+        let (mid_at_fill, lighter_mid_at_fill) = if fill.from_snapshot {
+            (None, None)
+        } else {
+            (mid_at_fill, lighter_mid_at_fill)
+        };
+        if mid_at_fill.is_none() {
+            self.missing_spread_samples += 1;
+        }
         let (sc_bps, sc_usd) = mid_at_fill
             .map(|m| compute_spread_capture(is_buy, fill.price, fill.qty, m))
             .unwrap_or((Decimal::ZERO, Decimal::ZERO));
         self.total_spread_capture_usd += sc_usd;
 
         for h in MARKOUT_HORIZONS_SECS {
+            if fill.from_snapshot {
+                *self.missing_markouts.entry(h).or_default() += 1;
+                continue;
+            }
             self.pending_markouts.push(PendingMarkout {
                 due_ms: recv_ms.saturating_add(h * 1_000),
                 horizon_secs: h,
@@ -223,6 +239,7 @@ impl DualLedger {
 
         json!({
             "event": "fill",
+            "from_snapshot": fill.from_snapshot,
             "ts_ms": recv_ms,
             "trade_id": fill.trade_id,
             "order_id": fill.order_id,
@@ -237,15 +254,15 @@ impl DualLedger {
             "fee_usd": fill.fee_usd.to_string(),
             "mid_at_fill": mid_at_fill.map(|m| m.to_string()),
             "lighter_mid_at_fill": lighter_mid_at_fill.map(|m| m.to_string()),
-            "spread_capture_bps": sc_bps.round_dp(3).to_string(),
-            "spread_capture_usd": sc_usd.round_dp(6).to_string(),
+            "spread_capture_bps": mid_at_fill.map(|_| sc_bps.round_dp(3).to_string()),
+            "spread_capture_usd": mid_at_fill.map(|_| sc_usd.round_dp(6).to_string()),
         })
     }
 
     /// 结算到期的 1s / 5s / 30s Markout，返回需要写入 JSONL 的事件数组
     pub fn drain_due_markouts<F>(&mut self, now_ms: u64, mut lookup_mid: F) -> Vec<Value>
     where
-        F: FnMut(&str) -> Option<Decimal>,
+        F: FnMut(&str) -> (Option<Decimal>, Option<Decimal>),
     {
         let mut remaining = Vec::with_capacity(self.pending_markouts.len());
         let mut emitted = Vec::new();
@@ -254,24 +271,32 @@ impl DualLedger {
                 remaining.push(p);
                 continue;
             }
-            if let Some(mid_after) = lookup_mid(&p.symbol) {
-                let (bps, usd) = compute_markout(p.is_buy, p.fill_price, p.size, mid_after);
+            let (qfex, lighter) = lookup_mid(&p.symbol);
+            let lighter_result = lighter.map(|m| compute_markout(p.is_buy, p.fill_price, p.size, m));
+            let result = qfex.map(|m| compute_markout(p.is_buy, p.fill_price, p.size, m));
+            if let Some((_, usd)) = result {
                 *self.markout_usd_by_horizon.entry(p.horizon_secs).or_insert(Decimal::ZERO) += usd;
                 *self.markout_count_by_horizon.entry(p.horizon_secs).or_insert(0) += 1;
-                emitted.push(json!({
-                    "event": "markout",
-                    "ts_ms": now_ms,
-                    "trade_id": p.trade_id,
-                    "symbol": p.symbol,
-                    "horizon_secs": p.horizon_secs,
-                    "side": if p.is_buy { "BUY" } else { "SELL" },
-                    "fill_price": p.fill_price.to_string(),
-                    "size": p.size.to_string(),
-                    "ref_mid": mid_after.to_string(),
-                    "markout_bps": bps.round_dp(3).to_string(),
-                    "markout_usd": usd.round_dp(6).to_string(),
-                }));
+            } else {
+                *self.missing_markouts.entry(p.horizon_secs).or_default() += 1;
             }
+            emitted.push(json!({
+                "event": "markout",
+                "ts_ms": now_ms,
+                "trade_id": p.trade_id,
+                "symbol": p.symbol,
+                "horizon_secs": p.horizon_secs,
+                "side": if p.is_buy { "BUY" } else { "SELL" },
+                "fill_price": p.fill_price.to_string(),
+                "size": p.size.to_string(),
+                "delay_ms": now_ms - p.due_ms,
+                "ref_mid": qfex.map(|m| m.to_string()),
+                "markout_bps": result.map(|(bps, _)| bps.round_dp(3).to_string()),
+                "markout_usd": result.map(|(_, usd)| usd.round_dp(6).to_string()),
+                "lighter_mid": lighter.map(|m| m.to_string()),
+                "lighter_markout_bps": lighter_result.map(|(bps, _)| bps.round_dp(3).to_string()),
+                "lighter_markout_usd": lighter_result.map(|(_, usd)| usd.round_dp(6).to_string()),
+            }));
         }
         self.pending_markouts = remaining;
         emitted
@@ -308,6 +333,10 @@ impl DualLedger {
         json!({
             "event": "ledger_summary",
             "ts_ms": now_ms,
+            "markout_source": "QFEX",
+            "markout_samples": self.markout_count_by_horizon,
+            "missing_markouts": self.missing_markouts,
+            "missing_spread_samples": self.missing_spread_samples,
             "maker_fills": self.maker_fills,
             "taker_fills": self.taker_fills,
             "total_notional_usd": self.total_notional_usd.round_dp(2).to_string(),
@@ -354,7 +383,8 @@ mod tests {
     #[test]
     fn ledger_tracks_fill_and_markout_accurately() {
         let mut ledger = DualLedger::default();
-        let fill = FillRecord {
+        let mut fill = FillRecord {
+            from_snapshot: false,
             trade_id: "t-1".into(),
             order_id: "o-1".into(),
             client_order_id: "c-1".into(),
@@ -377,8 +407,24 @@ mod tests {
         assert_eq!(ledger.pending_markouts.len(), 3);
 
         // 1.5s 后结算 1s markout：价格涨到 62.20 (+0.10 * 0.50 = +$0.05)
-        let emitted = ledger.drain_due_markouts(11_500, |_| Some(Decimal::from_str("62.20").unwrap()));
+        let emitted = ledger.drain_due_markouts(11_500, |_| (Some(Decimal::from_str("62.20").unwrap()), None));
         assert_eq!(emitted.len(), 1);
+        let missing = ledger.drain_due_markouts(15_000, |_| (None, Some(63.into())));
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0]["markout_usd"].is_null());
+        assert!(missing[0]["lighter_markout_usd"].is_string());
+        assert_eq!(ledger.missing_markouts[&5], 1);
+        assert!(!ledger.markout_count_by_horizon.contains_key(&5));
+        let no_mid = ledger.record_fill(&fill, None, Some(63.into()), 16_000);
+        assert!(no_mid["spread_capture_usd"].is_null());
+        assert_eq!(ledger.missing_spread_samples, 1);
+        fill.from_snapshot = true;
+        let pending = ledger.pending_markouts.len();
+        let recovered = ledger.record_fill(&fill, Some(62.into()), Some(63.into()), 20_000);
+        assert!(recovered["mid_at_fill"].is_null());
+        assert!(recovered["lighter_mid_at_fill"].is_null());
+        assert_eq!(ledger.pending_markouts.len(), pending);
+        assert_eq!(ledger.maker_fills, 3);
         assert_eq!(emitted[0]["horizon_secs"], 1);
         assert_eq!(
             ledger.markout_usd_by_horizon.get(&1).copied().unwrap(),
