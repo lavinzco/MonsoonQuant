@@ -191,6 +191,7 @@ impl DualLedger {
         &mut self,
         fill: &FillRecord,
         mid_at_fill: Option<Decimal>,
+        lighter_mid_at_fill: Option<Decimal>,
         recv_ms: u64,
     ) -> Value {
         let is_buy = fill.side.eq_ignore_ascii_case("BUY");
@@ -235,6 +236,7 @@ impl DualLedger {
             "notional_usd": notional.round_dp(4).to_string(),
             "fee_usd": fill.fee_usd.to_string(),
             "mid_at_fill": mid_at_fill.map(|m| m.to_string()),
+            "lighter_mid_at_fill": lighter_mid_at_fill.map(|m| m.to_string()),
             "spread_capture_bps": sc_bps.round_dp(3).to_string(),
             "spread_capture_usd": sc_usd.round_dp(6).to_string(),
         })
@@ -282,6 +284,7 @@ impl DualLedger {
         realised_pnl_usd: Option<Decimal>,
         unrealised_pnl_usd: Option<Decimal>,
         net_funding_usd: Option<Decimal>,
+        positions: serde_json::Map<String, Value>,
         counters: &StrategyTelemetryCounters,
     ) -> Value {
         let mut rtt_map = serde_json::Map::new();
@@ -317,6 +320,7 @@ impl DualLedger {
             "realised_pnl_usd": realised_pnl_usd.map(|d| d.round_dp(4).to_string()),
             "unrealised_pnl_usd": unrealised_pnl_usd.map(|d| d.round_dp(4).to_string()),
             "net_funding_usd": net_funding_usd.map(|d| d.round_dp(4).to_string()),
+            "positions": positions,
             "reject_alo_cross": self.reject_alo_cross,
             "reject_reduce_only": self.reject_reduce_only,
             "reject_other": self.reject_other,
@@ -362,7 +366,12 @@ mod tests {
             is_maker: true,
             reduce_only: false,
         };
-        let _ev = ledger.record_fill(&fill, Some(Decimal::from_str("62.12").unwrap()), 10_000);
+        let _ev = ledger.record_fill(
+            &fill,
+            Some(Decimal::from_str("62.12").unwrap()),
+            None,
+            10_000,
+        );
         assert_eq!(ledger.maker_fills, 1);
         assert_eq!(ledger.total_spread_capture_usd, Decimal::from_str("0.01").unwrap());
         assert_eq!(ledger.pending_markouts.len(), 3);

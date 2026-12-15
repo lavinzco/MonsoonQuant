@@ -9,8 +9,8 @@ use crate::protocol::{
 use crate::telemetry::ledger::{ExecOpKind, FillRecord, StrategyTelemetryCounters};
 use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,6 +85,12 @@ pub struct AccountExecutionState {
     pub balance: Option<BalanceResponseEvent>,
     pub positions: HashMap<String, PositionState>,
     pub active_orders: HashMap<String, TrackedOrder>,
+    /// 进程级全局成交去重缓存（跨订单移除与重连保留，封顶 4096 条）
+    seen_trade_ids: HashSet<String>,
+    seen_trade_order: VecDeque<String>,
+    /// 最近订单已记账累计成交量缓存（按 client_order_id / order_id 索引，防撤单竞态漏记尾单）
+    recent_order_filled: HashMap<String, Decimal>,
+    recent_order_keys: VecDeque<String>,
 }
 
 impl AccountExecutionState {
@@ -117,6 +123,69 @@ impl AccountExecutionState {
             .get(symbol)
             .map(|p| p.holding_secs(now))
             .unwrap_or(0)
+    }
+
+    /// 导出目标标的真实持仓快照（供每分钟 ledger_summary 落盘复盘）
+    pub fn positions_snapshot(&self, symbols: &[String]) -> serde_json::Map<String, Value> {
+        let mut out = serde_json::Map::new();
+        for sym in symbols {
+            if let Some(p) = self.positions.get(sym) {
+                out.insert(
+                    sym.clone(),
+                    json!({
+                        "qty": p.qty.normalize().to_string(),
+                        "avg_px": p.average_price.map(|d| d.normalize().to_string()),
+                    }),
+                );
+            } else {
+                out.insert(sym.clone(), json!({"qty": "0", "avg_px": null}));
+            }
+        }
+        out
+    }
+
+    fn mark_trade_id_seen(&mut self, tid: &str) -> bool {
+        if !self.seen_trade_ids.insert(tid.to_string()) {
+            return false;
+        }
+        self.seen_trade_order.push_back(tid.to_string());
+        while self.seen_trade_order.len() > 4096 {
+            if let Some(old) = self.seen_trade_order.pop_front() {
+                self.seen_trade_ids.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn get_recent_filled(&self, cid: Option<&str>, oid: Option<&str>) -> Decimal {
+        let f_cid = cid
+            .and_then(|k| self.recent_order_filled.get(k))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let f_oid = oid
+            .and_then(|k| self.recent_order_filled.get(k))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        f_cid.max(f_oid)
+    }
+
+    fn set_recent_filled(&mut self, cid: Option<&str>, oid: Option<&str>, cum_filled: Decimal) {
+        for key in [cid, oid].into_iter().flatten() {
+            let entry = self
+                .recent_order_filled
+                .entry(key.to_string())
+                .or_insert(Decimal::ZERO);
+            if cum_filled > *entry {
+                *entry = cum_filled;
+            }
+            self.recent_order_keys.push_back(key.to_string());
+        }
+        while self.recent_order_keys.len() > 2048 {
+            if let Some(old) = self.recent_order_keys.pop_front() {
+                // 仅当不再在队列中出现时可清理，简化为直接移除（2048 足够覆盖数小时订单）
+                self.recent_order_filled.remove(&old);
+            }
+        }
     }
 
     /// 查找指定标的与方向的活跃订单（PendingPlace / Open / PendingCancel）
@@ -790,106 +859,192 @@ async fn apply_order_response(
     let mut emit_rtt: Option<(ExecOpKind, bool, f64)> = None;
     let mut remove_key = false;
     let mut retry_cancel: Option<(String, String, String)> = None;
+    let mut filled_update: Option<(Option<String>, Option<String>, Decimal)> = None;
 
     if let Some(ref k) = key {
-        let st_inner = &mut *st;
-        let active_orders = &mut st_inner.active_orders;
-        if let Some(tracked) = active_orders.get_mut(k) {
-            if let Some(oid) = &ord.order_id {
-                tracked.order_id = Some(oid.clone());
-            }
-            if tracked.state == LocalOrderState::Open {
-                tracked.last_update_ms = now;
-            }
-
-            // 检测成交增量（quantity - quantity_remaining 或 FILLED）
-            let total_q = ord.quantity.unwrap_or(tracked.qty);
-            let rem_q = ord.quantity_remaining.unwrap_or(total_q);
-            let cum_filled = (total_q - rem_q).max(Decimal::ZERO);
-            let delta_qty = cum_filled - tracked.filled_qty;
-
-            if delta_qty > Decimal::ZERO
-                || matches!(status_up.as_str(), "FILLED" | "PARTIALLY_FILLED")
-            {
-                let fill_qty = if delta_qty > Decimal::ZERO {
-                    delta_qty
-                } else if status_up == "FILLED" {
-                    (tracked.qty - tracked.filled_qty).max(Decimal::ZERO)
-                } else {
-                    Decimal::ZERO
-                };
-                if fill_qty > Decimal::ZERO {
-                    let tid = ord.trade_id.clone().unwrap_or_else(|| {
-                        format!(
-                            "{}-{}",
-                            tracked
-                                .order_id
-                                .as_deref()
-                                .unwrap_or(&tracked.client_order_id),
-                            cum_filled.normalize()
-                        )
-                    });
-                    if tracked.seen_trade_ids.insert(tid.clone()) {
-                        tracked.filled_qty = cum_filled.max(tracked.filled_qty + fill_qty);
-                        let is_maker = ord
-                            .order_type
-                            .as_deref()
-                            .map(|t| {
-                                t.eq_ignore_ascii_case("ALO") || t.eq_ignore_ascii_case("LIMIT")
-                            })
-                            .unwrap_or(true);
-                        emit_fill = Some(FillRecord {
-                            trade_id: tid,
-                            order_id: tracked.order_id.clone().unwrap_or_default(),
-                            client_order_id: tracked.client_order_id.clone(),
-                            symbol: tracked.symbol.clone(),
-                            side: ord.side.clone().unwrap_or_else(|| tracked.side.clone()),
-                            price: ord.price.unwrap_or(tracked.price),
-                            qty: fill_qty,
-                            fee_usd: Decimal::ZERO, // QFEX Maker 0 bps
-                            is_maker,
-                            reduce_only: ord.reduce_only || tracked.reduce_only,
-                        });
-                    }
+        let mut seen_tid_candidate: Option<(String, Decimal, OrderResponseEvent, TrackedOrder)> =
+            None;
+        {
+            let st_inner = &mut *st;
+            let active_orders = &mut st_inner.active_orders;
+            if let Some(tracked) = active_orders.get_mut(k) {
+                if let Some(oid) = &ord.order_id {
+                    tracked.order_id = Some(oid.clone());
                 }
-            }
-
-            if matches!(
-                status_up.as_str(),
-                "ACK" | "NEW" | "OPEN" | "ACCEPTED" | "PARTIALLY_FILLED"
-            ) {
-                if tracked.state == LocalOrderState::PendingPlace {
-                    let rtt_ms = tracked.place_sent_at.elapsed().as_secs_f64() * 1000.0;
-                    emit_rtt = Some((ExecOpKind::AddOrder, true, rtt_ms));
-                    tracked.state = LocalOrderState::Open;
+                if tracked.state == LocalOrderState::Open {
                     tracked.last_update_ms = now;
-                } else if tracked.state == LocalOrderState::PendingCancel {
-                    // PendingPlace 期间已发过撤单，现在晚到 ACK 拿到真实 order_id，立即补发一次按 order_id 撤单
-                    if let Some(oid) = tracked.order_id.clone() {
-                        tracked.cancel_sent_at = Some(Instant::now());
-                        tracked.last_update_ms = now;
-                        retry_cancel =
-                            Some((tracked.symbol.clone(), oid, tracked.client_order_id.clone()));
+                }
+
+                // 检测成交增量（quantity - quantity_remaining 或 FILLED）
+                let total_q = ord.quantity.unwrap_or(tracked.qty);
+                let rem_q = ord.quantity_remaining.unwrap_or(total_q);
+                let cum_filled = (total_q - rem_q).max(Decimal::ZERO);
+                let delta_qty = cum_filled - tracked.filled_qty;
+
+                if delta_qty > Decimal::ZERO
+                    || matches!(status_up.as_str(), "FILLED" | "PARTIALLY_FILLED")
+                {
+                    let fill_qty = if delta_qty > Decimal::ZERO {
+                        delta_qty
+                    } else if status_up == "FILLED" {
+                        (tracked.qty - tracked.filled_qty).max(Decimal::ZERO)
+                    } else {
+                        Decimal::ZERO
+                    };
+                    if fill_qty > Decimal::ZERO {
+                        let tid = ord.trade_id.clone().unwrap_or_else(|| {
+                            format!(
+                                "{}-{}",
+                                tracked
+                                    .order_id
+                                    .as_deref()
+                                    .unwrap_or(&tracked.client_order_id),
+                                cum_filled.normalize()
+                            )
+                        });
+                        if tracked.seen_trade_ids.insert(tid.clone()) {
+                            tracked.filled_qty = cum_filled.max(tracked.filled_qty + fill_qty);
+                            seen_tid_candidate =
+                                Some((tid, fill_qty, ord.clone(), tracked.clone()));
+                            filled_update = Some((
+                                Some(tracked.client_order_id.clone()),
+                                tracked.order_id.clone(),
+                                tracked.filled_qty,
+                            ));
+                        }
                     }
                 }
-            } else if (status_up.contains("CANCEL") && !status_up.contains("REJECT"))
-                || status_up == "EXPIRED"
-            {
-                if let Some(t_c) = tracked.cancel_sent_at {
-                    let rtt_ms = t_c.elapsed().as_secs_f64() * 1000.0;
-                    emit_rtt = Some((ExecOpKind::CancelOrder, true, rtt_ms));
+
+                if matches!(
+                    status_up.as_str(),
+                    "ACK" | "NEW" | "OPEN" | "ACCEPTED" | "PARTIALLY_FILLED"
+                ) {
+                    if tracked.state == LocalOrderState::PendingPlace {
+                        let rtt_ms = tracked.place_sent_at.elapsed().as_secs_f64() * 1000.0;
+                        emit_rtt = Some((ExecOpKind::AddOrder, true, rtt_ms));
+                        tracked.state = LocalOrderState::Open;
+                        tracked.last_update_ms = now;
+                    } else if tracked.state == LocalOrderState::PendingCancel {
+                        // PendingPlace 期间已发过撤单，现在晚到 ACK 拿到真实 order_id，立即补发一次按 order_id 撤单
+                        if let Some(oid) = tracked.order_id.clone() {
+                            tracked.cancel_sent_at = Some(Instant::now());
+                            tracked.last_update_ms = now;
+                            retry_cancel = Some((
+                                tracked.symbol.clone(),
+                                oid,
+                                tracked.client_order_id.clone(),
+                            ));
+                        }
+                    }
+                } else if (status_up.contains("CANCEL") && !status_up.contains("REJECT"))
+                    || status_up == "EXPIRED"
+                {
+                    if let Some(t_c) = tracked.cancel_sent_at {
+                        let rtt_ms = t_c.elapsed().as_secs_f64() * 1000.0;
+                        emit_rtt = Some((ExecOpKind::CancelOrder, true, rtt_ms));
+                    }
+                    remove_key = true;
+                } else if status_up == "FILLED" {
+                    remove_key = true;
+                } else if status_up.contains("REJECT") && !status_up.contains("CANCEL") {
+                    if tracked.state == LocalOrderState::PendingPlace {
+                        let rtt_ms = tracked.place_sent_at.elapsed().as_secs_f64() * 1000.0;
+                        emit_rtt = Some((ExecOpKind::AddOrder, false, rtt_ms));
+                    }
+                    remove_key = true;
                 }
-                remove_key = true;
-            } else if status_up == "FILLED" {
-                remove_key = true;
-            } else if status_up.contains("REJECT") && !status_up.contains("CANCEL") {
-                if tracked.state == LocalOrderState::PendingPlace {
-                    let rtt_ms = tracked.place_sent_at.elapsed().as_secs_f64() * 1000.0;
-                    emit_rtt = Some((ExecOpKind::AddOrder, false, rtt_ms));
-                }
-                remove_key = true;
             }
         }
+        if let Some((tid, fill_qty, ord_c, tracked_snap)) = seen_tid_candidate {
+            if st.mark_trade_id_seen(&tid) {
+                let is_maker = ord_c
+                    .order_type
+                    .as_deref()
+                    .map(|t| t.eq_ignore_ascii_case("ALO") || t.eq_ignore_ascii_case("LIMIT"))
+                    .unwrap_or(true);
+                emit_fill = Some(FillRecord {
+                    trade_id: tid,
+                    order_id: tracked_snap.order_id.unwrap_or_default(),
+                    client_order_id: tracked_snap.client_order_id,
+                    symbol: tracked_snap.symbol,
+                    side: ord_c.side.unwrap_or(tracked_snap.side),
+                    price: ord_c.price.unwrap_or(tracked_snap.price),
+                    qty: fill_qty,
+                    fee_usd: Decimal::ZERO, // QFEX Maker 0 bps
+                    is_maker,
+                    reduce_only: ord_c.reduce_only || tracked_snap.reduce_only,
+                });
+            }
+        }
+    } else if matches!(status_up.as_str(), "FILLED" | "PARTIALLY_FILLED")
+        || (ord.trade_id.is_some()
+            && ord.quantity.is_some()
+            && ord.quantity_remaining.is_some()
+            && ord.quantity.unwrap() > ord.quantity_remaining.unwrap())
+    {
+        // 尾单兜底补录：订单已因撤单/重连离开 active_orders，但交易所仍推送了未记账成交
+        if let (Some(sym), Some(side), Some(price), Some(total_q)) = (
+            ord.symbol.clone(),
+            ord.side.clone(),
+            ord.price,
+            ord.quantity,
+        ) {
+            let rem_q = ord.quantity_remaining.unwrap_or(Decimal::ZERO);
+            let cum_filled = (total_q - rem_q).max(Decimal::ZERO);
+            let prev_filled =
+                st.get_recent_filled(ord.client_order_id.as_deref(), ord.order_id.as_deref());
+            let fill_qty = (cum_filled - prev_filled).max(Decimal::ZERO);
+            if fill_qty > Decimal::ZERO {
+                let tid = ord.trade_id.clone().unwrap_or_else(|| {
+                    format!(
+                        "{}-{}",
+                        ord.order_id
+                            .as_deref()
+                            .or(ord.client_order_id.as_deref())
+                            .unwrap_or("untracked"),
+                        cum_filled.normalize()
+                    )
+                });
+                if st.mark_trade_id_seen(&tid) {
+                    filled_update = Some((
+                        ord.client_order_id.clone(),
+                        ord.order_id.clone(),
+                        cum_filled,
+                    ));
+                    let is_maker = ord
+                        .order_type
+                        .as_deref()
+                        .map(|t| t.eq_ignore_ascii_case("ALO") || t.eq_ignore_ascii_case("LIMIT"))
+                        .unwrap_or(true);
+                    info!(
+                        symbol = %sym,
+                        side = %side,
+                        price = %price,
+                        qty = %fill_qty,
+                        cum_filled = %cum_filled,
+                        prev_filled = %prev_filled,
+                        trade_id = %tid,
+                        "recovered untracked/tail order fill outside active_orders"
+                    );
+                    emit_fill = Some(FillRecord {
+                        trade_id: tid,
+                        order_id: ord.order_id.clone().unwrap_or_default(),
+                        client_order_id: ord.client_order_id.clone().unwrap_or_default(),
+                        symbol: sym,
+                        side,
+                        price,
+                        qty: fill_qty,
+                        fee_usd: Decimal::ZERO,
+                        is_maker,
+                        reduce_only: ord.reduce_only,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some((cid, oid, cum)) = filled_update {
+        st.set_recent_filled(cid.as_deref(), oid.as_deref(), cum);
     }
 
     if let Some(fill) = emit_fill {
@@ -1089,5 +1244,90 @@ mod tests {
             retry,
             Some(("MSTR".to_string(), "ex-oid-999".to_string(), "qf-MSTR".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn recovers_tail_fill_after_order_removed_without_double_counting() {
+        let (handle, _rx) = fixture().await;
+        let (tx, mut rx_ev) = broadcast::channel(16);
+
+        // 1. 首次部分成交 0.20 / 0.26（仍在 active_orders 中）
+        handle_trade_ws_message(
+            &json!({
+                "order_response": {
+                    "client_order_id": "qf-MSTR",
+                    "order_id": "oid-tail-1",
+                    "symbol": "MSTR",
+                    "side": "BUY",
+                    "status": "PARTIALLY_FILLED",
+                    "price": 60.0,
+                    "quantity": 0.26,
+                    "quantity_remaining": 0.06,
+                    "trade_id": "t-part-1",
+                    "type": "ALO"
+                }
+            }),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+
+        // 2. 模拟撤单竞态提前把订单移出 active_orders
+        handle.state.write().await.active_orders.remove("qf-MSTR");
+
+        // 3. 尾单 0.06 成交到达（FILLED, remaining=0）-> 应精准补录 0.06，不可重复记 0.26
+        handle_trade_ws_message(
+            &json!({
+                "order_response": {
+                    "client_order_id": "qf-MSTR",
+                    "order_id": "oid-tail-1",
+                    "symbol": "MSTR",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "price": 60.0,
+                    "quantity": 0.26,
+                    "quantity_remaining": 0.0,
+                    "trade_id": "t-part-2",
+                    "type": "ALO"
+                }
+            }),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+
+        // 4. 重复推送相同 trade_id -> 必须忽略
+        handle_trade_ws_message(
+            &json!({
+                "order_response": {
+                    "client_order_id": "qf-MSTR",
+                    "order_id": "oid-tail-1",
+                    "symbol": "MSTR",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "price": 60.0,
+                    "quantity": 0.26,
+                    "quantity_remaining": 0.0,
+                    "trade_id": "t-part-2",
+                    "type": "ALO"
+                }
+            }),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+
+        let mut fills = Vec::new();
+        while let Ok(ev) = rx_ev.try_recv() {
+            if let ExecEvent::Fill(f) = ev {
+                fills.push(f);
+            }
+        }
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].qty, Decimal::new(20, 2));
+        assert_eq!(fills[1].qty, Decimal::new(6, 2));
     }
 }

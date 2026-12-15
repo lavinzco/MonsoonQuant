@@ -45,6 +45,7 @@ min_requote_ms = 500
 inventory_aging_secs = 600
 # MSTR-USD RTH 1档深度 ~$1,998、点差 P50 3.30 bps；仅当 spread_ticks >= 3 时内缩 1 tick 抢队头
 allow_pennying = true
+lighter_max_spread_bps = "10.0"
 
 [[live_markets]]
 symbol = "NBIS-USD"
@@ -63,3 +64,5 @@ basis_defend_bps = "2.50"
 min_requote_ms = 500
 inventory_aging_secs = 600
 allow_pennying = false
+# NBIS 在 Lighter 盘中偶发 9-12 bps 点差跳宽，放宽至 15 bps 避免频繁清掉 QFEX 队头
+lighter_max_spread_bps = "15.0"

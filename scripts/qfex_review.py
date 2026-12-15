@@ -140,6 +140,14 @@ def render_report(events: Dict[str, List[Dict[str, Any]]], log_stats: Optional[D
             f"Unrealised={to_float(last_s.get('unrealised_pnl_usd')):+.4f} | "
             f"Funding={to_float(last_s.get('net_funding_usd')):+.4f}"
         )
+        pos_map = last_s.get("positions")
+        if isinstance(pos_map, dict) and pos_map:
+            pos_parts = []
+            for sym, info in sorted(pos_map.items()):
+                if isinstance(info, dict):
+                    pos_parts.append(f"{sym}={info.get('qty', '0')}@{info.get('avg_px') or '-'}")
+            if pos_parts:
+                lines.append("最新持仓: " + " | ".join(pos_parts))
         lv = int(last_s.get("lighter_valid_ticks") or 0)
         li = int(last_s.get("lighter_invalid_ticks") or 0)
         l_pct = (100.0 * lv / (lv + li)) if (lv + li) > 0 else 0.0

@@ -197,6 +197,9 @@ pub struct LiveMarketConfig {
     pub inventory_aging_secs: u64,
     #[serde(default)]
     pub allow_pennying: bool,
+    /// 可选分标的 Lighter 最大允许点差（bps）；未配置时回退至 [lighter_filter].max_spread_bps
+    #[serde(default)]
+    pub lighter_max_spread_bps: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -373,13 +373,17 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     }
                     Ok(ExecEvent::Fill(fill)) => {
                         let now = now_ms();
-                        let ref_mid = match lighter_store.get_signal(&fill.symbol, now).await {
-                            Some(sig) if sig.ws_age_ms <= filter_cfg.max_ws_age_ms => Some(sig.mid),
-                            _ => qfex_store.get(&fill.symbol).await.map(|b| b.mid()),
-                        };
+                        // 同所 QFEX mid 优先作为点差捕获基准，剥离 Lighter-QFEX 静态跨所基差
+                        let qfex_mid = qfex_store.get(&fill.symbol).await.map(|b| b.mid());
+                        let lighter_mid = lighter_store
+                            .get_signal(&fill.symbol, now)
+                            .await
+                            .filter(|sig| sig.ws_age_ms <= filter_cfg.max_ws_age_ms)
+                            .map(|sig| sig.mid);
+                        let ref_mid = qfex_mid.or(lighter_mid);
                         let ev_json = {
                             let mut l = ledger.write().await;
-                            l.record_fill(&fill, ref_mid, now)
+                            l.record_fill(&fill, ref_mid, lighter_mid, now)
                         };
                         append_ledger_jsonl(&ledger_path, &ev_json);
                         symbols_to_eval.push(fill.symbol);
@@ -458,14 +462,15 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 let now = now_ms();
                 let mut mids: HashMap<String, Decimal> = HashMap::new();
                 for sym in &symbols {
+                    // Markout 优先使用同所 QFEX mid，避免跨所静态基差污染 1s/5s/30s 统计
+                    if let Some(b) = qfex_store.get(sym).await {
+                        mids.insert(sym.clone(), b.mid());
+                        continue;
+                    }
                     if let Some(sig) = lighter_store.get_signal(sym, now).await {
                         if sig.ws_age_ms <= filter_cfg.max_ws_age_ms {
                             mids.insert(sym.clone(), sig.mid);
-                            continue;
                         }
-                    }
-                    if let Some(b) = qfex_store.get(sym).await {
-                        mids.insert(sym.clone(), b.mid());
                     }
                 }
                 let emitted = {
@@ -478,18 +483,19 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
             }
             _ = summary_interval.tick() => {
                 let now = now_ms();
-                let (eq, rpnl, upnl, fund) = {
+                let (eq, rpnl, upnl, fund, pos_snap) = {
                     let st = exec_handle.state.read().await;
                     (
                         st.equity_usd(),
                         st.balance.as_ref().and_then(|b| b.realised_pnl),
                         st.balance.as_ref().and_then(|b| b.unrealised_pnl),
                         st.balance.as_ref().and_then(|b| b.net_funding),
+                        st.positions_snapshot(&symbols),
                     )
                 };
                 let summary = {
                     let l = ledger.read().await;
-                    l.build_summary(now, eq, rpnl, upnl, fund, &counters)
+                    l.build_summary(now, eq, rpnl, upnl, fund, pos_snap, &counters)
                 };
                 append_ledger_jsonl(&ledger_path, &summary);
                 info!(summary = %summary, "ledger_summary");
@@ -542,10 +548,14 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
             };
             let lighter_sig = lighter_store.get_signal(&sym, now).await;
 
-            // 更新 60s 基差 EMA
+            // 更新 60s 基差 EMA（使用分标的 lighter_max_spread_bps 覆盖）
+            let eff_max_spread = tracker
+                .cfg
+                .lighter_max_spread_bps
+                .unwrap_or(filter_cfg.max_spread_bps);
             if let Some(ref sig) = lighter_sig {
                 if sig.ws_age_ms <= filter_cfg.max_ws_age_ms
-                    && sig.spread_bps <= filter_cfg.max_spread_bps
+                    && sig.spread_bps <= eff_max_spread
                 {
                     let dt = if tracker.last_basis_ts_ms == 0 {
                         0.0

@@ -133,10 +133,11 @@ pub fn update_basis_ema(
 
 /// 校验 Lighter 快锚健康度并给出细化原因：
 /// 1. 链路断流或未初始化由 ws_age_ms <= max_ws_age_ms 判定（单标的盘口安静不误判为离线）
-/// 2. 自身点差过宽或 150ms 极端跳变单独归因
+/// 2. 自身点差过宽或 150ms 极端跳变单独归因（支持分标的 max_spread_bps 覆盖）
 pub fn check_lighter_signal(
     sig: Option<&FastAnchorSignal>,
     filter: &LighterFilterConfig,
+    max_spread_bps_override: Option<Decimal>,
 ) -> Result<(), &'static str> {
     let Some(s) = sig else {
         return Err("LIGHTER_WS_OFFLINE");
@@ -144,7 +145,8 @@ pub fn check_lighter_signal(
     if s.mid <= Decimal::ZERO || s.ws_age_ms > filter.max_ws_age_ms {
         return Err("LIGHTER_WS_OFFLINE");
     }
-    if s.spread_bps < Decimal::ZERO || s.spread_bps > filter.max_spread_bps {
+    let eff_max_spread = max_spread_bps_override.unwrap_or(filter.max_spread_bps);
+    if s.spread_bps < Decimal::ZERO || s.spread_bps > eff_max_spread {
         return Err("LIGHTER_SPREAD_ABNORMAL");
     }
     if s.ret_150ms_bps.abs() > filter.max_abs_ret_150ms_bps {
@@ -260,7 +262,7 @@ pub fn evaluate_quote(
         };
     }
 
-    let lighter_check = check_lighter_signal(lighter, filter);
+    let lighter_check = check_lighter_signal(lighter, filter, mcfg.lighter_max_spread_bps);
     let lighter_valid = lighter_check.is_ok();
     if let Err(reason) = lighter_check {
         if risk.require_lighter_online {
@@ -488,6 +490,7 @@ mod tests {
             min_requote_ms: 500,
             inventory_aging_secs: 600,
             allow_pennying: false,
+            lighter_max_spread_bps: None,
         }
     }
 
@@ -678,6 +681,31 @@ mod tests {
         match evaluate_quote(&spec, &mcfg, &risk, &filter, &book, Some(&ws_dead), &st, true) {
             QuoteAction::CancelAllHalt { reason } => assert_eq!(reason, "LIGHTER_WS_OFFLINE"),
             other => panic!("expected CancelAllHalt, got {other:?}"),
+        }
+
+        // 分标的 lighter_max_spread_bps 覆盖：全局 8bps，单标的设 15bps，11bps 点差不误熔断
+        let wide_nbis = FastAnchorSignal {
+            spread_bps: Decimal::from(11),
+            ..quiet_live
+        };
+        match evaluate_quote(&spec, &mcfg, &risk, &filter, &book, Some(&wide_nbis), &st, true) {
+            QuoteAction::CancelAllHalt { reason } => assert_eq!(reason, "LIGHTER_SPREAD_ABNORMAL"),
+            other => panic!("expected LIGHTER_SPREAD_ABNORMAL without override, got {other:?}"),
+        }
+        let mut mcfg_override = mcfg;
+        mcfg_override.lighter_max_spread_bps = Some(Decimal::from(15));
+        match evaluate_quote(
+            &spec,
+            &mcfg_override,
+            &risk,
+            &filter,
+            &book,
+            Some(&wide_nbis),
+            &st,
+            true,
+        ) {
+            QuoteAction::Quote { lighter_valid, .. } => assert!(lighter_valid),
+            other => panic!("expected Quote with 15bps override, got {other:?}"),
         }
     }
 }
