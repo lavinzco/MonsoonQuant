@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Carry Lab · 跨所策略研究</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f7;color:#142e3a;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header{background:#112e3b;color:white}main,.bar{width:min(1360px,94%);margin:auto}.bar,.row,.ctrl,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:12px}.bar,.row{justify-content:space-between}.bar{padding:16px 0;font-weight:600;letter-spacing:1px}.logo{display:inline-flex;align-items:center;gap:10px;font-size:18px}.bar small{color:#afd1d4;font-size:12px}main{padding:23px 0 50px}h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:.5px}h2{font-size:16px}p,small,.muted{color:#58707b;font-size:12px}select,button{font:inherit;color:inherit;border:1px solid #d4dfe4;border-radius:7px;background:white;padding:7px 10px;cursor:pointer}button:hover,select:hover{border-color:#078276}button.on{color:white;background:#11665f;border-color:#11665f}.switch{display:flex;gap:4px}.ctrl{gap:8px}#notice{border-left:3px solid #bf8629;background:#fff6e4;padding:9px 14px;margin-top:16px;color:#805316;font-size:13px}
+section,.cards{background:white;border:1px solid #dee6ea;border-radius:12px;padding:18px;min-width:0;margin-top:16px}.cards,.grid{display:grid;grid-template-columns:repeat(5,1fr)}.cards{padding:16px 0}.cards div{padding:0 18px;border-right:1px solid #e3eaee}.cards div:last-child{border:0}strong{display:block;font-size:23px;line-height:1.65;font-weight:600}.grid{grid-template-columns:1.45fr 1fr;gap:16px}.even{grid-template-columns:1fr 1fr}.legend{font-size:12px;gap:18px;color:#58707b;margin:12px 0}.legend b{display:inline-block;width:18px;vertical-align:middle;border-top:3px solid #008879;margin-right:6px}.legend b.fixed{border-top:3px dashed #6855bf}.plot{position:relative;margin:10px 0;min-height:145px}.plot svg{display:block;width:100%;overflow:visible}.plot text{font:11px "Segoe UI",sans-serif;fill:#59717c}.tip{position:absolute;pointer-events:none;background:#102f3bf2;padding:8px 12px;color:white;border-radius:6px;font-size:12px;white-space:pre;top:5px;z-index:1}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;margin:10px 0;font-size:13px}td,th{padding:10px;text-align:right;border-bottom:1px solid #eaf0f2}th{font-size:12px;color:#536974;font-weight:500}td:first-child,th:first-child{text-align:left}#heat td{padding:3px;border:0;text-align:center}#heat th{text-align:center;border:none}#heat button{border:2px solid transparent;min-width:62px;width:100%;padding:13px 8px}#heat button.active{border-color:#173748;font-weight:700}#heat button:hover{border-color:#158b7e}.pos{color:#007365}.neg{color:#b44437}.rail{display:inline-block;width:70px;height:6px;background:#edf1f5;border-radius:5px;margin-left:9px;vertical-align:middle}.rail i{display:block;height:100%;border-radius:5px;background:#149182}.note{padding:14px 0 0;line-height:1.9}.empty{padding:50px 15px;background:#f6f8fa;text-align:center;color:#58707b}.key{font-size:11px;background:#d9f1ec;color:#00685e;padding:4px 9px;border-radius:5px}details{margin-top:16px;color:#536974}summary{cursor:pointer}
+@media(max-width:930px){.grid{grid-template-columns:1fr;gap:0}.cards{grid-template-columns:repeat(2,1fr);row-gap:15px}.cards div{border:none}.ctrl select{max-width:90vw}strong{font-size:20px}section{padding:13px}h1{font-size:22px}.bar small{letter-spacing:0}}
+</style>
+<header><div class="bar"><div class="logo"><svg width="30" height="28" viewBox="0 0 30 28"><path d="M1 22L10 10L16 17L28 3M1 27L10 19L16 25L28 12" fill="none" stroke="#54ddbf" stroke-width="3"/></svg>CARRY LAB</div><small>BULK × LIGHTER　 /　 离线模拟研究</small></div></header>
+<main>
+<div class="row"><div><h1>跨所策略压力测试</h1><p id="summary"></p></div>
+<div class="ctrl"><select id="pair" aria-label="参数组合"></select><div class="switch"><button id="rotate">动态轮动</button><button id="fixed">固定持仓</button></div></div></div>
+<div id="notice"></div>
+<div id="cards" class="cards"></div>
+<div class="grid">
+<section><div class="row"><h2>账户轨迹</h2><select id="metric" aria-label="曲线指标"><option value="1">账户权益 · USD</option><option value="2">当前回撤 · USD</option><option value="3">单边预留比例 · %</option><option value="4">裸敞口 · USD</option></select></div>
+<div class="legend"><span><b></b>动态轮动</span><span><b class="fixed"></b>固定持仓</span><span id="time"></span></div>
+<div class="plot" id="curve"></div><p id="curveNote"></p></section>
+<section><div class="row"><h2>参数热力图</h2><div class="ctrl"><select id="amount" aria-label="目标金额"></select><select id="color" aria-label="热力图指标"><option value="net">净损益 $</option><option value="closed">已平仓 $</option><option value="dd">最大回撤 $</option><option value="fill_pct">成交率 %</option><option value="quoted">有效报价次数</option><option value="too_small">金额不足次数</option></select></div></div>
+<div id="heat" class="scroll"></div><p id="heatNote"></p></section></div>
+<div class="grid even">
+<section><div class="row"><h2>对冲延迟敏感度</h2><span class="key" id="delayLabel"></span></div><div class="plot" id="delay"></div><p>横轴为延迟（ms），纵轴为净损益（USD）。延迟同时作用于对冲与退出。</p></section>
+<section><div class="row"><h2>滑点与盈亏平衡</h2><span class="key" id="slipLabel"></span></div><div class="plot" id="slip"></div><p id="balance"></p></section>
+</div>
+<section><div class="row"><h2>持仓策略对照</h2><span id="compareLabel" class="key"></span></div><div id="compare" class="scroll"></div><p>固定组只关闭主动换仓，保留到期和费差反转退出。净差包含未平仓估值。回撤越大表示损失越大。</p></section>
+<section><div class="row"><h2>标的贡献与报价覆盖</h2><span id="marketLabel" class="key"></span></div><div id="markets" class="scroll"></div><p>按净损益降序。毛价格损益含持仓估值，另计资金费、手续费和模拟额外滑点。展开下方诊断可查看报价被拒原因。</p>
+<details><summary>行情质量与成交后价格变化</summary><div id="quality" class="scroll"></div><p>成交后变化单位 bp，括号内是有效成交笔数。负值表示不利变化。仅观察 Bulk 中间价。</p></details></section>
+<p class="note" id="foot"></p></main>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), data=JSON.parse($('data').textContent), scores=data.scenarios;
+const labels={rotate:'动态轮动',fixed:'固定持仓'}, modes=Object.keys(labels), colors=['#008879','#6855bf'];
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const fmt=(n,d=4)=>!Number.isFinite(n)?'—':n.toLocaleString('en-US',{maximumFractionDigits:d});
+const money=n=>'<span class="'+(n>0?'pos':n<0?'neg':'')+'">'+fmt(n)+'</span>';
+const delta=(a,b)=>a==null||b==null?null:a-b;
+const unique=a=>[...new Set(a)].sort((a,b)=>a-b);
+const tbl=(heads,rows)=>'<table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+const clock=(t,day=false)=>new Date(t*1000+28800000).toISOString().slice(day?5:11,19).replace('T',' ');
+const base=scores.filter(r=>r.mode==='rotate');
+let mode='rotate';
+for(const r of base)$('pair').add(new Option([r.pair,r.delay_ms+' ms',r.slip_bp+' bp','$'+r.usd].join('  ·  '),r.pair));
+for(const a of unique(base.map(r=>r.usd)))$('amount').add(new Option('$'+a,a));
+if(!scores.some(r=>r.fills))$('color').value='quoted';
+function chart(id,series,isTime=false){
+ const box=$(id), pts=series.flat(), valid=pts.filter(p=>p[1]!=null);
+ if(!valid.length){box.innerHTML='<div class="empty">'+(pts.length?'没有可用估值':'旧报告未保存曲线，请用新版 stress.py 重放行情')+'</div>';return}
+ const w=Math.max(245,box.clientWidth),h=isTime?210:165,L=73,R=26,T=14,B=h-28;
+ const xs=unique(pts.map(p=>p[0])),ys=valid.map(p=>p[1]),lo=Math.min(...ys),hi=Math.max(...ys);
+ const pad=hi===lo?(lo===0?0.01:Math.min(1,Math.abs(lo)*.01)):(hi-lo)*.12;
+ const x=v=>L+(w-R-L)*(xs.length===1 ? 0.5 : (v-xs[0])/(xs.at(-1)-xs[0]));
+ const y=v=>T+(B-T)*(hi+pad-v)/(hi-lo+2*pad);
+ let svg='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="'+(isTime?'账户变化':'参数与净损益')+'">';
+ for(let i=0;i<=4;i++){
+  let v=lo-pad+(hi-lo+2*pad)*i/4,py=y(v);
+  svg+='<path stroke="#e1e9ed" d="M'+L+' '+py+'H'+(w-R)+'"/><text x="'+(L-8)+'" y="'+(py+4)+'" text-anchor="end">'+fmt(v,5)+'</text>';
+ }
+ if(lo<=0&&hi>=0)svg+='<path stroke="#93aab5" stroke-dasharray="3 3" d="M'+L+' '+y(0)+'H'+(w-R)+'"/>';
+ const ticks=Math.min(xs.length,Math.max(2,Math.floor((w-L-R)/(isTime?100:60))));
+ for(let i=0;i<ticks;i++){
+  const v=xs[Math.round(i*(xs.length-1)/Math.max(1,ticks-1))];
+  svg+='<text x="'+x(v)+'" y="'+(h-6)+'" text-anchor="middle">'+(isTime?clock(v):fmt(v))+'</text>';
+ }
+ series.forEach((line,j)=>{
+  let path='',move=true;
+  for(const [a,b] of line){
+   if(b==null){move=true;continue}
+   path+=(move?'M':'L')+x(a)+' '+y(b);move=false;
+   if(!isTime||line.length===1)svg+='<circle cx="'+x(a)+'" cy="'+y(b)+'" r="'+(j?2.4:4.2)+'" fill="'+colors[j]+'"/>';
+  }
+  svg+='<path fill="none" stroke="'+colors[j]+'" stroke-width="'+(j?1.8:2.6)+'" '+(j?'stroke-dasharray="6 5"':'')+' d="'+path+'"/>';
+ });
+ box.innerHTML=svg+'<line id="'+id+'Line" y1="'+T+'" y2="'+B+'" stroke="#9aaeb8" visibility="hidden"/></svg><div hidden class="tip"></div>';
+ const tip=box.querySelector('.tip'),cursor=$(id+'Line');
+ box.onpointermove=e=>{
+  const offset=e.clientX-box.getBoundingClientRect().left;
+  const closest=a=>a.reduce((u,v)=>Math.abs(x(u)-offset)<=Math.abs(x(v)-offset)?u:v);
+  const t=closest(xs);
+  tip.textContent=(isTime?clock(t,true):fmt(t))+'\n'+series.map((line,i)=>{
+   if(!line.length)return labels[modes[i]]+' —';
+   const a=closest(line.map(p=>p[0]));
+   return labels[modes[i]]+'  '+fmt(line.find(p=>p[0]===a)[1],6)+(isTime&&a!==t?'  @'+clock(a):'');
+  }).join('\n');
+  tip.hidden=false;tip.style.left=Math.max(0,Math.min(w-tip.offsetWidth,x(t)+10))+'px';
+  cursor.setAttribute('visibility','visible');cursor.setAttribute('x1',x(t));cursor.setAttribute('x2',x(t));
+ };
+ box.onpointerleave=()=>{tip.hidden=true;cursor.setAttribute('visibility','hidden')};
+}
+function draw(){
+ const group=m=>scores.find(r=>r.pair===$('pair').value&&r.mode===m);
+ const a=group('rotate'),b=group('fixed'),r=group(mode);
+ const rows=scores.filter(s=>s.mode===mode&&s.usd===r.usd);
+ const markets=data.markets.filter(m=>m.case===r.case).sort((x,y)=>(y.net??-Infinity)-(x.net??-Infinity));
+ for(const m of modes){$(m).classList.toggle('on',m===mode);$(m).setAttribute('aria-pressed',m===mode)}
+ $('amount').value=r.usd;
+ $('summary').textContent=clock(r.start,true)+' — '+clock(r.end,true)+' 香港时间　·　'+fmt(r.scans)+' 次扫描　·　'+base.length+' 组配对实验';
+ const warn=[r.flags,r.too_small?r.too_small+' 次金额不足，'+r.quoted_symbols+' / '+markets.length+' 个标的可报价':'',!a.rotation_closes?'未完成轮动，暂无法判断换仓效果':'',r.scan_gaps?r.scan_gaps+' 次扫描间隔超过 2 秒':'',!a.closes||!b.closes?'缺少双方完整平仓对照':''].filter(Boolean);
+ $('notice').textContent=warn.join('　·　');$('notice').hidden=!warn.length;
+ const cards=[['净损益 · USD',money(r.net),'已平仓 '+fmt(r.closed)],['最大回撤 · USD',fmt(r.dd),'期末权益 '+fmt(r.equity)],['估算资金费 · USD',money(r.funding),'手续费 '+fmt(r.fees)],['订单成交率',r.fill_pct==null?'—':fmt(r.fill_pct,2)+'%',r.submits?fmt(r.filled_orders)+' / '+fmt(r.submits)+' 张有成交':'尚未提交订单'],['峰值裸敞口 · USD',fmt(r.peak),'平均单边预留 '+fmt(r.mean_reserved_pct,2)+'%']];
+ $('cards').innerHTML=cards.map(([k,v,h])=>'<div><small>'+k+'</small><strong>'+v+'</strong><small>'+h+'</small></div>').join('');
+ const metric=Number($('metric').value);
+ const series=[a,b].map(s=>(data.traces[s.case]||[]).map(p=>[p[0],p[metric]]));
+ $('time').textContent='香港时间';
+ chart('curve',series,true);
+ $('curveNote').textContent='长录制按段保留极值。悬停查看最近采样点，两条曲线相同时会重叠。'+(a.unmarked||b.unmarked?' 部分权益估值缺失。':'');
+ const z=$('color').value,delays=unique(scores.map(s=>s.delay_ms)),slips=unique(scores.map(s=>s.slip_bp));
+ const scale=Math.max(1e-10,...rows.map(s=>Math.abs(s[z]??0)));
+ $('heat').innerHTML=tbl(['ms / bp',...slips.map(v=>fmt(v))],delays.map(d=>[fmt(d),...slips.map(l=>{
+  const s=rows.find(s=>s.delay_ms===d&&s.slip_bp===l);
+  if(!s)return '<span class="muted">未测</span>';
+  const v=s[z],bad=v<0||z==='dd'||z==='too_small';
+  const color=v==null||v===0?'#f0f4f6':'rgba('+(bad?'226,112,83':'18,171,144')+','+(.08+.36*Math.abs(v)/scale)+')';
+  return '<button class="'+(s===r?'active':'')+'" data-id="'+esc(s.pair)+'" style="background:'+color+'" title="'+esc(s.flags||s.pair)+'">'+fmt(v)+'</button>';
+ })]));
+ $('heatNote').textContent='行是延迟，列是滑点。点击格子切换组合。色深按当前金额内的绝对值缩放，灰色表示零或缺失（—）。';
+ const axis=k=>scores.filter(s=>s.mode===mode&&s.usd===r.usd&&s[k]===r[k]);
+ function sensitivity(id,k,other){
+   const level=axis(other).sort((x,y)=>x[k]-y[k]);
+   chart(id,modes.map(m=>level.map(s=>[s[k],scores.find(u=>u.pair===s.pair&&u.mode===m).net])));
+   return level;
+ }
+ $('delayLabel').textContent='$'+r.usd+' · '+r.slip_bp+' bp';
+ $('slipLabel').textContent='$'+r.usd+' · '+r.delay_ms+' ms';
+ sensitivity('delay','delay_ms','slip_bp');
+ const level=sensitivity('slip','slip_bp','delay_ms');
+ const ok=s=>s.net!=null&&s.closes>0&&!s.unmarked&&!s.missing_rates&&!s.open_groups;
+ const intervals=[];
+ level.forEach((s,i)=>{
+   if(!ok(s))return;
+   if(Math.abs(s.net)<1e-9)intervals.push(s.slip_bp+' bp');
+   const prev=level[i-1];
+   if(prev&&ok(prev)&&Math.abs(prev.net)>=1e-9&&Math.abs(s.net)>=1e-9&&s.net*prev.net<0)intervals.push(prev.slip_bp+'–'+s.slip_bp+' bp');
+ });
+ $('balance').textContent='横轴为滑点（bp），纵轴为净损益（USD）。'+labels[mode]+(intervals.length?'的零值或变号区间为 '+intervals.join('、')+'，不做区间内插值。':'没有可确认的盈亏平衡区间，仅比较有平仓且期末无仓、估值完整的相邻点。');
+ $('compareLabel').textContent=a.rotation_closes+' 次轮动退出';
+ const keys=['net','closed','open_pnl','funding','fees','extra_slip','dd','closes','blocked_hedges'];
+ $('compare').innerHTML=tbl(['模式','净损益','已平仓','未平仓','资金费','手续费','额外滑点','最大回撤','平仓次数','对冲受阻'],[...[a,b].map(s=>[labels[s.mode],...keys.map(k=>fmt(s[k]))]),['动态 − 固定',...keys.map(k=>fmt(delta(a[k],b[k])))]]);
+ $('marketLabel').textContent=labels[mode]+' · '+r.pair;
+ $('markets').innerHTML=tbl(['标的','有效报价占比','挂单','成交笔数','平仓','毛价格损益','资金费','手续费','额外滑点','净损益'],markets.map(s=>{
+  const pct=100*s.quoted/s.scans;
+  return [esc(s.symbol),fmt(pct,1)+'%<span class="rail"><i style="width:'+pct+'%"></i></span>',fmt(s.submits),fmt(s.fills),fmt(s.closes),fmt(s.gross_price),fmt(s.funding),fmt(s.fees),fmt(s.extra_slip),money(s.net)];
+ }));
+ $('quality').innerHTML=tbl(['标的','断线','1 秒','5 秒','30 秒','60 秒','报价检查异常'],markets.map(s=>[esc(s.symbol),data.feeds.filter(f=>f.symbol===s.symbol).reduce((n,f)=>n+Number(f.gap),0),...[1,5,30,60].map(t=>fmt(s['bp_'+t+'s'])+' ('+fmt(s['n_'+t+'s'])+')'),esc(s.quote_errors||'—')]));
+ $('foot').textContent='模拟初始权益 10,000 USD　·　持仓 '+r.hours+' h　·　最多 '+r.slots+' 组　·　Lighter 吃单费 '+r.light_fee_bp+' bp　·　轮动缓冲 '+a.buffer_bp+' bp。预留比例按单边目标额度除以初始权益计算，不代表实际保证金使用率。所有组合使用相同行情，资金费按整点估算。';
+}
+for(const m of modes)$(m).onclick=()=>{mode=m;draw()};
+for(const id of ['pair','metric','color'])$(id).onchange=draw;
+$('amount').onchange=()=>{
+ const r=base.find(s=>s.pair===$('pair').value), available=base.filter(s=>s.usd===Number($('amount').value));
+ $('pair').value=(available.find(s=>s.delay_ms===r.delay_ms&&s.slip_bp===r.slip_bp)||available[0]).pair;draw();
+};
+$('heat').onclick=e=>{if(e.target.dataset.id){$('pair').value=e.target.dataset.id;draw()}};
+window.onresize=()=>requestAnimationFrame(draw);
+draw();
+</script></html>
