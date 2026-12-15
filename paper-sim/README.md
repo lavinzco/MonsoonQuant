@@ -69,9 +69,80 @@ python prepare_tape.py ../audit/us500-24h-1213/part-0001.jsonl logs/legacy-01
 运行 `cargo test --locked` 及 `python tests/test_prepare.py` 验证撮合、断档、双源本地录制和离线回放。
 
 ## Limitations
-- BULK live and replay reuse the quote engine, Lighter basis and momentum trackers and RiskGuard. Post-fill cooldown, imbalance and trade-flow adjustments are simulated on the quote timer. Token buckets, network acknowledgements, private account reconciliation, funding and the full set of event-driven cancels are outside this model.
+- BULK paper-live and replay reuse the quote engine, Lighter trackers and RiskGuard. Strict dual-feed runs evaluate fast cancels on book, trade and reference events. Quote and cancel budgets use the replay clock. These approximate exchange execution. Network acknowledgements, private account reconciliation, funding and the exact live queue remain outside this model.
 - Arcus public data has only the top of book, and its trades carry no size. Queue modelling is therefore at the top level only, and trade volume is inferred from BBO size drops that coincide with trades.
 - BULK replay treats public trade side true as buyer-initiated based on a limited paired sample. The exchange timestamp filters out prints before activation. Delayed prints received after a completed cancellation cannot recover that order.
 - If a delta arrives before its matching trade, that decrease is briefly counted as a cancel, which slightly overstates queue advance.
 - Our own orders do not impact the simulated market.
 - The synthetic market is only for checking the pipeline. Its PnL numbers mean nothing.
+
+## BULK offline order diagnostics
+
+Run the same dual-feed tape and configuration with different log paths for each trial.
+
+```powershell
+cargo run --release --bin paper_bulk -- --mode replay --tape session.jsonl --probe shadow --log shadow.jsonl
+python probe_report.py shadow.jsonl
+```
+
+Omit `--probe` for the original baseline. `shadow` observes active orders on eligible
+quote ticks without changing decisions. Short-lived orders can miss all observations.
+The other modes change simulated orders only. They target opening exposure, including
+the excess quantity of a reversal. Test with single-level quotes.
+
+* `basis` blocks an adverse move of at least 0.5 bp in Lighter minus BULK mid
+  relative to its previous 30 seconds of quote ticks. Missing or stale inputs reset warmup.
+* `gap` blocks when the same-side first two public levels are at least 0.5 bp apart.
+* `aged` withdraws opening exposure after five seconds of live queue time.
+  A new quote can enter on the next tick.
+* `no-flip` caps opposite-side replacements at the position, uses reduce-only and
+  skips subminimum replacements. Pending cancels can still fill.
+* `combined` applies all four interventions.
+
+The CSV counts distinct orders per log. Signal counts use first qualifying observations
+with opening exposure. `never_filled` includes orders that would have expired anyway.
+`later_fill` requires a fill received after the assumed cancellation deadline.
+`queue_progress` counts orders whose volume ahead had decreased at first alert.
+These are proxies, not measured avoidable losses. Exposure durations and reversals
+ignore positions below USD 1 at the last fill price. Dust is below the configured
+minimum notional. Compare separate segments independently as each starts flat.
+
+## Matching against a live ledger
+
+Run `python calibrate_bulk.py ledger.jsonl segment1.log segment2.log` for one
+scenario at a time. Supply completed, non-overlapping strict replay logs. Each
+private maker fill is paired with the nearest unused simulated fill of the same
+side and price within 200 ms. The script uses receipt timestamps and reports
+the smaller quantity as matched notional. Status for unmatched fills describes
+the simulated book at private receipt time. This does not identify the cause of
+a miss or reconstruct real queue priority. Align the strategy revision, start
+inventory, market rules, session and config before comparing performance.
+
+For future runs, `BULK_TRACE_QUOTES=1` enables an INFO log in the live BULK bot
+for each evaluated quote before budget checks. This increases log volume and
+records positions and quote prices. Keep those logs private. Compare to the
+`quote_trace` events of a shadow replay. A decision does not confirm acceptance.
+Live ledger fills also carry the raw venue timestamp.
+
+### 三路记录和逐笔核对
+
+1. 在实盘进程的启动环境设 `BULK_TRACE_QUOTES=1` 并保留 INFO 级 JSON 日志和私有成交账本。这个开关默认关闭，配置在进程启动时读取。确认日志有 `quote_trace_before_budget`。日志含仓位及报价，不要上传到公开仓库。
+2. 同步两台机器的时钟，按上面的录制命令保存双市场原始行情。发生断线时按上面的步骤切段。每段独立运行影子回放，配置与实盘一致。以下命令从 paper-sim 目录执行，假定日志放在 logs 下。
+
+```bash
+./target/release/paper_bulk --mode replay --probe shadow --config logs/session.toml --tape logs/us500-01.jsonl --log logs/shadow-01.jsonl
+python calibrate_bulk.py logs/ledger.jsonl logs/shadow-01.jsonl --live-trace logs/live.log > logs/calibration.csv
+```
+
+3. 同日重启产生多个实盘文件时，重复传入 `--live-trace`。同一场景的多个不重叠回放日志可以一起传入。旧账本可以省略 `--live-trace`，只做成交核对。命令使用 Python 3.11 或更新版本。
+
+成交匹配使用接收时间。决策对照截止于成交的交易所时间和接收时间中较早的一个，旧账本缺少交易所时间时退回接收时间。工具分别取本段内严格早于截止时刻的最后一次报价，默认最多向前看 500 ms，可用 `--max-age-ms` 修改。两侧决策可能处在不同报价周期，先检查 `live_age_ms` 和 `replay_age_ms`。
+
+* `status` 描述成交匹配。计算匹配金额时取两笔成交量的较小值。
+* `trace_status` 标出两边记录是否齐全。缺失或过期时不计算差异。
+* `differences` 列出买一、卖一、仓位、报价理由、成交方向的动作和该方向最优在场订单价格的差异。实盘动作取自限流前，`replay_allowed` 只表示模拟预算是否允许执行。不能由此推断实盘订单已被接受或撤销。
+
+The optional BULK setting `[quote].reduce_lead_minutes` (0–60, default 0)
+extends the start of both protected sessions when `open_close_reduce_only`
+is enabled. It can prevent new inventory before the windows. It cannot close
+positions below the minimum or prevent partial fills on existing orders.

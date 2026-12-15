@@ -84,6 +84,7 @@ pub struct QuoteDefense {
     pub is_premarket: bool,
     pub is_open_hour: bool,
     pub is_close_hour: bool,
+    pub in_reduce_lead: bool,
     /// 本地微结构毒性暂停（PostFill 900ms 冷却 / OBI / 扫盘），仅作用于非减仓侧
     pub pause_bid: bool,
     pub pause_ask: bool,
@@ -109,6 +110,7 @@ impl Default for QuoteDefense {
             is_premarket: false,
             is_open_hour: false,
             is_close_hour: false,
+            in_reduce_lead: false,
             pause_bid: false,
             pause_ask: false,
             lighter_pause_bid: false,
@@ -197,7 +199,7 @@ pub fn compute_quotes_with_defense(
     let open_hour_active = defense.is_open_hour && q_cfg.open_hour_defense_enabled;
     let session_reduce_only = !force_flatten
         && q_cfg.open_close_reduce_only
-        && (defense.is_open_hour || defense.is_close_hour);
+        && (defense.is_open_hour || defense.is_close_hour || defense.in_reduce_lead);
     let mut eff_min_spread_bps = if open_hour_active {
         q_cfg.min_spread_bps.max(q_cfg.open_hour_min_spread_bps)
     } else {
@@ -297,11 +299,12 @@ pub fn compute_quotes_with_defense(
         // Phase 2: 美东开盘首小时（09:30-10:30 ET）与尾盘（15:00-16:00 ET）切换为只减不加，
         // 精准切除占 81% 亏损的 2 小时毒流，同时保留完整减仓（含 1-Tick 插队）通道。
         if session_reduce_only {
-            if net_notional >= rules.min_notional {
+            // Check the executable, lot-rounded notional below, not the midpoint.
+            if inv.net_size > 0.0 {
                 allow_bid = false;
                 allow_ask = true;
                 ask_reduce_only = true;
-            } else if net_notional <= -rules.min_notional {
+            } else if inv.net_size < 0.0 {
                 allow_ask = false;
                 allow_bid = true;
                 bid_reduce_only = true;
@@ -555,14 +558,10 @@ pub fn compute_quotes_with_defense(
         }
     }
 
-    // 5. 计算合法单档数量（保证名义额严格 >= minNotional，减仓数量永不超过 |net_size|，并实现全区间碎仓两步必归零）：
-    // - 当 |net_notional| ∈ [1.02 * minNotional, 1.70 * target_notional]（如 $51..$238 或旧版 $51..$102，覆盖 1 整手 + 碎仓）：
-    //   减仓侧直接挂精确 `|net_size|`，一笔成交 100% 归零（终结 +$97.88 卖 $60 剩 +$37.88 的无限残留）；
-    // - 当 |net_notional| ∈ (0, 1.02 * minNotional)（消除旧版 [$12.5, $51) 跨零乒乓盲区）：
-    //   减仓侧挂 `target_notional + |net_size|`，一笔先翻成精确 1 标准整手（-target_notional / +target_notional），
-    //   紧接着下一笔落在上方精确归零区间（且自动激活 1-tick 抢队）一步清回 `0.00000000`！
+    // 按可执行价格和数量步长检查最低名义额。临界区间只允许精确减仓。
+    // 普通时段的不足额净额处理仍可能反手，保护窗口始终禁止反手。
     let target_notional = q_cfg.level_notional_usd.max(rules.min_notional * 1.08);
-    let exact_close_min_usd = rules.min_notional * 1.02;
+    let exact_close_min_usd = rules.min_notional;
     let exact_close_max_usd = target_notional * 1.70;
     let mut base_sz_bid = rules.round_size_up(target_notional / bid_l1);
     let mut base_sz_ask = rules.round_size_up(target_notional / ask_l1);
@@ -577,6 +576,11 @@ pub fn compute_quotes_with_defense(
                 let exact = rules.round_size_down(short_abs);
                 if exact * bid_l1 >= rules.min_notional {
                     base_sz_bid = exact;
+                    if short_notional_at_bid < rules.min_notional * 1.02 {
+                        bid_reduce_only = true;
+                    }
+                } else {
+                    allow_bid = false;
                 }
             } else if short_notional_at_bid > 0.0 && short_notional_at_bid < exact_close_min_usd {
                 base_sz_bid = rules.round_size_up((target_notional / bid_l1) + short_abs);
@@ -590,6 +594,11 @@ pub fn compute_quotes_with_defense(
                 let exact = rules.round_size_down(long_abs);
                 if exact * ask_l1 >= rules.min_notional {
                     base_sz_ask = exact;
+                    if long_notional_at_ask < rules.min_notional * 1.02 {
+                        ask_reduce_only = true;
+                    }
+                } else {
+                    allow_ask = false;
                 }
             } else if long_notional_at_ask > 0.0 && long_notional_at_ask < exact_close_min_usd {
                 base_sz_ask = rules.round_size_up((target_notional / ask_l1) + long_abs);
@@ -840,6 +849,7 @@ mod tests {
                 open_hour_min_spread_bps: 0.80,
                 open_hour_extra_edge_bps: 0.20,
                 open_close_reduce_only: false,
+                reduce_lead_minutes: 0,
                 premarket_defense_enabled: true,
                 premarket_min_spread_bps: 0.55,
                 premarket_extra_edge_bps: 0.15,
@@ -875,6 +885,37 @@ mod tests {
                 min_notional: 50.0,
             },
         )
+    }
+
+    #[test]
+    fn minimum_boundary_and_lead_never_flip() {
+        let (mut q, i, mut rules) = test_cfgs();
+        q.open_close_reduce_only = true;
+        q.enable_dust_netting = true;
+        rules.step_size = 1e-8;
+        let top = TopOfBook { bid_px: 99.99, ask_px: 100.01, bid_sz: 2., ask_sz: 2.,
+            mid_px: 100., spread_bps: 2. };
+        for direction in [-1., 1.] {
+            for (size, lead) in [(0.505, false), (0.505, true), (0.19, true)] {
+                let (d, _) = compute_quotes_with_defense(
+                    &top, &RefBasisState::default(),
+                    &InventoryState { net_size: direction * size, ..Default::default() },
+                    &rules, &HysteresisState::default(), &q, &i, QuoteMode::Normal,
+                    &QuoteDefense { in_reduce_lead: lead, ..Default::default() }, 0);
+                let (exit, entry) = if direction > 0. {
+                    (d.ask_action, d.bid_action)
+                } else { (d.bid_action, d.ask_action) };
+                if lead { assert!(matches!(entry, SideAction::CancelSide)); }
+                if size < 0.5 {
+                    assert!(matches!(exit, SideAction::CancelSide));
+                } else {
+                    let SideAction::Replace(levels) = exit else { panic!() };
+                    assert_eq!(levels.len(), 1);
+                    assert!(levels[0].reduce_only && levels[0].size <= size);
+                    assert!(levels[0].price * levels[0].size >= rules.min_notional);
+                }
+            }
+        }
     }
 
     #[test]

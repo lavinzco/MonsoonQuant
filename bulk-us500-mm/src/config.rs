@@ -291,6 +291,16 @@ pub fn is_us_market_close_hour_utc(now_utc: DateTime<Utc>) -> bool {
     (15 * 60..16 * 60 + 2).contains(&mins)
 }
 
+/// Optional lead time before either protected US session. No extension at the end.
+pub fn in_reduce_lead(now: DateTime<Utc>, minutes: u32) -> bool {
+    if minutes == 0 {
+        return false;
+    }
+    let next = now + chrono::Duration::minutes(minutes.into());
+    (is_us_market_open_hour_utc(next) && !is_us_market_open_hour_utc(now))
+        || (is_us_market_close_hour_utc(next) && !is_us_market_close_hour_utc(now))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     pub exchange: ExchangeConfig,
@@ -366,6 +376,8 @@ pub struct QuoteConfig {
     /// Phase 2：美东开盘首小时（09:30–10:30 ET）与尾盘含余震（15:00–16:02 ET）切换为只减不加（切除 81% 亏损源）
     #[serde(default = "default_open_close_reduce_only")]
     pub open_close_reduce_only: bool,
+    #[serde(default)]
+    pub reduce_lead_minutes: u32,
     /// 美东盘前（07:00–09:30 ET）防毒：抬高最小开仓点差并仅对加仓侧附加外退 edge，不拖慢减仓。
     #[serde(default = "default_premarket_defense_enabled")]
     pub premarket_defense_enabled: bool,
@@ -548,6 +560,7 @@ impl AppConfig {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file: {}", path.display()))?;
         let cfg: Self = toml::from_str(&raw).context("failed to parse TOML config")?;
+        anyhow::ensure!(cfg.quote.reduce_lead_minutes <= 60, "reduce_lead_minutes must be 0..=60");
         anyhow::ensure!(
             cfg.risk.ws_stale_timeout_ms > 0 && cfg.risk.l2_stale_timeout_ms > 0,
             "WS and L2 timeouts must be positive"
@@ -757,6 +770,12 @@ est_maker_rebate_bps = 0.5
         assert!(is_us_market_open_hour_utc(utc(2026, 7, 6, 14, 29)));
         assert!(!is_us_market_open_hour_utc(utc(2026, 7, 6, 14, 30)));
 
+        assert!(!in_reduce_lead(utc(2026, 12, 4, 19, 44), 15));
+        assert!(in_reduce_lead(utc(2026, 12, 4, 19, 45), 15));
+        assert!(!in_reduce_lead(utc(2026, 12, 4, 19, 45), 0));
+        assert!(!in_reduce_lead(utc(2026, 12, 5, 19, 45), 15));
+        assert!(in_reduce_lead(utc(2026, 7, 6, 13, 15), 15));
+        assert!(!in_reduce_lead(utc(2026, 7, 6, 13, 30), 15));
         // Close hour + 2min post-close aftershock (15:00–16:02 ET):
         // EST (UTC-5): 20:00–21:02 UTC (HKT 04:00–05:02)
         assert!(!is_us_market_close_hour_utc(utc(2026, 12, 4, 19, 59)));

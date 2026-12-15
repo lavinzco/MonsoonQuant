@@ -332,6 +332,30 @@ pub(super) async fn record(cli: &Cli, cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    #[test]
+    fn event_cancel_waits_for_latency_and_only_targets_live_side() {
+        let mut e = PaperExchange::new(SimConfig {
+            submit_latency_ms: 10, cancel_latency_ms: 15, ..Default::default()
+        }).unwrap();
+        e.apply_snapshot(0, &[(99., 1.)], &[(102., 1.)]);
+        let bid = e.submit(0, Side::Buy, 100., 1., false);
+        let ask = e.submit(0, Side::Sell, 101., 1., false);
+        assert!(!Session::cancel_live(&mut e, 1, Side::Buy, "test"));
+        e.step(10_000_000);
+        assert!(Session::cancel_live(&mut e, 10_000_000, Side::Buy, "test"));
+        assert!(!Session::cancel_live(&mut e, 11_000_000, Side::Buy, "test"));
+        e.step(24_999_999);
+        assert!(e.orders.contains_key(&bid));
+        e.step(25_000_000);
+        assert!(!e.orders.contains_key(&bid));
+        assert!(!e.orders[&ask].is_cancelling());
+    }
+}
+
 struct Session {
     origin: Instant,
     start: u64,
@@ -359,6 +383,8 @@ struct Session {
     snapshots: u64,
     refs: u64,
     stale: u64,
+    last_fast: [Option<u64>; 2],
+    fast_cancels: u64,
 }
 impl Session {
     fn new(start: u64, cfg: &AppConfig) -> Self {
@@ -409,6 +435,8 @@ impl Session {
             snapshots: 0,
             refs: 0,
             stale: 0,
+            last_fast: [None; 2],
+            fast_cancels: 0,
         }
     }
     fn instant(&self, now: u64) -> Instant {
@@ -423,11 +451,113 @@ impl Session {
                 .book
                 .l2_stale(t, Duration::from_millis(s.cfg.risk.l2_stale_timeout_ms))
     }
+    fn cancel_live(e: &mut PaperExchange, now: u64, side: Side, reason: &str) -> bool {
+        let ids: Vec<_> = e
+            .active_orders(side)
+            .into_iter()
+            .filter(|o| o.live)
+            .map(|o| o.id)
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        e.log(
+            json!({"ev":"fast_cancel","ts_ns":now,"reason":reason,"side":side.as_str(),"ids":ids}),
+        );
+        for id in ids {
+            e.cancel(now, id);
+        }
+        true
+    }
+
+    fn lighter_cancel(&mut self, now: u64, s: &mut Strategy, e: &mut PaperExchange) {
+        if s.flatten {
+            return;
+        }
+        let m = s.momentum;
+        for (side, cancel, reason) in [
+            (Side::Buy, m.cancel_bid, m.bid_cancel_reason),
+            (Side::Sell, m.cancel_ask, m.ask_cancel_reason),
+        ] {
+            if cancel && Self::cancel_live(e, now, side, reason) {
+                self.momentum
+                    .mark_cancel(side == Side::Buy, self.instant(now));
+                s.budget.emergency(now, &s.cfg.risk, 1);
+                self.fast_cancels += 1;
+            }
+        }
+    }
+
+    // Historical depth is external to the simulated orders. Removing their size
+    // from the tape would erase real queue volume.
+    fn bulk_cancel(&mut self, now: u64, s: &mut Strategy, e: &mut PaperExchange) {
+        if s.flatten || !e.orders.values().any(|o| o.live && !o.is_cancelling()) {
+            return;
+        }
+        let Some(top) = self.book.top_of_book() else {
+            return;
+        };
+        let r = &s.cfg.risk;
+        let t = self.instant(now);
+        let jump = r.vol_jump_halt_bps > 0.
+            && self
+                .book
+                .max_jump_bps(t, Duration::from_millis(r.vol_jump_window_ms))
+                >= r.vol_jump_halt_bps;
+        let flow = self.flow.evaluate(t);
+        let obi = self
+            .book
+            .weighted_obi_excluding(r.obi_levels, std::iter::empty());
+        let limit = if r.event_naked_expose_bps > 0. {
+            r.event_naked_expose_bps
+        } else {
+            0.22
+        };
+        for (idx, side, px) in [(0, Side::Buy, top.bid_px), (1, Side::Sell, top.ask_px)] {
+            if !jump && self.last_fast[idx].is_some_and(|last| now - last < 300_000_000) {
+                continue;
+            }
+            let direction = side.sign();
+            let reducing = e.portfolio.net_size * direction < -1e-12;
+            let exposed = e.active_orders(side).iter().any(|o| {
+                let lead = (o.px - px) * direction;
+                o.live
+                    && lead * 10000. / top.mid_px > limit
+                    && !(reducing && lead <= s.rules.tick_size * 1.5)
+            });
+            let reason = if jump {
+                "jump"
+            } else if exposed {
+                "exposed"
+            } else if r.trade_sweep_pause_notional_usd > 0.
+                && -direction * flow.burst_net_usd >= r.trade_sweep_pause_notional_usd
+            {
+                "sweep"
+            } else if !reducing && -direction * obi >= r.obi_pause_trigger.max(0.92) {
+                "obi"
+            } else {
+                continue;
+            };
+            if Self::cancel_live(e, now, side, reason) {
+                self.last_fast[idx] = Some(now);
+                s.budget.emergency(now, &s.cfg.risk, 1);
+                self.fast_cancels += 1;
+            }
+        }
+    }
+
     fn tick(&mut self, now: u64, s: &mut Strategy, e: &mut PaperExchange, approx: bool) {
         let t = self.instant(now);
         e.step(now);
         let p = &e.portfolio;
         let mark = e.mid();
+        if s.probe.mode.is_some() {
+            let reference = self
+                .sample
+                .filter(|x| t.saturating_duration_since(x.recv_at) <= Duration::from_millis(1500));
+            let pair = mark.filter(|_| self.fresh(now, s)).zip(reference);
+            s.probe.sample(now, pair.map(|(m, x)| (m, x.mid_px)));
+        }
         let pnl = mark.map_or(p.realized_pnl - p.fees, |m| p.total_pnl(m));
         let inv = InventoryState {
             net_size: p.net_size,
@@ -481,22 +611,7 @@ impl Session {
             s.hyst = Default::default();
             return;
         }
-        for (side, cancel) in [
-            (Side::Buy, s.momentum.cancel_bid),
-            (Side::Sell, s.momentum.cancel_ask),
-        ] {
-            if cancel {
-                for id in e
-                    .active_orders(side)
-                    .iter()
-                    .map(|o| o.id)
-                    .collect::<Vec<_>>()
-                {
-                    e.cancel(now, id)
-                }
-                self.momentum.mark_cancel(side == Side::Buy, t);
-            }
-        }
+        self.lighter_cancel(now, s, e);
         let r = &s.cfg.risk;
         let inv = &s.cfg.inventory;
         let flow = self.flow.evaluate(t);
@@ -587,6 +702,14 @@ impl Session {
                 recv_at: instant,
             });
             self.refs += 1;
+            if !approx {
+                e.step(now);
+                if let Some(mid) = e.mid().filter(|_| self.fresh(now, s)) {
+                    s.basis = self.basis.update(mid, self.sample, instant);
+                }
+                s.momentum = self.momentum.observe(self.sample, instant);
+                self.lighter_cancel(now, s, e);
+            }
             return Ok(());
         }
         ensure!(row.venue == "bulk", "invalid venue");
@@ -694,6 +817,9 @@ impl Session {
             }
             _ => {}
         }
+        if !approx && matches!(ty, "l2Snapshot" | "l2Delta" | "trades") {
+            self.bulk_cancel(now, s, e);
+        }
         for event in e.drain_events() {
             if let SimEvent::Fill(f) = event {
                 let idx = usize::from(f.side == Side::Sell);
@@ -724,6 +850,12 @@ impl Session {
     "pending_orders":e.orders.len(),"filled_while_cancelling":e.stats.filled_while_cancelling,
     "unrealized":mid.map(|m|p.unrealized(m)),"duration_s":(self.prev-self.start) as f64/SEC as f64,
     "realized":p.realized_pnl,"fees":p.fees,"valuation_mid":mid,"total":total,"fee_bps":e.cfg.maker_fee_bps,"sweep_all":e.sweep_all});
+        let mut result = result;
+        result["throttled_ticks"] = json!(s.budget.throttled);
+        result["fast_cancels"] = json!(self.fast_cancels);
+        if let Some(mode) = s.probe.mode {
+            result["probe"] = json!(format!("{mode:?}"));
+        }
         e.log(result.clone());
         e.finish_log()?;
         println!("{result}");

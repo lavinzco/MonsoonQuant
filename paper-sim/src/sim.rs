@@ -334,6 +334,21 @@ impl PaperExchange {
     pub fn best_ask(&self) -> Option<(f64, f64)> {
         self.asks.iter().next().map(|(k, s)| (pxf(*k), *s))
     }
+    /// Same-side public L1 to L2 distance in price units.
+    pub fn level_gap(&self, side: Side) -> Option<f64> {
+        let (a, b) = match side {
+            Side::Buy => {
+                let mut it = self.bids.keys().rev();
+                (*it.next()?, *it.next()?)
+            }
+            Side::Sell => {
+                let mut it = self.asks.keys();
+                (*it.next()?, *it.next()?)
+            }
+        };
+        Some((pxf(a) - pxf(b)).abs())
+    }
+
     pub fn mid(&self) -> Option<f64> {
         let (bid, ask) = (self.best_bid()?.0, self.best_ask()?.0);
         (bid < ask).then_some((bid + ask) / 2.0)
@@ -782,7 +797,7 @@ impl PaperExchange {
         });
         self.log(json!({
             "ev":"fill","ts_ns":fill.ts_ns,"id":fill.order_id,"side":fill.side.as_str(),"px":fill.px,"sz":fill.sz,
-            "queue_wait_ms":fill.queue_wait_ns as f64/1e6,"initial_ahead":fill.initial_ahead,
+            "queue_wait_ms":fill.queue_wait_ns as f64/1e6,"initial_ahead":fill.initial_ahead,"done":fill.order_done,
             "while_cancelling":while_cancelling,"net_size":self.portfolio.net_size,
             "realized":self.portfolio.realized_pnl
         }));

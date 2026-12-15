@@ -38,6 +38,7 @@ pub struct FillMicroContext {
 enum LedgerEvent<'a> {
     Fill {
         ts_utc: String,
+        exchange_timestamp_raw: u64,
         trade_id: &'a str,
         order_id: &'a str,
         symbol: &'a str,
@@ -230,6 +231,7 @@ impl DualLedger {
 
         let closing_size = micro.position_before.map(|pos| (-dir * pos).max(0.0).min(fill.size.abs()));
         self.write_line(&LedgerEvent::Fill {
+            exchange_timestamp_raw: fill.timestamp,
             position_before: micro.position_before,
             closing_size,
             opening_size: closing_size.map(|q| fill.size.abs() - q),

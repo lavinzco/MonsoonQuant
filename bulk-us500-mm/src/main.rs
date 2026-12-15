@@ -908,6 +908,8 @@ async fn main() -> Result<()> {
     let mut last_rest_reconcile_attempt: Option<Instant> = None;
     let mut presence_stats = QuotePresenceStats::default();
     let mut last_presence_log = Instant::now();
+    let mut last_blocked_inventory = None;
+    let trace_quotes = std::env::var("BULK_TRACE_QUOTES").as_deref() == Ok("1");
     let mut last_throttled_at: Option<Instant> = None;
     let mut last_event_bid_cancel: Option<Instant>;
     let mut last_event_ask_cancel: Option<Instant>;
@@ -1544,6 +1546,7 @@ async fn main() -> Result<()> {
                         is_premarket: is_us_premarket_utc(now_utc),
                         is_open_hour: is_us_market_open_hour_utc(now_utc),
                         is_close_hour: is_us_market_close_hour_utc(now_utc),
+                        in_reduce_lead: config::in_reduce_lead(now_utc, cfg.quote.reduce_lead_minutes),
                         pause_bid: local_micro.pause_bid,
                         pause_ask: local_micro.pause_ask,
                         lighter_pause_bid: momentum_state.pause_bid,
@@ -1576,6 +1579,20 @@ async fn main() -> Result<()> {
                         now_unix_ns(),
                     );
 
+                    if decision.reason == "open_close_reduce_only"
+                        && inv.net_size.abs() >= rules.step_size
+                        && rules.round_size_down(inv.net_size.abs()) * tob.mid_px < rules.min_notional
+                        && matches!(decision.bid_action, SideAction::CancelSide)
+                        && matches!(decision.ask_action, SideAction::CancelSide)
+                    {
+                        if last_blocked_inventory.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60)) {
+                            tracing::warn!(net_size = inv.net_size, mid = tob.mid_px, minimum = rules.min_notional,
+                                  "session_residual_below_minimum");
+                            last_blocked_inventory = Some(now);
+                        }
+                    } else {
+                        last_blocked_inventory = None;
+                    }
                     for (buy, action) in [(true, &mut decision.bid_action), (false, &mut decision.ask_action)] {
                         enforce_side_limit(action, buy, &exec.live_orders, inv.net_size, tob.mid_px,
                             guard.hard_cap_threshold_usd());
@@ -1654,6 +1671,18 @@ async fn main() -> Result<()> {
                     let ask_cost = ask_cancel_oids.len() + ask_new_quotes.len();
                     let combined_cost = bid_cost + ask_cost;
                     let has_any_new_quotes = !bid_new_quotes.is_empty() || !ask_new_quotes.is_empty();
+                    if trace_quotes {
+                        let best = |buy| exec.live_orders.values().filter(|o| o.is_buy == buy)
+                            .map(|o| o.price).reduce(if buy { f64::max } else { f64::min });
+                        tracing::info!(
+                            ts_ns = now_unix_ns(),
+                            symbol = %cfg.exchange.symbol, bid = tob.bid_px, ask = tob.ask_px,
+                            net_size = inv.net_size, reason = decision.reason,
+                            bid_action = ?decision.bid_action, ask_action = ?decision.ask_action,
+                            resting_bid = best(true), resting_ask = best(false), bid_cost, ask_cost,
+                            "quote_trace_before_budget"
+                        );
+                    }
 
                     if has_any_new_quotes {
                         tracing::debug!(

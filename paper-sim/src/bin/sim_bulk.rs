@@ -17,6 +17,10 @@ mod protocol {
 mod guard;
 #[path = "../tape.rs"]
 mod tape;
+#[path = "../probe.rs"]
+mod probe;
+#[path = "../budget.rs"]
+mod budget;
 
 mod marketdata {
     #[path = "../../../../bulk-us500-mm/src/marketdata/hl_ref.rs"]
@@ -43,7 +47,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use strategy::quote_engine::{
-    compute_quotes_with_defense, DesiredQuote, HysteresisState, InventoryState, QuoteDefense,
+    compute_quotes_with_defense, HysteresisState, InventoryState, QuoteDefense,
     QuoteMode, RefBasisState, SideAction,
 };
 use tokio::sync::mpsc;
@@ -60,6 +64,9 @@ enum Mode {
 #[derive(Parser, Debug)]
 #[command(about = "BULK US500 paper-trading simulator with queue-position modelling")]
 struct Cli {
+    /// Offline experiment only. Shadow records observations without changing orders.
+    #[arg(long, value_enum)]
+    probe: Option<probe::Mode>,
     #[arg(long, default_value = "../bulk-us500-mm/config.example.toml")]
     config: PathBuf,
     #[arg(long, value_enum, default_value = "synthetic")]
@@ -143,6 +150,8 @@ fn to_payload(ts_ns: u64, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> BookPaylo
 // ------------------------------------------------------------------ strategy glue
 
 struct Strategy {
+    budget: budget::Budget,
+    probe: probe::Probe,
     cfg: AppConfig,
     rules: MarketRules,
     hyst: HysteresisState,
@@ -197,10 +206,14 @@ impl Strategy {
             };
         let utc = chrono::DateTime::from_timestamp_nanos(now as i64);
         let defense = QuoteDefense {
+            is_premarket: self.use_open_hour && config::is_us_premarket_utc(utc),
             is_open_hour: self.use_open_hour && is_us_market_open_hour_utc(utc),
             is_close_hour: self.use_open_hour && config::is_us_market_close_hour_utc(utc),
-            pause_bid: self.local[0].0 || self.momentum.pause_bid || self.momentum.cancel_bid,
-            pause_ask: self.local[1].0 || self.momentum.pause_ask || self.momentum.cancel_ask,
+            in_reduce_lead: self.use_open_hour && config::in_reduce_lead(utc, self.cfg.quote.reduce_lead_minutes),
+            pause_bid: self.local[0].0,
+            pause_ask: self.local[1].0,
+            lighter_pause_bid: self.momentum.pause_bid || self.momentum.cancel_bid,
+            lighter_pause_ask: self.momentum.pause_ask || self.momentum.cancel_ask,
             lighter_extra_bid_edge_bps: self.momentum.extra_bid_edge_bps,
             lighter_extra_ask_edge_bps: self.momentum.extra_ask_edge_bps,
             basis_deadband_bps: self.cfg.risk.ref_basis_deadband_bps,
@@ -211,7 +224,7 @@ impl Strategy {
             local_extra_bid_edge_bps: self.local[0].1,
             local_extra_ask_edge_bps: self.local[1].1,
         };
-        let (decision, next) = compute_quotes_with_defense(
+        let (mut decision, next) = compute_quotes_with_defense(
             &tob,
             &self.basis,
             &inv,
@@ -223,35 +236,41 @@ impl Strategy {
             &defense,
             now,
         );
-        self.hyst = next;
-        let keep_ratio = self.cfg.quote.same_px_keep_min_size_ratio;
-        self.apply_side(
-            ex,
-            now,
-            Side::Buy,
-            &decision.bid_action,
-            keep_ratio,
-            self.rules.tick_size,
-        );
-        self.apply_side(
-            ex,
-            now,
-            Side::Sell,
-            &decision.ask_action,
-            keep_ratio,
-            self.rules.tick_size,
-        );
+
+        if self.probe.mode.is_some() {
+            self.probe.inspect(ex, now, Side::Buy, &mut decision.bid_action, &self.rules);
+            self.probe.inspect(ex, now, Side::Sell, &mut decision.ask_action, &self.rules);
+        }
+        let allowed = if self.use_open_hour {
+            self.budget.permit(now, &self.cfg.risk, ex, [&decision.bid_action, &decision.ask_action])
+        } else {
+            [true, true]
+        };
+        if self.probe.mode.is_some() {
+            let resting = |side: Side| ex.orders.values()
+                .filter(|o| o.live && o.side == side)
+                .map(|o| o.px * side.sign()).reduce(f64::max).map(|p| p * side.sign());
+            ex.log(json!({"ev":"quote_trace","ts_ns":now,"bid":tob.bid_px,"ask":tob.ask_px,
+                "resting_bid":resting(Side::Buy),"resting_ask":resting(Side::Sell),
+                "net_size":ex.portfolio.net_size,"reason":decision.reason,
+                "bid_action":format!("{:?}",decision.bid_action),
+                "ask_action":format!("{:?}",decision.ask_action),"allowed":allowed}));
+        }
+        if allowed[0] {
+            self.apply_side(ex, now, Side::Buy, &decision.bid_action);
+            self.hyst.last_bid_px = next.last_bid_px;
+            self.hyst.last_bid_sz = next.last_bid_sz;
+            self.hyst.last_bid_reduce_only = next.last_bid_reduce_only;
+        }
+        if allowed[1] {
+            self.apply_side(ex, now, Side::Sell, &decision.ask_action);
+            self.hyst.last_ask_px = next.last_ask_px;
+            self.hyst.last_ask_sz = next.last_ask_sz;
+            self.hyst.last_ask_reduce_only = next.last_ask_reduce_only;
+        }
     }
 
-    fn apply_side(
-        &self,
-        ex: &mut PaperExchange,
-        now: u64,
-        side: Side,
-        act: &SideAction,
-        keep_ratio: f64,
-        tick: f64,
-    ) {
+    fn apply_side(&self, ex: &mut PaperExchange, now: u64, side: Side, act: &SideAction) {
         match act {
             SideAction::Keep => {}
             SideAction::CancelSide => {
@@ -261,29 +280,11 @@ impl Strategy {
                 }
             }
             SideAction::Replace(qs) => {
-                let existing: Vec<(u64, f64, f64)> = ex
-                    .active_orders(side)
-                    .iter()
-                    .map(|o| (o.id, o.px, o.remaining))
-                    .collect();
-                let mut used = vec![false; existing.len()];
-                let mut to_submit: Vec<&DesiredQuote> = Vec::new();
-                for q in qs {
-                    let hit = existing.iter().enumerate().position(|(i, (_, px, rem))| {
-                        !used[i]
-                            && ex.orders[&existing[i].0].reduce_only == q.reduce_only
-                            && (px - q.price).abs() < tick * 0.5
-                            && *rem >= q.size * keep_ratio
-                    });
-                    match hit {
-                        Some(i) => used[i] = true,
-                        None => to_submit.push(q),
-                    }
-                }
-                for (i, (id, _, _)) in existing.iter().enumerate() {
-                    if !used[i] {
-                        ex.cancel(now, *id);
-                    }
+                // The shared quote engine already applied same-price hysteresis.
+                // A live Replace cancels the entire side, including oversized orders.
+                let ids: Vec<_> = ex.active_orders(side).iter().map(|o| o.id).collect();
+                for id in ids {
+                    ex.cancel(now, id);
                 }
                 let Some(mid) = ex.mid() else { return };
                 let limit =
@@ -295,7 +296,7 @@ impl Strategy {
                         .filter(|o| o.side == side && !o.reduce_only)
                         .map(|o| o.remaining * o.px.max(mid))
                         .sum::<f64>();
-                for q in to_submit {
+                for q in qs {
                     if ex.orders.len() >= self.cfg.effective_max_open_orders() {
                         break;
                     }
@@ -316,6 +317,10 @@ impl Strategy {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    anyhow::ensure!(
+        cli.probe.is_none() || (matches!(cli.mode, Mode::Replay) && !cli.approximate),
+        "--probe requires dual-feed replay"
+    );
     let mut cfg =
         AppConfig::load(&cli.config).with_context(|| format!("load {}", cli.config.display()))?;
     if let Some(s) = &cli.symbol {
@@ -372,6 +377,8 @@ async fn main() -> Result<()> {
     ex.sweep_all = cli.sweep_all;
     let mut book = LocalOrderBook::new();
     let mut strat = Strategy {
+        budget: budget::Budget::new(&cfg.risk),
+        probe: probe::Probe::new(cli.probe),
         cfg: cfg.clone(),
         rules,
         hyst: HysteresisState::default(),

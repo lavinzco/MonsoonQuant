@@ -38,6 +38,8 @@ open_hour_defense_enabled = true
 open_hour_min_spread_bps = 0.35
 open_hour_extra_edge_bps = 0.0
 open_close_reduce_only = true
+# 提前进入只减仓的分钟数（开盘与尾盘，0 关闭，最大 60）
+reduce_lead_minutes = 0
 # 美东盘前（07:00-09:30 ET，冬令时 20:00-22:30 HKT / 夏令时 19:00-21:30 HKT）：抬高开仓点差至 0.45 bps 并对加仓侧外退 0.15 bps
 premarket_defense_enabled = true
 premarket_min_spread_bps = 0.45
