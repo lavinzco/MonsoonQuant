@@ -19,7 +19,7 @@ class Performance:
     def __init__(self):
         self.start = self.end = None
         self.scans = self.gaps = self.unknown = self.paused = 0
-        self.max_interval = self.reserve = self.exposure = 0.
+        self.max_interval = self.peak_reserved = self.reserve = self.exposure = 0.
         self.last = {}
 
     def add(self, row):
@@ -36,6 +36,7 @@ class Performance:
         self.scans += 1
         self.paused += str(row['paused']) == 'True'
         self.reserve += float(row['reserved'])
+        self.peak_reserved = max(self.peak_reserved,float(row['reserved']))
         self.exposure += float(row['unhedged']) > 1e-10
         equity = None if row['equity'] in ('', None) else float(row['equity'])
         self.unknown += equity is None

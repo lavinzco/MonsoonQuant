@@ -81,7 +81,10 @@ class Pool:
         if abs(p.b+p.l)<=EPS:
             return 0.
         book=p.fresh('bulk')
-        return abs(p.b+p.l)*book[1][0][0] if book else self.usd
+        return abs(p.b+p.l)*book[1][0][0] if book else p.usd
+
+    def admit(self, symbol, occupied):
+        return True
 
     def allocate(self):
         legs=self.legs
@@ -100,7 +103,8 @@ class Pool:
         residual=sum(self.residual(p) for p in legs.values())
         reserve=sum((p.order['left']*p.order['px'] if p.order else 0) for p in legs.values())
         blocked=self.stop or equity is None or residual>EPS
-        limit=min(self.slots,int(self.cap//self.usd))
+        limit=min(self.slots,int(self.cap//min(p.usd for p in legs.values())))
+        reserved=sum(legs[s].usd for s in active)
         free=limit-len(active)
         incoming=[s for s in ranked if s not in active and legs[s].clock>=legs[s].cooldown]
         # One replacement at a time. No reuse of funds while a cancel/exit is pending.
@@ -108,7 +112,11 @@ class Pool:
         if not blocked and not free and incoming and all(not legs[s].action for s in active):
             held=[s for s in active if legs[s].b and not legs[s].order and legs[s].route in quotes[s]]
             if held:
-                replace=min(held,key=lambda s:quotes[s][legs[s].route]['hourly_usd'])
+                replace=min(held,key=lambda s:(quotes[s][legs[s].route]['hourly_usd'],s))
+                target=incoming[0]
+                if (reserved-legs[replace].usd+legs[target].usd>self.cap+EPS
+                        or not self.admit(target,active-{replace})):
+                    replace=None
         for s in sorted(active):
             p=legs[s]
             q=quotes[s].copy()
@@ -117,12 +125,17 @@ class Pool:
                 q[candidate['route']]=candidate
             p.scan(q,allow=not blocked or abs(p.b+p.l)>EPS)
         for s in incoming:
-            if blocked or free<=0 or reserve+self.usd>self.risk+EPS:
+            if blocked or free<=0:
                 break
             p=legs[s]
+            if (reserve+p.usd>self.risk+EPS or reserved+p.usd>self.cap+EPS
+                    or not self.admit(s,active)):
+                continue
             p.scan(quotes[s])
             if p.order:
-                reserve+=self.usd
+                active.add(s)
+                reserve+=p.usd
+                reserved+=p.usd
                 free-=1
         self.rows=[]
         for s,p in legs.items():
@@ -137,7 +150,7 @@ class Pool:
         self.scans+=1
         self.last=dict(epoch=self.now,equity=equity,closed=closed,dd=self.dd,
             fees=sum(p.fees for p in legs.values()),funding=sum(p.funding for p in legs.values()),
-            reserved=(limit-free)*self.usd,slots=limit-free,unhedged=residual,peak=self.peak,
+            reserved=reserved,slots=limit-free,unhedged=residual,peak=self.peak,
             paused=blocked,missing_rates=sum(p.missing for p in legs.values()))
         self.curve.append([self.now,equity])
 

@@ -52,13 +52,13 @@ class Ledger:
     def accrue(self,t,state):
         require(t>=self.clock-1e-8,'time reversed')
         if self.d:
-            _,received,(rate,_,idx)=state['derive_rate']
+            _,received,(rate,_,idx)=state.get('derive_rate',(None,-math.inf,(0,0,0)))
             usable=max(0,min(t,received+4)-self.clock)
             self.df-=self.d*idx*rate*usable/3600
             self.unpriced+=max(0,t-self.clock-usable)
         if self.b:
             boundary=(math.floor((self.epoch+self.clock)/3600)+1)*3600
-            _,received,(rate,mark,_)=state['bulk_rate']
+            _,received,(rate,mark,_)=state.get('bulk_rate',(None,-math.inf,(0,0,0)))
             while boundary<=self.epoch+t:
                 if boundary-self.epoch-received<=4:
                     self.bf-=self.b*mark*rate
@@ -177,11 +177,11 @@ class Ledger:
         value=self.cash+self.bf+self.df
         for key,q in [('bulk_book',self.b),('derive_book',self.d)]:
             if q:
-                _,received,(bids,asks)=state[key]
-                if t-received>1.5:
+                if key not in state or t-state[key][1]>1.5:
                     self.stats['stale_marks']+=1
                     self.equity=None
                     return
+                bids,asks=state[key][2]
                 value+=q*(bids[0][0]+asks[0][0])/2
         self.equity=INITIAL+value
         self.high=max(self.high,self.equity)

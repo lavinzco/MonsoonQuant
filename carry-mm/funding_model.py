@@ -109,17 +109,17 @@ class History:
 
 
 class PredictiveLeg(Portfolio):
-    def quotes(self):
+    def quotes(self, count=True):
         quotes = super().quotes()
         hist = self.history
         hist.latest = {}
         if not quotes:
             return quotes
-        hist.eligible += 1
+        hist.eligible += int(count)
         rho = hist.fit.get('rho')
         lead = 1-(self.clock % 3600)/3600
         weights = factors(rho, self.hours, lead) if rho is not None else None
-        if weights is not None:
+        if count and weights is not None:
             hist.applied += 1
         for q in quotes.values():
             hourly, cost = q['hourly_usd'], q['cost']
@@ -152,6 +152,8 @@ def boundary(leg, symbol, epoch):
 
 
 class ForecastPool(Pool):
+    leg_type = PredictiveLeg
+
     def __init__(self, window, minimum, **kwargs):
         super().__init__(**kwargs)
         self.window, self.minimum = window, minimum
@@ -163,7 +165,7 @@ class ForecastPool(Pool):
             identity = (x['bulk']['symbol'],x['lighter']['market_id'])
             require(self.contracts.setdefault(s,identity)==identity, 'contract changed')
             if s not in self.legs:
-                leg = PredictiveLeg(**self.options)
+                leg = self.leg_type(**self.options)
                 leg.history = History(s,self.window,self.minimum,self.horizons)
                 self.legs[s] = leg
         super().reset(specs)
