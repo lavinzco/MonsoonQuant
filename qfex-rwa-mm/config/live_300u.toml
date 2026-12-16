@@ -1,0 +1,69 @@
+# QFEX Stage 2 300u 美股 RTH 实盘配置（稳健 2.3x 档）
+# 主攻 MSTR-USD + NBIS-USD，严格 0 bps ALO + Lighter 2.84ms 快锚防御
+# 注意：入金至 300u 并确认到账后再启动本配置，确保 StopLossGuard 基线锁定在 ~300u
+
+[runtime]
+log_dir = "logs"
+reconcile_interval_secs = 15
+summary_interval_secs = 60
+pending_order_timeout_ms = 5000
+
+[risk]
+total_capital_usd = "300"
+max_combined_notional_usd = "210"
+hourly_stop_loss_usd = "6.0"
+daily_stop_loss_usd = "12.0"
+# QFEX mds.qfex.com level2 固定 2 Hz（500ms/帧），容忍 5 帧防误熔断
+qfex_bbo_max_age_ms = 2500
+# 红线 3：盘外严格只减仓不新开仓
+outside_rth_reduce_only = true
+# 要求 Lighter 2.84ms 快锚在线才开仓报价（避免无快锚裸奔）
+require_lighter_online = true
+
+[lighter_filter]
+max_age_ms = 500
+# 真正判定 Lighter WS 断流的心跳超时阈值（ms）；单标的盘口安静不触发误离线
+max_ws_age_ms = 5000
+max_spread_bps = "8.0"
+max_abs_ret_150ms_bps = "25.0"
+
+[[live_markets]]
+symbol = "MSTR-USD"
+lighter_market_id = 122
+order_notional_usd = "35"
+max_net_inventory_usd = "105"
+soft_skew_usd = "40"
+one_side_halt_usd = "80"
+# RTH 点差 P50 ~3.30 bps；点差过窄 (<1.8 bps) 时不开新仓
+min_open_spread_bps = "1.80"
+max_abnormal_spread_bps = "25.0"
+# Lighter 150ms 跳价 >= 1.5 bps 立即 5ms 撤单（相对 QFEX 500ms Speed Bump 余量 ~495ms）
+lighter_jump_cancel_bps = "1.50"
+lighter_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.50"
+min_requote_ms = 500
+inventory_aging_secs = 600
+# 2026-12-16 A/B 实盘调优：先关 pennying 回退纯跟一档观测防毒效果
+allow_pennying = false
+lighter_max_spread_bps = "10.0"
+
+[[live_markets]]
+symbol = "NBIS-USD"
+lighter_market_id = 189
+order_notional_usd = "35"
+max_net_inventory_usd = "100"
+soft_skew_usd = "38"
+one_side_halt_usd = "75"
+# RTH 点差 P50 ~3.55 bps，1 档深度偏薄（~$350-$1,150），单笔控在 35u 防部分成交过多
+min_open_spread_bps = "2.00"
+max_abnormal_spread_bps = "30.0"
+lighter_jump_cancel_bps = "1.50"
+lighter_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.50"
+min_requote_ms = 500
+inventory_aging_secs = 600
+allow_pennying = false
+# NBIS 在 Lighter 盘中偶发 9-12 bps 点差跳宽，放宽至 15 bps 避免频繁清掉 QFEX 队头
+lighter_max_spread_bps = "15.0"

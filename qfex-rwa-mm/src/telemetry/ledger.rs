@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const MARKOUT_HORIZONS_SECS: [u64; 3] = [1, 5, 30];
+const MARKOUT_HORIZONS_SECS: [u64; 4] = [1, 5, 30, 60];
 const RTT_WINDOW_CAP: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +29,7 @@ impl ExecOpKind {
 
 #[derive(Debug, Clone)]
 pub struct FillRecord {
+    pub context: FillContext,
     pub from_snapshot: bool,
     pub trade_id: String,
     pub order_id: String,
@@ -42,8 +43,41 @@ pub struct FillRecord {
     pub reduce_only: bool,
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct FillContext {
+    pub received_ms: u64,
+    pub age_ms: Option<u64>,
+    pub cancel_pending: Option<bool>,
+    pub before: Option<Decimal>,
+    pub after: Option<Decimal>,
+    pub holding_secs: Option<u64>,
+}
+
+impl FillContext {
+    pub fn effect(&self) -> &'static str {
+        match (self.before, self.after) {
+            (Some(b), Some(a)) if b * a < Decimal::ZERO => "flip",
+            (Some(b), Some(a)) if a.abs() < b.abs() => "reduce",
+            (Some(_), Some(_)) => "open",
+            _ => "unknown",
+        }
+    }
+
+    pub fn age_bucket(&self) -> &'static str {
+        match self.age_ms {
+            None => "unknown",
+            Some(0..=99) => "lt100ms",
+            Some(100..=499) => "100_499ms",
+            Some(500..=1999) => "500_1999ms",
+            _ => "ge2000ms",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingMarkout {
+    pub effect: &'static str,
+    pub age_bucket: &'static str,
     pub due_ms: u64,
     pub horizon_secs: u64,
     pub trade_id: String,
@@ -156,6 +190,7 @@ pub struct DualLedger {
     pub markout_count_by_horizon: HashMap<u64, u64>,
     pub missing_markouts: HashMap<u64, u64>,
     pub missing_spread_samples: u64,
+    pub grouped: HashMap<String, MarkoutGroup>,
     pub pending_markouts: Vec<PendingMarkout>,
     pub rtt_windows: HashMap<&'static str, VecDeque<f64>>,
     pub op_total_counts: HashMap<&'static str, u64>,
@@ -163,6 +198,16 @@ pub struct DualLedger {
     pub reject_alo_cross: u64,
     pub reject_reduce_only: u64,
     pub reject_other: u64,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct MarkoutGroup {
+    samples: u64,
+    usd: Decimal,
+    notional_usd: Decimal,
+    lighter_samples: u64,
+    lighter_usd: Decimal,
+    lighter_notional_usd: Decimal,
 }
 
 impl DualLedger {
@@ -227,6 +272,8 @@ impl DualLedger {
                 continue;
             }
             self.pending_markouts.push(PendingMarkout {
+                effect: fill.context.effect(),
+                age_bucket: fill.context.age_bucket(),
                 due_ms: recv_ms.saturating_add(h * 1_000),
                 horizon_secs: h,
                 trade_id: fill.trade_id.clone(),
@@ -240,6 +287,13 @@ impl DualLedger {
         json!({
             "event": "fill",
             "from_snapshot": fill.from_snapshot,
+            "position_effect": fill.context.effect(),
+            "inventory_before": fill.context.before,
+            "inventory_after": fill.context.after,
+            "holding_secs": fill.context.holding_secs,
+            "order_age_ms": fill.context.age_ms,
+            "age_bucket": fill.context.age_bucket(),
+            "cancel_pending": fill.context.cancel_pending,
             "ts_ms": recv_ms,
             "trade_id": fill.trade_id,
             "order_id": fill.order_id,
@@ -259,7 +313,7 @@ impl DualLedger {
         })
     }
 
-    /// 结算到期的 1s / 5s / 30s Markout，返回需要写入 JSONL 的事件数组
+    /// 结算到期的 1s / 5s / 30s / 60s Markout，返回需要写入 JSONL 的事件数组
     pub fn drain_due_markouts<F>(&mut self, now_ms: u64, mut lookup_mid: F) -> Vec<Value>
     where
         F: FnMut(&str) -> (Option<Decimal>, Option<Decimal>),
@@ -274,6 +328,20 @@ impl DualLedger {
             let (qfex, lighter) = lookup_mid(&p.symbol);
             let lighter_result = lighter.map(|m| compute_markout(p.is_buy, p.fill_price, p.size, m));
             let result = qfex.map(|m| compute_markout(p.is_buy, p.fill_price, p.size, m));
+            for (dimension, label) in [("position", p.effect), ("age", p.age_bucket)] {
+                let key = format!("{}:{}:{}:{}s", p.symbol, dimension, label, p.horizon_secs);
+                let group = self.grouped.entry(key).or_default();
+                if let Some((_, usd)) = result {
+                    group.samples += 1;
+                    group.usd += usd;
+                    group.notional_usd += p.size * p.fill_price;
+                }
+                if let Some((_, usd)) = lighter_result {
+                    group.lighter_samples += 1;
+                    group.lighter_usd += usd;
+                    group.lighter_notional_usd += p.size * p.fill_price;
+                }
+            }
             if let Some((_, usd)) = result {
                 *self.markout_usd_by_horizon.entry(p.horizon_secs).or_insert(Decimal::ZERO) += usd;
                 *self.markout_count_by_horizon.entry(p.horizon_secs).or_insert(0) += 1;
@@ -282,6 +350,8 @@ impl DualLedger {
             }
             emitted.push(json!({
                 "event": "markout",
+                "position_effect": p.effect,
+                "age_bucket": p.age_bucket,
                 "ts_ms": now_ms,
                 "trade_id": p.trade_id,
                 "symbol": p.symbol,
@@ -333,6 +403,8 @@ impl DualLedger {
         json!({
             "event": "ledger_summary",
             "ts_ms": now_ms,
+            "markout_groups": self.grouped,
+            "markout_60s_usd": self.markout_usd_by_horizon.get(&60).copied().unwrap_or_default().round_dp(6).to_string(),
             "markout_source": "QFEX",
             "markout_samples": self.markout_count_by_horizon,
             "missing_markouts": self.missing_markouts,
@@ -370,8 +442,13 @@ pub fn append_ledger_jsonl(path: &Path, entry: &Value) {
             let _ = fs::create_dir_all(parent);
         }
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{}", entry);
+    let result = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "{}", entry));
+    if let Err(error) = result {
+        tracing::error!(%error,path=%path.display(),"ledger append failed");
     }
 }
 
@@ -384,6 +461,12 @@ mod tests {
     fn ledger_tracks_fill_and_markout_accurately() {
         let mut ledger = DualLedger::default();
         let mut fill = FillRecord {
+            context: FillContext {
+                before: Some(Decimal::ZERO),
+                after: Some(Decimal::ONE),
+                age_ms: Some(75),
+                ..Default::default()
+            },
             from_snapshot: false,
             trade_id: "t-1".into(),
             order_id: "o-1".into(),
@@ -404,11 +487,19 @@ mod tests {
         );
         assert_eq!(ledger.maker_fills, 1);
         assert_eq!(ledger.total_spread_capture_usd, Decimal::from_str("0.01").unwrap());
-        assert_eq!(ledger.pending_markouts.len(), 3);
+        assert_eq!(ledger.pending_markouts.len(), 4);
 
         // 1.5s 后结算 1s markout：价格涨到 62.20 (+0.10 * 0.50 = +$0.05)
         let emitted = ledger.drain_due_markouts(11_500, |_| (Some(Decimal::from_str("62.20").unwrap()), None));
         assert_eq!(emitted.len(), 1);
+        assert_eq!(ledger.grouped["MSTR-USD:position:open:1s"].samples, 1);
+        assert_eq!(ledger.grouped["MSTR-USD:age:lt100ms:1s"].samples, 1);
+        assert_eq!(emitted[0]["position_effect"], "open");
+        assert_eq!(emitted[0]["horizon_secs"], 1);
+        assert_eq!(
+            ledger.markout_usd_by_horizon.get(&1).copied().unwrap(),
+            Decimal::from_str("0.05").unwrap()
+        );
         let missing = ledger.drain_due_markouts(15_000, |_| (None, Some(63.into())));
         assert_eq!(missing.len(), 1);
         assert!(missing[0]["markout_usd"].is_null());
@@ -425,10 +516,16 @@ mod tests {
         assert!(recovered["lighter_mid_at_fill"].is_null());
         assert_eq!(ledger.pending_markouts.len(), pending);
         assert_eq!(ledger.maker_fills, 3);
-        assert_eq!(emitted[0]["horizon_secs"], 1);
+        let events = ledger.drain_due_markouts(70_000, |_| (Some(63.into()), Some(62.into())));
+        assert!(events.iter().any(|e| e["horizon_secs"] == 60));
         assert_eq!(
-            ledger.markout_usd_by_horizon.get(&1).copied().unwrap(),
-            Decimal::from_str("0.05").unwrap()
+            ledger.grouped["MSTR-USD:position:open:60s"].lighter_samples,
+            1
         );
+        fill.context.before = Some(Decimal::TWO);
+        assert_eq!(fill.context.effect(), "reduce");
+        fill.context.after = Some(-Decimal::ONE);
+        assert_eq!(fill.context.effect(), "flip");
+        assert_eq!(ledger.markout_usd_by_horizon[&1], Decimal::new(50, 2));
     }
 }

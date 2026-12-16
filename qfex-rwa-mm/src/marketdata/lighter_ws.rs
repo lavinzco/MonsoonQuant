@@ -44,7 +44,7 @@ pub struct LighterLocalBook {
     pub last_nonce: Option<i64>,
     pub last_recv_ms: u64,
     pub initialized: bool,
-    mid_history: VecDeque<(u64, Decimal)>,
+    mid_history: VecDeque<(u64, Decimal, Decimal)>,
 }
 
 impl LighterLocalBook {
@@ -130,8 +130,8 @@ impl LighterLocalBook {
         if let (Some((bb, _)), Some((ba, _))) = (self.best_bid(), self.best_ask()) {
             if bb > Decimal::ZERO && ba > bb {
                 let mid = (bb + ba) / Decimal::TWO;
-                self.mid_history.push_back((recv_ms, mid));
-                while let Some(&(t, _)) = self.mid_history.front() {
+                self.mid_history.push_back((recv_ms, mid, ba - bb));
+                while let Some(&(t, _, _)) = self.mid_history.front() {
                     if recv_ms.saturating_sub(t) > MID_HISTORY_MAX_AGE_MS {
                         self.mid_history.pop_front();
                     } else {
@@ -161,7 +161,7 @@ impl LighterLocalBook {
         } else {
             let target_ts = now_ms.saturating_sub(RET_WINDOW_MS);
             let mut ref_mid: Option<Decimal> = None;
-            for &(t, m) in self.mid_history.iter().rev() {
+            for &(t, m, _) in self.mid_history.iter().rev() {
                 let dt = now_ms.saturating_sub(t);
                 if dt > RET_MAX_LOOKBACK_MS {
                     break;
@@ -219,6 +219,45 @@ impl LighterMarketStore {
         for book in guard.values_mut() {
             book.reset();
         }
+    }
+
+    pub async fn at_fill(
+        &self,
+        symbol: &str,
+        received: u64,
+        max_age: u64,
+    ) -> Option<(Decimal, Decimal, u64)> {
+        let books = self.books.read().await;
+        let book = books.get(symbol)?;
+        let &(ts, mid, spread) = book
+            .mid_history
+            .iter()
+            .rev()
+            .find(|(ts, _, _)| *ts <= received)?;
+        let age = received - ts;
+        (book.initialized && age <= max_age && mid > Decimal::ZERO)
+            .then(|| (mid, spread / mid * Decimal::from(10_000), age))
+    }
+
+    /// Called only at fill time. Do not use an observation newer than the requested horizon.
+    pub async fn fill_returns(&self, symbol: &str, now: u64) -> [Option<Decimal>; 3] {
+        let books = self.books.read().await;
+        let Some(book) = books.get(symbol) else {
+            return [None; 3];
+        };
+        let history = &book.mid_history;
+        let at = |t: u64| {
+            history
+                .iter()
+                .rev()
+                .find(|(ts, _, _)| *ts <= t)
+                .filter(|(ts, mid, _)| t - ts <= RET_MAX_LOOKBACK_MS && *mid > Decimal::ZERO)
+                .map(|(_, mid, _)| *mid)
+        };
+        [50, 150, 500].map(|ms| {
+            let previous = at(now.saturating_sub(ms))?;
+            Some((at(now)? - previous) / previous * Decimal::from(10_000))
+        })
     }
 
     pub async fn get_signal(&self, symbol: &str, now_ms: u64) -> Option<FastAnchorSignal> {
@@ -573,5 +612,31 @@ mod tests {
         });
         assert!(!book.apply_delta(&bad, 1_200));
         assert!(!book.initialized);
+    }
+
+    #[tokio::test]
+    async fn fill_returns_ignore_later_prices_and_missing_history() {
+        let store = LighterMarketStore::new(&["X".to_owned()]);
+        {
+            let mut books = store.books.write().await;
+            let book = books.get_mut("X").unwrap();
+            book.initialized = true;
+            for (ts, px) in [(500, 100), (850, 125), (950, 160), (1000, 200), (1001, 300)] {
+                book.mid_history
+                    .push_back((ts, Decimal::from(px), Decimal::ONE));
+            }
+        }
+        assert_eq!(
+            store.at_fill("X", 1000, 500).await.unwrap().0,
+            Decimal::from(200)
+        );
+        assert!(store.at_fill("X", 3000, 500).await.is_none());
+        assert_eq!(
+            store.fill_returns("X", 1000).await,
+            [Some(2500.into()), Some(6000.into()), Some(10000.into())]
+        );
+        assert_eq!(store.fill_returns("X", 3000).await, [None; 3]);
+        store.reset_all().await;
+        assert_eq!(store.fill_returns("X", 1000).await, [None; 3]);
     }
 }

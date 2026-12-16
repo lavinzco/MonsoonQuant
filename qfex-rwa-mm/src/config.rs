@@ -204,6 +204,8 @@ pub struct LiveMarketConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
+    #[serde(skip)]
+    pub config_hash: String,
     #[serde(default)]
     pub probe: ProbeConfig,
     #[serde(default)]
@@ -219,8 +221,10 @@ impl AppConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw)
+        let mut cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+        use sha2::{Digest, Sha256};
+        cfg.config_hash = hex::encode(Sha256::digest(raw.as_bytes()));
         cfg.validate()?;
         Ok(cfg)
     }
@@ -305,6 +309,7 @@ mod tests {
     #[test]
     fn config_validation_rejects_unsafe_bid_ratio() {
         let cfg = AppConfig {
+            config_hash: String::new(),
             probe: ProbeConfig {
                 schema_log_path: PathBuf::from("logs/test.jsonl"),
                 far_bid_ratio: Decimal::from_str("1.01").unwrap(),

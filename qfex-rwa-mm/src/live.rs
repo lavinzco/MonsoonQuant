@@ -162,6 +162,7 @@ async fn reconcile_side(
     side: &str,
     desired: Option<&DesiredOrder>,
     emergency_cancel: bool,
+    reason: &'static str,
     min_requote_ms: u64,
     last_quote_ms: &mut u64,
     now: u64,
@@ -179,6 +180,7 @@ async fn reconcile_side(
                         symbol.to_string(),
                         ord.order_id.clone(),
                         ord.client_order_id.clone(),
+                        reason,
                     );
                 }
             }
@@ -209,6 +211,7 @@ async fn reconcile_side(
                             symbol.to_string(),
                             ord.order_id.clone(),
                             ord.client_order_id.clone(),
+                            reason,
                         );
                     }
                 }
@@ -301,6 +304,21 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         "starting qfex-rwa-mm Stage 2 live engine"
     );
 
+    let session = generate_nonce();
+    let write_event = |mut event: serde_json::Value| {
+        event["session_id"] = serde_json::json!(session);
+        append_ledger_jsonl(&ledger_path, &event);
+    };
+    let startup = serde_json::json!({
+        "event":"session_start", "ts_ms":now_ms(), "session_id":session,
+        "git_commit": env!("BUILD_COMMIT"), "dirty":env!("BUILD_DIRTY")=="true",
+        "build_timestamp_unix_s": env!("BUILD_TS").parse::<u64>()?,
+        "strategy_version":env!("CARGO_PKG_VERSION"), "config_hash":cfg.config_hash,
+        "symbols":symbols, "network":env.as_str(),
+    });
+    info!(metadata=%startup, "live session");
+    write_event(startup);
+
     let (wake_tx, mut wake_rx) = broadcast::channel::<MarketWake>(2048);
     let (exec_tx, mut exec_rx) = broadcast::channel::<ExecEvent>(1024);
 
@@ -386,20 +404,38 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     }
                     Ok(ExecEvent::Fill(fill)) => {
                         let now = now_ms();
-                        // 同所 QFEX mid 优先作为点差捕获基准，剥离 Lighter-QFEX 静态跨所基差
-                        let qfex_mid = qfex_store.get(&fill.symbol).await
-                            .filter(|b| b.age_ms(now) <= risk_cfg.qfex_bbo_max_age_ms)
-                            .map(|b| b.mid());
-                        let lighter_mid = lighter_store
-                            .get_signal(&fill.symbol, now)
-                            .await
-                            .filter(|sig| sig.ws_age_ms <= filter_cfg.max_ws_age_ms)
-                            .map(|sig| sig.mid);
-                        let ev_json = {
-                            let mut l = ledger.write().await;
-                            l.record_fill(&fill, qfex_mid, lighter_mid, now)
+                        let received = fill.context.received_ms;
+                        let book = qfex_store.get(&fill.symbol).await.filter(|b| {
+                            !fill.from_snapshot && b.recv_ms <= received
+                                && b.age_ms(received) <= risk_cfg.qfex_bbo_max_age_ms
+                        });
+                        let signal = if fill.from_snapshot { None } else {
+                            lighter_store.at_fill(&fill.symbol, received, filter_cfg.max_ws_age_ms).await
                         };
-                        append_ledger_jsonl(&ledger_path, &ev_json);
+                        let qfex_mid = book.as_ref().map(|b| b.mid());
+                        let lighter_mid = signal.map(|s| s.0);
+                        let mut event = ledger.write().await.record_fill(
+                            &fill, qfex_mid, lighter_mid, fill.context.received_ms);
+                        if !fill.from_snapshot {
+                            let ret = if signal.is_some() {
+                                lighter_store.fill_returns(&fill.symbol, fill.context.received_ms).await
+                            } else { [None; 3] };
+                            let basis = qfex_mid.filter(|q| *q > Decimal::ZERO).zip(lighter_mid)
+                                .map(|(q,l)| (l-q)/q*Decimal::from(10_000));
+                            event["market"] = serde_json::json!({
+                                "sample_ms": received,
+                                "delay_ms": now.saturating_sub(fill.context.received_ms),
+                                "qfex_spread_bps": book.as_ref().map(|b| b.spread_bps()),
+                                "qfex_age_ms": book.as_ref().map(|b| b.age_ms(received)),
+                                "lighter_spread_bps": signal.map(|s| s.1),
+                                "lighter_age_ms": signal.map(|s| s.2),
+                                "basis_bps": basis,
+                                "basis_ema_bps": trackers.get(&fill.symbol).filter(|t| t.last_basis_ts_ms <= received).and_then(|t| t.basis_ema_bps),
+                                "lighter_ret_50ms_bps":ret[0], "lighter_ret_150ms_bps":ret[1],
+                                "lighter_ret_500ms_bps":ret[2],
+                            });
+                        }
+                        write_event(event);
                         symbols_to_eval.push(fill.symbol);
                     }
                     Ok(ExecEvent::Rejected { symbol, reason }) => {
@@ -437,12 +473,17 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
             }
             _ = tick_interval.tick() => {
                 let now = now_ms();
+                let drift = exec_handle.state.write().await.check_positions(now, runtime_cfg.pending_order_timeout_ms);
+                if let Some(details) = &drift {
+                    warn!(%details, "persistent position mismatch; blocking quotes for resync");
+                    write_event(serde_json::json!({"event":"position_mismatch","ts_ms":now,"details":details}));
+                }
                 let stale = exec_handle
                     .state
                     .read()
                     .await
                     .stale_pending_details(now, runtime_cfg.pending_order_timeout_ms);
-                if !stale.is_empty() && now.saturating_sub(last_resync_trigger_ms) >= 3_000 {
+                if drift.is_some() || (!stale.is_empty() && now.saturating_sub(last_resync_trigger_ms) >= 3_000) {
                     last_resync_trigger_ms = now;
                     while let Some(&ts) = resync_timestamps_ms.front() {
                         if now.saturating_sub(ts) > 300_000 {
@@ -455,15 +496,17 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     warn!(
                         stale = ?stale,
                         recent_resyncs_5m = resync_timestamps_ms.len(),
-                        "unconfirmed pending order timed out; triggering cancel-all & Trade WS resync"
+                        "order or position mismatch; triggering cancel-all & Trade WS resync"
                     );
                     if resync_timestamps_ms.len() > 5 {
                         exec_handle.send_shutdown();
                         let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
-                        bail!("repeated unconfirmed order timeouts (>5 in 5m); stopped for reconciliation");
+                        bail!("repeated account resyncs (>5 in 5m); stopped for reconciliation");
                     }
-                    ready_logged = false;
-                    exec_handle.send_force_resync("stale_pending_order_timeout".to_string());
+                    exec_handle.state.write().await.sub_positions = false;
+                    exec_handle.send_force_resync(if drift.is_some() {
+                        "position_mismatch".into()
+                    } else { "stale_pending_order_timeout".into() });
                 }
                 symbols_to_eval.extend(symbols.iter().cloned());
             }
@@ -489,25 +532,39 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     l.drain_due_markouts(now, |sym| mids.get(sym).copied().unwrap_or_default())
                 };
                 for ev in emitted {
-                    append_ledger_jsonl(&ledger_path, &ev);
+                    write_event(ev);
                 }
             }
             _ = summary_interval.tick() => {
                 let now = now_ms();
-                let (eq, rpnl, upnl, fund, pos_snap) = {
+                let (eq, rpnl, upnl, fund, pos_snap, stats, audits) = {
                     let st = exec_handle.state.read().await;
+                    let mut stats = serde_json::Map::new();
+                    let mut audits = serde_json::Map::new();
+                    for sym in &symbols {
+                        if let Some(values) = st.stats.get(sym) {
+                            stats.insert(sym.clone(), values.summary());
+                        }
+                        if st.is_ready_to_quote(now) {
+                            if let Some(audit) = st.audits.get(sym) {
+                                audits.insert(sym.clone(), audit.snapshot(st.position_qty(sym)));
+                            }
+                        }
+                    }
                     (
                         st.equity_usd(),
                         st.balance.as_ref().and_then(|b| b.realised_pnl),
                         st.balance.as_ref().and_then(|b| b.unrealised_pnl),
                         st.balance.as_ref().and_then(|b| b.net_funding),
-                        st.positions_snapshot(&symbols),
+                        st.positions_snapshot(&symbols), stats, audits,
                     )
                 };
                 let mut summary = {
                     let l = ledger.read().await;
                     l.build_summary(now, eq, rpnl, upnl, fund, pos_snap, &counters)
                 };
+                summary["order_lifecycle"] = stats.into();
+                summary["position_audit"] = audits.into();
                 for (sym, tracker) in &trackers {
                     let elapsed = tracker.halt_since_ms.map_or(0, |start| now.saturating_sub(start));
                     summary["market_halts"][sym.as_str()] = serde_json::json!({
@@ -515,6 +572,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         "total_ms": tracker.halted_ms + elapsed,
                     });
                 }
+                summary["session_id"] = serde_json::json!(session);
                 append_ledger_jsonl(&ledger_path, &summary);
                 info!(summary = %summary, "ledger_summary");
             }
@@ -540,6 +598,10 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         }
         if !ready_logged {
             ready_logged = true;
+            let positions = exec_handle.state.read().await.positions_snapshot(&symbols);
+            write_event(
+                serde_json::json!({"event":"position_baseline","ts_ms":now,"positions":positions}),
+            );
             info!("private WS initial sync gate passed; quoting enabled");
         }
 
@@ -566,7 +628,18 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     ("BUY", &mut tracker.last_bid_quote_ms),
                     ("SELL", &mut tracker.last_ask_quote_ms),
                 ] {
-                    reconcile_side(&exec_handle, &sym, side, None, true, 0, last, now).await;
+                    reconcile_side(
+                        &exec_handle,
+                        &sym,
+                        side,
+                        None,
+                        true,
+                        "missing_book",
+                        0,
+                        last,
+                        now,
+                    )
+                    .await;
                 }
                 continue;
             };
@@ -655,6 +728,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         "BUY",
                         None,
                         true,
+                        reason,
                         tracker.cfg.min_requote_ms,
                         &mut tracker.last_bid_quote_ms,
                         now,
@@ -666,6 +740,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         "SELL",
                         None,
                         true,
+                        reason,
                         tracker.cfg.min_requote_ms,
                         &mut tracker.last_ask_quote_ms,
                         now,
@@ -710,6 +785,13 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         "BUY",
                         bid.as_ref(),
                         emergency_cancel_bid,
+                        if emergency_cancel_bid {
+                            "emergency"
+                        } else if bid.is_some() {
+                            "replace"
+                        } else {
+                            "withdraw"
+                        },
                         tracker.cfg.min_requote_ms,
                         &mut tracker.last_bid_quote_ms,
                         now,
@@ -721,6 +803,13 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         "SELL",
                         ask.as_ref(),
                         emergency_cancel_ask,
+                        if emergency_cancel_ask {
+                            "emergency"
+                        } else if ask.is_some() {
+                            "replace"
+                        } else {
+                            "withdraw"
+                        },
                         tracker.cfg.min_requote_ms,
                         &mut tracker.last_ask_quote_ms,
                         now,

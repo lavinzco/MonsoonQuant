@@ -293,6 +293,7 @@ async def collect_qfex(
 ) -> None:
     import websockets
 
+    last_second: Dict[str, int] = {}
     last_bbo: Dict[str, Tuple[float, float, float, float]] = {}
     while not stop_event.is_set():
         last_bbo.clear()
@@ -333,8 +334,9 @@ async def collect_qfex(
                         if a1p <= b1p:
                             continue
                         bbo = (b1p, b1q, a1p, a1q)
-                        if bbo == last_bbo.get(sym):
+                        if bbo == last_bbo.get(sym) and last_second.get(sym) == t_ns // 10**9:
                             continue
+                        last_second[sym] = t_ns // 10**9
                         last_bbo[sym] = bbo
                         rec: Dict[str, Any] = {
                             "v": "qfex", "k": "bbo", "s": sym, "t": t_ns,
@@ -387,6 +389,7 @@ async def collect_lighter(
     if not id_to_sym:
         return
     books = {mid_id: LighterLocalBook(mid_id) for mid_id in id_to_sym}
+    last_second: Dict[str, int] = {}
     last_bbo: Dict[str, Tuple[float, float, float, float]] = {}
 
     while not stop_event.is_set():
@@ -438,8 +441,9 @@ async def collect_lighter(
                     if not ok:
                         continue
                     bbo = books[mid_id].bbo()
-                    if not bbo or bbo == last_bbo.get(sym):
+                    if not bbo or (bbo == last_bbo.get(sym) and last_second.get(sym) == t_ns // 10**9):
                         continue
+                    last_second[sym] = t_ns // 10**9
                     last_bbo[sym] = bbo
                     rec: Dict[str, Any] = {
                         "v": "lighter", "k": "bbo", "s": sym, "t": t_ns,
@@ -538,9 +542,6 @@ def analyze_files(
     q_bbo: Dict[str, List[Tuple[int, float, float, float, float]]] = defaultdict(list)
     q_trd: Dict[str, List[Tuple[int, float, float, Optional[str]]]] = defaultdict(list)
     l_bbo: Dict[str, List[Tuple[int, float, float, float]]] = defaultdict(list)  # (t, mid, spd_bps, bbo_valid)
-    t_min_ns: Optional[int] = None
-    t_max_ns: Optional[int] = None
-
     for p in paths:
         with open_jsonl(p) as f:
             for line in f:
@@ -561,13 +562,14 @@ def analyze_files(
                     continue
                 if rth_only and not is_us_rth_ns(t):
                     continue
-                t_min_ns = t if t_min_ns is None else min(t_min_ns, t)
-                t_max_ns = t if t_max_ns is None else max(t_max_ns, t)
                 s = rec.get("s")
                 if not s:
                     continue
                 if v == "qfex" and k == "bbo":
-                    q_bbo[s].append((t, float(rec["b"]), float(rec["bq"]), float(rec["a"]), float(rec["aq"])))
+                    bid, ask = float(rec["b"]), float(rec["a"])
+                    bq, aq = float(rec["bq"]), float(rec["aq"])
+                    if 0 < bid < ask and bq > 0 and aq > 0:
+                        q_bbo[s].append((t, bid, bq, ask, aq))
                 elif v == "qfex" and k == "trd":
                     q_trd[s].append((t, float(rec["p"]), float(rec["q"]), rec.get("sd")))
                 elif v == "lighter" and k == "bbo":
@@ -576,7 +578,6 @@ def analyze_files(
                     spd = (a - b) / mid * 1e4 if mid > 0 else 0.0
                     l_bbo[s].append((t, mid, spd, 1.0))
 
-    span_hrs = max(1e-6, ((t_max_ns - t_min_ns) / 3.6e12) if (t_min_ns and t_max_ns and t_max_ns > t_min_ns) else 0.0)
     all_syms = sorted(set(q_bbo.keys()) | set(q_trd.keys()) | set(l_bbo.keys()))
     results: Dict[str, Dict[str, Any]] = {}
 
@@ -585,6 +586,8 @@ def analyze_files(
         qt = sorted(q_trd.get(sym, []), key=lambda x: x[0])
         lb = sorted(l_bbo.get(sym, []), key=lambda x: x[0])
 
+        # Count observed seconds per symbol, excluding overnight gaps and outages.
+        span_hrs = len({x[0] // 1_000_000_000 for x in qb}) / 3600
         qb_ts = [x[0] for x in qb]
         qb_mids = [0.5 * (x[1] + x[3]) for x in qb]
         qb_spds = sorted((x[3] - x[1]) / (0.5 * (x[1] + x[3])) * 1e4 for x in qb if (x[1] + x[3]) > 0)
@@ -622,14 +625,17 @@ def analyze_files(
         total_trd_usd = 0.0
         blocked_cnt = 0
         eval_cnt = 0
+        missing_lighter = 0
+        missing_qfex = 0
 
         for t, px, q, sd in qt:
-            total_trd_usd += px * q
-            if not qb_ts:
+            if not (px > 0 and q > 0):
                 continue
             qi = bisect.bisect_right(qb_ts, t) - 1
-            if qi < 0:
+            if qi < 0 or t - qb_ts[qi] > 2_000_000_000:
+                missing_qfex += 1
                 continue
+            total_trd_usd += px * q
             pre_mid = qb_mids[qi]
             sd_up = str(sd or "").upper()
             if sd_up in ("BUY", "B", "BID"):
@@ -641,19 +647,18 @@ def analyze_files(
 
             eval_cnt += 1
             # Check Lighter fast-anchor filter at trade time t (150ms ret + spread)
+            li = bisect.bisect_right(lb_ts, t) - 1
+            prev = bisect.bisect_right(lb_ts, t - 150_000_000) - 1
+            covered = (prev >= 0 and t - lb_ts[li] <= 5_000_000_000
+                       and t - lb_ts[prev] <= 5_150_000_000
+                       and lb_mids[prev] > 0 and lb_mids[li] > 0
+                       and lb[li][2] > 0 and lb[prev][2] > 0)
             blocked = False
-            if lb_ts:
-                li = bisect.bisect_right(lb_ts, t) - 1
-                if li >= 0 and (t - lb_ts[li]) <= 5_000_000_000:
-                    l_spd_now = lb[li][2]
-                    if l_spd_now >= max_lighter_spd_bps:
-                        blocked = True
-                    else:
-                        l_prev_i = bisect.bisect_right(lb_ts, t - 150_000_000) - 1
-                        if l_prev_i >= 0 and lb_mids[l_prev_i] > 0:
-                            ret_150 = (lb_mids[li] - lb_mids[l_prev_i]) / lb_mids[l_prev_i] * 1e4
-                            if abs(ret_150) >= jump_bps:
-                                blocked = True
+            if covered:
+                ret_150 = (lb_mids[li] - lb_mids[prev]) / lb_mids[prev] * 1e4
+                blocked = lb[li][2] >= max_lighter_spd_bps or abs(ret_150) >= jump_bps
+            else:
+                missing_lighter += 1
             if blocked:
                 blocked_cnt += 1
 
@@ -663,7 +668,7 @@ def analyze_files(
                     ref_mid = qb_mids[hi]
                     mk_bps = maker_sign * (ref_mid - px) / px * 1e4
                     blind_mk[h].append(mk_bps)
-                    if not blocked:
+                    if covered and not blocked:
                         filt_mk[h].append(mk_bps)
 
         def stats(vals: List[float]) -> Dict[str, Any]:
@@ -680,8 +685,19 @@ def analyze_files(
         f30 = stats(filt_mk[30])
         b30 = stats(blind_mk[30])
         l_spd_p50 = percentile(lb_spds, 0.5) if lb_spds else None
-        # Verdict rules aligned with $100 ALO MM criteria
-        if (
+        coverage = (eval_cnt - missing_lighter) / eval_cnt if eval_cnt else 0.0
+        gaps = []
+        if span_hrs < 4:
+            gaps.append("duration")
+        if f30["n"] < 100:
+            gaps.append("filtered_30s_samples")
+        if coverage < 0.95:
+            gaps.append("lighter_coverage")
+        if not (tick > 0 and min_q > 0 and float(rm.get("lot_size") or 0) > 0 and rm.get("has_alo") is True):
+            gaps.append("contract_or_alo")
+        if gaps:
+            verdict = "INSUFFICIENT_DATA"
+        elif (
             total_trd_usd >= 50_000
             and spd_p50 >= 2.2
             and t1_p50 <= 4_000
@@ -695,6 +711,12 @@ def analyze_files(
             verdict = "DROP"
 
         results[sym] = {
+            "gaps": gaps,
+            "missing_qfex": missing_qfex,
+            "missing_lighter": missing_lighter,
+            "blocked": blocked_cnt,
+            "passed": eval_cnt - missing_lighter - blocked_cnt,
+            "lighter_coverage_pct": round(coverage * 100, 2),
             "span_hrs": round(span_hrs, 2),
             "trades": len(qt),
             "trd_usd": round(total_trd_usd, 0),
@@ -708,7 +730,8 @@ def analyze_files(
             "l_spd_p50": round(l_spd_p50, 2) if l_spd_p50 is not None else None,
             "l_upd_hz": round(len(lb) / (span_hrs * 3600.0), 2) if span_hrs > 0 else 0.0,
             "basis_p50": round(percentile(basis_list, 0.5), 2) if basis_list else None,
-            "blocked_pct": round(blocked_cnt / eval_cnt * 100.0, 1) if eval_cnt > 0 else 0.0,
+            "blocked_pct": round(blocked_cnt / (eval_cnt - missing_lighter) * 100.0, 1)
+            if eval_cnt > missing_lighter else None,
             "blind_1s": stats(blind_mk[1]),
             "blind_30s": b30,
             "blind_60s": stats(blind_mk[60]),
@@ -743,10 +766,13 @@ def print_report(results: Dict[str, Dict[str, Any]], rth_only: bool, jump_bps: f
         print(
             f"{sym:11s} {r['trades']:5d} {r['trd_usd']/1000.0:8.1f} "
             f"{r['spd_p50']:6.2f} {r['spd_ticks']:4.1f} {r['t1_p50_usd']:6.0f} "
-            f"{str(r['l_spd_p50']):>6s} {str(r['basis_p50']):>6s} {r['blocked_pct']:5.1f} "
+            f"{str(r['l_spd_p50']):>6s} {str(r['basis_p50']):>6s} {str(r['blocked_pct']):>5s} "
             f"{fmt_bp(r['blind_1s']['mean']):>7s} {fmt_bp(r['blind_30s']['mean']):>7s} "
             f"{f30_str:>13s} {r['verdict']:8s}"
         )
+        print(f"  valid_hours={r['span_hrs']} lighter_coverage={r['lighter_coverage_pct']}% "
+              f"missing_qfex={r['missing_qfex']} missing_lighter={r['missing_lighter']} "
+              f"blocked={r['blocked']} passed={r['passed']} n30={r['filt_30s']['n']} gaps={r['gaps']}")
     print("=" * 112)
 
 
@@ -786,7 +812,30 @@ def run_self_test() -> int:
         assert amd["blocked_pct"] == 50.0, f"expected 50% blocked, got {amd['blocked_pct']}"
         assert amd["blind_30s"]["mean"] == -7.5, f"expected blind 30s -7.5bp, got {amd['blind_30s']}"
         assert amd["filt_30s"]["mean"] == 5.0, f"expected filtered 30s +5.0bp, got {amd['filt_30s']}"
-        assert amd["verdict"] == "PROMOTE", f"expected PROMOTE, got {amd['verdict']}"
+        assert amd["verdict"] == "INSUFFICIENT_DATA"
+        assert amd["gaps"] == ["duration", "filtered_30s_samples"]
+        assert amd["passed"] == amd["blocked"] == 1
+        # Independent checks for absent Lighter, missing metadata and a full valid session.
+        synthetic = Path(td) / "coverage.jsonl"
+        spec = {"tick_size": 0.01, "lot_size": 0.01, "min_quantity": 0.01, "has_alo": True}
+        with synthetic.open("w", encoding="utf-8") as out:
+            def emit(**row):
+                print(json.dumps(row), file=out)
+            emit(v="audit", k="meta", refdata={"GOOD": spec, "NO_LIGHTER": spec})
+            for i in range(14400):
+                t = t0 + i * 10**9
+                for sym in ("GOOD", "NO_LIGHTER", "NO_META"):
+                    emit(v="qfex", k="bbo", s=sym, t=t, b=99.98, a=100.02, bq=5, aq=5)
+                    if i % 120 == 1:
+                        if sym != "NO_LIGHTER":
+                            emit(v="lighter", k="bbo", s=sym, t=t-200_000_000, b=99.99, a=100.01)
+                        emit(v="qfex", k="trd", s=sym, t=t, p=99.98, q=5, sd="SELL")
+        samples = analyze_files([synthetic])
+        assert samples["GOOD"]["verdict"] == "PROMOTE"
+        assert samples["NO_META"]["gaps"] == ["contract_or_alo"]
+        assert samples["NO_LIGHTER"]["verdict"] == "INSUFFICIENT_DATA"
+        assert samples["NO_LIGHTER"]["missing_lighter"] == 120
+        assert samples["NO_LIGHTER"]["filt_30s"]["n"] == 0
         print_report(res, rth_only=True, jump_bps=1.5)
         print("[SELF-TEST] PASSED: QFEX + Lighter candidate recorder & markout auditor verified.")
     return 0
