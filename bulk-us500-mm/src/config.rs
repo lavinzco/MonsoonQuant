@@ -818,11 +818,20 @@ est_maker_rebate_bps = 0.5
         assert!(!cfg.quote.open_close_reduce_only);
         assert!(!cfg.quote.premarket_defense_enabled);
         assert!((cfg.quote.level_notional_usd - 60.0).abs() < 1e-9);
-        assert!((cfg.quote.min_spread_bps - 1.80).abs() < 1e-9);
+        assert!((cfg.quote.min_spread_bps - 3.00).abs() < 1e-9);
+        assert!((cfg.quote.price_hysteresis_bps - 0.50).abs() < 1e-9);
+        assert!((cfg.quote.reduce_improve_min_spread_bps - 2.00).abs() < 1e-9);
         assert!((cfg.inventory.hard_cap_usd - 180.0).abs() < 1e-9);
         assert!((cfg.risk.hourly_loss_limit_usd - 5.0).abs() < 1e-9);
         assert!((cfg.risk.daily_loss_limit_usd - 10.0).abs() < 1e-9);
+        assert!((cfg.risk.ref_basis_retreat_trigger_bps - 1.50).abs() < 1e-9);
+        assert!((cfg.risk.ref_basis_retreat_bps - 1.80).abs() < 1e-9);
         assert!((cfg.risk.ref_basis_dev_halt_bps - 15.0).abs() < 1e-9);
+        assert!((cfg.risk.lighter_fast_cancel_bps - 1.50).abs() < 1e-9);
+        assert!((cfg.risk.lighter_slow_retreat_bps - 1.20).abs() < 1e-9);
+        assert!((cfg.risk.lighter_slow_retreat_edge_bps - 2.00).abs() < 1e-9);
+        assert!((cfg.risk.lighter_slow_cancel_bps - 2.50).abs() < 1e-9);
+        assert!((cfg.risk.event_naked_expose_bps - 2.50).abs() < 1e-9);
         assert!(cfg.risk.quote_actions_per_sec + cfg.risk.cancel_reserve_actions_per_sec <= 4.01);
         assert_eq!(cfg.telemetry.ledger_dir, "logs_ant");
     }

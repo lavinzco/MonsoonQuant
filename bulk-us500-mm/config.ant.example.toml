@@ -15,33 +15,33 @@ hl_ws_url = "wss://api.hyperliquid.xyz/ws"
 hl_ref_coin = "ANT"
 
 [quote]
-# ANT-USD 实测中位点差 4.3–6.5 bps（P10 ~3.1 bps），1.80 bps 准入 / 1.17 bps 退出，只吃肥点差
-min_spread_bps = 1.80
+# ANT-USD 实盘 11h 统计中位点差 3.7–8.0 bps；3.00 bps 准入 / 1.95 bps 退出，切掉 09 时段窄点差回撤与 84% 开仓 M30 亏损
+min_spread_bps = 3.00
 levels_per_side = 1
 # 小资金试跑：略高于 $50 minNotional，单笔 $60（2 笔内不触 $126 软上限）
 level_notional_usd = 60.0
 level_step_bps = 1.00
 base_edge_offset_bps = 0.0
-# 适配 ~$118 合约与 4–6 bps 点差：0.35 bps (~$0.004 / 4 ticks) 减少无效撤改
-price_hysteresis_bps = 0.35
+# 适配 ~$130 合约与 4–8 bps 宽点差：0.50 bps (~$0.0065 / 6-7 ticks) 降低队列重置与令牌桶消耗
+price_hysteresis_bps = 0.50
 size_hysteresis_ratio = 0.15
 allow_alo_slide = false
 allow_improve_bbo_in_normal = false
 ref_basis_skew_weight = 0.0
 # ANT 为 24/7 Pre-IPO 永续而非美股正股指数，关闭美股盘前/开尾盘硬门控
 open_hour_defense_enabled = false
-open_hour_min_spread_bps = 1.80
+open_hour_min_spread_bps = 3.00
 open_hour_extra_edge_bps = 0.0
 open_close_reduce_only = false
 premarket_defense_enabled = false
-premarket_min_spread_bps = 1.80
+premarket_min_spread_bps = 3.00
 premarket_extra_edge_bps = 0.0
 spread_exit_ratio = 0.65
 same_px_keep_min_size_ratio = 0.40
 enable_dust_netting = true
-# 点差 >= 1.50 bps 且持整手 (>= $52.5) 时，减仓侧内缩 1 Tick ($0.001 ≈ 0.085 bps) 直接跳过 ~$300 深度排队头
+# 点差 >= 2.00 bps 且持整手 (>= $52.5) 时，减仓侧内缩 1 Tick ($0.001 ≈ 0.077 bps) 直接跳过 ~$300 深度排队头
 allow_reduce_1tick_improve = true
-reduce_improve_min_spread_bps = 1.50
+reduce_improve_min_spread_bps = 2.00
 
 [inventory]
 # 小资金严格风控：硬上限 $180（强平触发线 $207），70% 软上限 $126（最多吃 2 笔 $60 即停加仓）
@@ -76,23 +76,23 @@ l2_stale_timeout_ms = 15000
 vol_jump_window_ms = 1000
 vol_jump_halt_bps = 15.0
 vol_jump_cooldown_secs = 15
-# ANT BULK-Lighter 静态基差约 -6 bps（120s EMA 自动扣除均值），正常残差带宽 ~2.5 bps
+# ANT BULK-Lighter 静态基差约 -6 bps（120s EMA 自动扣除均值），开仓侧 1.5 bps 起退避 1.8 bps
 ref_basis_ema_secs = 120.0
 ref_basis_warmup_secs = 60
 ref_basis_deadband_bps = 0.80
-ref_basis_retreat_trigger_bps = 2.00
-ref_basis_retreat_bps = 1.50
+ref_basis_retreat_trigger_bps = 1.50
+ref_basis_retreat_bps = 1.80
 ref_basis_dev_halt_bps = 15.0
-# Lighter ANT 脉冲单侧门控（仅撤/停开仓加仓侧，绝不阻断减仓侧）
+# Lighter ANT 脉冲单侧门控（收紧至 1.5/1.2/2.5 精准拦截 -5.63 bps M1 毒流，且仅作用于开仓加仓侧、绝不阻断减仓侧）
 lighter_fast_window_ms = 200
-lighter_fast_cancel_bps = 2.50
+lighter_fast_cancel_bps = 1.50
 lighter_slow_window_ms = 1000
-lighter_slow_retreat_bps = 2.00
-lighter_slow_retreat_edge_bps = 1.50
-lighter_slow_cancel_bps = 4.00
+lighter_slow_retreat_bps = 1.20
+lighter_slow_retreat_edge_bps = 2.00
+lighter_slow_cancel_bps = 2.50
 lighter_one_sided_cooldown_ms = 1200
-# 0ms 裸露快撤门槛（bps）
-event_naked_expose_bps = 1.00
+# 0ms 裸露快撤门槛（放宽至 2.50 bps 匹配 ANT 4–8 bps 宽点差，消灭 6,739 次单档微抖误撤与 10,228 次令牌桶打爆）
+event_naked_expose_bps = 2.50
 # 薄盘口本地微结构防御（按 $300 L1 深度下调扫盘/TWAP 名义额门槛）
 obi_levels = 5
 obi_retreat_trigger = 0.75
