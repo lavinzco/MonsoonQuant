@@ -4,7 +4,8 @@ use crate::marketdata::now_ms;
 use crate::protocol::{
     build_add_alo_order_msg, build_cancel_all_orders_msg, build_cancel_on_disconnect_msg,
     build_cancel_order_msg, build_get_user_orders_msg, build_trade_subscribe_msg,
-    parse_trade_ws_event, BalanceResponseEvent, OrderResponseEvent, TradeWsEvent,
+    parse_trade_ws_event, sanitize_for_schema_log, BalanceResponseEvent, OrderResponseEvent,
+    TradeWsEvent,
 };
 use crate::telemetry::ledger::{ExecOpKind, FillRecord, StrategyTelemetryCounters};
 use futures_util::{SinkExt, StreamExt};
@@ -802,8 +803,32 @@ async fn handle_trade_ws_message(
             (None, None)
         }
         TradeWsEvent::OrderResponse(ord) => {
+            let status_up = ord.status.to_ascii_uppercase();
+            let is_fill_frame = ord.trade_id.is_some()
+                || status_up.contains("FILL")
+                || status_up.contains("PARTIAL")
+                || ord
+                    .quantity
+                    .zip(ord.quantity_remaining)
+                    .is_some_and(|(q, r)| q > r);
+            if is_fill_frame {
+                info!(
+                    symbol = ?ord.symbol,
+                    status = %ord.status,
+                    side = ?ord.side,
+                    price = ?ord.price,
+                    qty = ?ord.quantity,
+                    qty_rem = ?ord.quantity_remaining,
+                    reduce_only = ord.reduce_only,
+                    order_id = ?ord.order_id,
+                    cid = ?ord.client_order_id,
+                    trade_id = ?ord.trade_id,
+                    raw = %sanitize_for_schema_log(val),
+                    "QFEX fill/partial order_response frame"
+                );
+            }
             let (retry_cancel, _) = apply_order_response(&ord, state, event_tx, now, false).await;
-            if ord.status.to_ascii_uppercase().contains("REJECT")
+            if status_up.contains("REJECT")
                 && ord
                     .rejection_reason
                     .as_deref()
@@ -839,7 +864,7 @@ async fn handle_trade_ws_message(
                     }
                 } else if matches!(
                     order.status.to_ascii_uppercase().as_str(),
-                    "OPEN" | "NEW" | "PARTIALLY_FILLED"
+                    "OPEN" | "NEW" | "PARTIALLY_FILLED" | "PARTIAL" | "PARTIAL_FILL"
                 ) && order
                     .client_order_id
                     .as_deref()
@@ -898,7 +923,20 @@ async fn handle_trade_ws_message(
             }
             (None, None)
         }
-        TradeWsEvent::Other => (None, None),
+        TradeWsEvent::Other => {
+            let text_lc = val.to_string().to_ascii_lowercase();
+            if text_lc.contains("fill")
+                || text_lc.contains("trade_id")
+                || text_lc.contains("partial")
+                || text_lc.contains("execution")
+            {
+                warn!(
+                    raw = %sanitize_for_schema_log(val),
+                    "unhandled Trade WS frame containing fill/trade keywords"
+                );
+            }
+            (None, None)
+        }
     }
 }
 
@@ -988,7 +1026,13 @@ async fn apply_order_response(
 
                 if matches!(
                     status_up.as_str(),
-                    "ACK" | "NEW" | "OPEN" | "ACCEPTED" | "PARTIALLY_FILLED"
+                    "ACK"
+                        | "NEW"
+                        | "OPEN"
+                        | "ACCEPTED"
+                        | "PARTIALLY_FILLED"
+                        | "PARTIAL"
+                        | "PARTIAL_FILL"
                 ) {
                     if tracked.state == LocalOrderState::PendingPlace {
                         let rtt_ms = tracked.place_sent_at.elapsed().as_secs_f64() * 1000.0;
@@ -1016,7 +1060,16 @@ async fn apply_order_response(
                     }
                     remove_key = true;
                 } else if status_up == "FILLED" {
-                    remove_key = true;
+                    // 仅当剩余量归零或未返回剩余量时才移出 active_orders；
+                    // 若交易所部分成交也发 status=FILLED 且 quantity_remaining > 0，保留订单以便追踪尾单和撤单保护。
+                    if ord.quantity_remaining.is_none_or(|r| r <= Decimal::ZERO) {
+                        remove_key = true;
+                    } else if tracked.state == LocalOrderState::PendingPlace {
+                        let rtt_ms = tracked.place_sent_at.elapsed().as_secs_f64() * 1000.0;
+                        emit_rtt = Some((ExecOpKind::AddOrder, true, rtt_ms));
+                        tracked.state = LocalOrderState::Open;
+                        tracked.last_update_ms = now;
+                    }
                 } else if status_up.contains("REJECT") && !status_up.contains("CANCEL") {
                     if tracked.state == LocalOrderState::PendingPlace {
                         let rtt_ms = tracked.place_sent_at.elapsed().as_secs_f64() * 1000.0;
@@ -1048,7 +1101,11 @@ async fn apply_order_response(
                 });
             }
         }
-    } else if from_snapshot || matches!(status_up.as_str(), "FILLED" | "PARTIALLY_FILLED")
+    } else if from_snapshot
+        || matches!(
+            status_up.as_str(),
+            "FILLED" | "PARTIALLY_FILLED" | "PARTIAL" | "PARTIAL_FILL"
+        )
         || (ord.trade_id.is_some()
             && ord.quantity.is_some()
             && ord.quantity_remaining.is_some()
@@ -1503,5 +1560,127 @@ mod tests {
         assert_eq!(fills.len(), 2);
         assert_eq!(fills[0].qty, Decimal::new(20, 2));
         assert_eq!(fills[1].qty, Decimal::new(6, 2));
+    }
+
+    #[tokio::test]
+    async fn keeps_order_active_when_filled_status_has_positive_remaining_qty() {
+        let (handle, _rx) = fixture().await;
+        let (tx, mut rx_ev) = broadcast::channel(16);
+
+        // 1. 若部分成交也携带 status=FILLED 但 quantity_remaining > 0，不可过早移除 active_orders
+        handle_trade_ws_message(
+            &json!({
+                "order_response": {
+                    "client_order_id": "qf-MSTR",
+                    "order_id": "oid-pf-1",
+                    "symbol": "MSTR",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "price": 85.71,
+                    "quantity": 0.176,
+                    "quantity_remaining": 0.096,
+                    "trade_id": "t-pf-1",
+                    "type": "ALO"
+                }
+            }),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        assert!(handle.state.read().await.active_orders.contains_key("qf-MSTR"));
+
+        // 2. 剩余 0.096 成交到达（quantity_remaining = 0）后应记录增量并移出 active_orders
+        handle_trade_ws_message(
+            &json!({
+                "order_response": {
+                    "client_order_id": "qf-MSTR",
+                    "order_id": "oid-pf-1",
+                    "symbol": "MSTR",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "price": 85.71,
+                    "quantity": 0.176,
+                    "quantity_remaining": 0.0,
+                    "trade_id": "t-pf-2",
+                    "type": "ALO"
+                }
+            }),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        assert!(!handle.state.read().await.active_orders.contains_key("qf-MSTR"));
+
+        let mut fills = Vec::new();
+        while let Ok(ev) = rx_ev.try_recv() {
+            if let ExecEvent::Fill(f) = ev {
+                fills.push(f);
+            }
+        }
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].qty, Decimal::new(80, 3));
+        assert_eq!(fills[1].qty, Decimal::new(96, 3));
+    }
+
+    #[tokio::test]
+    async fn handles_partial_status_aliases_and_subsequent_completion() {
+        let (handle, _rx) = fixture().await;
+        let (tx, mut rx_ev) = broadcast::channel(16);
+
+        handle_trade_ws_message(
+            &json!({
+                "order_response": {
+                    "client_order_id": "qf-MSTR",
+                    "order_id": "oid-alias-1",
+                    "symbol": "MSTR",
+                    "side": "BUY",
+                    "status": "PARTIAL",
+                    "price": 57.90,
+                    "quantity": 0.26,
+                    "quantity_remaining": 0.08,
+                    "trade_id": "t-alias-1",
+                    "type": "ALO"
+                }
+            }),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        assert!(handle.state.read().await.active_orders.contains_key("qf-MSTR"));
+
+        handle_trade_ws_message(
+            &json!({
+                "order_response": {
+                    "client_order_id": "qf-MSTR",
+                    "order_id": "oid-alias-1",
+                    "symbol": "MSTR",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "price": 57.90,
+                    "quantity": 0.26,
+                    "quantity_remaining": 0.0,
+                    "trade_id": "t-alias-2",
+                    "type": "ALO"
+                }
+            }),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        assert!(!handle.state.read().await.active_orders.contains_key("qf-MSTR"));
+
+        let mut fills = Vec::new();
+        while let Ok(ev) = rx_ev.try_recv() {
+            if let ExecEvent::Fill(f) = ev {
+                fills.push(f);
+            }
+        }
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].qty, Decimal::new(18, 2));
+        assert_eq!(fills[1].qty, Decimal::new(8, 2));
     }
 }
