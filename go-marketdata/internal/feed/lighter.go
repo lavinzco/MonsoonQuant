@@ -39,15 +39,18 @@ func ResolveLighterMarketIDs(raw []byte, qfexSymbols []string, fallbacks map[str
 		} `json:"order_book_details"`
 	}
 	active := make(map[string]uint64)
+	inactive := make(map[string]struct{})
 	if err := json.Unmarshal(raw, &parsed); err == nil {
 		for _, item := range parsed.OrderBookDetails {
-			if item.Status != "" && !strings.EqualFold(item.Status, "active") {
+			sym := strings.ToUpper(strings.TrimSpace(item.Symbol))
+			if sym == "" {
 				continue
 			}
-			sym := strings.ToUpper(strings.TrimSpace(item.Symbol))
-			if sym != "" {
-				active[sym] = item.MarketID
+			if item.Status != "" && !strings.EqualFold(item.Status, "active") {
+				inactive[sym] = struct{}{}
+				continue
 			}
+			active[sym] = item.MarketID
 		}
 	}
 
@@ -58,10 +61,23 @@ func ResolveLighterMarketIDs(raw []byte, qfexSymbols []string, fallbacks map[str
 		"BRENT":  "BRENTOIL",
 	}
 
+	isExplicitlyInactive := func(keys ...string) bool {
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			if _, bad := inactive[k]; bad {
+				return true
+			}
+		}
+		return false
+	}
+
 	out := make(map[uint64]string, len(qfexSymbols))
 	for _, sym := range qfexSymbols {
 		upper := strings.ToUpper(strings.TrimSpace(sym))
 		stripped := strings.TrimSuffix(upper, "-USD")
+		alias := aliases[stripped]
 		if mid, ok := active[upper]; ok {
 			out[mid] = sym
 			continue
@@ -70,11 +86,15 @@ func ResolveLighterMarketIDs(raw []byte, qfexSymbols []string, fallbacks map[str
 			out[mid] = sym
 			continue
 		}
-		if alias, ok := aliases[stripped]; ok {
+		if alias != "" {
 			if mid, ok2 := active[alias]; ok2 {
 				out[mid] = sym
 				continue
 			}
+		}
+		if isExplicitlyInactive(upper, stripped, alias) {
+			slog.Warn("Lighter market explicitly inactive; skipping fallback subscription", "symbol", sym)
+			continue
 		}
 		if mid, ok := fallbacks[sym]; ok && mid > 0 {
 			out[mid] = sym
@@ -424,6 +444,7 @@ func serveLighterConn(
 		beginNonce := parseInt64Ptr(ob["begin_nonce"])
 
 		needResub := false
+		invalidBook := false
 		var ev *protocol.LighterBookEvent
 		store.WithBook(sym, func(b *orderbook.LocalBook) {
 			var applied bool
@@ -440,6 +461,7 @@ func serveLighterConn(
 			}
 			bb, bbSz, ba, baSz, mid, spreadBps, valid := b.TopOfBook()
 			if !valid {
+				invalidBook = true
 				return
 			}
 			ret50, ok50 := b.CausalReturnBps(recv, 50)
@@ -473,7 +495,16 @@ func serveLighterConn(
 			}
 			continue
 		}
-		if ev != nil {
+		if invalidBook {
+			_ = pub.Publish(protocol.FeedStatusEvent{
+				Type:      "feed_status",
+				Venue:     "lighter",
+				Connected: true,
+				WsRecvMs:  recv,
+				Symbol:    sym,
+				Reason:    "book_invalid",
+			})
+		} else if ev != nil {
 			_ = pub.Publish(ev)
 		}
 	}

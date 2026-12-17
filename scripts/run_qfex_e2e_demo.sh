@@ -9,7 +9,9 @@ OUT_DATA_DIR="${4:-$ROOT_DIR/data/qfex_demo}"
 REPORT_DIR="${5:-$ROOT_DIR/reports/demo}"
 
 mkdir -p "$OUT_DATA_DIR" "$REPORT_DIR"
-rm -f "$UDS_PATH" "$OUT_DATA_DIR/qfex_trading.db" "$OUT_DATA_DIR/qfex_trading.db-wal" "$OUT_DATA_DIR/qfex_trading.db-shm" "$OUT_DATA_DIR/ledger_paper.jsonl" "$OUT_DATA_DIR/stop_loss_paper.json"
+rm -f "$UDS_PATH" \
+  "$OUT_DATA_DIR/qfex_trading_paper.db" "$OUT_DATA_DIR/qfex_trading_paper.db-wal" "$OUT_DATA_DIR/qfex_trading_paper.db-shm" \
+  "$OUT_DATA_DIR/ledger_paper.jsonl" "$OUT_DATA_DIR/stop_loss_paper.json"
 
 # Write a demo config pointing log_dir to OUT_DATA_DIR and uds_path to UDS_PATH
 DEMO_CFG="$OUT_DATA_DIR/demo_config.toml"
@@ -23,9 +25,9 @@ pathlib.Path(dst).write_text(txt, encoding="utf-8")
 PY
 
 GO_BIN="$ROOT_DIR/go-marketdata/bin/md-gateway"
-RUST_BIN="$ROOT_DIR/qfex-rwa-mm/target/debug/qfex-rwa-mm"
+RUST_BIN="$ROOT_DIR/qfex-rwa-mm/target/release/qfex-rwa-mm"
 if [[ ! -x "$RUST_BIN" ]]; then
-  RUST_BIN="$ROOT_DIR/qfex-rwa-mm/target/release/qfex-rwa-mm"
+  RUST_BIN="$ROOT_DIR/qfex-rwa-mm/target/debug/qfex-rwa-mm"
 fi
 
 echo "==> [1/3] Starting Go marketdata gateway (sim mode, ${SIM_SECS}s + 4s buffer)..."
@@ -63,12 +65,13 @@ echo "==> [2/3] Running Rust QFEX paper engine (${SIM_SECS}s, Go UDS -> Strategy
 
 echo "==> [3/3] Running Python analytics (organize + review + Markdown/HTML report)..."
 PYTHONPATH="$ROOT_DIR/py-analytics" python3 -m qfex_analytics.cli report \
-  --db "$OUT_DATA_DIR/qfex_trading.db" \
+  --db "$OUT_DATA_DIR/qfex_trading_paper.db" \
   --ledger "$OUT_DATA_DIR/ledger_paper.jsonl" \
+  --network paper \
   --out-dir "$REPORT_DIR" \
   --title "QFEX 0 bps ALO 全链路仿真复盘报告"
 
 echo "==> Done! Outputs:"
-echo "    SQLite DB: $OUT_DATA_DIR/qfex_trading.db"
+echo "    SQLite DB: $OUT_DATA_DIR/qfex_trading_paper.db"
 echo "    Markdown:  $REPORT_DIR/report.md"
 echo "    HTML:      $REPORT_DIR/report.html"

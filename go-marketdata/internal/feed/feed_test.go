@@ -30,6 +30,18 @@ func TestParseQfexLevel2Formats(t *testing.T) {
 	if !ok2 || sym2 != "AMD-USD" || bids2[0].Price != 124.90 || asks2[0].Price != 125.00 {
 		t.Fatalf("unexpected nested parse result: ok=%v sym=%s", ok2, sym2)
 	}
+
+	// One-sided / emptied book must still parse with ok=true so the caller invalidates stale BBO.
+	rawEmpty := []byte(`{
+		"type": "level2",
+		"symbol": "NBIS-USD",
+		"bids": [],
+		"asks": [["35.15", "8.0"]]
+	}`)
+	sym3, bids3, asks3, ok3 := ParseQfexLevel2(rawEmpty)
+	if !ok3 || sym3 != "NBIS-USD" || len(bids3) != 0 || len(asks3) != 1 {
+		t.Fatalf("expected one-sided book to parse for invalidation: ok=%v sym=%s bids=%d asks=%d", ok3, sym3, len(bids3), len(asks3))
+	}
 }
 
 func TestResolveLighterMarketIDsAliasesAndFallback(t *testing.T) {
@@ -41,8 +53,8 @@ func TestResolveLighterMarketIDsAliasesAndFallback(t *testing.T) {
 			{"symbol": "MSTR", "status": "inactive", "market_id": 122}
 		]
 	}`)
-	symbols := []string{"NBIS-USD", "AMD-USD", "SILVER-USD", "MSTR-USD"}
-	fallbacks := map[string]uint64{"MSTR-USD": 122}
+	symbols := []string{"NBIS-USD", "AMD-USD", "SILVER-USD", "MSTR-USD", "COIN-USD"}
+	fallbacks := map[string]uint64{"MSTR-USD": 122, "COIN-USD": 109}
 	resolved := ResolveLighterMarketIDs(raw, symbols, fallbacks)
 
 	if resolved[189] != "NBIS-USD" {
@@ -54,7 +66,10 @@ func TestResolveLighterMarketIDsAliasesAndFallback(t *testing.T) {
 	if resolved[93] != "SILVER-USD" {
 		t.Fatalf("expected SILVER alias XAG (93) -> SILVER-USD, got %+v", resolved)
 	}
-	if resolved[122] != "MSTR-USD" {
-		t.Fatalf("expected fallback 122 -> MSTR-USD, got %+v", resolved)
+	if _, exists := resolved[122]; exists {
+		t.Fatalf("explicitly inactive MSTR (122) must NOT be subscribed via fallback: %+v", resolved)
+	}
+	if resolved[109] != "COIN-USD" {
+		t.Fatalf("unlisted COIN-USD should still use fallback 109, got %+v", resolved)
 	}
 }

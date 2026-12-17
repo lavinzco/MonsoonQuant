@@ -395,20 +395,26 @@ pub fn resolve_lighter_market_ids(
     fallback_ids: &HashMap<String, u64>,
 ) -> HashMap<u64, String> {
     let mut active_by_upper: HashMap<String, u64> = HashMap::new();
+    let mut inactive_by_upper: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(arr) = raw.get("order_book_details").and_then(Value::as_array) {
         for item in arr {
+            let Some(sym) = item.get("symbol").and_then(Value::as_str) else {
+                continue;
+            };
+            let upper = sym.trim().to_ascii_uppercase();
+            if upper.is_empty() {
+                continue;
+            }
             let status = item
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("active");
             if !status.eq_ignore_ascii_case("active") {
+                inactive_by_upper.insert(upper);
                 continue;
             }
-            if let (Some(sym), Some(mid)) = (
-                item.get("symbol").and_then(Value::as_str),
-                item.get("market_id").and_then(Value::as_u64),
-            ) {
-                active_by_upper.insert(sym.trim().to_ascii_uppercase(), mid);
+            if let Some(mid) = item.get("market_id").and_then(Value::as_u64) {
+                active_by_upper.insert(upper, mid);
             }
         }
     }
@@ -430,6 +436,14 @@ pub fn resolve_lighter_market_ids(
             .or_else(|| alias.and_then(|a| active_by_upper.get(a)))
         {
             out.insert(mid, sym.clone());
+        } else if inactive_by_upper.contains(&upper)
+            || inactive_by_upper.contains(stripped)
+            || alias.is_some_and(|a| inactive_by_upper.contains(a))
+        {
+            warn!(
+                symbol = %sym,
+                "Lighter market explicitly inactive; skipping fallback subscription"
+            );
         } else if let Some(&mid) = fallback_ids.get(sym) {
             out.insert(mid, sym.clone());
         }
@@ -770,18 +784,27 @@ mod tests {
             "order_book_details": [
                 {"symbol": "XAG", "market_id": 93, "status": "active"},
                 {"symbol": "AMD", "market_id": 138, "status": "active"},
-                {"symbol": "NBIS", "market_id": 189, "status": "active"}
+                {"symbol": "NBIS", "market_id": 189, "status": "active"},
+                {"symbol": "MSTR", "market_id": 122, "status": "inactive"}
             ]
         });
         let syms = vec![
             "SILVER-USD".to_string(),
             "AMD-USD".to_string(),
             "NBIS-USD".to_string(),
+            "MSTR-USD".to_string(),
+            "COIN-USD".to_string(),
         ];
-        let map = resolve_lighter_market_ids(&raw, &syms, &HashMap::new());
+        let fallbacks = HashMap::from([
+            ("MSTR-USD".to_string(), 122_u64),
+            ("COIN-USD".to_string(), 109_u64),
+        ]);
+        let map = resolve_lighter_market_ids(&raw, &syms, &fallbacks);
         assert_eq!(map.get(&93).map(String::as_str), Some("SILVER-USD"));
         assert_eq!(map.get(&138).map(String::as_str), Some("AMD-USD"));
         assert_eq!(map.get(&189).map(String::as_str), Some("NBIS-USD"));
+        assert!(!map.contains_key(&122));
+        assert_eq!(map.get(&109).map(String::as_str), Some("COIN-USD"));
     }
 
     #[tokio::test]

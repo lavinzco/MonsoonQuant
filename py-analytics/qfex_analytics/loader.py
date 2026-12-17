@@ -44,7 +44,12 @@ def _query_all(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> List[D
     return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
-def load_from_sqlite(db_path: Path, session_id: Optional[str] = None) -> TradingDataset:
+def load_from_sqlite(
+    db_path: Path,
+    session_id: Optional[str] = None,
+    network: Optional[str] = None,
+    mode: Optional[str] = None,
+) -> TradingDataset:
     if not db_path.exists():
         raise FileNotFoundError(f"SQLite database not found: {db_path}")
 
@@ -52,10 +57,39 @@ def load_from_sqlite(db_path: Path, session_id: Optional[str] = None) -> Trading
     conn.execute("PRAGMA query_only = ON")
     try:
         ds = TradingDataset()
-        where = " WHERE session_id = ?" if session_id else ""
-        p = (session_id,) if session_id else ()
+        sess_conds: List[str] = []
+        sess_params: List[Any] = []
+        if session_id:
+            sess_conds.append("session_id = ?")
+            sess_params.append(session_id)
+        if network:
+            sess_conds.append("LOWER(network) = LOWER(?)")
+            sess_params.append(network)
+        if mode:
+            sess_conds.append("LOWER(mode) = LOWER(?)")
+            sess_params.append(mode)
 
-        ds.sessions = _query_all(conn, f"SELECT * FROM sessions{where} ORDER BY started_ms ASC", p)
+        sess_where = (" WHERE " + " AND ".join(sess_conds)) if sess_conds else ""
+        ds.sessions = _query_all(
+            conn,
+            f"SELECT * FROM sessions{sess_where} ORDER BY started_ms ASC",
+            tuple(sess_params),
+        )
+
+        if session_id or network or mode:
+            allowed_ids = [s["session_id"] for s in ds.sessions if s.get("session_id")]
+            if not allowed_ids:
+                if session_id and not network and not mode:
+                    allowed_ids = [session_id]
+                else:
+                    return ds
+            placeholders = ",".join("?" for _ in allowed_ids)
+            where = f" WHERE session_id IN ({placeholders})"
+            p = tuple(allowed_ids)
+        else:
+            where = ""
+            p = ()
+
         ds.orders = _query_all(conn, f"SELECT * FROM orders{where} ORDER BY created_ms ASC", p)
         ds.order_events = _query_all(conn, f"SELECT * FROM order_events{where} ORDER BY ts_ms ASC, id ASC", p)
         ds.fills = _query_all(conn, f"SELECT * FROM fills{where} ORDER BY ts_ms ASC", p)
@@ -83,10 +117,17 @@ def load_from_sqlite(db_path: Path, session_id: Optional[str] = None) -> Trading
         conn.close()
 
 
-def load_from_jsonl(paths: Iterable[Path], session_id: Optional[str] = None) -> TradingDataset:
+def load_from_jsonl(
+    paths: Iterable[Path],
+    session_id: Optional[str] = None,
+    network: Optional[str] = None,
+    mode: Optional[str] = None,
+) -> TradingDataset:
     ds = TradingDataset()
     seen_trades = set()
     seen_markouts = set()
+    allowed_sessions: Optional[set] = set() if (network or mode) else None
+    excluded_sessions: set = set()
 
     for path in paths:
         if not path.exists():
@@ -100,10 +141,26 @@ def load_from_jsonl(paths: Iterable[Path], session_id: Optional[str] = None) -> 
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if session_id and obj.get("session_id") != session_id:
+                sid = obj.get("session_id")
+                if session_id and sid != session_id:
                     continue
 
                 ev = obj.get("event")
+                if ev == "session_start":
+                    ev_net = str(obj.get("network") or "unknown")
+                    ev_mode = str(obj.get("mode") or ("paper" if ev_net.lower() == "paper" else "live"))
+                    net_ok = not network or ev_net.lower() == network.lower()
+                    mode_ok = not mode or ev_mode.lower() == mode.lower()
+                    if not (net_ok and mode_ok):
+                        if sid:
+                            excluded_sessions.add(sid)
+                        continue
+                    if allowed_sessions is not None and sid:
+                        allowed_sessions.add(sid)
+                elif allowed_sessions is not None:
+                    if sid in excluded_sessions or (sid and sid not in allowed_sessions):
+                        continue
+
                 if ev == "session_start":
                     ds.sessions.append({
                         "session_id": obj.get("session_id") or "legacy",
@@ -216,13 +273,15 @@ def load_dataset(
     db_path: Optional[Path] = None,
     ledger_paths: Optional[Iterable[Path]] = None,
     session_id: Optional[str] = None,
+    network: Optional[str] = None,
+    mode: Optional[str] = None,
 ) -> TradingDataset:
     """Load and merge data from SQLite (primary) and/or JSONL ledgers (fallback/supplement)."""
     if db_path and db_path.exists():
-        ds = load_from_sqlite(db_path, session_id=session_id)
+        ds = load_from_sqlite(db_path, session_id=session_id, network=network, mode=mode)
         if not ledger_paths:
             return ds
-        jds = load_from_jsonl(ledger_paths, session_id=session_id)
+        jds = load_from_jsonl(ledger_paths, session_id=session_id, network=network, mode=mode)
         seen_tids = {f.get("trade_id") for f in ds.fills if f.get("trade_id")}
         for f in jds.fills:
             if f.get("trade_id") not in seen_tids:
@@ -241,6 +300,6 @@ def load_dataset(
         return ds
 
     if ledger_paths:
-        return load_from_jsonl(ledger_paths, session_id=session_id)
+        return load_from_jsonl(ledger_paths, session_id=session_id, network=network, mode=mode)
 
     raise ValueError("must provide either an existing --db SQLite path or --ledger JSONL path(s)")

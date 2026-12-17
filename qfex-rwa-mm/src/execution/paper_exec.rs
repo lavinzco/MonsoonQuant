@@ -150,7 +150,7 @@ pub async fn run_paper(
     std::fs::create_dir_all(&runtime_cfg.log_dir)?;
 
     let uds_path = uds_override.unwrap_or_else(|| cfg.marketdata.uds_path.clone());
-    let db_path = runtime_cfg.log_dir.join(&runtime_cfg.sqlite_db_name);
+    let db_path = runtime_cfg.sqlite_db_path("paper");
     let ledger_path = runtime_cfg.log_dir.join("ledger_paper.jsonl");
     let risk_path = runtime_cfg.log_dir.join("stop_loss_paper.json");
 
@@ -318,8 +318,8 @@ pub async fn run_paper(
 
         let mut symbols_to_eval: Vec<String> = Vec::new();
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                warn!("paper engine received Ctrl+C; shutting down");
+            _ = crate::live::shutdown_signal() => {
+                warn!("paper engine received SIGINT/SIGTERM; shutting down");
                 break;
             }
             wake = wake_rx.recv() => {

@@ -4,6 +4,7 @@ CONFIG ?= config/qfex_300u.toml
 UDS_PATH ?= /tmp/fhft_qfex_md.sock
 DATA_DIR ?= data/qfex
 REPORT_DIR ?= reports/latest
+ENV ?= mainnet
 SIM_SECS ?= 15
 
 help:
@@ -33,12 +34,13 @@ test-rust:
 test-py:
 	PYTHONPATH=py-analytics python3 -m unittest discover -s py-analytics/tests -v
 
-e2e-sim: build-go
+e2e-sim: build-go build-rust
 	./scripts/run_qfex_e2e_demo.sh $(SIM_SECS) $(CONFIG) $(UDS_PATH) $(DATA_DIR) $(REPORT_DIR)
 
 report:
 	PYTHONPATH=py-analytics python3 -m qfex_analytics.cli report \
-		--db $(DATA_DIR)/qfex_trading.db \
+		--db $(DATA_DIR)/qfex_trading_$(ENV).db \
+		--network $(ENV) \
 		--out-dir $(REPORT_DIR)
 
 clean:

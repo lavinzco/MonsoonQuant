@@ -67,7 +67,7 @@ make e2e-sim SIM_SECS=15
 ```
 
 执行完成后自动生成：
-- SQLite 订单/成交/风控库：`data/qfex_demo/qfex_trading.db`
+- SQLite 订单/成交/风控库：`data/qfex_demo/qfex_trading_paper.db`
 - 清洗整理后的标准表：`reports/demo/organized/{orders,fills,markouts,risk_events,equity_curve,daily_summary}.csv`
 - 复盘报告：`reports/demo/report.md` 与可视化仪表板 `reports/demo/report.html`
 
@@ -84,8 +84,9 @@ export QFEX_API_SECRET=...
 
 # 盘后 / 定时任务：Python 数据整理 + 深度复盘 + 生成 MD/HTML 报告
 PYTHONPATH=py-analytics python3 -m qfex_analytics.cli report \
-  --db data/qfex/qfex_trading.db \
+  --db data/qfex/qfex_trading_mainnet.db \
   --ledger data/qfex/ledger_mainnet.jsonl \
+  --network mainnet \
   --out-dir reports/$(date -u +%Y%m%d)
 ```
 

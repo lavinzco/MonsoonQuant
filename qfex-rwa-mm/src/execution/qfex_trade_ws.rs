@@ -356,12 +356,28 @@ pub enum ExecCommand {
 }
 
 #[derive(Debug, Clone)]
+pub struct OrderStateEvent {
+    pub client_order_id: String,
+    pub order_id: Option<String>,
+    pub symbol: String,
+    pub side: String,
+    pub price: Decimal,
+    pub qty: Decimal,
+    pub filled_qty: Decimal,
+    pub reduce_only: bool,
+    pub status: String,
+    pub ts_ms: u64,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ExecEvent {
     Rtt {
         op: ExecOpKind,
         ok: bool,
         rtt_ms: f64,
     },
+    OrderStateChanged(Box<OrderStateEvent>),
     Fill(Box<FillRecord>),
     Rejected {
         symbol: Option<String>,
@@ -645,7 +661,20 @@ pub fn spawn_qfex_trade_ws_task(
                                             warn!(err = %e, "failed to send add_order");
                                             break;
                                         }
-                                        state.write().await.stats.entry(symbol).or_default().sent += 1;
+                                        state.write().await.stats.entry(symbol.clone()).or_default().sent += 1;
+                                        let _ = event_tx.send(ExecEvent::OrderStateChanged(Box::new(OrderStateEvent {
+                                            client_order_id,
+                                            order_id: None,
+                                            symbol,
+                                            side,
+                                            price,
+                                            qty,
+                                            filled_qty: Decimal::ZERO,
+                                            reduce_only,
+                                            status: "PENDING_PLACE".into(),
+                                            ts_ms: now_ms(),
+                                            reason: None,
+                                        })));
                                     }
                                     Some(ExecCommand::CancelOrder { symbol, order_id, client_order_id, reason }) => {
                                         let (id_str, by_cid) = match order_id.as_deref() {
@@ -654,7 +683,7 @@ pub fn spawn_qfex_trade_ws_task(
                                         };
                                         let msg = build_cancel_order_msg(id_str, &symbol, by_cid);
                                         let now = now_ms();
-                                        {
+                                        let cancel_ev = {
                                             let mut st = state.write().await;
                                             if let Some(o) = st.active_orders.get_mut(&client_order_id) {
                                                 if o.state == LocalOrderState::PendingCancel { continue; }
@@ -662,13 +691,28 @@ pub fn spawn_qfex_trade_ws_task(
                                                 o.cancel_sent_at = Some(Instant::now());
                                                 o.last_update_ms = now;
                                                 let age = o.place_sent_at.elapsed().as_millis() as u64;
+                                                let ev = OrderStateEvent {
+                                                    client_order_id: o.client_order_id.clone(),
+                                                    order_id: o.order_id.clone(),
+                                                    symbol: o.symbol.clone(),
+                                                    side: o.side.clone(),
+                                                    price: o.price,
+                                                    qty: o.qty,
+                                                    filled_qty: o.filled_qty,
+                                                    reduce_only: o.reduce_only,
+                                                    status: "PENDING_CANCEL".into(),
+                                                    ts_ms: now,
+                                                    reason: Some(reason.to_string()),
+                                                };
                                                 st.stats.entry(symbol.clone()).or_default().cancel(reason, age);
+                                                ev
                                             } else { continue; }
-                                        }
+                                        };
                                         if let Err(e) = ws.send(Message::Text(msg.to_string())).await {
                                             warn!(err = %e, "failed to send cancel_order");
                                             break;
                                         }
+                                        let _ = event_tx.send(ExecEvent::OrderStateChanged(Box::new(cancel_ev)));
                                     }
                                     Some(ExecCommand::CancelAll { symbol }) => {
                                         let msg = build_cancel_all_orders_msg(&symbol);
@@ -981,18 +1025,40 @@ async fn handle_trade_ws_message(
 
             // 清理对应挂单
             if let Some(cid) = &err.incoming_client_order_id {
-                let mut st = state.write().await;
-                if st
-                    .active_orders
-                    .get(cid)
-                    .is_some_and(|o| o.state == LocalOrderState::PendingPlace)
-                {
-                    if let Some(o) = st.active_orders.remove(cid) {
-                        st.stats
-                            .entry(o.symbol)
-                            .or_default()
-                            .finish("REJECTED", o.place_sent_at.elapsed().as_millis() as u64);
+                let removed = {
+                    let mut st = state.write().await;
+                    if st
+                        .active_orders
+                        .get(cid)
+                        .is_some_and(|o| o.state == LocalOrderState::PendingPlace)
+                    {
+                        if let Some(o) = st.active_orders.remove(cid) {
+                            st.stats
+                                .entry(o.symbol.clone())
+                                .or_default()
+                                .finish("REJECTED", o.place_sent_at.elapsed().as_millis() as u64);
+                            Some(o)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                };
+                if let Some(o) = removed {
+                    let _ = event_tx.send(ExecEvent::OrderStateChanged(Box::new(OrderStateEvent {
+                        client_order_id: o.client_order_id,
+                        order_id: o.order_id,
+                        symbol: o.symbol,
+                        side: o.side,
+                        price: o.price,
+                        qty: o.qty,
+                        filled_qty: o.filled_qty,
+                        reduce_only: o.reduce_only,
+                        status: "REJECTED".into(),
+                        ts_ms: now,
+                        reason: Some(combined.clone()),
+                    })));
                 }
             }
 
@@ -1122,6 +1188,7 @@ async fn apply_order_response(
     }
 
     let mut emit_fill: Option<FillRecord> = None;
+    let mut emit_order_state: Option<OrderStateEvent> = None;
     let mut emit_rtt: Option<(ExecOpKind, bool, f64)> = None;
     let mut remove_key = false;
     let mut retry_cancel: Option<(String, String, String)> = None;
@@ -1216,6 +1283,43 @@ async fn apply_order_response(
                         emit_rtt = Some((ExecOpKind::AddOrder, false, rtt_ms));
                     }
                     remove_key = true;
+                }
+
+                let persisted_status = if remove_key {
+                    if status_up.contains("CANCEL") && !status_up.contains("REJECT") {
+                        Some("CANCELLED")
+                    } else if status_up == "EXPIRED" {
+                        Some("EXPIRED")
+                    } else if status_up == "FILLED" {
+                        Some("FILLED")
+                    } else if status_up.contains("REJECT") && !status_up.contains("CANCEL") {
+                        Some("REJECTED")
+                    } else {
+                        None
+                    }
+                } else if tracked.filled_qty > Decimal::ZERO {
+                    Some("PARTIALLY_FILLED")
+                } else if tracked.state == LocalOrderState::Open {
+                    Some("OPEN")
+                } else if tracked.state == LocalOrderState::PendingCancel {
+                    Some("PENDING_CANCEL")
+                } else {
+                    None
+                };
+                if let Some(status_str) = persisted_status {
+                    emit_order_state = Some(OrderStateEvent {
+                        client_order_id: tracked.client_order_id.clone(),
+                        order_id: tracked.order_id.clone(),
+                        symbol: tracked.symbol.clone(),
+                        side: tracked.side.clone(),
+                        price: tracked.price,
+                        qty: tracked.qty,
+                        filled_qty: tracked.filled_qty,
+                        reduce_only: tracked.reduce_only,
+                        status: status_str.to_string(),
+                        ts_ms: now,
+                        reason: ord.rejection_reason.clone(),
+                    });
                 }
             }
         }
@@ -1418,6 +1522,9 @@ async fn apply_order_response(
 
     drop(st);
 
+    if let Some(order_ev) = emit_order_state {
+        let _ = event_tx.send(ExecEvent::OrderStateChanged(Box::new(order_ev)));
+    }
     if let Some((op, ok, rtt_ms)) = emit_rtt {
         let _ = event_tx.send(ExecEvent::Rtt { op, ok, rtt_ms });
     }
@@ -1895,10 +2002,14 @@ mod tests {
             assert!(resync.is_none());
             assert_eq!(retry.unwrap().1, "ex1");
         }
-        assert!(
-            matches!(events.try_recv(),Ok(ExecEvent::Fill(f)) if f.context.cancel_pending==Some(true))
-        );
-        assert!(events.try_recv().is_err());
+        let mut fills = vec![];
+        while let Ok(ev) = events.try_recv() {
+            if let ExecEvent::Fill(f) = ev {
+                fills.push(f);
+            }
+        }
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].context.cancel_pending, Some(true));
         let st = handle.state.read().await;
         assert_eq!(st.active_orders["qf-MSTR"].last_update_ms, 1);
         assert_eq!(st.stats["MSTR"].cancel_pending_fills, 1);
@@ -1955,8 +2066,13 @@ mod tests {
             handle_trade_ws_message(&msg, &handle.state, &Arc::default(), &tx).await;
         }
         assert_eq!(handle.state.read().await.position_qty("MSTR"), Decimal::ONE);
-        assert!(matches!(rx.try_recv(), Ok(ExecEvent::Fill(_))));
-        assert!(rx.try_recv().is_err());
+        let mut fills = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, ExecEvent::Fill(_)) {
+                fills += 1;
+            }
+        }
+        assert_eq!(fills, 1);
     }
 
     #[tokio::test]
@@ -2086,5 +2202,66 @@ mod tests {
             }
         }
         assert_eq!(fills, vec![(true, Decimal::ONE), (false, Decimal::ONE)]);
+    }
+
+    #[tokio::test]
+    async fn order_state_events_track_ack_partial_fill_cancel_and_reject() {
+        let (handle, _rx) = fixture().await;
+        let (tx, mut rx) = broadcast::channel(32);
+
+        // 1. ACK -> OPEN
+        handle_trade_ws_message(
+            &json!({"order_response":{"client_order_id":"qf-MSTR","order_id":"oid-1",
+                "symbol":"MSTR","side":"BUY","price":10,"status":"ACK","quantity":2,"quantity_remaining":2}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        // 2. Partial fill #1 (qty=0.5, rem=1.5) -> PARTIALLY_FILLED, cumulative filled_qty=0.5
+        handle_trade_ws_message(
+            &json!({"order_response":{"client_order_id":"qf-MSTR","order_id":"oid-1",
+                "symbol":"MSTR","side":"BUY","price":10,"status":"FILLED","trade_id":"t-p1",
+                "quantity":"0.5","quantity_remaining":"1.5"}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        // 3. Partial fill #2 (qty=1.5, rem=0) -> FILLED, cumulative filled_qty=2
+        handle_trade_ws_message(
+            &json!({"order_response":{"client_order_id":"qf-MSTR","order_id":"oid-1",
+                "symbol":"MSTR","side":"BUY","price":10,"status":"FILLED","trade_id":"t-p2",
+                "quantity":"1.5","quantity_remaining":"0"}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        // 4. Async WS error reject on qf-NBIS -> REJECTED
+        handle_trade_ws_message(
+            &json!({"err":{"error_code":"ALO_CROSS","message":"would cross",
+                "incoming_message":{"type":"add_order","params":{"symbol":"NBIS","client_order_id":"qf-NBIS"}}}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+
+        let mut states = vec![];
+        while let Ok(ev) = rx.try_recv() {
+            if let ExecEvent::OrderStateChanged(os) = ev {
+                states.push((os.client_order_id, os.order_id, os.status, os.filled_qty));
+            }
+        }
+        assert_eq!(
+            states,
+            vec![
+                ("qf-MSTR".into(), Some("oid-1".into()), "OPEN".into(), Decimal::ZERO),
+                ("qf-MSTR".into(), Some("oid-1".into()), "PARTIALLY_FILLED".into(), Decimal::new(5, 1)),
+                ("qf-MSTR".into(), Some("oid-1".into()), "FILLED".into(), Decimal::TWO),
+                ("qf-NBIS".into(), None, "REJECTED".into(), Decimal::ZERO),
+            ]
+        );
     }
 }

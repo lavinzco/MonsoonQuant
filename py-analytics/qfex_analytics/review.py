@@ -30,6 +30,70 @@ def _weighted_markout(rows: List[Dict[str, Any]], use_lighter: bool = False) -> 
     return {"count": count, "usd": total_usd, "notional_usd": total_notional, "bps": bps}
 
 
+def _weighted_spread_capture(rows: List[Dict[str, Any]]) -> tuple[float, float, float]:
+    """Return (spread_capture_usd, attributed_notional_usd, spread_capture_bps),
+    excluding fills without a valid mid_at_fill / spread_capture_usd (e.g. from_snapshot=1) from the bps denominator."""
+    sc_usd = 0.0
+    sc_notional = 0.0
+    for f in rows:
+        sc = to_float(f.get("spread_capture_usd"))
+        if sc is None:
+            continue
+        sc_usd += sc
+        sc_notional += abs(to_float(f.get("notional_usd"), 0.0) or 0.0)
+    sc_bps = (sc_usd / sc_notional * 10_000.0) if sc_notional > 0 else 0.0
+    return sc_usd, sc_notional, sc_bps
+
+
+def _last_summary_per_session(snaps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Take the latest summary snapshot per session_id so per-process counters can be summed across restarts."""
+    by_sess: Dict[str, Dict[str, Any]] = {}
+    for s in snaps:
+        sid = str(s.get("session_id") or "legacy")
+        summary = s.get("summary")
+        if isinstance(summary, dict) and summary:
+            by_sess[sid] = summary
+    return list(by_sess.values())
+
+
+def _merge_session_lifecycles(session_summaries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    merged: Dict[str, Dict[str, Any]] = {}
+    int_keys = (
+        "sent",
+        "terminal",
+        "unconfirmed",
+        "filled_orders",
+        "fills",
+        "cancel_pending_fills",
+        "unknown_age_fills",
+        "cancel_requests",
+        "cancel_retries",
+        "cancel_under_100ms",
+    )
+    for summ in session_summaries:
+        ol = summ.get("order_lifecycle")
+        if not isinstance(ol, dict):
+            continue
+        for sym, st in ol.items():
+            if not isinstance(st, dict):
+                continue
+            acc = merged.setdefault(
+                sym,
+                {
+                    **{k: 0 for k in int_keys},
+                    "cancel_reasons": {},
+                    "terminal_status": {},
+                },
+            )
+            for k in int_keys:
+                acc[k] += int(st.get(k) or 0)
+            for r, c in (st.get("cancel_reasons") or {}).items():
+                acc["cancel_reasons"][str(r)] = acc["cancel_reasons"].get(str(r), 0) + int(c)
+            for ts_k, c in (st.get("terminal_status") or {}).items():
+                acc["terminal_status"][str(ts_k)] = acc["terminal_status"].get(str(ts_k), 0) + int(c)
+    return merged
+
+
 def compute_review(ds: TradingDataset) -> Dict[str, Any]:
     fills = ds.fills
     markouts = ds.markouts
@@ -92,12 +156,12 @@ def compute_review(ds: TradingDataset) -> Dict[str, Any]:
 
     last_summary = snaps[-1].get("summary", {}) if snaps else {}
     last_snap = snaps[-1] if snaps else {}
+    session_summaries = _last_summary_per_session(snaps)
 
     # Fill & Spread Capture metrics
     volume_usd = sum(to_float(f.get("notional_usd"), 0.0) or 0.0 for f in fills)
     fees_usd = sum(to_float(f.get("fee_usd"), 0.0) or 0.0 for f in fills)
-    sc_usd = sum(to_float(f.get("spread_capture_usd"), 0.0) or 0.0 for f in fills)
-    sc_bps = (sc_usd / volume_usd * 10_000.0) if volume_usd > 0 else 0.0
+    sc_usd, _sc_notional, sc_bps = _weighted_spread_capture(fills)
     maker_fills = sum(1 for f in fills if str(f.get("role", "")).upper() == "MAKER")
     taker_fills = len(fills) - maker_fills
     maker_ratio_pct = (maker_fills / len(fills) * 100.0) if fills else 0.0
@@ -129,7 +193,7 @@ def compute_review(ds: TradingDataset) -> Dict[str, Any]:
     for sym in all_symbols:
         sf = fills_by_sym.get(sym, [])
         s_vol = sum(to_float(x.get("notional_usd"), 0.0) or 0.0 for x in sf)
-        s_sc = sum(to_float(x.get("spread_capture_usd"), 0.0) or 0.0 for x in sf)
+        s_sc, _, s_sc_bps = _weighted_spread_capture(sf)
         s_fee = sum(to_float(x.get("fee_usd"), 0.0) or 0.0 for x in sf)
         s_buy_vol = sum(to_float(x.get("notional_usd"), 0.0) or 0.0 for x in sf if str(x.get("side", "")).upper() == "BUY")
         s_sell_vol = s_vol - s_buy_vol
@@ -141,7 +205,7 @@ def compute_review(ds: TradingDataset) -> Dict[str, Any]:
             "sell_volume_usd": s_sell_vol,
             "fees_usd": s_fee,
             "spread_capture_usd": s_sc,
-            "spread_capture_bps": (s_sc / s_vol * 10_000.0) if s_vol > 0 else 0.0,
+            "spread_capture_bps": s_sc_bps,
             "markout": {
                 h: _weighted_markout(mo_by_sym_h[sym].get(h, []), use_lighter=False)
                 for h in HORIZONS
@@ -173,13 +237,13 @@ def compute_review(ds: TradingDataset) -> Dict[str, Any]:
         if not sf:
             continue
         vol = sum(to_float(x.get("notional_usd"), 0.0) or 0.0 for x in sf)
-        sc = sum(to_float(x.get("spread_capture_usd"), 0.0) or 0.0 for x in sf)
+        sc, _, sess_sc_bps = _weighted_spread_capture(sf)
         by_session.append({
             "session": bucket,
             "fills": len(sf),
             "volume_usd": vol,
             "spread_capture_usd": sc,
-            "spread_capture_bps": (sc / vol * 10_000.0) if vol > 0 else 0.0,
+            "spread_capture_bps": sess_sc_bps,
             "markout_5s": _weighted_markout(mo_by_sess_h[bucket].get(5, [])),
             "markout_30s": _weighted_markout(mo_by_sess_h[bucket].get(30, [])),
         })
@@ -199,12 +263,12 @@ def compute_review(ds: TradingDataset) -> Dict[str, Any]:
         for k in keys:
             sf = f_grp.get(k, [])
             vol = sum(to_float(x.get("notional_usd"), 0.0) or 0.0 for x in sf)
-            sc = sum(to_float(x.get("spread_capture_usd"), 0.0) or 0.0 for x in sf)
+            _, _, grp_sc_bps = _weighted_spread_capture(sf)
             rows.append({
                 "bucket": k,
                 "fills": len(sf),
                 "volume_usd": vol,
-                "spread_capture_bps": (sc / vol * 10_000.0) if vol > 0 else 0.0,
+                "spread_capture_bps": grp_sc_bps,
                 "markout": {h: _weighted_markout(m_grp[k].get(h, [])) for h in HORIZONS},
             })
         return rows
@@ -219,7 +283,7 @@ def compute_review(ds: TradingDataset) -> Dict[str, Any]:
         for o in ds.orders
         if str(o.get("status") or "").upper() in ("CANCELLED", "PENDING_CANCEL") and o.get("last_reason")
     )
-    summary_lifecycle = last_summary.get("order_lifecycle") if isinstance(last_summary.get("order_lifecycle"), dict) else {}
+    summary_lifecycle = _merge_session_lifecycles(session_summaries)
     if not cancel_reason_counts and summary_lifecycle:
         for sym_stat in summary_lifecycle.values():
             if isinstance(sym_stat, dict):
@@ -234,9 +298,14 @@ def compute_review(ds: TradingDataset) -> Dict[str, Any]:
     )
     order_fill_rate_pct = (filled_orders / orders_total * 100.0) if orders_total > 0 else 0.0
 
-    # Fast-anchor defense & risk events
-    lv = int(last_summary.get("lighter_valid_ticks") or 0)
-    li = int(last_summary.get("lighter_invalid_ticks") or 0)
+    # Fast-anchor defense & risk events (summed across sessions so restarts never drop counters)
+    def _sum_counter(key: str) -> int:
+        if session_summaries:
+            return sum(int(s.get(key) or 0) for s in session_summaries)
+        return int(last_summary.get(key) or 0)
+
+    lv = _sum_counter("lighter_valid_ticks")
+    li = _sum_counter("lighter_invalid_ticks")
     lighter_valid_pct = (lv / (lv + li) * 100.0) if (lv + li) > 0 else 0.0
     risk_by_type = Counter(str(r.get("event_type") or "unknown") for r in ds.risk_events)
     risk_by_reason = Counter(str(r.get("reason") or "unknown") for r in ds.risk_events)
@@ -288,13 +357,13 @@ def compute_review(ds: TradingDataset) -> Dict[str, Any]:
             "lighter_valid_ticks": lv,
             "lighter_invalid_ticks": li,
             "lighter_valid_pct": lighter_valid_pct,
-            "lighter_offline_halts": int(last_summary.get("lighter_offline_halts") or 0),
-            "lighter_jump_cancels": int(last_summary.get("lighter_jump_cancels") or 0),
-            "basis_defends": int(last_summary.get("basis_defends") or 0),
-            "reduce_only_resyncs": int(last_summary.get("reduce_only_resyncs") or 0),
-            "reject_alo_cross": int(last_summary.get("reject_alo_cross") or 0),
-            "reject_reduce_only": int(last_summary.get("reject_reduce_only") or 0),
-            "reject_other": int(last_summary.get("reject_other") or 0),
+            "lighter_offline_halts": _sum_counter("lighter_offline_halts"),
+            "lighter_jump_cancels": _sum_counter("lighter_jump_cancels"),
+            "basis_defends": _sum_counter("basis_defends"),
+            "reduce_only_resyncs": _sum_counter("reduce_only_resyncs"),
+            "reject_alo_cross": _sum_counter("reject_alo_cross"),
+            "reject_reduce_only": _sum_counter("reject_reduce_only"),
+            "reject_other": _sum_counter("reject_other"),
             "risk_events_total": len(ds.risk_events),
             "risk_events_by_type": dict(risk_by_type),
             "risk_events_by_reason": dict(risk_by_reason.most_common(10)),

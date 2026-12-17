@@ -1,3 +1,6 @@
+# [LEGACY / 兼容保留] 统一主线配置已迁移至仓库根目录 `config/qfex_300u.toml`（含 Go UDS 网关配置）。
+# 切换至 `config/qfex_300u.toml` 前，请先将原 `logs/stop_loss_mainnet.json` 迁移至 `data/qfex/`，
+# 否则引擎会因检测到未迁移的旧止损检查点而拒绝启动。
 # QFEX Stage 2 300u 美股 RTH 实盘配置（NBIS 主力 + AMD / SILVER 小仓并行上新）
 # 严格 0 bps ALO + Lighter 2.84ms 快锚防御（含单频道静默自愈）
 # 2026-12-17：基于 12-16 10 标的 7h RTH 双录与 300u 实盘复盘，撤下结构性弱势的 MSTR-USD，

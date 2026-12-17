@@ -17,9 +17,11 @@ from .review import compute_review
 
 
 def _add_source_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--db", type=Path, default=None, help="Rust SQLite database path (e.g. data/qfex/qfex_trading.db)")
+    p.add_argument("--db", type=Path, default=None, help="Rust SQLite database path (e.g. data/qfex/qfex_trading_mainnet.db)")
     p.add_argument("--ledger", nargs="*", type=Path, default=[], help="Optional JSONL ledger file(s)")
     p.add_argument("--session-id", type=str, default=None, help="Filter to a single session_id")
+    p.add_argument("--network", type=str, default=None, help="Filter by network (e.g. mainnet, uat, paper)")
+    p.add_argument("--mode", type=str, default=None, help="Filter by mode (e.g. live, paper)")
 
 
 def run_self_test() -> int:
@@ -111,7 +113,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "self-test":
         return run_self_test()
 
-    ds = load_dataset(db_path=args.db, ledger_paths=args.ledger, session_id=args.session_id)
+    ds = load_dataset(
+        db_path=args.db,
+        ledger_paths=args.ledger,
+        session_id=args.session_id,
+        network=args.network,
+        mode=args.mode,
+    )
     metrics = compute_review(ds)
 
     if args.cmd == "organize":

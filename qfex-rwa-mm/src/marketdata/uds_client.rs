@@ -15,29 +15,39 @@ use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 /// 解析单行 Go 行情网关（go-marketdata）发布的 NDJSON 消息并更新本地行情存储。
-/// 返回触发策略重算的 MarketWake（如有）。
+/// 返回触发策略重算的 MarketWake 列表（断流或单标的盘口失效时会立即唤醒撤单）。
 pub async fn apply_gateway_line(
     line: &str,
     tracked_symbols: &HashSet<String>,
     qfex_store: &QfexMarketStore,
     lighter_store: &LighterMarketStore,
-) -> Option<MarketWake> {
-    let val: Value = serde_json::from_str(line).ok()?;
-    let msg_type = val.get("type")?.as_str()?;
+) -> Vec<MarketWake> {
+    let Ok(val) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+    let Some(msg_type) = val.get("type").and_then(Value::as_str) else {
+        return Vec::new();
+    };
     let local_now = now_ms();
 
     match msg_type {
         "qfex_bbo" => {
-            let sym = val.get("symbol")?.as_str()?.to_string();
+            let Some(sym) = val.get("symbol").and_then(Value::as_str).map(str::to_string) else {
+                return Vec::new();
+            };
             if !tracked_symbols.is_empty() && !tracked_symbols.contains(&sym.to_ascii_uppercase()) {
-                return None;
+                return Vec::new();
             }
-            let best_bid = parse_decimal_value(val.get("best_bid")?)?;
-            let best_bid_qty = parse_decimal_value(val.get("best_bid_qty")?)?;
-            let best_ask = parse_decimal_value(val.get("best_ask")?)?;
-            let best_ask_qty = parse_decimal_value(val.get("best_ask_qty")?)?;
+            let (Some(best_bid), Some(best_bid_qty), Some(best_ask), Some(best_ask_qty)) = (
+                val.get("best_bid").and_then(parse_decimal_value),
+                val.get("best_bid_qty").and_then(parse_decimal_value),
+                val.get("best_ask").and_then(parse_decimal_value),
+                val.get("best_ask_qty").and_then(parse_decimal_value),
+            ) else {
+                return Vec::new();
+            };
             if best_bid <= Decimal::ZERO || best_ask <= best_bid {
-                return None;
+                return Vec::new();
             }
             let recv_ms = val
                 .get("recv_ms")
@@ -56,17 +66,23 @@ pub async fn apply_gateway_line(
                     recv_ms,
                 )
                 .await;
-            Some(MarketWake::QfexBbo { symbol: sym })
+            vec![MarketWake::QfexBbo { symbol: sym }]
         }
         "lighter_book" => {
-            let sym = val.get("symbol")?.as_str()?.to_string();
+            let Some(sym) = val.get("symbol").and_then(Value::as_str).map(str::to_string) else {
+                return Vec::new();
+            };
             if !tracked_symbols.is_empty() && !tracked_symbols.contains(&sym.to_ascii_uppercase()) {
-                return None;
+                return Vec::new();
             }
-            let best_bid = parse_decimal_value(val.get("best_bid")?)?;
-            let best_bid_qty = parse_decimal_value(val.get("best_bid_qty")?)?;
-            let best_ask = parse_decimal_value(val.get("best_ask")?)?;
-            let best_ask_qty = parse_decimal_value(val.get("best_ask_qty")?)?;
+            let (Some(best_bid), Some(best_bid_qty), Some(best_ask), Some(best_ask_qty)) = (
+                val.get("best_bid").and_then(parse_decimal_value),
+                val.get("best_bid_qty").and_then(parse_decimal_value),
+                val.get("best_ask").and_then(parse_decimal_value),
+                val.get("best_ask_qty").and_then(parse_decimal_value),
+            ) else {
+                return Vec::new();
+            };
             let recv_ms = val
                 .get("recv_ms")
                 .and_then(Value::as_u64)
@@ -89,9 +105,9 @@ pub async fn apply_gateway_line(
                 )
                 .await
             {
-                Some(MarketWake::LighterTick { symbol: sym })
+                vec![MarketWake::LighterTick { symbol: sym }]
             } else {
-                None
+                Vec::new()
             }
         }
         "feed_status" => {
@@ -113,18 +129,32 @@ pub async fn apply_gateway_line(
                     if !connected {
                         warn!(reason, "Go gateway reported QFEX MDS disconnected; clearing books");
                         qfex_store.clear_all().await;
+                        return tracked_symbols
+                            .iter()
+                            .map(|s| MarketWake::QfexBbo { symbol: s.clone() })
+                            .collect();
+                    } else if let Some(sym) = sym_opt {
+                        warn!(symbol = sym, reason, "Go gateway invalidated QFEX book; removing symbol");
+                        qfex_store.remove(sym).await;
+                        return vec![MarketWake::QfexBbo {
+                            symbol: sym.to_string(),
+                        }];
                     }
                 }
                 "lighter" => {
                     if !connected {
                         warn!(reason, "Go gateway reported Lighter disconnected; resetting books");
                         lighter_store.reset_all().await;
+                        return tracked_symbols
+                            .iter()
+                            .map(|s| MarketWake::LighterTick { symbol: s.clone() })
+                            .collect();
                     } else if let Some(sym) = sym_opt {
                         warn!(symbol = sym, reason, "Go gateway resetting Lighter channel");
                         lighter_store.reset_symbol(sym).await;
-                        return Some(MarketWake::LighterTick {
+                        return vec![MarketWake::LighterTick {
                             symbol: sym.to_string(),
-                        });
+                        }];
                     } else {
                         lighter_store.touch_ws(ws_recv_ms);
                     }
@@ -133,9 +163,9 @@ pub async fn apply_gateway_line(
                     debug!(venue, connected, reason, "ignored unknown feed_status venue");
                 }
             }
-            None
+            Vec::new()
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -166,7 +196,7 @@ pub fn spawn_uds_marketdata_task(
                                 if trimmed.is_empty() {
                                     continue;
                                 }
-                                if let Some(wake) = apply_gateway_line(
+                                for wake in apply_gateway_line(
                                     trimmed,
                                     &tracked,
                                     &qfex_store,
@@ -239,7 +269,7 @@ mod tests {
         .to_string();
 
         let wake1 = apply_gateway_line(&q_line, &tracked, &qfex_store, &lighter_store).await;
-        assert!(matches!(wake1, Some(MarketWake::QfexBbo { ref symbol }) if symbol == "NBIS-USD"));
+        assert!(matches!(wake1.as_slice(), [MarketWake::QfexBbo { symbol }] if symbol == "NBIS-USD"));
         let book = qfex_store.get("NBIS-USD").await.unwrap();
         assert_eq!(book.best_bid, Decimal::from_str("35.10").unwrap());
         assert_eq!(book.best_ask, Decimal::from_str("35.14").unwrap());
@@ -261,11 +291,26 @@ mod tests {
         .to_string();
 
         let wake2 = apply_gateway_line(&l_line, &tracked, &qfex_store, &lighter_store).await;
-        assert!(matches!(wake2, Some(MarketWake::LighterTick { ref symbol }) if symbol == "NBIS-USD"));
+        assert!(matches!(wake2.as_slice(), [MarketWake::LighterTick { symbol }] if symbol == "NBIS-USD"));
         let sig = lighter_store.get_signal("NBIS-USD", now).await.unwrap();
         assert_eq!(sig.mid, Decimal::from_str("35.12").unwrap());
 
-        // Feed disconnect clears books immediately.
+        // Per-symbol QFEX book invalidation clears that symbol and wakes strategy immediately.
+        let sym_inv = serde_json::json!({
+            "type": "feed_status",
+            "venue": "qfex_mds",
+            "connected": true,
+            "ws_recv_ms": now,
+            "symbol": "NBIS-USD",
+            "reason": "book_invalid"
+        })
+        .to_string();
+        let wake3 = apply_gateway_line(&sym_inv, &tracked, &qfex_store, &lighter_store).await;
+        assert!(matches!(wake3.as_slice(), [MarketWake::QfexBbo { symbol }] if symbol == "NBIS-USD"));
+        assert!(qfex_store.get("NBIS-USD").await.is_none());
+
+        // Re-populate and verify venue disconnect clears books & wakes all tracked symbols.
+        apply_gateway_line(&q_line, &tracked, &qfex_store, &lighter_store).await;
         let disc = serde_json::json!({
             "type": "feed_status",
             "venue": "qfex_mds",
@@ -274,7 +319,8 @@ mod tests {
             "reason": "eof"
         })
         .to_string();
-        apply_gateway_line(&disc, &tracked, &qfex_store, &lighter_store).await;
+        let wake4 = apply_gateway_line(&disc, &tracked, &qfex_store, &lighter_store).await;
+        assert_eq!(wake4.len(), 1);
         assert!(qfex_store.get("NBIS-USD").await.is_none());
     }
 }

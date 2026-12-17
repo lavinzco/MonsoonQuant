@@ -207,6 +207,27 @@ pub struct RuntimeConfig {
     pub pending_order_timeout_ms: u64,
 }
 
+impl RuntimeConfig {
+    /// 按环境/模式隔离 SQLite 数据库文件名（例如 `qfex_trading.db` -> `qfex_trading_mainnet.db` / `qfex_trading_paper.db`），
+    /// 防止 paper / uat / mainnet 写入同一库导致复盘串数。
+    pub fn sqlite_db_path(&self, env_label: &str) -> PathBuf {
+        let name = self.sqlite_db_name.trim();
+        let suffix = format!("_{env_label}");
+        let isolated = if let Some(stem) = name.strip_suffix(".db") {
+            if stem.ends_with(&suffix) {
+                name.to_string()
+            } else {
+                format!("{stem}{suffix}.db")
+            }
+        } else if name.ends_with(&suffix) {
+            name.to_string()
+        } else {
+            format!("{name}{suffix}")
+        };
+        self.log_dir.join(isolated)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RiskConfig {
     pub total_capital_usd: Decimal,
@@ -412,5 +433,32 @@ mod tests {
         assert_eq!(live_mkts3[0].symbol, "NBIS-USD");
         assert_eq!(live_mkts3[1].symbol, "AMD-USD");
         assert_eq!(live_mkts3[2].symbol, "SILVER-USD");
+    }
+
+    #[test]
+    fn sqlite_db_path_isolates_by_environment() {
+        let rt = RuntimeConfig {
+            log_dir: PathBuf::from("data/qfex"),
+            sqlite_db_name: "qfex_trading.db".to_string(),
+            reconcile_interval_secs: 15,
+            summary_interval_secs: 60,
+            pending_order_timeout_ms: 5000,
+        };
+        assert_eq!(
+            rt.sqlite_db_path("mainnet"),
+            PathBuf::from("data/qfex/qfex_trading_mainnet.db")
+        );
+        assert_eq!(
+            rt.sqlite_db_path("paper"),
+            PathBuf::from("data/qfex/qfex_trading_paper.db")
+        );
+        let rt_explicit = RuntimeConfig {
+            sqlite_db_name: "custom_uat.db".to_string(),
+            ..rt
+        };
+        assert_eq!(
+            rt_explicit.sqlite_db_path("uat"),
+            PathBuf::from("data/qfex/custom_uat.db")
+        );
     }
 }

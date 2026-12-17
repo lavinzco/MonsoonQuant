@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/lavinzco/fhft/go-marketdata/internal/protocol"
 )
 
 const (
@@ -48,6 +50,11 @@ type UDSPublisher struct {
 	mu   sync.RWMutex
 	subs map[uint64]*subscriber
 
+	cacheMu      sync.RWMutex
+	venueStatus  map[string][]byte
+	qfexBooks    map[string][]byte
+	lighterBooks map[string][]byte
+
 	tapeMu   sync.Mutex
 	tapeFile *os.File
 	tapeGz   *gzip.Writer
@@ -68,9 +75,12 @@ func NewUDSPublisher(socketPath, tapePath string) (*UDSPublisher, error) {
 	_ = os.Chmod(socketPath, 0o660)
 
 	p := &UDSPublisher{
-		socketPath: socketPath,
-		listener:   ln,
-		subs:       make(map[uint64]*subscriber),
+		socketPath:   socketPath,
+		listener:     ln,
+		subs:         make(map[uint64]*subscriber),
+		venueStatus:  make(map[string][]byte, 2),
+		qfexBooks:    make(map[string][]byte, 8),
+		lighterBooks: make(map[string][]byte, 8),
 	}
 
 	if strings.TrimSpace(tapePath) != "" {
@@ -127,6 +137,14 @@ func (p *UDSPublisher) Serve(ctx context.Context) {
 			conn: conn,
 			ch:   make(chan []byte, defaultSubscriberBuf),
 		}
+		// Replay latest venue status and cached valid books before registering for live fanout
+		// so late-joining or restarted consumers never get stuck waiting on quiet channels.
+		for _, frame := range p.SnapshotFrames() {
+			select {
+			case sub.ch <- frame:
+			default:
+			}
+		}
 		p.mu.Lock()
 		p.subs[sub.id] = sub
 		p.mu.Unlock()
@@ -171,6 +189,7 @@ func (p *UDSPublisher) Publish(event any) error {
 	}
 	frame := append(raw, '\n')
 	p.published.Add(1)
+	p.updateCache(event, frame)
 
 	if p.tapeBuf != nil {
 		p.tapeMu.Lock()
@@ -198,6 +217,74 @@ func (p *UDSPublisher) Publish(event any) error {
 	}
 	p.mu.RUnlock()
 	return nil
+}
+
+func (p *UDSPublisher) updateCache(event any, frame []byte) {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+
+	switch ev := event.(type) {
+	case protocol.QfexBboEvent:
+		p.qfexBooks[ev.Symbol] = frame
+	case *protocol.QfexBboEvent:
+		if ev != nil {
+			p.qfexBooks[ev.Symbol] = frame
+		}
+	case protocol.LighterBookEvent:
+		p.lighterBooks[ev.Symbol] = frame
+	case *protocol.LighterBookEvent:
+		if ev != nil {
+			p.lighterBooks[ev.Symbol] = frame
+		}
+	case protocol.FeedStatusEvent:
+		p.updateStatusCache(ev, frame)
+	case *protocol.FeedStatusEvent:
+		if ev != nil {
+			p.updateStatusCache(*ev, frame)
+		}
+	}
+}
+
+func (p *UDSPublisher) updateStatusCache(ev protocol.FeedStatusEvent, frame []byte) {
+	if ev.Symbol == "" {
+		p.venueStatus[ev.Venue] = frame
+		if !ev.Connected {
+			switch ev.Venue {
+			case "qfex_mds":
+				clear(p.qfexBooks)
+			case "lighter":
+				clear(p.lighterBooks)
+			}
+		}
+		return
+	}
+	switch ev.Venue {
+	case "qfex_mds":
+		delete(p.qfexBooks, ev.Symbol)
+	case "lighter":
+		delete(p.lighterBooks, ev.Symbol)
+	}
+}
+
+// SnapshotFrames returns the ordered cached frames (venue statuses followed by valid BBOs)
+// to bootstrap late-joining or reconnecting subscribers.
+func (p *UDSPublisher) SnapshotFrames() [][]byte {
+	p.cacheMu.RLock()
+	defer p.cacheMu.RUnlock()
+
+	out := make([][]byte, 0, len(p.venueStatus)+len(p.qfexBooks)+len(p.lighterBooks))
+	for _, venue := range []string{"qfex_mds", "lighter"} {
+		if f, ok := p.venueStatus[venue]; ok {
+			out = append(out, f)
+		}
+	}
+	for _, f := range p.qfexBooks {
+		out = append(out, f)
+	}
+	for _, f := range p.lighterBooks {
+		out = append(out, f)
+	}
+	return out
 }
 
 func (p *UDSPublisher) Close() error {

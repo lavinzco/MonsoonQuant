@@ -85,3 +85,51 @@ func TestUDSPublisherMultiSubscriber(t *testing.T) {
 		}
 	}
 }
+
+func TestUDSPublisherSnapshotCacheAndInvalidation(t *testing.T) {
+	p := &UDSPublisher{
+		subs:         make(map[uint64]*subscriber),
+		venueStatus:  make(map[string][]byte),
+		qfexBooks:    make(map[string][]byte),
+		lighterBooks: make(map[string][]byte),
+	}
+
+	_ = p.Publish(protocol.FeedStatusEvent{
+		Type: "feed_status", Venue: "qfex_mds", Connected: true, WsRecvMs: 1000, Reason: "connected",
+	})
+	_ = p.Publish(protocol.FeedStatusEvent{
+		Type: "feed_status", Venue: "lighter", Connected: true, WsRecvMs: 1000, Reason: "connected",
+	})
+	_ = p.Publish(&protocol.QfexBboEvent{
+		Type: "qfex_bbo", Symbol: "NBIS-USD", BestBid: "35.0", BestAsk: "35.1", RecvMs: 1001, Seq: p.NextSeq(),
+	})
+	_ = p.Publish(&protocol.LighterBookEvent{
+		Type: "lighter_book", Symbol: "NBIS-USD", MarketID: 189, BestBid: "35.01", BestAsk: "35.09", RecvMs: 1001, WsRecvMs: 1001, Seq: p.NextSeq(),
+	})
+	_ = p.Publish(&protocol.LighterBookEvent{
+		Type: "lighter_book", Symbol: "AMD-USD", MarketID: 138, BestBid: "125.0", BestAsk: "125.1", RecvMs: 1001, WsRecvMs: 1001, Seq: p.NextSeq(),
+	})
+
+	frames := p.SnapshotFrames()
+	if len(frames) != 5 {
+		t.Fatalf("expected 5 cached frames (2 statuses + 1 qfex + 2 lighter), got %d", len(frames))
+	}
+
+	// Per-symbol invalidation removes only that symbol's cached book.
+	_ = p.Publish(protocol.FeedStatusEvent{
+		Type: "feed_status", Venue: "qfex_mds", Connected: true, WsRecvMs: 1005, Symbol: "NBIS-USD", Reason: "book_invalid",
+	})
+	frames = p.SnapshotFrames()
+	if len(frames) != 4 {
+		t.Fatalf("expected 4 cached frames after qfex per-symbol invalidation, got %d", len(frames))
+	}
+
+	// Venue disconnect clears all cached books for that venue.
+	_ = p.Publish(protocol.FeedStatusEvent{
+		Type: "feed_status", Venue: "lighter", Connected: false, WsRecvMs: 1010, Reason: "eof",
+	})
+	frames = p.SnapshotFrames()
+	if len(frames) != 2 {
+		t.Fatalf("expected 2 cached frames (only venue statuses) after lighter disconnect, got %d", len(frames))
+	}
+}

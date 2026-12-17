@@ -72,6 +72,11 @@ impl QfexMarketStore {
         guard.get(symbol).cloned()
     }
 
+    pub async fn remove(&self, symbol: &str) {
+        let mut guard = self.books.write().await;
+        guard.remove(symbol);
+    }
+
     pub async fn clear_all(&self) {
         let mut guard = self.books.write().await;
         guard.clear();

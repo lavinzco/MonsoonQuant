@@ -43,7 +43,63 @@ pub enum QuoteAction {
     },
 }
 
-/// 精确判定指定 Unix 秒是否处于美股常规交易时段（US RTH: 周一至周五 09:30–16:00 America/New_York，自动处理 DST）。
+/// NYSE/NASDAQ 全天法定休市日（ET 日历日期，覆盖 2025–2027）。
+fn is_us_equity_full_holiday_et(year: i64, month: u32, day: u32) -> bool {
+    matches!(
+        (year, month, day),
+        // 2025
+        (2025, 1, 1)
+            | (2025, 1, 9) // National Day of Mourning (Jimmy Carter)
+            | (2025, 1, 20)
+            | (2025, 2, 17)
+            | (2025, 4, 18)
+            | (2025, 5, 26)
+            | (2025, 6, 19)
+            | (2025, 7, 4)
+            | (2025, 9, 1)
+            | (2025, 11, 27)
+            | (2025, 12, 25)
+            // 2026
+            | (2026, 1, 1)   // New Year's Day
+            | (2026, 1, 19)  // MLK Jr. Day
+            | (2026, 2, 16)  // Presidents' Day
+            | (2026, 4, 3)   // Good Friday
+            | (2026, 5, 25)  // Memorial Day
+            | (2026, 6, 19)  // Juneteenth
+            | (2026, 7, 3)   // Independence Day (observed)
+            | (2026, 9, 7)   // Labor Day
+            | (2026, 11, 26) // Thanksgiving
+            | (2026, 12, 25) // Christmas Day
+            // 2027
+            | (2027, 1, 1)   // New Year's Day
+            | (2027, 1, 18)  // MLK Jr. Day
+            | (2027, 2, 15)  // Presidents' Day
+            | (2027, 3, 26)  // Good Friday
+            | (2027, 5, 31)  // Memorial Day
+            | (2027, 6, 18)  // Juneteenth (observed)
+            | (2027, 7, 5)   // Independence Day (observed)
+            | (2027, 9, 6)   // Labor Day
+            | (2027, 11, 25) // Thanksgiving
+            | (2027, 12, 24) // Christmas Day (observed)
+    )
+}
+
+/// NYSE/NASDAQ 提前收市日（13:00 ET 收盘，覆盖 2025–2027）。
+fn is_us_equity_early_close_et(year: i64, month: u32, day: u32) -> bool {
+    matches!(
+        (year, month, day),
+        // 2025
+        (2025, 7, 3) | (2025, 11, 28) | (2025, 12, 24)
+            // 2026
+            | (2026, 11, 27) // Day after Thanksgiving
+            | (2026, 12, 24) // Christmas Eve
+            // 2027
+            | (2027, 11, 26) // Day after Thanksgiving
+    )
+}
+
+/// 精确判定指定 Unix 秒是否处于美股常规交易时段（US RTH: 周一至周五 09:30–16:00 America/New_York，
+/// 自动处理 DST、美股法定全天休市日以及 13:00 ET 提前收市日）。
 pub fn is_us_rth_epoch_secs(unix_secs: i64) -> bool {
     // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
     let days = unix_secs.div_euclid(86_400);
@@ -58,8 +114,17 @@ pub fn is_us_rth_epoch_secs(unix_secs: i64) -> bool {
     if dow >= 5 {
         return false;
     }
+    let (et_year, et_month, et_day) = civil_from_days(et_days);
+    if is_us_equity_full_holiday_et(et_year, et_month, et_day) {
+        return false;
+    }
+    let close_min = if is_us_equity_early_close_et(et_year, et_month, et_day) {
+        13 * 60
+    } else {
+        16 * 60
+    };
     let et_min = et_sod / 60;
-    (9 * 60 + 30) <= et_min && et_min < (16 * 60)
+    (9 * 60 + 30) <= et_min && et_min < close_min
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -536,6 +601,21 @@ mod tests {
         // 2026-07-15 (Wednesday, EDT=UTC-4): 13:35 UTC = 09:35 EDT -> RTH
         let summer_rth = days_from_civil(2026, 7, 15) * 86_400 + 13 * 3600 + 35 * 60;
         assert!(is_us_rth_epoch_secs(summer_rth));
+
+        // 2026-12-25 (Friday, Christmas Day): 15:00 UTC = 10:00 EST -> full holiday, NOT RTH
+        let xmas = days_from_civil(2026, 12, 25) * 86_400 + 15 * 3600;
+        assert!(!is_us_rth_epoch_secs(xmas));
+
+        // 2026-12-24 (Thursday, Christmas Eve early close 13:00 EST):
+        // 17:30 UTC = 12:30 EST -> RTH; 18:05 UTC = 13:05 EST -> closed
+        let xmas_eve_open = days_from_civil(2026, 12, 24) * 86_400 + 17 * 3600 + 30 * 60;
+        let xmas_eve_after = days_from_civil(2026, 12, 24) * 86_400 + 18 * 3600 + 5 * 60;
+        assert!(is_us_rth_epoch_secs(xmas_eve_open));
+        assert!(!is_us_rth_epoch_secs(xmas_eve_after));
+
+        // 2027-01-01 (Friday, New Year's Day): 15:00 UTC = 10:00 EST -> full holiday, NOT RTH
+        let new_year = days_from_civil(2027, 1, 1) * 86_400 + 15 * 3600;
+        assert!(!is_us_rth_epoch_secs(new_year));
     }
 
     #[test]

@@ -44,19 +44,19 @@ func ParseQfexLevel2(raw []byte) (symbol string, bids []orderbook.Level, asks []
 		return "", nil, nil, false
 	}
 
-	bidsRaw := payload["bids"]
-	if bidsRaw == nil {
-		bidsRaw = payload["bid"]
+	bidsRaw, hasBids := payload["bids"]
+	if !hasBids {
+		bidsRaw, hasBids = payload["bid"]
 	}
-	asksRaw := payload["asks"]
-	if asksRaw == nil {
-		asksRaw = payload["ask"]
+	asksRaw, hasAsks := payload["asks"]
+	if !hasAsks {
+		asksRaw, hasAsks = payload["ask"]
+	}
+	if !hasBids && !hasAsks {
+		return "", nil, nil, false
 	}
 	bids = parseBookLevels(bidsRaw)
 	asks = parseBookLevels(asksRaw)
-	if len(bids) == 0 || len(asks) == 0 {
-		return "", nil, nil, false
-	}
 	return symbol, bids, asks, true
 }
 
@@ -294,10 +294,13 @@ func serveQfexConn(
 		}
 		recv := nowMs()
 		var ev *protocol.QfexBboEvent
+		invalidBook := false
 		store.WithBook(sym, func(b *orderbook.LocalBook) {
 			b.ApplySnapshot(bids, asks, nil, recv)
 			bb, bbSz, ba, baSz, mid, spreadBps, valid := b.TopOfBook()
 			if !valid {
+				b.Reset()
+				invalidBook = true
 				return
 			}
 			topBids, topAsks := b.TopLevels(depthLevels)
@@ -317,7 +320,16 @@ func serveQfexConn(
 				Seq:         pub.NextSeq(),
 			}
 		})
-		if ev != nil {
+		if invalidBook {
+			_ = pub.Publish(protocol.FeedStatusEvent{
+				Type:      "feed_status",
+				Venue:     "qfex_mds",
+				Connected: true,
+				WsRecvMs:  recv,
+				Symbol:    sym,
+				Reason:    "book_invalid",
+			})
+		} else if ev != nil {
 			_ = pub.Publish(ev)
 		}
 	}

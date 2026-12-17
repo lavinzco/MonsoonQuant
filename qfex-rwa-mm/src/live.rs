@@ -21,7 +21,7 @@ use crate::telemetry::ledger::{append_ledger_jsonl, DualLedger, StrategyTelemetr
 use anyhow::{anyhow, bail, Context, Result};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -86,11 +86,67 @@ fn next_client_order_id(symbol: &str, side: &str) -> String {
     format!("qf-{base}-{s}-{}", &nonce[..10])
 }
 
+/// 监听 Ctrl+C (SIGINT) 与 Unix SIGTERM，确保容器/systemd 停机也能走优雅全撤流程。
+pub(crate) async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// 防止切换 `log_dir`（例如从旧 `logs/` 切到新 `data/qfex/`）时静默丢弃既有硬止损检查点。
+fn ensure_no_unmigrated_stop_loss_checkpoint(
+    risk_path: &Path,
+    legacy_candidates: &[PathBuf],
+) -> Result<()> {
+    if risk_path.exists() || risk_path.with_extension("pending").exists() {
+        return Ok(());
+    }
+    let target_canon = risk_path
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(|d| d.join(risk_path.file_name().unwrap_or_default()));
+    for cand in legacy_candidates {
+        let cand_pending = cand.with_extension("pending");
+        if !cand.exists() && !cand_pending.exists() {
+            continue;
+        }
+        let cand_canon = cand
+            .parent()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .map(|d| d.join(cand.file_name().unwrap_or_default()));
+        if target_canon.is_some() && target_canon == cand_canon {
+            continue;
+        }
+        bail!(
+            "found unmigrated legacy stop-loss checkpoint at {} while {} is missing; \
+             reconcile and migrate it to {} before starting to avoid resetting stop-loss baselines",
+            cand.display(),
+            risk_path.display(),
+            risk_path.display()
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_side(
     exec: &QfexExecHandle,
-    sqlite: &SqliteStore,
-    session_id: &str,
     symbol: &str,
     side: &str,
     desired: Option<&DesiredOrder>,
@@ -109,21 +165,6 @@ async fn reconcile_side(
         None => {
             for ord in active {
                 if ord.state != LocalOrderState::PendingCancel {
-                    let _ = sqlite.upsert_order(&OrderPersistRecord {
-                        session_id: session_id.to_string(),
-                        client_order_id: ord.client_order_id.clone(),
-                        order_id: ord.order_id.clone(),
-                        symbol: symbol.to_string(),
-                        side: side.to_string(),
-                        order_type: "ALO".into(),
-                        price: ord.price.to_string(),
-                        qty: ord.qty.to_string(),
-                        filled_qty: ord.filled_qty.to_string(),
-                        reduce_only: ord.reduce_only,
-                        status: "PENDING_CANCEL".into(),
-                        ts_ms: now,
-                        reason: Some(reason.to_string()),
-                    });
                     exec.send_cancel_order(
                         symbol.to_string(),
                         ord.order_id.clone(),
@@ -155,21 +196,6 @@ async fn reconcile_side(
             if !active.is_empty() {
                 for ord in active {
                     if ord.state != LocalOrderState::PendingCancel {
-                        let _ = sqlite.upsert_order(&OrderPersistRecord {
-                            session_id: session_id.to_string(),
-                            client_order_id: ord.client_order_id.clone(),
-                            order_id: ord.order_id.clone(),
-                            symbol: symbol.to_string(),
-                            side: side.to_string(),
-                            order_type: "ALO".into(),
-                            price: ord.price.to_string(),
-                            qty: ord.qty.to_string(),
-                            filled_qty: ord.filled_qty.to_string(),
-                            reduce_only: ord.reduce_only,
-                            status: "PENDING_CANCEL".into(),
-                            ts_ms: now,
-                            reason: Some(reason.to_string()),
-                        });
                         exec.send_cancel_order(
                             symbol.to_string(),
                             ord.order_id.clone(),
@@ -183,21 +209,6 @@ async fn reconcile_side(
 
             let cid = next_client_order_id(symbol, side);
             *last_quote_ms = now;
-            let _ = sqlite.upsert_order(&OrderPersistRecord {
-                session_id: session_id.to_string(),
-                client_order_id: cid.clone(),
-                order_id: None,
-                symbol: symbol.to_string(),
-                side: side.to_string(),
-                order_type: "ALO".into(),
-                price: target.price.to_string(),
-                qty: target.qty.to_string(),
-                filled_qty: "0".into(),
-                reduce_only: target.reduce_only,
-                status: "PENDING_PLACE".into(),
-                ts_ms: now,
-                reason: None,
-            });
             exec.send_place_alo(
                 symbol.to_string(),
                 side.to_string(),
@@ -289,11 +300,15 @@ pub async fn run_live(
 
     // A config change or rebuild must not reset an active risk window.
     std::fs::create_dir_all(&runtime_cfg.log_dir)?;
-    let db_path = runtime_cfg.log_dir.join(&runtime_cfg.sqlite_db_name);
+    let db_path = runtime_cfg.sqlite_db_path(env.as_str());
     let sqlite = Arc::new(SqliteStore::open(&db_path)?);
-    let risk_path = runtime_cfg
-        .log_dir
-        .join(format!("stop_loss_{}.json", env.as_str()));
+    let risk_filename = format!("stop_loss_{}.json", env.as_str());
+    let risk_path = runtime_cfg.log_dir.join(&risk_filename);
+    let legacy_risk_paths = [
+        PathBuf::from("logs").join(&risk_filename),
+        PathBuf::from("qfex-rwa-mm/logs").join(&risk_filename),
+    ];
+    ensure_no_unmigrated_stop_loss_checkpoint(&risk_path, &legacy_risk_paths)?;
     let mut stop_loss = StopLossGuard::restore(&risk_path, now_ms())
         .with_context(|| format!("cannot restore {}", risk_path.display()))?;
     let mut risk_checked = false;
@@ -393,8 +408,8 @@ pub async fn run_live(
         let mut symbols_to_eval: Vec<String> = Vec::new();
 
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                warn!("received Ctrl+C; cancelling all open orders and shutting down");
+            _ = shutdown_signal() => {
+                warn!("received SIGINT/SIGTERM; cancelling all open orders and shutting down");
                 for sym in &symbols {
                     exec_handle.send_cancel_all(sym.clone());
                 }
@@ -418,6 +433,27 @@ pub async fn run_live(
                     Ok(ExecEvent::Rtt { op, ok, rtt_ms }) => {
                         let mut l = ledger.write().await;
                         l.record_rtt(op, ok, rtt_ms);
+                    }
+                    Ok(ExecEvent::OrderStateChanged(ord)) => {
+                        if !ord.client_order_id.is_empty() {
+                            if let Err(e) = sqlite.upsert_order(&OrderPersistRecord {
+                                session_id: session.clone(),
+                                client_order_id: ord.client_order_id,
+                                order_id: ord.order_id,
+                                symbol: ord.symbol,
+                                side: ord.side,
+                                order_type: "ALO".into(),
+                                price: ord.price.to_string(),
+                                qty: ord.qty.to_string(),
+                                filled_qty: ord.filled_qty.to_string(),
+                                reduce_only: ord.reduce_only,
+                                status: ord.status,
+                                ts_ms: ord.ts_ms,
+                                reason: ord.reason,
+                            }) {
+                                warn!(err = %e, "sqlite upsert_order failed");
+                            }
+                        }
                     }
                     Ok(ExecEvent::Fill(fill)) => {
                         let now = now_ms();
@@ -452,22 +488,9 @@ pub async fn run_live(
                                 "lighter_ret_500ms_bps":ret[2],
                             });
                         }
-                        let _ = sqlite.record_fill_event(&session, &event);
-                        let _ = sqlite.upsert_order(&OrderPersistRecord {
-                            session_id: session.clone(),
-                            client_order_id: fill.client_order_id.clone(),
-                            order_id: Some(fill.order_id.clone()),
-                            symbol: fill.symbol.clone(),
-                            side: fill.side.clone(),
-                            order_type: "ALO".into(),
-                            price: fill.price.to_string(),
-                            qty: fill.qty.to_string(),
-                            filled_qty: fill.qty.to_string(),
-                            reduce_only: fill.reduce_only,
-                            status: "FILLED".into(),
-                            ts_ms: fill.context.received_ms,
-                            reason: None,
-                        });
+                        if let Err(e) = sqlite.record_fill_event(&session, &event) {
+                            warn!(err = %e, "sqlite record_fill_event failed");
+                        }
                         write_event(event);
                         symbols_to_eval.push(fill.symbol);
                     }
@@ -699,8 +722,6 @@ pub async fn run_live(
                 ] {
                     reconcile_side(
                         &exec_handle,
-                        &sqlite,
-                        &session,
                         &sym,
                         side,
                         None,
@@ -804,8 +825,6 @@ pub async fn run_live(
                     }
                     reconcile_side(
                         &exec_handle,
-                        &sqlite,
-                        &session,
                         &sym,
                         "BUY",
                         None,
@@ -818,8 +837,6 @@ pub async fn run_live(
                     .await;
                     reconcile_side(
                         &exec_handle,
-                        &sqlite,
-                        &session,
                         &sym,
                         "SELL",
                         None,
@@ -865,8 +882,6 @@ pub async fn run_live(
 
                     reconcile_side(
                         &exec_handle,
-                        &sqlite,
-                        &session,
                         &sym,
                         "BUY",
                         bid.as_ref(),
@@ -885,8 +900,6 @@ pub async fn run_live(
                     .await;
                     reconcile_side(
                         &exec_handle,
-                        &sqlite,
-                        &session,
                         &sym,
                         "SELL",
                         ask.as_ref(),
@@ -970,5 +983,30 @@ mod tests {
                 .is_none());
         }
         assert_eq!(g.start_equity, Some(96.into()));
+    }
+
+    #[test]
+    fn blocks_startup_when_legacy_stop_loss_checkpoint_is_unmigrated() {
+        let base = std::env::temp_dir().join(generate_nonce());
+        let old_dir = base.join("logs");
+        let new_dir = base.join("data/qfex");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+
+        let old_file = old_dir.join("stop_loss_mainnet.json");
+        let new_file = new_dir.join("stop_loss_mainnet.json");
+        std::fs::write(&old_file, b"{}").unwrap();
+
+        // Missing in new_dir while present in old_dir => fail closed.
+        assert!(ensure_no_unmigrated_stop_loss_checkpoint(&new_file, &[old_file.clone()]).is_err());
+
+        // Same directory => allowed.
+        assert!(ensure_no_unmigrated_stop_loss_checkpoint(&old_file, &[old_file.clone()]).is_ok());
+
+        // After migrating into new_dir => allowed.
+        std::fs::write(&new_file, b"{}").unwrap();
+        assert!(ensure_no_unmigrated_stop_loss_checkpoint(&new_file, &[old_file]).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
