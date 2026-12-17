@@ -30,6 +30,9 @@ config.toml
 __pycache__/
 *.py[cod]
 .venv/
+node_modules/
+/web-console/dist/
+/console-api/console_cursor.json
 /risex-arcus-open/runs/
 /paper-sim/target/
 

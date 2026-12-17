@@ -42,6 +42,8 @@ MonsoonQuant 是面向 Crypto / RWA 永续合约的高频做市与跨所统计�
 | `qfex-rwa-mm/` | Rust | **实盘主线** | QFEX 美股/贵金属永续 **0 bps ALO 被动做市**（`NBIS-USD / AMD-USD / SILVER-USD`）：Lighter 跳价撤单、基差偏离防御、美东 RTH 门控（含休市 fail-closed）、滚动 1h/24h 峰值硬止损、SQLite WAL + JSONL 持久化与 `--paper` 本地撮合回放。 |
 | `risex-arcus-open/` | Python 3.10+ | **0→1 实盘原型** | **Tier S `risex ↔ arcus` 美股开盘基差回归双腿 IOC Taking**（8 标的：`AAPL / CRCL / META / MSFT / MSTR / MU / NVDA / TSLA`）：自动适配美东冬/夏令时（`09:30–09:35 ET`）、6h 因果中位基差锚、点差净边际滤网（`>= 20 bp`）、双腿并发 IOC、孤儿腿/残余仓位自动重试与 `RECONCILE_REQUIRED` 保护、逐腿 RTT/滑点/PnL JSONL 遥测。 |
 | `py-analytics/` | Python 3.9+ | **实盘复盘主线** | 统一加载 SQLite + JSONL（幂等去重、多日按 UTC 日拆分 `daily_summary.csv`）；输出标准 CSV 表（`orders / fills / markouts / risk_events / equity_curve / daily_summary`）、分标的/美东时段/委托年龄 Markout 复盘与 Markdown + 交互式 HTML 日报。 |
+| `console-api/` | Python 3.10+ | **观测与告警服务** | 只读 SQLite WAL + JSONL 增量监听（零阻塞热路径）：双频道 Discord Webhook 推送开关单与分级警报（去重冷却 + 防 429 限流），同时向前端提供 REST + SSE 实时流并托管静态控制台。 |
+| `web-console/` | React 18 + TS | **实盘控制台** | Vite + Recharts 暗色监控台：实时运行态与滚动 1h/24h 止损水位、SSE 实时开关单证据流、Opening vs Reducing Markout 证伪图表、告警与 Discord 推送审计（含一键测试按钮）。 |
 
 ### 2. 研究套件、配置与历史归档
 
@@ -140,6 +142,27 @@ deactivate
 mkdir -p runs/live_$(date -u +%Y%m%d)
 tmux new -d -s risex-open \
   "cd ~/MonsoonQuant/risex-arcus-open && source .venv/bin/activate && python run_open.py --live --notional 60 --max-slippage-bps 15 --max-trades 6 --out-dir runs/live_$(date -u +%Y%m%d) 2>&1 | tee -a runs/live_$(date -u +%Y%m%d)/console.log"
+```
+
+#### 3) 启动进程组 C：React 控制台 + Discord Webhook 推送守护进程（1 个进程同时托管前端与推送）
+
+```bash
+# 一次性编译前端静态包（输出到 web-console/dist，由 console-api 直接托管）
+(cd ~/MonsoonQuant/web-console && npm install && npm run build)
+
+# 配置双频道 Discord Webhook 并启动 console-api（仅绑定 127.0.0.1:8787）
+cd ~/MonsoonQuant/console-api
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp -n .env.example .env   # 填入 DISCORD_TRADES_WEBHOOK_URL 与 DISCORD_ALERTS_WEBHOOK_URL
+deactivate
+
+tmux new -d -s mq-console \
+  'cd ~/MonsoonQuant/console-api && source .venv/bin/activate && python server.py 2>&1 | tee -a console.log'
+
+# 本地电脑通过 SSH 隧道打开控制台（不暴露公网端口）：
+# ssh -L 8787:127.0.0.1:8787 <your-aws-tokyo-host>
+# 浏览器访问 http://127.0.0.1:8787
 ```
 
 ---
