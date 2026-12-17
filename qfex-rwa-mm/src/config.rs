@@ -58,6 +58,16 @@ impl NetworkEnv {
             NetworkEnv::Mainnet => "wss://trade.qfex.com/".to_string(),
         }
     }
+
+    /// 根据实际解析出的端点 URL 判定有效环境：防止 QFEX_TRADE_WS_URL 指向 qfex.com 主网却被 --env uat 绕过双开关。
+    pub fn effective_env(&self) -> NetworkEnv {
+        let urls = [self.trade_ws_url(), self.rest_base(), self.mds_ws_url()];
+        if urls.iter().any(|u| u.to_ascii_lowercase().contains("qfex.com")) {
+            NetworkEnv::Mainnet
+        } else {
+            *self
+        }
+    }
 }
 
 #[derive(Clone)]

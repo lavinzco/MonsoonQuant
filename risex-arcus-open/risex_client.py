@@ -115,12 +115,16 @@ class RiseXExecClient:
         creds: RiseXCredentials | None = None,
         on_book: Callable[[BookTop], None] | None = None,
         ws_url: str = RISEX_WS_URL,
+        reconcile_timeout_s: float = 2.5,
+        reconcile_poll_s: float = 0.2,
     ) -> None:
         self.specs = specs
         self.mid_to_sym = {str(s.market_id): sym for sym, s in specs.items()}
         self.creds = creds
         self.on_book = on_book
         self.ws_url = ws_url
+        self.reconcile_timeout_s = reconcile_timeout_s
+        self.reconcile_poll_s = reconcile_poll_s
 
         self.books: dict[str, BookTop] = {}
         self.connected = asyncio.Event()
@@ -152,7 +156,6 @@ class RiseXExecClient:
                     signer_key=self.creds.signer_private_key,
                     base_url=self.creds.base_url,
                 )
-                # Extract resolved account address from SDK
                 self._account_address = (
                     self.creds.account_address
                     or getattr(self._sdk, "account_address", None)
@@ -286,6 +289,16 @@ class RiseXExecClient:
                 out[sym] = signed
         return out
 
+    async def _get_signed_position(self, market_id: int) -> Decimal | None:
+        """Best-effort signed position query for a single market (+long, -short, 0 flat)."""
+        try:
+            pos = await self._sdk.info.get_position(self.account_address, market_id)
+            if pos is None:
+                return Decimal("0")
+            return pos.size if pos.side == 0 else -pos.size
+        except Exception:
+            return None
+
     async def place_order(
         self,
         symbol: str,
@@ -318,20 +331,41 @@ class RiseXExecClient:
         size_steps = scale_exact(quantity, spec.step_size)
         price_ticks = scale_exact(price, spec.tick_size)
 
+        pre_pos = None if is_post_only else await self._get_signed_position(spec.market_id)
+
         t0 = time.monotonic()
-        res = await asyncio.wait_for(
-            self._sdk.place_order(
-                market_id=spec.market_id,
-                side=rx_side,
-                size_steps=size_steps,
-                price_ticks=price_ticks,
-                order_type=OrderType.LIMIT,
-                time_in_force=rx_tif,
-                post_only=is_post_only,
-                reduce_only=reduce_only,
-            ),
-            timeout=timeout_s,
-        )
+        try:
+            res = await asyncio.wait_for(
+                self._sdk.place_order(
+                    market_id=spec.market_id,
+                    side=rx_side,
+                    size_steps=size_steps,
+                    price_ticks=price_ticks,
+                    order_type=OrderType.LIMIT,
+                    time_in_force=rx_tif,
+                    post_only=is_post_only,
+                    reduce_only=reduce_only,
+                ),
+                timeout=timeout_s,
+            )
+        except asyncio.TimeoutError:
+            # Broadcast may have landed on-chain; NEVER treat timeout as confirmed 0 fill!
+            return OrderExecutionResult(
+                venue="risex",
+                symbol=symbol,
+                side=side_u,
+                requested_qty=quantity,
+                limit_price=price,
+                filled_qty=Decimal("0"),
+                avg_price=Decimal("0"),
+                fee_usd=Decimal("0"),
+                status="UNKNOWN",
+                ack_rtt_ms=(time.monotonic() - t0) * 1000.0,
+                fill_rtt_ms=(time.monotonic() - t0) * 1000.0,
+                expected_ref_price=expected_ref_price,
+                error="submit_timeout",
+            )
+
         ack_rtt_ms = (time.monotonic() - t0) * 1000.0
         order_id = str(res.order_id)
 
@@ -353,33 +387,86 @@ class RiseXExecClient:
                 raw={"tx_hash": res.tx_hash, "sc_order_id": res.sc_order_id},
             )
 
-        # Reconcile IOC fill via trade history (short retry loop in case indexer lags 100-200ms)
+        # Reconcile IOC fill across bounded deadline; never break early on partial listing,
+        # and cross-check against position delta so indexer lag or transient errors never fake UNFILLED.
+        signed_dir = Decimal("1") if side_u == "BUY" else Decimal("-1")
+        deadline = time.monotonic() + self.reconcile_timeout_s
         filled_qty = Decimal("0")
         notional = Decimal("0")
         fee_usd = Decimal("0")
-        for attempt in range(3):
-            trades = await self._sdk.info.get_trade_history(
-                self.account_address, limit=15, market_id=spec.market_id
-            )
-            matched = [tr for tr in trades if str(tr.order_id or "") == order_id]
-            if matched:
+        had_query_error = False
+        stable_polls = 0
+        last_trade_count = -1
+        pos_delta: Decimal | None = None
+
+        while True:
+            try:
+                trades = await self._sdk.info.get_trade_history(
+                    self.account_address, limit=50, market_id=spec.market_id
+                )
+                matched = [tr for tr in trades if str(tr.order_id or "") == order_id]
+                cur_qty = Decimal("0")
+                cur_notional = Decimal("0")
+                cur_fee = Decimal("0")
                 for tr in matched:
-                    filled_qty += tr.size
-                    notional += tr.size * tr.price
+                    cur_qty += tr.size
+                    cur_notional += tr.size * tr.price
                     if tr.fee is not None:
-                        fee_usd += abs(tr.fee)
+                        cur_fee += abs(tr.fee)
+                filled_qty, notional, fee_usd = cur_qty, cur_notional, cur_fee
+                had_query_error = False
+            except Exception as exc:
+                had_query_error = True
+                log.warning("RISEx get_trade_history error for order %s: %s", order_id, exc)
+                matched = []
+
+            if pre_pos is not None:
+                post_pos = await self._get_signed_position(spec.market_id)
+                if post_pos is not None:
+                    pos_delta = (post_pos - pre_pos) * signed_dir
+
+            # Done immediately if fully filled
+            if filled_qty >= quantity:
                 break
-            if attempt < 2:
-                await asyncio.sleep(0.15)
+
+            # If trade count stabilized across two polls AND agrees with position delta (when known)
+            if not had_query_error and len(matched) == last_trade_count and len(matched) > 0:
+                if pos_delta is None or pos_delta == filled_qty:
+                    stable_polls += 1
+                    if stable_polls >= 1:
+                        break
+            else:
+                stable_polls = 0
+            last_trade_count = len(matched)
+
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(self.reconcile_poll_s)
 
         fill_rtt_ms = (time.monotonic() - t0) * 1000.0
         avg_px = (notional / filled_qty) if filled_qty > 0 else Decimal("0")
-        if filled_qty >= quantity:
+
+        # Determine final status safely: never silently return UNFILLED on query error or pos mismatch!
+        if had_query_error:
+            status = "UNKNOWN"
+            err_msg = "trade_history_error_after_ack"
+        elif pos_delta is not None and pos_delta != filled_qty:
+            status = "UNKNOWN"
+            err_msg = f"pos_delta_mismatch(pos_delta={pos_delta},trades={filled_qty})"
+        elif filled_qty >= quantity:
             status = "FILLED"
+            err_msg = ""
         elif filled_qty > 0:
             status = "PARTIAL"
+            err_msg = ""
+        elif pos_delta is None:
+            # No trades seen and no position confirmation available -> ambiguous after accepted IOC
+            status = "UNKNOWN"
+            err_msg = "unconfirmed_zero_fill_no_pos_check"
         else:
+            # Both trade_history == 0 AND position delta == 0 after full reconcile window -> confirmed UNFILLED
             status = "UNFILLED"
+            err_msg = ""
 
         slip = compute_slippage_bps(side_u, expected_ref_price, float(avg_px)) if filled_qty > 0 else 0.0
         return OrderExecutionResult(
@@ -397,6 +484,7 @@ class RiseXExecClient:
             fill_rtt_ms=fill_rtt_ms,
             expected_ref_price=expected_ref_price,
             slippage_bps=slip,
+            error=err_msg,
             raw={"tx_hash": res.tx_hash, "sc_order_id": res.sc_order_id},
         )
 

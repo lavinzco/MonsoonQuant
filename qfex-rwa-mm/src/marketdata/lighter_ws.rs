@@ -131,8 +131,13 @@ impl LighterLocalBook {
             if bb > Decimal::ZERO && ba > bb {
                 let mid = (bb + ba) / Decimal::TWO;
                 self.mid_history.push_back((recv_ms, mid, ba - bb));
-                while let Some(&(t, _, _)) = self.mid_history.front() {
-                    if recv_ms.saturating_sub(t) > MID_HISTORY_MAX_AGE_MS {
+                // 保留至少 1 条早于窗口的样本作为分段常数锚点，避免静默 >1s 后跳价丢失前序中价
+                while self.mid_history.len() > 2 {
+                    let next_old = self
+                        .mid_history
+                        .get(1)
+                        .is_some_and(|&(t, _, _)| recv_ms.saturating_sub(t) > MID_HISTORY_MAX_AGE_MS);
+                    if next_old {
                         self.mid_history.pop_front();
                     } else {
                         break;
@@ -162,15 +167,13 @@ impl LighterLocalBook {
             let target_ts = now_ms.saturating_sub(RET_WINDOW_MS);
             let mut ref_mid: Option<Decimal> = None;
             for &(t, m, _) in self.mid_history.iter().rev() {
-                let dt = now_ms.saturating_sub(t);
-                if dt > RET_MAX_LOOKBACK_MS {
-                    break;
-                }
                 if t <= target_ts {
+                    // 分段常数：t <= target_ts 的最新样本即为 150ms 前的真实中价，无论此前安静了多久
                     ref_mid = Some(m);
                     break;
                 }
-                if dt >= RET_MIN_WARMUP_MS {
+                let dt = now_ms.saturating_sub(t);
+                if dt >= RET_MIN_WARMUP_MS && dt <= RET_MAX_LOOKBACK_MS {
                     ref_mid = Some(m);
                 }
             }

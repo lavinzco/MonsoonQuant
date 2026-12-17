@@ -7,12 +7,19 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
+#[cfg(unix)]
 use tokio::time::sleep;
+#[cfg(unix)]
 use tracing::{debug, info, warn};
+#[cfg(not(unix))]
+use tracing::{debug, warn};
 
 /// 解析单行 Go 行情网关（go-marketdata）发布的 NDJSON 消息并更新本地行情存储。
 /// 返回触发策略重算的 MarketWake 列表（断流或单标的盘口失效时会立即唤醒撤单）。
@@ -171,6 +178,7 @@ pub async fn apply_gateway_line(
 
 /// 启动 Unix Domain Socket 客户端协程，订阅 Go 行情网关 (`go-marketdata`) 的归一化行情流。
 /// 断线时立即清空本地盘口并唤醒策略撤单，带指数退避自动重连。
+#[cfg(unix)]
 pub fn spawn_uds_marketdata_task(
     uds_path: PathBuf,
     symbols: Vec<String>,
@@ -186,6 +194,26 @@ pub fn spawn_uds_marketdata_task(
             info!(uds = %uds_path.display(), symbols = ?symbols, "connecting Go marketdata UDS gateway");
             match UnixStream::connect(&uds_path).await {
                 Ok(stream) => {
+                    // 安全校验：确认 UDS 对端进程 UID 与当前交易进程一致，防止本地非授权进程注入伪造行情
+                    #[cfg(unix)]
+                    {
+                        let my_uid = std::fs::metadata("/proc/self")
+                            .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+                            .ok();
+                        if let (Ok(cred), Some(expected_uid)) = (stream.peer_cred(), my_uid) {
+                            if cred.uid() != expected_uid {
+                                warn!(
+                                    uds = %uds_path.display(),
+                                    peer_uid = cred.uid(),
+                                    expected_uid,
+                                    "refusing UDS marketdata connection from mismatched UID"
+                                );
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                backoff_ms = (backoff_ms * 2).min(5_000);
+                                continue;
+                            }
+                        }
+                    }
                     backoff_ms = 200;
                     info!(uds = %uds_path.display(), "connected to Go marketdata UDS gateway");
                     let mut lines = BufReader::new(stream).lines();
@@ -238,6 +266,19 @@ pub fn spawn_uds_marketdata_task(
             sleep(Duration::from_millis(backoff_ms)).await;
             backoff_ms = (backoff_ms * 2).min(3_000);
         }
+    })
+}
+
+#[cfg(not(unix))]
+pub fn spawn_uds_marketdata_task(
+    uds_path: PathBuf,
+    _symbols: Vec<String>,
+    _qfex_store: Arc<QfexMarketStore>,
+    _lighter_store: Arc<LighterMarketStore>,
+    _wake_tx: broadcast::Sender<MarketWake>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        warn!(uds = %uds_path.display(), "UDS marketdata client requires Unix");
     })
 }
 

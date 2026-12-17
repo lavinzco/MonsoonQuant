@@ -859,7 +859,13 @@ async fn handle_trade_ws_message(
             st.balances_synced = true;
             st.balance = Some(bal);
             debug!(equity_usd = ?eq, "updated QFEX balance snapshot");
-            let _ = event_tx.send(ExecEvent::AccountUpdated(eq.unwrap_or_default()));
+            // 缺失/不可解析的 available_balance 绝不当作 0 权益触发永久止损锁死；
+            // is_ready_to_quote 已经会在 equity 为 None 时暂停报价。
+            if let Some(valid_eq) = eq {
+                let _ = event_tx.send(ExecEvent::AccountUpdated(valid_eq));
+            } else {
+                warn!("QFEX balance frame missing parseable available_balance; skipping stop-loss update");
+            }
             (None, None)
         }
         TradeWsEvent::PositionResponse(pos) => {
@@ -1023,15 +1029,18 @@ async fn handle_trade_ws_message(
                 reason: combined.clone(),
             });
 
-            // 清理对应挂单
+            // 清理对应挂单：add_order 失败时无论本地处于 PendingPlace 还是已被抢先标为 PendingCancel 都应立即移除
             if let Some(cid) = &err.incoming_client_order_id {
+                let is_add_order_err = err
+                    .incoming_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("add_order"));
                 let removed = {
                     let mut st = state.write().await;
-                    if st
-                        .active_orders
-                        .get(cid)
-                        .is_some_and(|o| o.state == LocalOrderState::PendingPlace)
-                    {
+                    if st.active_orders.get(cid).is_some_and(|o| {
+                        o.state == LocalOrderState::PendingPlace
+                            || (is_add_order_err && o.state == LocalOrderState::PendingCancel)
+                    }) {
                         if let Some(o) = st.active_orders.remove(cid) {
                             st.stats
                                 .entry(o.symbol.clone())

@@ -308,6 +308,9 @@ pub async fn run_paper(
         equity
     };
 
+    let shutdown = crate::live::shutdown_signal();
+    tokio::pin!(shutdown);
+
     loop {
         if let Some(dl) = deadline_ms {
             if now_ms() >= dl {
@@ -318,7 +321,7 @@ pub async fn run_paper(
 
         let mut symbols_to_eval: Vec<String> = Vec::new();
         tokio::select! {
-            _ = crate::live::shutdown_signal() => {
+            _ = &mut shutdown => {
                 warn!("paper engine received SIGINT/SIGTERM; shutting down");
                 break;
             }
@@ -417,7 +420,7 @@ pub async fn run_paper(
                     continue;
                 };
                 seq_id += 1;
-                let trade_id = format!("paper-t-{seq_id}");
+                let trade_id = format!("paper-{session}-t-{seq_id}");
                 let is_buy = side == "BUY";
                 let pos = positions.entry(sym.clone()).or_default();
                 let before = pos.qty;
@@ -664,8 +667,8 @@ pub async fn run_paper(
                             }
                         }
                         seq_id += 1;
-                        let cid = format!("paper-{}-{}-{seq_id}", sym.to_ascii_lowercase(), side.to_ascii_lowercase());
-                        let oid = format!("poid-{seq_id}");
+                        let cid = format!("paper-{session}-{}-{}-{seq_id}", sym.to_ascii_lowercase(), side.to_ascii_lowercase());
+                        let oid = format!("poid-{session}-{seq_id}");
                         *last_quote_ms = now;
                         if let Some(st) = order_stats.get_mut(&sym) {
                             st.sent += 1;

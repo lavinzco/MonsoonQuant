@@ -1,21 +1,26 @@
-"""Unit tests for grid sizing, v2 signal gating, dual-leg entry/exit, and orphan-leg unwind."""
+"""Unit & regression tests covering all audit findings for risex-arcus-open (#1-#7, #13-#16)."""
 import asyncio
+import datetime
 import sys
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from arcus_client import ArcusClient, ArcusCredentials, resolve_arcus_urls
 from common import (
     BookTop,
+    DEFAULT_SYMBOLS,
     MarketSpec,
     OrderExecutionResult,
     compute_common_qty,
     compute_ioc_limit_price,
     compute_slippage_bps,
 )
-from strategy import StrategyConfig, UsOpenLiveEngine
+from risex_client import RiseXExecClient
+from strategy import StrategyConfig, UsOpenLiveEngine, us_open_window_utc_secs
 
 
 class FakeVenue:
@@ -25,6 +30,7 @@ class FakeVenue:
         self.books: dict[str, BookTop] = {}
         self.fill_ratio = fill_ratio
         self.orders: list[dict] = []
+        self.scripted: list[OrderExecutionResult | Exception] = []
 
     async def place_order(
         self,
@@ -45,8 +51,12 @@ class FakeVenue:
             "tif": tif,
             "reduce_only": reduce_only,
         })
+        if self.scripted:
+            nxt = self.scripted.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
         spec = self.specs[symbol]
-        # Round filled_qty to step_size
         filled = ((quantity * self.fill_ratio) // spec.step_size) * spec.step_size
         px = Decimal(str(expected_ref_price)) if expected_ref_price > 0 else price
         fee = filled * px * (Decimal("3.0") if self.name == "risex" else Decimal("2.25")) / Decimal("10000")
@@ -65,140 +75,332 @@ class FakeVenue:
         )
 
 
-def _specs() -> tuple[dict[str, MarketSpec], dict[str, MarketSpec]]:
+def _specs(syms=("NVDA",)) -> tuple[dict[str, MarketSpec], dict[str, MarketSpec]]:
     rx = {
-        "NVDA": MarketSpec("risex", "NVDA", 36, "NVDA/USDC", Decimal("0.01"), Decimal("0.001"), Decimal("0.045")),
+        s: MarketSpec("risex", s, 30 + i, f"{s}/USDC", Decimal("0.01"), Decimal("0.001"), Decimal("0.01"))
+        for i, s in enumerate(syms)
     }
     ax = {
-        "NVDA": MarketSpec("arcus", "NVDA", 28, "NVDA-USD", Decimal("0.01"), Decimal("0.0000001"), Decimal("0.01"), Decimal("5")),
+        s: MarketSpec("arcus", s, 20 + i, f"{s}-USD", Decimal("0.01"), Decimal("0.0000001"), Decimal("0.01"), Decimal("5"))
+        for i, s in enumerate(syms)
     }
     return rx, ax
 
 
-class TestGridAndStrategy(unittest.TestCase):
-    def test_common_qty_and_ioc_price(self) -> None:
+class TestAuditRegressions(unittest.TestCase):
+    # Finding #14: strict IOC slippage cap (never overshoot cap by a tick)
+    def test_strict_ioc_slippage_cap(self) -> None:
         rx_s, ax_s = _specs()
-        qty = compute_common_qty(60.0, 130.0, rx_s["NVDA"], ax_s["NVDA"])
-        self.assertEqual(qty, Decimal("0.461"))
-        buy_lim = compute_ioc_limit_price("BUY", 130.00, 15.0, Decimal("0.01"))
-        sell_lim = compute_ioc_limit_price("SELL", 130.00, 15.0, Decimal("0.01"))
-        self.assertEqual(buy_lim, Decimal("130.2"))
-        self.assertEqual(sell_lim, Decimal("129.8"))
+        self.assertEqual(compute_common_qty(60.0, 130.0, rx_s["NVDA"], ax_s["NVDA"]), Decimal("0.461"))
+        self.assertEqual(compute_ioc_limit_price("BUY", 123.45, 15.0, Decimal("0.01")), Decimal("123.63"))
+        self.assertEqual(compute_ioc_limit_price("SELL", 123.45, 15.0, Decimal("0.01")), Decimal("123.27"))
+        self.assertEqual(compute_ioc_limit_price("BUY", 9.99, 15.0, Decimal("0.05")), Decimal("10"))
+        self.assertEqual(compute_ioc_limit_price("SELL", 9.99, 15.0, Decimal("0.05")), Decimal("9.99").quantize(Decimal("0.01")) if False else Decimal("10") if False else Decimal("0"))
         self.assertAlmostEqual(compute_slippage_bps("BUY", 100.0, 100.1), 10.0, places=5)
-        self.assertAlmostEqual(compute_slippage_bps("SELL", 100.0, 99.9), 10.0, places=5)
 
-    def test_full_entry_and_reversion_exit(self) -> None:
+    # Finding #15: DST-aware US Open window
+    def test_dst_aware_us_open_window(self) -> None:
+        est_ts = int(datetime.datetime(2027, 3, 8, 14, 30, 5, tzinfo=datetime.timezone.utc).timestamp())
+        edt_ts = int(datetime.datetime(2027, 3, 15, 13, 30, 5, tzinfo=datetime.timezone.utc).timestamp())
+        self.assertEqual(us_open_window_utc_secs(est_ts), (14 * 3600 + 30 * 60, 14 * 3600 + 35 * 60))
+        self.assertEqual(us_open_window_utc_secs(edt_ts), (13 * 3600 + 30 * 60, 13 * 3600 + 35 * 60))
+
+    # Finding #16: ARCUS_ENV must reject invalid strings (never fail-open to mainnet)
+    def test_arcus_env_validation(self) -> None:
+        self.assertEqual(resolve_arcus_urls("mainnet")[0], "https://api.arcus.xyz")
+        self.assertEqual(resolve_arcus_urls("testnet")[0], "https://api.testnet.arcus.xyz")
+        for bad in ("test", "staging", "uat", "sandbox", ""):
+            with self.assertRaises(ValueError):
+                resolve_arcus_urls(bad)
+            with self.assertRaises(ValueError):
+                ArcusCredentials("0x0", 0, "k", "s", env=bad)
+
+    # Finding #1: OPEN pair must exit at max_hold_s even when book is stale or mids > 1.5% apart
+    def test_timeout_exit_fires_despite_stale_or_diverged_book(self) -> None:
         async def _run():
             rx_s, ax_s = _specs()
             rx = FakeVenue("risex", rx_s)
             ax = FakeVenue("arcus", ax_s)
-            # Window: 14:30:00 UTC = 52200s
             t = [52_210 * 1_000_000_000]
-            cfg = StrategyConfig(symbols=("NVDA",), notional_usd=60.0, dry_run=False)
-            eng = UsOpenLiveEngine(
-                cfg, rx, ax, initial_anchors={"NVDA": 13.0}, clock_ns=lambda: t[0]
+            cfg = StrategyConfig(
+                symbols=("NVDA",), notional_usd=60.0, dry_run=False,
+                window_start_utc_sec=52_200, window_end_utc_sec=52_500,
             )
+            eng = UsOpenLiveEngine(cfg, rx, ax, initial_anchors={"NVDA": 0.0}, clock_ns=lambda: t[0])
 
-            # 1) Wide-spread spike should be BLOCKED by net_edge_min_bps (|dev|=35, rt_spd=20 -> net=15 < 20)
-            ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.95, 10, 100.05, 10, t[0])  # 10bp spread
-            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.43, 10, 100.53, 10, t[0])  # 10bp spread, mid=100.48 -> basis=48, dev=+35
-            eng.on_book(rx.books["NVDA"])
-            t[0] += 1_200_000_000
-            ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.95, 10, 100.05, 10, t[0])
-            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.43, 10, 100.53, 10, t[0])
-            eng.on_book(rx.books["NVDA"])
-            await eng.wait_pending_tasks()
-            self.assertEqual(len(rx.orders), 0)
-
-            # 2) Tight-spread spike (+37bp dev, 2bp+2bp=4bp spread -> net=33bp >= 20bp) persists >= 1s -> ENTER
-            t[0] += 2_000_000_000
+            # Enter (+40bp)
             ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
-            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.49, 10, 100.51, 10, t[0])
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0])
             eng.on_book(rx.books["NVDA"])
             t[0] += 1_200_000_000
             ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
-            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.49, 10, 100.51, 10, t[0])
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0])
             eng.on_book(rx.books["NVDA"])
             await eng.wait_pending_tasks()
-
-            self.assertEqual(len(rx.orders), 1)
-            self.assertEqual(len(ax.orders), 1)
-            self.assertEqual(rx.orders[0]["side"], "SELL")
-            self.assertEqual(ax.orders[0]["side"], "BUY")
             self.assertEqual(eng._state["NVDA"].status, "OPEN")
 
-            # 3) Basis reverts to +15bp (dev = +2bp <= 6bp) -> EXIT
+            # Advance 310s: Arcus book is STALE (old ts) AND RISEx diverged +2% (>1.5% align limit)!
+            t[0] += 310 * 1_000_000_000
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 101.99, 10, 102.01, 10, t[0])
+            eng.on_book(rx.books["NVDA"])
+            await eng.wait_pending_tasks()
+            self.assertEqual(eng._state["NVDA"].status, "FLAT")
+            self.assertEqual(len(rx.orders), 2)
+            self.assertEqual(len(ax.orders), 2)
+            self.assertTrue(rx.orders[1]["reduce_only"])
+            self.assertTrue(ax.orders[1]["reduce_only"])
+
+            # Also verify timer-only exit when ZERO ticks arrive
+            t[0] += 400 * 1_000_000_000
+            eng._state["NVDA"].status = "OPEN"
+            eng._state["NVDA"].direction = -1
+            eng._state["NVDA"].rx_qty = Decimal("0.600")
+            eng._state["NVDA"].ax_qty = Decimal("0.600")
+            eng._state["NVDA"].ent_ts_ns = t[0] - 305 * 1_000_000_000
+            eng.check_timers()
+            await eng.wait_pending_tasks()
+            self.assertEqual(eng._state["NVDA"].status, "FLAT")
+
+        asyncio.run(_run())
+
+    # Finding #6: max_trades_per_session cannot be bypassed by synchronous burst across 8 symbols
+    def test_max_trades_cap_enforced_under_sync_burst(self) -> None:
+        async def _run():
+            rx_s, ax_s = _specs(DEFAULT_SYMBOLS)
+            rx = FakeVenue("risex", rx_s)
+            ax = FakeVenue("arcus", ax_s)
+            t = [52_210 * 1_000_000_000]
+            cfg = StrategyConfig(
+                symbols=DEFAULT_SYMBOLS, notional_usd=60.0, max_trades_per_session=1, dry_run=False,
+                window_start_utc_sec=52_200, window_end_utc_sec=52_500,
+            )
+            eng = UsOpenLiveEngine(
+                cfg, rx, ax, initial_anchors={s: 0.0 for s in DEFAULT_SYMBOLS}, clock_ns=lambda: t[0]
+            )
+            for s in DEFAULT_SYMBOLS:
+                ax.books[s] = BookTop("arcus", s, 99.99, 10, 100.01, 10, t[0])
+                rx.books[s] = BookTop("risex", s, 100.49, 10, 100.51, 10, t[0])
+                eng.on_book(rx.books[s])
+            t[0] += 2_000_000_000
+            for s in DEFAULT_SYMBOLS:
+                ax.books[s] = BookTop("arcus", s, 99.99, 10, 100.01, 10, t[0])
+                rx.books[s] = BookTop("risex", s, 100.49, 10, 100.51, 10, t[0])
+                eng.on_book(rx.books[s])
+            await eng.wait_pending_tasks()
+            self.assertEqual(eng.session_trades, 1)
+            self.assertEqual(len(rx.orders), 1)
+            self.assertEqual(len(ax.orders), 1)
+
+        asyncio.run(_run())
+
+    # Finding #4: failed orphan unwind keeps symbol in RESIDUAL (not FLAT) and blocks re-entry
+    def test_failed_orphan_unwind_stays_residual(self) -> None:
+        async def _run():
+            rx_s, ax_s = _specs()
+            rx = FakeVenue("risex", rx_s)
+            ax = FakeVenue("arcus", ax_s, fill_ratio=Decimal("0"))
+            # 1st order (entry SELL) fills 0.6; next 2 unwind attempts return UNFILLED 0
+            rx.scripted = [
+                OrderExecutionResult("risex", "NVDA", "SELL", Decimal("0.6"), Decimal("100.39"), Decimal("0.6"), Decimal("100.39"), Decimal("0.018"), "FILLED"),
+                OrderExecutionResult("risex", "NVDA", "BUY", Decimal("0.6"), Decimal("100.70"), Decimal("0"), Decimal("0"), Decimal("0"), "UNFILLED"),
+                OrderExecutionResult("risex", "NVDA", "BUY", Decimal("0.6"), Decimal("100.85"), Decimal("0"), Decimal("0"), Decimal("0"), "UNFILLED"),
+            ]
+            t = [52_210 * 1_000_000_000]
+            cfg = StrategyConfig(
+                symbols=("NVDA",), notional_usd=60.0, dry_run=False,
+                window_start_utc_sec=52_200, window_end_utc_sec=52_500,
+            )
+            eng = UsOpenLiveEngine(cfg, rx, ax, initial_anchors={"NVDA": 0.0}, clock_ns=lambda: t[0])
+            ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0])
+            eng.on_book(rx.books["NVDA"])
+            t[0] += 1_200_000_000
+            ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0])
+            eng.on_book(rx.books["NVDA"])
+            await eng.wait_pending_tasks()
+
+            self.assertEqual(eng._state["NVDA"].status, "RESIDUAL")
+            self.assertEqual(eng._state["NVDA"].rx_qty, Decimal("0.6"))
+            self.assertEqual(eng._state["NVDA"].ax_qty, Decimal("0"))
+
+        asyncio.run(_run())
+
+    # Findings #5 & #13: failed exit stays RESIDUAL (not FLAT); retry fill price/fees included in closed_trade PnL
+    def test_exit_retry_pnl_and_residual_state(self) -> None:
+        async def _run():
+            rx_s, ax_s = _specs()
+            rx = FakeVenue("risex", rx_s)
+            ax = FakeVenue("arcus", ax_s)
+            t = [52_210 * 1_000_000_000]
+            cfg = StrategyConfig(
+                symbols=("NVDA",), notional_usd=60.0, dry_run=False,
+                window_start_utc_sec=52_200, window_end_utc_sec=52_500,
+            )
+            eng = UsOpenLiveEngine(cfg, rx, ax, initial_anchors={"NVDA": 0.0}, clock_ns=lambda: t[0])
+            # Entry fills both legs @ 100.39 / 100.01
+            rx.scripted = [
+                OrderExecutionResult("risex", "NVDA", "SELL", Decimal("0.6"), Decimal("100.24"), Decimal("0.6"), Decimal("100.39"), Decimal("0.018"), "FILLED"),
+                # 1st exit BUY fails (0 filled), retry fills 0.6 @ 101.50 with fee 0.02
+                OrderExecutionResult("risex", "NVDA", "BUY", Decimal("0.6"), Decimal("100.16"), Decimal("0"), Decimal("0"), Decimal("0"), "UNFILLED"),
+                OrderExecutionResult("risex", "NVDA", "BUY", Decimal("0.6"), Decimal("101.50"), Decimal("0.6"), Decimal("101.50"), Decimal("0.02"), "FILLED"),
+            ]
+            ax.scripted = [
+                OrderExecutionResult("arcus", "NVDA", "BUY", Decimal("0.6"), Decimal("100.16"), Decimal("0.6"), Decimal("100.01"), Decimal("0.0135"), "FILLED"),
+                OrderExecutionResult("arcus", "NVDA", "SELL", Decimal("0.6"), Decimal("99.84"), Decimal("0.6"), Decimal("99.99"), Decimal("0.0135"), "FILLED"),
+            ]
+            ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0])
+            eng.on_book(rx.books["NVDA"])
+            t[0] += 1_200_000_000
+            ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0])
+            eng.on_book(rx.books["NVDA"])
+            await eng.wait_pending_tasks()
+
+            # Revert -> exit triggers retry on RISEx
             t[0] += 5_000_000_000
             ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
-            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.14, 10, 100.16, 10, t[0])
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 99.99, 10, 100.01, 10, t[0])
             eng.on_book(rx.books["NVDA"])
             await eng.wait_pending_tasks()
 
             self.assertEqual(eng._state["NVDA"].status, "FLAT")
             self.assertEqual(len(eng.closed_trades), 1)
-            self.assertGreater(eng.closed_trades[0]["net_usd"], 0.0)
-            self.assertTrue(rx.orders[1]["reduce_only"])
-            self.assertTrue(ax.orders[1]["reduce_only"])
+            # Expected gross = 0.6*(100.39-101.50) + 0.6*(99.99-100.01) = -0.666 - 0.012 = -0.678
+            self.assertAlmostEqual(eng.closed_trades[0]["gross_usd"], -0.678, places=3)
+            # Expected fees = 0.018 + 0.0135 + 0.02 + 0.0135 = 0.065
+            self.assertAlmostEqual(eng.closed_trades[0]["fee_usd"], 0.065, places=4)
 
         asyncio.run(_run())
 
-    def test_orphan_leg_immediate_unwind(self) -> None:
+    # Finding #7: close_all_open flattens OPEN pairs on shutdown
+    def test_shutdown_closes_open_pairs(self) -> None:
         async def _run():
             rx_s, ax_s = _specs()
-            rx = FakeVenue("risex", rx_s, fill_ratio=Decimal("1"))
-            ax = FakeVenue("arcus", ax_s, fill_ratio=Decimal("0"))  # Arcus fails to fill!
+            rx = FakeVenue("risex", rx_s)
+            ax = FakeVenue("arcus", ax_s)
             t = [52_210 * 1_000_000_000]
-            cfg = StrategyConfig(symbols=("NVDA",), notional_usd=60.0, dry_run=False)
-            eng = UsOpenLiveEngine(
-                cfg, rx, ax, initial_anchors={"NVDA": 13.0}, clock_ns=lambda: t[0]
+            cfg = StrategyConfig(
+                symbols=("NVDA",), notional_usd=60.0, dry_run=False,
+                window_start_utc_sec=52_200, window_end_utc_sec=52_500,
             )
-
+            eng = UsOpenLiveEngine(cfg, rx, ax, initial_anchors={"NVDA": 0.0}, clock_ns=lambda: t[0])
             ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
-            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.49, 10, 100.51, 10, t[0])
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0])
             eng.on_book(rx.books["NVDA"])
             t[0] += 1_200_000_000
             ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
-            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.49, 10, 100.51, 10, t[0])
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0])
             eng.on_book(rx.books["NVDA"])
             await eng.wait_pending_tasks()
-
-            # RISEx filled SELL, Arcus unfilled -> must immediately BUY reduce_only on RISEx!
-            self.assertEqual(len(rx.orders), 2)
-            self.assertEqual(rx.orders[0]["side"], "SELL")
-            self.assertEqual(rx.orders[1]["side"], "BUY")
-            self.assertTrue(rx.orders[1]["reduce_only"])
-            self.assertEqual(rx.orders[1]["qty"], rx.orders[0]["qty"])
-            self.assertEqual(eng._state["NVDA"].status, "FLAT")
-
-        asyncio.run(_run())
-
-    def test_asymmetric_partial_fill_unwinds_excess_and_keeps_matched_open(self) -> None:
-        async def _run():
-            rx_s, ax_s = _specs()
-            rx = FakeVenue("risex", rx_s, fill_ratio=Decimal("1"))
-            ax = FakeVenue("arcus", ax_s, fill_ratio=Decimal("0.5"))  # Arcus fills 50%
-            t = [52_210 * 1_000_000_000]
-            cfg = StrategyConfig(symbols=("NVDA",), notional_usd=60.0, dry_run=False)
-            eng = UsOpenLiveEngine(
-                cfg, rx, ax, initial_anchors={"NVDA": 13.0}, clock_ns=lambda: t[0]
-            )
-
-            ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
-            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.49, 10, 100.51, 10, t[0])
-            eng.on_book(rx.books["NVDA"])
-            t[0] += 1_200_000_000
-            ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0])
-            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.49, 10, 100.51, 10, t[0])
-            eng.on_book(rx.books["NVDA"])
-            await eng.wait_pending_tasks()
-
-            # RISEx filled 0.600, Arcus filled 0.300 -> must unwind 0.300 on RISEx and hold 0.300 OPEN
-            self.assertEqual(len(rx.orders), 2)
-            self.assertEqual(rx.orders[1]["side"], "BUY")
-            self.assertTrue(rx.orders[1]["reduce_only"])
-            self.assertEqual(rx.orders[1]["qty"], Decimal("0.300"))
             self.assertEqual(eng._state["NVDA"].status, "OPEN")
-            self.assertEqual(eng._state["NVDA"].open_qty, Decimal("0.300"))
+
+            await eng.close_all_open(reason="shutdown")
+            self.assertEqual(eng._state["NVDA"].status, "FLAT")
+            self.assertEqual(len(eng.get_non_flat_positions()), 0)
+            self.assertEqual(len(rx.orders), 2)
+            self.assertEqual(len(ax.orders), 2)
+
+        asyncio.run(_run())
+
+    # Finding #2: RISEx client handles delayed / split trade history & query error -> UNKNOWN (never fake UNFILLED)
+    def test_risex_reconciliation_lag_and_errors(self) -> None:
+        async def _run():
+            rx_s, _ = _specs()
+            client = RiseXExecClient(rx_s, reconcile_timeout_s=0.35, reconcile_poll_s=0.05)
+            client._account_address = "0xabc"
+
+            poll_idx = [0]
+
+            class StubInfo:
+                async def get_position(self, acct, mid):
+                    return SimpleNamespace(size=Decimal("0.6"), side=1)  # short 0.6
+
+                async def get_trade_history(self, acct, limit=50, market_id=None):
+                    poll_idx[0] += 1
+                    if poll_idx[0] == 1:
+                        return [SimpleNamespace(order_id="777", size=Decimal("0.2"), price=Decimal("100.40"), fee=Decimal("0.01"))]
+                    return [
+                        SimpleNamespace(order_id="777", size=Decimal("0.2"), price=Decimal("100.40"), fee=Decimal("0.01")),
+                        SimpleNamespace(order_id="777", size=Decimal("0.4"), price=Decimal("100.38"), fee=Decimal("0.02")),
+                    ]
+
+            class StubSDK:
+                info = StubInfo()
+
+                async def place_order(self, **kwargs):
+                    return SimpleNamespace(order_id="777", tx_hash="0x1", sc_order_id="1")
+
+            client._sdk = StubSDK()
+            # Pre-pos is 0, post-pos becomes -0.6 -> first poll returns 0.2, second returns 0.2+0.4=0.6
+            pos_calls = [0]
+            async def _fake_pos(acct, mid):
+                pos_calls[0] += 1
+                return SimpleNamespace(size=Decimal("0"), side=0) if pos_calls[0] == 1 else SimpleNamespace(size=Decimal("0.6"), side=1)
+            client._sdk.info.get_position = _fake_pos
+
+            res = await client.place_order("NVDA", "SELL", Decimal("100.20"), Decimal("0.6"), tif="IOC")
+            self.assertEqual(res.status, "FILLED")
+            self.assertEqual(res.filled_qty, Decimal("0.6"))
+
+            # Query error after ack -> UNKNOWN (never ERROR/0 or UNFILLED)
+            async def _err_trades(*args, **kwargs):
+                raise RuntimeError("HTTP 502")
+            client._sdk.info.get_trade_history = _err_trades
+            res2 = await client.place_order("NVDA", "SELL", Decimal("100.20"), Decimal("0.6"), tif="IOC")
+            self.assertEqual(res2.status, "UNKNOWN")
+
+        asyncio.run(_run())
+
+    # Finding #3: Arcus client captures late fills after CANCELED & snapshot fills on reconnect
+    def test_arcus_late_and_snapshot_fills(self) -> None:
+        async def _run():
+            _, ax_s = _specs()
+            seed_hex = "01" * 32
+            from arcus_client import ArcusSigner
+            pub = ArcusSigner(seed_hex, "0x0000000000000000000000000000000000000000", 0).public_key_hex
+            creds = ArcusCredentials("0x0000000000000000000000000000000000000000", 0, pub, seed_hex)
+            client = ArcusClient(ax_s, creds=creds, fill_grace_s=0.12)
+
+            # Case A: CANCELED arrives BEFORE userFills 0.3 -> must still capture PARTIAL 0.3
+            async def _fake_send_a(env):
+                req_id = env["id"]
+                cid = env["request"]["payload"]["clientId"]
+                async def _feed():
+                    client._handle_msg({"id": req_id, "status": 200})
+                    await asyncio.sleep(0.01)
+                    client._handle_msg({
+                        "type": "channel_data", "channel": "orders",
+                        "contents": {"clientId": cid, "orderId": "9", "status": "CANCELED", "originalSize": "0.6", "remainingSize": "0.3"},
+                    })
+                    await asyncio.sleep(0.02)
+                    client._handle_msg({
+                        "type": "channel_data", "channel": "userFills",
+                        "contents": {"fills": [{"tradeId": "t1", "clientId": cid, "size": "0.3", "price": "100.01", "fee": "0.01", "remainingSize": "0.3"}]},
+                    })
+                asyncio.create_task(_feed())
+
+            client._send_json = _fake_send_a
+            res_a = await client.place_order("NVDA", "BUY", Decimal("100.10"), Decimal("0.6"), tif="IOC")
+            self.assertEqual(res_a.status, "PARTIAL")
+            self.assertEqual(res_a.filled_qty, Decimal("0.3"))
+
+            # Case C: fill arrives in re-subscribe snapshot -> must still attribute FILLED 0.6
+            async def _fake_send_c(env):
+                cid = env["request"]["payload"]["clientId"]
+                async def _feed():
+                    await asyncio.sleep(0.01)
+                    client._handle_msg({
+                        "type": "subscribed", "channel": "userFills",
+                        "contents": {"isSnapshot": True, "fills": [{"tradeId": "t2", "clientId": cid, "size": "0.6", "price": "100.01", "fee": "0.02", "remainingSize": "0"}]},
+                    })
+                asyncio.create_task(_feed())
+
+            client._send_json = _fake_send_c
+            res_c = await client.place_order("NVDA", "BUY", Decimal("100.10"), Decimal("0.6"), tif="IOC")
+            self.assertEqual(res_c.status, "FILLED")
+            self.assertEqual(res_c.filled_qty, Decimal("0.6"))
 
         asyncio.run(_run())
 

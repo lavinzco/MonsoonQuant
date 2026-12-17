@@ -307,6 +307,8 @@ pub async fn run_live(
     let legacy_risk_paths = [
         PathBuf::from("logs").join(&risk_filename),
         PathBuf::from("qfex-rwa-mm/logs").join(&risk_filename),
+        PathBuf::from("data/qfex").join(&risk_filename),
+        PathBuf::from("../data/qfex").join(&risk_filename),
     ];
     ensure_no_unmigrated_stop_loss_checkpoint(&risk_path, &legacy_risk_paths)?;
     let mut stop_loss = StopLossGuard::restore(&risk_path, now_ms())
@@ -404,11 +406,14 @@ pub async fn run_live(
         std::collections::VecDeque::new();
     let mut last_resync_trigger_ms: u64 = 0;
 
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     loop {
         let mut symbols_to_eval: Vec<String> = Vec::new();
 
         tokio::select! {
-            _ = shutdown_signal() => {
+            _ = &mut shutdown => {
                 warn!("received SIGINT/SIGTERM; cancelling all open orders and shutting down");
                 for sym in &symbols {
                     exec_handle.send_cancel_all(sym.clone());
@@ -627,7 +632,7 @@ pub async fn run_live(
             }
             _ = summary_interval.tick() => {
                 let now = now_ms();
-                let (eq, rpnl, upnl, fund, pos_snap, stats, audits) = {
+                let (eq, rpnl, upnl, fund, exch_fees, pos_snap, stats, audits) = {
                     let st = exec_handle.state.read().await;
                     let mut stats = serde_json::Map::new();
                     let mut audits = serde_json::Map::new();
@@ -646,6 +651,7 @@ pub async fn run_live(
                         st.balance.as_ref().and_then(|b| b.realised_pnl),
                         st.balance.as_ref().and_then(|b| b.unrealised_pnl),
                         st.balance.as_ref().and_then(|b| b.net_funding),
+                        st.balance.as_ref().and_then(|b| b.fees),
                         st.positions_snapshot(&symbols), stats, audits,
                     )
                 };
@@ -653,6 +659,7 @@ pub async fn run_live(
                     let l = ledger.read().await;
                     l.build_summary(now, eq, rpnl, upnl, fund, pos_snap, &counters)
                 };
+                summary["exchange_fees_usd"] = serde_json::json!(exch_fees.map(|d| d.to_string()));
                 summary["stop_loss"] = serde_json::json!(stop_loss);
                 summary["order_lifecycle"] = stats.into();
                 summary["position_audit"] = audits.into();

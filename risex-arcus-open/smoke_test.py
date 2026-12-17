@@ -11,13 +11,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 from decimal import Decimal
 
 from dotenv import load_dotenv
 
-from arcus_client import ArcusClient, ArcusCredentials, fetch_arcus_markets
+from arcus_client import ArcusClient, ArcusCredentials, fetch_arcus_markets, resolve_arcus_urls
 from common import DEFAULT_SYMBOLS, compute_common_qty, floor_to_step
-from risex_client import RiseXCredentials, RiseXExecClient, fetch_risex_markets
+from risex_client import RISEX_REST_URL, RiseXCredentials, RiseXExecClient, fetch_risex_markets
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("smoke_test")
@@ -27,10 +28,16 @@ async def run_smoke(args: argparse.Namespace) -> None:
     load_dotenv(args.env_file)
     syms = set(s.strip().upper() for s in args.symbols.split(",") if s.strip())
 
-    log.info("1) Fetching market specs for %s ...", sorted(syms))
+    rx_creds = None if args.public_only else RiseXCredentials.from_env()
+    ax_creds = None if args.public_only else ArcusCredentials.from_env()
+    arcus_env = ax_creds.env if ax_creds else os.environ.get("ARCUS_ENV", "mainnet").strip().lower()
+    arcus_rest_base, arcus_ws_url = resolve_arcus_urls(arcus_env)
+    risex_base_url = rx_creds.base_url if rx_creds else os.environ.get("RISEX_BASE_URL", RISEX_REST_URL).strip()
+
+    log.info("1) Fetching market specs for %s (arcus_env=%s) ...", sorted(syms), arcus_env)
     rx_specs, ax_specs = await asyncio.gather(
-        fetch_risex_markets(syms),
-        fetch_arcus_markets(syms),
+        fetch_risex_markets(syms, base_url=risex_base_url),
+        fetch_arcus_markets(syms, rest_base=arcus_rest_base),
     )
     common_syms = sorted(set(rx_specs) & set(ax_specs))
     log.info("Matched %d symbols: %s", len(common_syms), common_syms)
@@ -42,11 +49,8 @@ async def run_smoke(args: argparse.Namespace) -> None:
             as_.market_id, as_.tick_size, as_.step_size, as_.min_order_size, as_.min_order_notional,
         )
 
-    rx_creds = None if args.public_only else RiseXCredentials.from_env()
-    ax_creds = None if args.public_only else ArcusCredentials.from_env()
-
     rx = RiseXExecClient({s: rx_specs[s] for s in common_syms}, creds=rx_creds)
-    ax = ArcusClient({s: ax_specs[s] for s in common_syms}, creds=ax_creds)
+    ax = ArcusClient({s: ax_specs[s] for s in common_syms}, creds=ax_creds, ws_url=arcus_ws_url)
 
     await asyncio.gather(rx.start(), ax.start())
     try:
@@ -86,7 +90,6 @@ async def run_smoke(args: argparse.Namespace) -> None:
                 ab = ax.books[test_sym]
                 rb = rx.books[test_sym]
                 qty = compute_common_qty(max(args.notional, 15.0), ab.mid, rx_specs[test_sym], ax_specs[test_sym])
-                # Place 5% below bid as post-only so it will NOT fill, then immediately cancel to measure RTT
                 rx_px = floor_to_step(Decimal(str(rb.bid * 0.95)), rx_specs[test_sym].tick_size)
                 ax_px = floor_to_step(Decimal(str(ab.bid * 0.95)), ax_specs[test_sym].tick_size)
                 print(f"\n=== LIVE POST-ONLY RTT BENCHMARK ({test_sym} BUY qty={qty} @ -5% below bid) ===")

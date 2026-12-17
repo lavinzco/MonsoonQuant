@@ -411,6 +411,7 @@ pub struct PositionResponseEvent {
 pub struct ErrorEvent {
     pub code: String,
     pub message: String,
+    pub incoming_type: Option<String>,
     pub incoming_symbol: Option<String>,
     pub incoming_client_order_id: Option<String>,
 }
@@ -478,6 +479,11 @@ pub fn parse_trade_ws_event(msg: &Value) -> TradeWsEvent {
             first_string(err_obj, &["error_code", "code"]).unwrap_or_else(|| "UNKNOWN".into());
         let message = first_string(err_obj, &["message", "msg"])
             .unwrap_or_else(|| "unknown error".to_string());
+        let incoming_type = err_obj
+            .get("incoming_message")
+            .and_then(|m| m.get("type"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let incoming = err_obj
             .get("incoming_message")
             .and_then(|m| m.get("params"))
@@ -488,6 +494,7 @@ pub fn parse_trade_ws_event(msg: &Value) -> TradeWsEvent {
         return TradeWsEvent::Error(ErrorEvent {
             code,
             message,
+            incoming_type,
             incoming_symbol,
             incoming_client_order_id,
         });

@@ -72,7 +72,10 @@ func NewUDSPublisher(socketPath, tapePath string) (*UDSPublisher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen unix %s: %w", socketPath, err)
 	}
-	_ = os.Chmod(socketPath, 0o660)
+	if err := os.Chmod(socketPath, 0o600); err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("chmod socket %s: %w", socketPath, err)
+	}
 
 	p := &UDSPublisher{
 		socketPath:   socketPath,
@@ -137,15 +140,15 @@ func (p *UDSPublisher) Serve(ctx context.Context) {
 			conn: conn,
 			ch:   make(chan []byte, defaultSubscriberBuf),
 		}
-		// Replay latest venue status and cached valid books before registering for live fanout
-		// so late-joining or restarted consumers never get stuck waiting on quiet channels.
+		// Atomically capture snapshot AND register subscriber under p.mu so no Publish()
+		// (e.g. feed_status connected:false) can be missed between snapshot and registration.
+		p.mu.Lock()
 		for _, frame := range p.SnapshotFrames() {
 			select {
 			case sub.ch <- frame:
 			default:
 			}
 		}
-		p.mu.Lock()
 		p.subs[sub.id] = sub
 		p.mu.Unlock()
 		slog.Info("marketdata subscriber connected", "sub_id", sub.id)
@@ -189,15 +192,15 @@ func (p *UDSPublisher) Publish(event any) error {
 	}
 	frame := append(raw, '\n')
 	p.published.Add(1)
-	p.updateCache(event, frame)
-
 	if p.tapeBuf != nil {
 		p.tapeMu.Lock()
 		_, _ = p.tapeBuf.Write(frame)
 		p.tapeMu.Unlock()
 	}
 
+	// Lock order is strictly p.mu -> p.cacheMu (matches Serve) so cache update + fan-out is atomic vs new subscribers.
 	p.mu.RLock()
+	p.updateCache(event, frame)
 	for _, sub := range p.subs {
 		select {
 		case sub.ch <- frame:

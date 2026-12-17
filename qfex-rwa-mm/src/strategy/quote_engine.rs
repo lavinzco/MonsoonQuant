@@ -43,8 +43,11 @@ pub enum QuoteAction {
     },
 }
 
-/// NYSE/NASDAQ 全天法定休市日（ET 日历日期，覆盖 2025–2027）。
+/// NYSE/NASDAQ 全天法定休市日（ET 日历日期，覆盖 2025–2027；超出年份按 fail-closed 视作非 RTH）。
 fn is_us_equity_full_holiday_et(year: i64, month: u32, day: u32) -> bool {
+    if year > 2027 {
+        return true;
+    }
     matches!(
         (year, month, day),
         // 2025
@@ -210,6 +213,11 @@ pub fn check_lighter_signal(
     if s.mid <= Decimal::ZERO || s.ws_age_ms > filter.max_ws_age_ms {
         return Err("LIGHTER_WS_OFFLINE");
     }
+    // 防止单标的频道静默假死（90s 自愈前）持续以过期中价驱动反向基差防御；上限取 max(30s, max_age_ms)
+    let max_book_age_ms = filter.max_age_ms.max(30_000);
+    if s.age_ms > max_book_age_ms {
+        return Err("LIGHTER_BOOK_STALE");
+    }
     let eff_max_spread = max_spread_bps_override.unwrap_or(filter.max_spread_bps);
     if s.spread_bps < Decimal::ZERO || s.spread_bps > eff_max_spread {
         return Err("LIGHTER_SPREAD_ABNORMAL");
@@ -265,7 +273,9 @@ fn compute_order_qty(
         let desired_raw = raw_target_qty.min(abs_pos_qty);
         let steps = (desired_raw / lot).round_dp_with_strategy(0, RoundingStrategy::ToZero);
         let q = (steps * lot).normalize();
-        if q >= min_qty && q * price >= min_notional {
+        let rem = (abs_pos_qty - q).max(Decimal::ZERO);
+        let rem_leaves_dust = rem > Decimal::ZERO && (rem < min_qty || rem * price < min_notional);
+        if !rem_leaves_dust && q >= min_qty && q * price >= min_notional {
             Some(q)
         } else {
             close_all_qty(abs_pos_qty)
@@ -351,25 +361,29 @@ pub fn evaluate_quote(
 
     // 1. Lighter 2.84ms 快锚跳价撤单 + 基差偏离防御（核心护城河：5ms 撤单 vs 500ms Speed Bump）
     if let (true, Some(sig)) = (lighter_valid, lighter) {
-        if sig.ret_150ms_bps <= -mcfg.lighter_jump_cancel_bps {
-            emerg_bid = true;
-            lighter_jump = true;
-            bid_cd = bid_cd.max(state.now_ms.saturating_add(mcfg.lighter_jump_cooldown_ms));
-        } else if sig.ret_150ms_bps >= mcfg.lighter_jump_cancel_bps {
-            emerg_ask = true;
-            lighter_jump = true;
-            ask_cd = ask_cd.max(state.now_ms.saturating_add(mcfg.lighter_jump_cooldown_ms));
+        if mcfg.lighter_jump_cancel_bps > Decimal::ZERO {
+            if sig.ret_150ms_bps <= -mcfg.lighter_jump_cancel_bps {
+                emerg_bid = true;
+                lighter_jump = true;
+                bid_cd = bid_cd.max(state.now_ms.saturating_add(mcfg.lighter_jump_cooldown_ms));
+            } else if sig.ret_150ms_bps >= mcfg.lighter_jump_cancel_bps {
+                emerg_ask = true;
+                lighter_jump = true;
+                ask_cd = ask_cd.max(state.now_ms.saturating_add(mcfg.lighter_jump_cooldown_ms));
+            }
         }
 
-        if let Some(ema) = state.basis_ema_bps {
-            let cur_basis = ((sig.mid - mid) / mid) * Decimal::from(10_000);
-            let dev = cur_basis - ema;
-            if dev <= -mcfg.basis_defend_bps {
-                emerg_bid = true;
-                basis_defend = true;
-            } else if dev >= mcfg.basis_defend_bps {
-                emerg_ask = true;
-                basis_defend = true;
+        if mcfg.basis_defend_bps > Decimal::ZERO {
+            if let Some(ema) = state.basis_ema_bps {
+                let cur_basis = ((sig.mid - mid) / mid) * Decimal::from(10_000);
+                let dev = cur_basis - ema;
+                if dev <= -mcfg.basis_defend_bps {
+                    emerg_bid = true;
+                    basis_defend = true;
+                } else if dev >= mcfg.basis_defend_bps {
+                    emerg_ask = true;
+                    basis_defend = true;
+                }
             }
         }
     }
@@ -430,18 +444,31 @@ pub fn evaluate_quote(
         let max_safe_bid = book.best_ask - tick;
         px = floor_to_tick(px.min(max_safe_bid), tick);
         if px > Decimal::ZERO && px < book.best_ask {
-            compute_order_qty(
-                px,
-                mcfg.order_notional_usd,
-                reduce_only,
-                abs_pos_qty,
-                spec,
-            )
-            .map(|qty| DesiredOrder {
-                price: px,
-                qty,
-                reduce_only,
-            })
+            let ro_order = if reduce_only {
+                compute_order_qty(px, mcfg.order_notional_usd, true, abs_pos_qty, spec).map(|qty| {
+                    DesiredOrder {
+                        price: px,
+                        qty,
+                        reduce_only: true,
+                    }
+                })
+            } else {
+                None
+            };
+            // 若残余空仓低于最小下单额且允许开多，回退为普通单避免单边锁死
+            if ro_order.is_some() {
+                ro_order
+            } else if !reduce_only || can_open_long {
+                compute_order_qty(px, mcfg.order_notional_usd, false, abs_pos_qty, spec).map(|qty| {
+                    DesiredOrder {
+                        price: px,
+                        qty,
+                        reduce_only: false,
+                    }
+                })
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -473,18 +500,31 @@ pub fn evaluate_quote(
         let min_safe_ask = book.best_bid + tick;
         px = ceil_to_tick(px.max(min_safe_ask), tick);
         if px > book.best_bid {
-            compute_order_qty(
-                px,
-                mcfg.order_notional_usd,
-                reduce_only,
-                abs_pos_qty,
-                spec,
-            )
-            .map(|qty| DesiredOrder {
-                price: px,
-                qty,
-                reduce_only,
-            })
+            let ro_order = if reduce_only {
+                compute_order_qty(px, mcfg.order_notional_usd, true, abs_pos_qty, spec).map(|qty| {
+                    DesiredOrder {
+                        price: px,
+                        qty,
+                        reduce_only: true,
+                    }
+                })
+            } else {
+                None
+            };
+            // 若残余多仓低于最小下单额且允许开空，回退为普通单避免单边锁死
+            if ro_order.is_some() {
+                ro_order
+            } else if !reduce_only || can_open_short {
+                compute_order_qty(px, mcfg.order_notional_usd, false, abs_pos_qty, spec).map(|qty| {
+                    DesiredOrder {
+                        price: px,
+                        qty,
+                        reduce_only: false,
+                    }
+                })
+            } else {
+                None
+            }
         } else {
             None
         }

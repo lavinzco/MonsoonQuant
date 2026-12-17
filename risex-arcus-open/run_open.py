@@ -8,15 +8,16 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import signal
 import time
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from arcus_client import ArcusClient, ArcusCredentials, fetch_arcus_markets
+from arcus_client import ArcusClient, ArcusCredentials, fetch_arcus_markets, resolve_arcus_urls
 from common import DEFAULT_SYMBOLS, JsonlLogger
-from risex_client import RiseXCredentials, RiseXExecClient, fetch_risex_markets
+from risex_client import RISEX_REST_URL, RiseXCredentials, RiseXExecClient, fetch_risex_markets
 from strategy import StrategyConfig, UsOpenLiveEngine
 
 logging.basicConfig(
@@ -47,6 +48,17 @@ async def run(args: argparse.Namespace) -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Refuse live restart if previous shutdown left unresolved open/residual positions!
+    open_pos_file = out_dir / "open_positions.json"
+    if is_live and open_pos_file.exists():
+        prev = json.loads(open_pos_file.read_text(encoding="utf-8"))
+        if prev:
+            raise RuntimeError(
+                f"Refusing live start: unresolved positions in {open_pos_file}: {prev}. "
+                "Reconcile on both venues and clear/remove this file before restarting."
+            )
+
     telemetry = JsonlLogger(out_dir / f"events_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}.jsonl")
 
     initial_anchors: dict[str, float] | None = None
@@ -57,15 +69,22 @@ async def run(args: argparse.Namespace) -> None:
             initial_anchors = {k.upper(): float(v) for k, v in raw.items()}
             log.info("Loaded %d initial anchors from %s", len(initial_anchors), p)
 
-    rx_specs, ax_specs = await asyncio.gather(
-        fetch_risex_markets(set(syms)),
-        fetch_arcus_markets(set(syms)),
-    )
-    matched = tuple(s for s in syms if s in rx_specs and s in ax_specs)
-    log.info("Matched %d/%d symbols: %s", len(matched), len(syms), matched)
-
+    # Resolve venue environments BEFORE fetching specs so specs, WS, and orders hit the SAME environment
     rx_creds = RiseXCredentials.from_env() if is_live else None
     ax_creds = ArcusCredentials.from_env() if is_live else None
+    arcus_env = ax_creds.env if ax_creds else os.environ.get("ARCUS_ENV", "mainnet").strip().lower()
+    arcus_rest_base, arcus_ws_url = resolve_arcus_urls(arcus_env)
+    risex_base_url = rx_creds.base_url if rx_creds else os.environ.get("RISEX_BASE_URL", RISEX_REST_URL).strip()
+
+    rx_specs, ax_specs = await asyncio.gather(
+        fetch_risex_markets(set(syms), base_url=risex_base_url),
+        fetch_arcus_markets(set(syms), rest_base=arcus_rest_base),
+    )
+    matched = tuple(s for s in syms if s in rx_specs and s in ax_specs)
+    log.info("Matched %d/%d symbols: %s (arcus_env=%s)", len(matched), len(syms), matched, arcus_env)
+
+    w_start = _parse_hhmm_utc(args.window_start_utc) if args.window_start_utc else None
+    w_end = _parse_hhmm_utc(args.window_end_utc) if args.window_end_utc else None
 
     cfg = StrategyConfig(
         symbols=matched,
@@ -77,8 +96,8 @@ async def run(args: argparse.Namespace) -> None:
         max_hold_s=args.max_hold_s,
         cooldown_s=args.cooldown_s,
         min_anchor_samples=args.min_anchor_samples,
-        window_start_utc_sec=_parse_hhmm_utc(args.window_start_utc),
-        window_end_utc_sec=_parse_hhmm_utc(args.window_end_utc),
+        window_start_utc_sec=w_start,
+        window_end_utc_sec=w_end,
         max_trades_per_session=args.max_trades,
         dry_run=not is_live,
     )
@@ -90,7 +109,7 @@ async def run(args: argparse.Namespace) -> None:
             engine_holder[0].on_book(bt)
 
     rx = RiseXExecClient({s: rx_specs[s] for s in matched}, creds=rx_creds, on_book=_on_book)
-    ax = ArcusClient({s: ax_specs[s] for s in matched}, creds=ax_creds, on_book=_on_book)
+    ax = ArcusClient({s: ax_specs[s] for s in matched}, creds=ax_creds, on_book=_on_book, ws_url=arcus_ws_url)
     engine = UsOpenLiveEngine(cfg, rx, ax, telemetry=telemetry, initial_anchors=initial_anchors)
     engine_holder.append(engine)
 
@@ -104,37 +123,54 @@ async def run(args: argparse.Namespace) -> None:
             except NotImplementedError:
                 pass
 
+    window_label = (
+        f"{args.window_start_utc}-{args.window_end_utc} UTC"
+        if (w_start is not None and w_end is not None)
+        else "09:30-09:35 America/New_York (DST-aware)"
+    )
     log.info(
-        "Starting risex↔arcus US Open engine | mode=%s | notional=$%.0f/leg | window=%s-%s UTC | max_trades=%d",
+        "Starting risex↔arcus US Open engine | mode=%s | notional=$%.0f/leg | window=%s | max_trades=%d",
         "LIVE" if is_live else "DRY_RUN",
         cfg.notional_usd,
-        args.window_start_utc,
-        args.window_end_utc,
+        window_label,
         cfg.max_trades_per_session,
     )
     await asyncio.gather(rx.start(), ax.start())
 
+    last_hb = time.monotonic()
     try:
         while not stop_event.is_set():
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=args.status_interval_s)
+                await asyncio.wait_for(stop_event.wait(), timeout=1.0)
             except asyncio.TimeoutError:
-                anchors = engine.get_anchors()
-                open_syms = [s for s, st in engine._state.items() if st.status != "FLAT"]
-                log.info(
-                    "HEARTBEAT | utc=%s | anchors=%d/%d | trades=%d/%d | open=%s | closed=%d",
-                    time.strftime("%H:%M:%S", time.gmtime()),
-                    len(anchors),
-                    len(matched),
-                    engine.session_trades,
-                    cfg.max_trades_per_session,
-                    open_syms,
-                    len(engine.closed_trades),
-                )
+                engine.check_timers()
+                if time.monotonic() - last_hb >= args.status_interval_s:
+                    last_hb = time.monotonic()
+                    anchors = engine.get_anchors()
+                    non_flat = engine.get_non_flat_positions()
+                    log.info(
+                        "HEARTBEAT | utc=%s | anchors=%d/%d | trades=%d/%d | non_flat=%s | closed=%d",
+                        time.strftime("%H:%M:%S", time.gmtime()),
+                        len(anchors),
+                        len(matched),
+                        engine.session_trades,
+                        cfg.max_trades_per_session,
+                        non_flat,
+                        len(engine.closed_trades),
+                    )
     finally:
-        log.info("Shutting down; waiting for any in-flight orders...")
+        log.info("Shutting down; closing any open/residual pairs and waiting for in-flight orders...")
         await engine.wait_pending_tasks()
-        # Save latest anchors for reuse on restart
+        await engine.close_all_open(reason="shutdown")
+
+        # Persist any still-unresolved positions so next start refuses to double-enter blindly
+        remaining = engine.get_non_flat_positions()
+        if remaining:
+            open_pos_file.write_text(json.dumps(remaining, indent=2), encoding="utf-8")
+            log.error("UNRESOLVED POSITIONS ON SHUTDOWN (persisted to %s): %s", open_pos_file, remaining)
+        elif open_pos_file.exists():
+            open_pos_file.unlink()
+
         anchors = engine.get_anchors()
         if anchors:
             (out_dir / "latest_anchors.json").write_text(
@@ -160,8 +196,8 @@ def main() -> None:
     p.add_argument("--max-hold-s", type=float, default=300.0)
     p.add_argument("--cooldown-s", type=float, default=300.0)
     p.add_argument("--min-anchor-samples", type=int, default=30, help="10s samples before anchor activates (30=5min)")
-    p.add_argument("--window-start-utc", default="14:30:00")
-    p.add_argument("--window-end-utc", default="14:35:00")
+    p.add_argument("--window-start-utc", default="", help="Optional UTC override HH:MM:SS (default: DST-aware 09:30 ET)")
+    p.add_argument("--window-end-utc", default="", help="Optional UTC override HH:MM:SS (default: DST-aware 09:35 ET)")
     p.add_argument("--max-trades", type=int, default=6)
     p.add_argument("--anchors-json", default="", help="Optional JSON file mapping symbol->pre-open basis bps")
     p.add_argument("--out-dir", default="runs/us_open")

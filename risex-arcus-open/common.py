@@ -124,7 +124,7 @@ class OrderExecutionResult:
     filled_qty: Decimal
     avg_price: Decimal
     fee_usd: Decimal
-    status: str             # "FILLED" | "PARTIAL" | "UNFILLED" | "REJECTED" | "ERROR" | "DRY_RUN"
+    status: str             # "FILLED" | "PARTIAL" | "UNFILLED" | "UNKNOWN" | "REJECTED" | "ERROR" | "DRY_RUN"
     order_id: str = ""
     client_id: str = ""
     ack_rtt_ms: float = 0.0
@@ -152,7 +152,6 @@ def compute_common_qty(
     if notional_usd <= 0 or ref_price <= 0:
         return Decimal("0")
     common_step = max(rx_spec.step_size, ax_spec.step_size)
-    # Verify finer step divides coarser step (true for all power-of-10 steps)
     if (common_step / min(rx_spec.step_size, ax_spec.step_size)) % 1 != 0:
         raise ValueError(f"Incompatible step sizes: {rx_spec.step_size} vs {ax_spec.step_size}")
 
@@ -176,13 +175,19 @@ def compute_ioc_limit_price(
     slippage_bps: float,
     tick_size: Decimal,
 ) -> Decimal:
-    """Compute grid-aligned aggressive IOC limit price with strict slippage cap."""
+    """
+    Compute grid-aligned aggressive IOC limit price with a STRICT slippage cap:
+    - BUY rounds DOWN (floor) so limit <= bbo * (1 + cap); returns 0 if that falls inside BBO.
+    - SELL rounds UP (ceil) so limit >= bbo * (1 - cap); returns 0 if that rises above BBO.
+    """
     px = Decimal(str(bbo_price))
     mult = Decimal(str(slippage_bps)) / Decimal("10000")
     if side.upper() == "BUY":
-        return ceil_to_step(px * (Decimal("1") + mult), tick_size)
+        lim = floor_to_step(px * (Decimal("1") + mult), tick_size)
+        return lim if lim >= px else Decimal("0")
     elif side.upper() == "SELL":
-        return floor_to_step(px * (Decimal("1") - mult), tick_size)
+        lim = ceil_to_step(px * (Decimal("1") - mult), tick_size)
+        return lim if (lim > 0 and lim <= px) else Decimal("0")
     raise ValueError(f"Invalid side: {side}")
 
 

@@ -89,24 +89,26 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let effective_env = cli.env.effective_env();
 
-    // 绝对安全红线：主网任何写操作（--probe-rtt / --live）必须显式双开关 --env mainnet --confirm-mainnet
-    if (cli.probe_rtt || cli.live) && cli.env == NetworkEnv::Mainnet && !cli.confirm_mainnet {
+    // 绝对安全红线：主网任何写操作（--probe-rtt / --live，含通过 QFEX_*_URL 指向 qfex.com）必须显式双开关 --confirm-mainnet
+    if (cli.probe_rtt || cli.live) && effective_env == NetworkEnv::Mainnet && !cli.confirm_mainnet {
         bail!("refusing to run mainnet write operation without explicit --confirm-mainnet");
     }
 
     let cfg = AppConfig::load(&cli.config)?;
     info!(
-        env = cli.env.as_str(),
+        cli_env = cli.env.as_str(),
+        env = effective_env.as_str(),
         config = %cli.config.display(),
         "qfex-rwa-mm starting"
     );
 
     if cli.dry_run {
-        probe::run_dry_run(cli.env, &cfg).await?;
+        probe::run_dry_run(effective_env, &cfg).await?;
     } else if cli.probe_rtt {
         probe::run_probe_rtt(
-            cli.env,
+            effective_env,
             &cfg,
             &cli.probe_symbol,
             cli.probe_rounds,
@@ -115,7 +117,7 @@ async fn main() -> Result<()> {
         )
         .await?;
     } else if cli.live {
-        live::run_live(cli.env, &cfg, cli.uds).await?;
+        live::run_live(effective_env, &cfg, cli.uds).await?;
     } else if cli.paper {
         execution::paper_exec::run_paper(&cfg, cli.uds, cli.paper_duration_secs, cli.ignore_rth)
             .await?;

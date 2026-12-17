@@ -249,8 +249,9 @@ func (b *LocalBook) recordMid(recvMs uint64) {
 		spread: ba - bb,
 	})
 	drop := 0
-	for drop < len(b.midHistory) {
-		if recvMs >= b.midHistory[drop].tsMs && recvMs-b.midHistory[drop].tsMs > MidHistoryMaxAgeMs {
+	for len(b.midHistory)-drop > 2 {
+		next := b.midHistory[drop+1]
+		if recvMs >= next.tsMs && recvMs-next.tsMs > MidHistoryMaxAgeMs {
 			drop++
 		} else {
 			break
@@ -278,19 +279,16 @@ func (b *LocalBook) FastAnchorRet150Bps(nowMs uint64) float64 {
 	hasRef := false
 	for i := len(b.midHistory) - 1; i >= 0; i-- {
 		s := b.midHistory[i]
-		var dt uint64
-		if nowMs >= s.tsMs {
-			dt = nowMs - s.tsMs
-		}
-		if dt > RetMaxLookbackMs {
-			break
-		}
 		if s.tsMs <= targetTs {
 			refMid = s.mid
 			hasRef = true
 			break
 		}
-		if dt >= RetMinWarmupMs {
+		var dt uint64
+		if nowMs >= s.tsMs {
+			dt = nowMs - s.tsMs
+		}
+		if dt >= RetMinWarmupMs && dt <= RetMaxLookbackMs {
 			refMid = s.mid
 			hasRef = true
 		}
