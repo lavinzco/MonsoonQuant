@@ -1,0 +1,694 @@
+"""Minimal async Arcus client: Ed25519 signer (Scheme 1 & 2) + public/private WS execution."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Callable
+
+import httpx
+import websockets
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from common import (
+    BookTop,
+    MarketSpec,
+    OrderExecutionResult,
+    compute_slippage_bps,
+    dec_str,
+    now_ns,
+    scale_exact,
+)
+
+log = logging.getLogger("arcus_client")
+
+# Arcus mainnet requires goodTilTime >= +1 month; +40 days in microseconds matches arcus-rwa-mm
+GOOD_TIL_AHEAD_US = 40 * 86_400 * 1_000_000
+
+SIDE_MAP = {"BUY": 0, "SELL": 1}
+TIF_MAP = {"GTT": 0, "FOK": 1, "IOC": 2, "ALO": 3}
+
+
+@dataclass(frozen=True)
+class ArcusCredentials:
+    address: str
+    account_index: int
+    api_key: str
+    api_secret: str
+    env: str = "mainnet"
+
+    @property
+    def rest_base(self) -> str:
+        return "https://api.testnet.arcus.xyz" if self.env == "testnet" else "https://api.arcus.xyz"
+
+    @property
+    def ws_url(self) -> str:
+        return "wss://api.testnet.arcus.xyz/v1/ws" if self.env == "testnet" else "wss://api.arcus.xyz/v1/ws"
+
+    @classmethod
+    def from_env(cls) -> "ArcusCredentials":
+        address = os.environ["ARCUS_ADDRESS"].strip()
+        account_index = int(os.environ.get("ARCUS_ACCOUNT_INDEX", "0").strip())
+        api_key = os.environ["ARCUS_API_KEY"].strip()
+        api_secret = os.environ["ARCUS_API_SECRET"].strip()
+        env = os.environ.get("ARCUS_ENV", "mainnet").strip().lower()
+        return cls(
+            address=address,
+            account_index=account_index,
+            api_key=api_key,
+            api_secret=api_secret,
+            env=env,
+        )
+
+
+def canonical_json(obj: Any) -> str:
+    """Recursive alphabetical-key compact JSON matching arcus_sign.rs."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+class ArcusSigner:
+    """Exact Python port of arcus-rwa-mm/src/auth/arcus_sign.rs."""
+
+    def __init__(self, secret_hex: str, address: str, account_index: int) -> None:
+        s = secret_hex.strip()
+        if s.lower().startswith("0x"):
+            s = s[2:]
+        raw = bytes.fromhex(s)
+        if len(raw) == 32:
+            self._key = Ed25519PrivateKey.from_private_bytes(raw)
+        elif len(raw) == 64:
+            self._key = Ed25519PrivateKey.from_private_bytes(raw[:32])
+            pub = self._key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            if pub != raw[32:64]:
+                raise ValueError("64-byte secret key public suffix does not match derived public key")
+        else:
+            raise ValueError(f"secret key must be 32 or 64 bytes, got {len(raw)}")
+
+        self.address_lower = address.strip().lower()
+        self.account_index = account_index
+
+    @property
+    def public_key_hex(self) -> str:
+        return self._key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+    def sign_raw(self, message: str) -> str:
+        return self._key.sign(message.encode("utf-8")).hex()
+
+    def build_place_payload(
+        self,
+        market_id: int,
+        price: Decimal,
+        quantity: Decimal,
+        tick_size: Decimal,
+        step_size: Decimal,
+        side: str,
+        tif: str,
+        reduce_only: bool,
+        good_til_time_us: int,
+        client_id: str | None,
+        timestamp_ns: int,
+    ) -> dict[str, Any]:
+        p = scale_exact(price, tick_size)
+        q = scale_exact(quantity, step_size)
+        g = good_til_time_us * 1_000
+        payload: dict[str, Any] = {
+            "ad": self.address_lower,
+            "ai": self.account_index,
+            "ct": timestamp_ns,
+            "g": g,
+            "m": market_id,
+            "op": 1,
+            "p": p,
+            "q": q,
+            "r": 1 if reduce_only else 0,
+            "s": SIDE_MAP[side.upper()],
+            "t": TIF_MAP[tif.upper()],
+            "v": 1,
+        }
+        if client_id:
+            payload["c"] = client_id
+        return payload
+
+    def build_cancel_payload(
+        self,
+        market_id: int,
+        order_id: str | None,
+        client_id: str | None,
+        timestamp_ns: int,
+    ) -> dict[str, Any]:
+        has_oid = bool(order_id)
+        has_cid = bool(client_id)
+        if has_oid == has_cid:
+            raise ValueError("cancelOrder requires either order_id or client_id, not both or neither")
+        payload: dict[str, Any] = {
+            "ad": self.address_lower,
+            "ai": self.account_index,
+            "ct": timestamp_ns,
+            "m": market_id,
+            "op": 2,
+            "v": 1,
+        }
+        if has_oid:
+            payload["id"] = order_id
+        if has_cid:
+            payload["c"] = client_id
+        return payload
+
+    def sign_scheme1(self, payload: dict[str, Any]) -> tuple[str, str]:
+        canon = canonical_json(payload)
+        return canon, self.sign_raw(canon)
+
+    def sign_scheme2(self, timestamp_ns: int, action: str, body: dict[str, Any] | None = None) -> tuple[str, str]:
+        preimage = f"{timestamp_ns}{action}"
+        if body is not None:
+            preimage += canonical_json(body)
+        return preimage, self.sign_raw(preimage)
+
+
+async def fetch_arcus_markets(
+    symbols: set[str] | None = None,
+    rest_base: str = "https://api.arcus.xyz",
+) -> dict[str, MarketSpec]:
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(f"{rest_base}/v1/markets")
+        resp.raise_for_status()
+        data = resp.json()
+
+    specs: dict[str, MarketSpec] = {}
+    for m in data.get("markets", []):
+        display = str(m.get("marketDisplayName") or "")
+        base = display.split("-")[0].split("/")[0].strip().upper()
+        if not base:
+            continue
+        if symbols is not None and base not in symbols:
+            continue
+        specs[base] = MarketSpec(
+            venue="arcus",
+            symbol=base,
+            market_id=int(m["marketId"]),
+            display_name=display,
+            tick_size=Decimal(str(m["tickSize"])),
+            step_size=Decimal(str(m["stepSize"])),
+            min_order_size=Decimal(str(m.get("minOrderSize") or m["stepSize"])),
+            min_order_notional=Decimal(str(m.get("minOrderNotional") or "0")),
+        )
+    return specs
+
+
+@dataclass
+class _OrderWaiter:
+    client_id: str
+    sent_monotonic: float
+    ack_event: asyncio.Event
+    done_event: asyncio.Event
+    ack_status: int = 0
+    ack_rtt_ms: float = 0.0
+    ack_raw: dict[str, Any] | None = None
+    terminal_status: str = ""
+    rejection_reason: str = ""
+    order_id: str = ""
+    fills: list[dict[str, Any]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.fills is None:
+            self.fills = []
+
+
+class ArcusClient:
+    """
+    Single-connection async Arcus WS client for:
+    - Public l2Orderbook BBO streaming for target symbols
+    - Private orders / userFills / positions / account streaming (when credentials provided)
+    - Signed WS `post` placeOrder (IOC / ALO) & cancelOrder with exact RTT & fill tracking
+    """
+
+    def __init__(
+        self,
+        specs: dict[str, MarketSpec],
+        creds: ArcusCredentials | None = None,
+        on_book: Callable[[BookTop], None] | None = None,
+        ws_url: str | None = None,
+    ) -> None:
+        self.specs = specs
+        self.display_to_sym = {s.display_name: sym for sym, s in specs.items()}
+        self.mid_to_sym = {s.market_id: sym for sym, s in specs.items()}
+        self.creds = creds
+        self.signer: ArcusSigner | None = None
+        if creds is not None:
+            self.signer = ArcusSigner(creds.api_secret, creds.address, creds.account_index)
+            if self.signer.public_key_hex.lower() != creds.api_key.lower():
+                raise ValueError("ARCUS_API_KEY does not match ARCUS_API_SECRET public key")
+        self.ws_url = ws_url or (creds.ws_url if creds else "wss://api.arcus.xyz/v1/ws")
+        self.on_book = on_book
+
+        self.books: dict[str, BookTop] = {}
+        self.positions: dict[int, Decimal] = {}
+        self.account_equity: Decimal | None = None
+        self.free_collateral: Decimal | None = None
+        self.positions_synced = asyncio.Event()
+        self.connected = asyncio.Event()
+
+        self._ws: Any = None
+        self._task: asyncio.Task[None] | None = None
+        self._stop = False
+        self._req_id = 0
+        self._req_to_waiter: dict[int, _OrderWaiter] = {}
+        self._cid_to_waiter: dict[str, _OrderWaiter] = {}
+        self._seen_trade_ids: set[str] = set()
+        self._send_lock = asyncio.Lock()
+
+    async def start(self) -> None:
+        self._stop = False
+        self._task = asyncio.create_task(self._run_loop(), name="arcus-ws")
+        await asyncio.wait_for(self.connected.wait(), timeout=20.0)
+
+    async def close(self) -> None:
+        self._stop = True
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def _send_json(self, obj: dict[str, Any]) -> None:
+        async with self._send_lock:
+            if self._ws is None:
+                raise RuntimeError("Arcus WS not connected")
+            await self._ws.send(json.dumps(obj, separators=(",", ":")))
+
+    async def _run_loop(self) -> None:
+        backoff = 0.5
+        while not self._stop:
+            try:
+                async with websockets.connect(
+                    self.ws_url,
+                    ping_interval=15,
+                    ping_timeout=10,
+                    max_size=4 * 1024 * 1024,
+                ) as ws:
+                    self._ws = ws
+                    backoff = 0.5
+                    # Subscribe public books
+                    for spec in self.specs.values():
+                        await self._send_json(
+                            {"type": "subscribe", "channel": "l2Orderbook", "id": spec.display_name}
+                        )
+                    # Subscribe private channels if authenticated
+                    if self.creds is not None:
+                        for sub in (
+                            {
+                                "type": "subscribe",
+                                "channel": "orders",
+                                "id": self.creds.address,
+                                "accountIndex": self.creds.account_index,
+                                "nRecentClosed": 20,
+                            },
+                            {
+                                "type": "subscribe",
+                                "channel": "userFills",
+                                "id": self.creds.address,
+                                "accountIndex": self.creds.account_index,
+                                "nFills": 50,
+                            },
+                            {
+                                "type": "subscribe",
+                                "channel": "positions",
+                                "id": self.creds.address,
+                                "accountIndex": self.creds.account_index,
+                            },
+                            {
+                                "type": "subscribe",
+                                "channel": "account",
+                                "id": self.creds.address,
+                                "accountIndex": self.creds.account_index,
+                            },
+                        ):
+                            await self._send_json(sub)
+                    self.connected.set()
+                    log.info("Arcus WS connected (%d markets, auth=%s)", len(self.specs), self.creds is not None)
+
+                    async for raw in ws:
+                        self._handle_msg(json.loads(raw))
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self.connected.clear()
+                self._ws = None
+                if self._stop:
+                    break
+                log.warning("Arcus WS disconnected: %s; reconnecting in %.1fs", exc, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 10.0)
+
+    def _handle_msg(self, msg: dict[str, Any]) -> None:
+        recv_ns = now_ns()
+        ch = msg.get("channel")
+
+        # 1. RPC ack (no channel, integer id)
+        if ch is None and "id" in msg:
+            try:
+                req_id = int(msg["id"])
+            except (TypeError, ValueError):
+                return
+            w = self._req_to_waiter.pop(req_id, None)
+            if w is not None:
+                w.ack_rtt_ms = (time.monotonic() - w.sent_monotonic) * 1000.0
+                w.ack_status = int(msg.get("status") or 0)
+                w.ack_raw = msg
+                w.ack_event.set()
+                if w.ack_status not in (200, 202):
+                    w.terminal_status = f"HTTP_{w.ack_status}"
+                    w.rejection_reason = str(msg.get("error") or msg.get("message") or msg)
+                    w.done_event.set()
+            return
+
+        mtype = msg.get("type")
+        contents = msg.get("contents") or {}
+
+        # 2. Public L2 orderbook
+        if ch == "l2Orderbook" and mtype in ("subscribed", "channel_data"):
+            sym = self.display_to_sym.get(str(msg.get("id") or ""))
+            if not sym:
+                return
+            bids = contents.get("bids") or []
+            asks = contents.get("asks") or []
+            if not bids or not asks:
+                return
+            bid_p, bid_q = float(bids[0][0]), float(bids[0][1])
+            ask_p, ask_q = float(asks[0][0]), float(asks[0][1])
+            ts_raw = contents.get("timestamp")
+            exch_ts_ns = int(ts_raw) * 1_000 if ts_raw is not None and int(ts_raw) < 10**16 else int(ts_raw or 0)
+            bt = BookTop(
+                venue="arcus",
+                symbol=sym,
+                bid=bid_p,
+                bid_sz=bid_q,
+                ask=ask_p,
+                ask_sz=ask_q,
+                local_ts_ns=recv_ns,
+                exch_ts_ns=exch_ts_ns,
+            )
+            if bt.valid:
+                self.books[sym] = bt
+                if self.on_book is not None:
+                    self.on_book(bt)
+            return
+
+        # 3. Private positions
+        if ch == "positions" and mtype in ("subscribed", "channel_data"):
+            pos_raw = contents.get("positions", contents)
+            items = pos_raw.values() if isinstance(pos_raw, dict) else (pos_raw if isinstance(pos_raw, list) else [])
+            for item in items:
+                if not isinstance(item, dict) or "marketId" not in item:
+                    continue
+                mid = int(item["marketId"])
+                sz = Decimal(str(item.get("size") or "0"))
+                side_str = str(item.get("side") or "FLAT").upper()
+                if side_str == "SHORT":
+                    sz = -abs(sz)
+                elif side_str == "LONG":
+                    sz = abs(sz)
+                else:
+                    sz = Decimal("0")
+                self.positions[mid] = sz
+            self.positions_synced.set()
+            return
+
+        # 4. Private account
+        if ch == "account" and mtype in ("subscribed", "channel_data"):
+            acct = contents.get("account", contents)
+            if isinstance(acct, dict):
+                if "equity" in acct and acct["equity"] is not None:
+                    self.account_equity = Decimal(str(acct["equity"]))
+                if "freeCollateral" in acct and acct["freeCollateral"] is not None:
+                    self.free_collateral = Decimal(str(acct["freeCollateral"]))
+            return
+
+        # 5. Private userFills
+        if ch == "userFills" and mtype in ("subscribed", "channel_data"):
+            is_snap = mtype == "subscribed" or bool(contents.get("isSnapshot"))
+            fills = contents.get("fills") if isinstance(contents, dict) else contents
+            if not isinstance(fills, list):
+                fills = [contents] if isinstance(contents, dict) and "tradeId" in contents else []
+            for f in fills:
+                if not isinstance(f, dict):
+                    continue
+                tid = str(f.get("tradeId") or "")
+                if tid and tid in self._seen_trade_ids:
+                    continue
+                if tid:
+                    self._seen_trade_ids.add(tid)
+                if is_snap:
+                    continue
+                cid = str(f.get("clientId") or "")
+                w = self._cid_to_waiter.get(cid)
+                if w is not None:
+                    w.fills.append(f)
+                    if not w.order_id and f.get("orderId"):
+                        w.order_id = str(f["orderId"])
+                    rem = Decimal(str(f.get("remainingSize") or "0"))
+                    if rem == 0:
+                        w.terminal_status = "FILLED"
+                        w.done_event.set()
+            return
+
+        # 6. Private orders
+        if ch == "orders" and mtype in ("subscribed", "channel_data"):
+            is_snap = mtype == "subscribed" or bool(contents.get("isSnapshot"))
+            if is_snap:
+                return
+            records: list[dict[str, Any]] = []
+            if isinstance(contents, dict):
+                for key in ("openOrders", "recentClosedOrders", "orders"):
+                    val = contents.get(key)
+                    if isinstance(val, list):
+                        records.extend(val)
+                if "orderId" in contents or "clientId" in contents:
+                    records.append(contents)
+            elif isinstance(contents, list):
+                records.extend(contents)
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                cid = str(rec.get("clientId") or "")
+                w = self._cid_to_waiter.get(cid)
+                if w is None:
+                    continue
+                if rec.get("orderId"):
+                    w.order_id = str(rec["orderId"])
+                st = str(rec.get("status") or "").upper()
+                if st in ("FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "CLOSED"):
+                    w.terminal_status = st
+                    w.rejection_reason = str(rec.get("rejectionReason") or "")
+                    w.done_event.set()
+
+    async def place_order(
+        self,
+        symbol: str,
+        side: str,
+        price: Decimal,
+        quantity: Decimal,
+        tif: str = "IOC",
+        reduce_only: bool = False,
+        expected_ref_price: float = 0.0,
+        timeout_s: float = 5.0,
+    ) -> OrderExecutionResult:
+        if self.creds is None or self.signer is None:
+            raise RuntimeError("ArcusClient has no credentials configured")
+        spec = self.specs[symbol]
+        side_u = side.upper()
+        tif_u = tif.upper()
+        cid = f"open-{symbol.lower()}-{uuid.uuid4().hex[:12]}"
+        ts_ns = now_ns()
+        good_til_us = (ts_ns // 1_000) + GOOD_TIL_AHEAD_US
+
+        sign_payload = self.signer.build_place_payload(
+            market_id=spec.market_id,
+            price=price,
+            quantity=quantity,
+            tick_size=spec.tick_size,
+            step_size=spec.step_size,
+            side=side_u,
+            tif=tif_u,
+            reduce_only=reduce_only,
+            good_til_time_us=good_til_us,
+            client_id=cid,
+            timestamp_ns=ts_ns,
+        )
+        _, sig = self.signer.sign_scheme1(sign_payload)
+
+        body: dict[str, Any] = {
+            "address": self.creds.address,
+            "accountIndex": self.creds.account_index,
+            "marketId": spec.market_id,
+            "orderSide": side_u,
+            "orderType": "LIMIT",
+            "quantity": dec_str(quantity),
+            "price": dec_str(price),
+            "timeInForce": tif_u,
+            "goodTilTime": str(good_til_us),
+            "timestamp": ts_ns,
+            "clientId": cid,
+        }
+        if reduce_only:
+            body["reduceOnly"] = True
+
+        self._req_id += 1
+        req_id = self._req_id
+        waiter = _OrderWaiter(
+            client_id=cid,
+            sent_monotonic=time.monotonic(),
+            ack_event=asyncio.Event(),
+            done_event=asyncio.Event(),
+        )
+        self._req_to_waiter[req_id] = waiter
+        self._cid_to_waiter[cid] = waiter
+
+        envelope = {
+            "type": "post",
+            "id": req_id,
+            "request": {
+                "type": "placeOrder",
+                "payload": body,
+                "apiKey": self.signer.public_key_hex,
+                "timestamp": str(ts_ns),
+                "signature": sig,
+            },
+        }
+        try:
+            await self._send_json(envelope)
+            if tif_u == "ALO":
+                # For ALO (used only in smoke test), just wait for RPC ack
+                await asyncio.wait_for(waiter.ack_event.wait(), timeout=timeout_s)
+                status = "ACKED" if waiter.ack_status in (200, 202) else "REJECTED"
+                return OrderExecutionResult(
+                    venue="arcus",
+                    symbol=symbol,
+                    side=side_u,
+                    requested_qty=quantity,
+                    limit_price=price,
+                    filled_qty=Decimal("0"),
+                    avg_price=Decimal("0"),
+                    fee_usd=Decimal("0"),
+                    status=status,
+                    order_id=waiter.order_id,
+                    client_id=cid,
+                    ack_rtt_ms=waiter.ack_rtt_ms,
+                    fill_rtt_ms=waiter.ack_rtt_ms,
+                    expected_ref_price=expected_ref_price,
+                    error=waiter.rejection_reason,
+                    raw=waiter.ack_raw or {},
+                )
+
+            # For IOC/FOK, wait for terminal order/fill event
+            try:
+                await asyncio.wait_for(waiter.done_event.wait(), timeout=timeout_s)
+                # Brief grace period in case userFills arrives right after orders terminal event
+                if not waiter.fills and waiter.terminal_status == "FILLED":
+                    await asyncio.sleep(0.08)
+            except asyncio.TimeoutError:
+                pass
+
+            fill_rtt_ms = (time.monotonic() - waiter.sent_monotonic) * 1000.0
+            filled_qty = Decimal("0")
+            notional = Decimal("0")
+            fee_usd = Decimal("0")
+            for f in waiter.fills or []:
+                sz = Decimal(str(f.get("size") or "0"))
+                px = Decimal(str(f.get("price") or "0"))
+                filled_qty += sz
+                notional += sz * px
+                fee_usd += Decimal(str(f.get("fee") or "0"))
+            avg_px = (notional / filled_qty) if filled_qty > 0 else Decimal("0")
+
+            if waiter.ack_status not in (0, 200, 202):
+                status = "REJECTED"
+            elif filled_qty >= quantity:
+                status = "FILLED"
+            elif filled_qty > 0:
+                status = "PARTIAL"
+            else:
+                status = "UNFILLED"
+
+            slip = compute_slippage_bps(side_u, expected_ref_price, float(avg_px)) if filled_qty > 0 else 0.0
+            return OrderExecutionResult(
+                venue="arcus",
+                symbol=symbol,
+                side=side_u,
+                requested_qty=quantity,
+                limit_price=price,
+                filled_qty=filled_qty,
+                avg_price=avg_px,
+                fee_usd=fee_usd,
+                status=status,
+                order_id=waiter.order_id,
+                client_id=cid,
+                ack_rtt_ms=waiter.ack_rtt_ms,
+                fill_rtt_ms=fill_rtt_ms,
+                expected_ref_price=expected_ref_price,
+                slippage_bps=slip,
+                error=waiter.rejection_reason,
+                raw=waiter.ack_raw or {},
+            )
+        finally:
+            self._req_to_waiter.pop(req_id, None)
+            self._cid_to_waiter.pop(cid, None)
+
+    async def cancel_by_client_id(self, symbol: str, client_id: str, timeout_s: float = 5.0) -> tuple[int, float]:
+        if self.creds is None or self.signer is None:
+            raise RuntimeError("ArcusClient has no credentials configured")
+        spec = self.specs[symbol]
+        ts_ns = now_ns()
+        sign_payload = self.signer.build_cancel_payload(
+            market_id=spec.market_id,
+            order_id=None,
+            client_id=client_id,
+            timestamp_ns=ts_ns,
+        )
+        _, sig = self.signer.sign_scheme1(sign_payload)
+        body = {
+            "address": self.creds.address,
+            "accountIndex": self.creds.account_index,
+            "marketId": spec.market_id,
+            "kind": "clientId",
+            "clientId": client_id,
+            "timestamp": ts_ns,
+        }
+        self._req_id += 1
+        req_id = self._req_id
+        waiter = _OrderWaiter(
+            client_id=client_id,
+            sent_monotonic=time.monotonic(),
+            ack_event=asyncio.Event(),
+            done_event=asyncio.Event(),
+        )
+        self._req_to_waiter[req_id] = waiter
+        envelope = {
+            "type": "post",
+            "id": req_id,
+            "request": {
+                "type": "cancelOrder",
+                "payload": body,
+                "apiKey": self.signer.public_key_hex,
+                "timestamp": str(ts_ns),
+                "signature": sig,
+            },
+        }
+        try:
+            await self._send_json(envelope)
+            await asyncio.wait_for(waiter.ack_event.wait(), timeout=timeout_s)
+            return waiter.ack_status, waiter.ack_rtt_ms
+        finally:
+            self._req_to_waiter.pop(req_id, None)

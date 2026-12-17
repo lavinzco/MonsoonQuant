@@ -29,6 +29,8 @@ config.toml
 
 __pycache__/
 *.py[cod]
+.venv/
+/risex-arcus-open/runs/
 /paper-sim/target/
 
 # Polyglot QFEX build & runtime outputs
