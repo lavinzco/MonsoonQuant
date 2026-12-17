@@ -226,11 +226,29 @@ mod tests {
         assert!(sl
             .update_and_check(dec("300"), 1_000, dec("6"), dec("12"))
             .is_none());
-        // Across 1h boundary with safe equity advances hour baseline.
+        // Across 1h boundary with higher equity updates both rolling 1h and 24h peaks to 302.
         assert!(sl
             .update_and_check(dec("302"), 3_602_000, dec("6"), dec("12"))
             .is_none());
         assert_eq!(sl.hour_start_equity, Some(dec("302")));
-        assert_eq!(sl.start_equity, Some(dec("300")));
+        assert_eq!(sl.start_equity, Some(dec("302")));
+    }
+
+    #[test]
+    fn rolling_window_catches_boundary_straddling_and_giveback() {
+        // 1) Hourly boundary straddling: lose $5.90 before 1h mark and $5.90 right after -> must breach
+        let mut sl = StopLossGuard::new(0);
+        assert!(sl.update_and_check(dec("300"), 0, dec("6"), dec("12")).is_none());
+        assert!(sl.update_and_check(dec("300"), 3_000_000, dec("6"), dec("12")).is_none());
+        assert!(sl.update_and_check(dec("294.10"), 3_600_000, dec("6"), dec("12")).is_none());
+        let breach = sl.update_and_check(dec("288.20"), 3_660_000, dec("6"), dec("12"));
+        assert!(breach.as_deref().is_some_and(|r| r.contains("HOURLY_STOP_LOSS_BREACHED")));
+
+        // 2) Give-back after gain: 300 -> 305.90 -> 294.10 (-$11.80 from 1h peak) -> must breach
+        let mut sl2 = StopLossGuard::new(0);
+        assert!(sl2.update_and_check(dec("300"), 0, dec("6"), dec("12")).is_none());
+        assert!(sl2.update_and_check(dec("305.90"), 600_000, dec("6"), dec("12")).is_none());
+        let breach2 = sl2.update_and_check(dec("294.10"), 1_200_000, dec("6"), dec("12"));
+        assert!(breach2.as_deref().is_some_and(|r| r.contains("HOURLY_STOP_LOSS_BREACHED")));
     }
 }
