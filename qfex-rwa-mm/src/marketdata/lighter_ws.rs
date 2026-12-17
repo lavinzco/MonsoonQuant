@@ -228,6 +228,34 @@ impl LighterMarketStore {
         }
     }
 
+    /// 供外部 Go 行情网关（UDS 客户端）直接写入归一化后的 Lighter 盘口顶档，
+    /// 保留与原生 WS 完全一致的滑窗 mid_history、150ms 收益率及成交回看能力。
+    pub async fn apply_external_book(
+        &self,
+        symbol: &str,
+        best_bid: Decimal,
+        best_bid_qty: Decimal,
+        best_ask: Decimal,
+        best_ask_qty: Decimal,
+        recv_ms: u64,
+        ws_recv_ms: u64,
+    ) -> bool {
+        if best_bid <= Decimal::ZERO || best_ask <= best_bid {
+            return false;
+        }
+        self.touch_ws(ws_recv_ms);
+        let mut guard = self.books.write().await;
+        let book = guard.entry(symbol.to_string()).or_default();
+        book.bids.clear();
+        book.asks.clear();
+        book.bids.insert(best_bid, best_bid_qty.max(Decimal::ZERO));
+        book.asks.insert(best_ask, best_ask_qty.max(Decimal::ZERO));
+        book.last_recv_ms = recv_ms;
+        book.initialized = true;
+        book.record_mid(recv_ms);
+        true
+    }
+
     /// 检测半边频道掉订阅（如 Lighter 1012 重启后部分频道未回快照，或单频道静默超时），
     /// 返回需要主动 unsubscribe + subscribe 刷新快照的 `(market_id, symbol, reason)` 列表。
     pub async fn stale_or_uninitialized_markets(

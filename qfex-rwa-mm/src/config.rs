@@ -143,8 +143,65 @@ pub struct TargetMarketConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct MarketDataConfig {
+    #[serde(default = "default_uds_path")]
+    pub uds_path: PathBuf,
+    #[serde(default)]
+    pub use_external_gateway: bool,
+    #[serde(default = "default_publish_depth_levels")]
+    #[allow(dead_code)]
+    pub publish_depth_levels: usize,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub qfex_mds_ws_url: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub lighter_rest_details_url: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub lighter_ws_url: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub tape_output_path: Option<String>,
+}
+
+impl Default for MarketDataConfig {
+    fn default() -> Self {
+        Self {
+            uds_path: default_uds_path(),
+            use_external_gateway: false,
+            publish_depth_levels: default_publish_depth_levels(),
+            qfex_mds_ws_url: None,
+            lighter_rest_details_url: None,
+            lighter_ws_url: None,
+            tape_output_path: None,
+        }
+    }
+}
+
+fn default_uds_path() -> PathBuf {
+    if let Ok(p) = std::env::var("FHFT_UDS_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    PathBuf::from("/tmp/fhft_qfex_md.sock")
+}
+
+fn default_publish_depth_levels() -> usize {
+    5
+}
+
+fn default_sqlite_db_name() -> String {
+    "qfex_trading.db".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct RuntimeConfig {
     pub log_dir: PathBuf,
+    #[serde(default = "default_sqlite_db_name")]
+    pub sqlite_db_name: String,
     pub reconcile_interval_secs: u64,
     pub summary_interval_secs: u64,
     pub pending_order_timeout_ms: u64,
@@ -208,6 +265,8 @@ pub struct LiveMarketConfig {
 pub struct AppConfig {
     #[serde(skip)]
     pub config_hash: String,
+    #[serde(default)]
+    pub marketdata: MarketDataConfig,
     #[serde(default)]
     pub probe: ProbeConfig,
     #[serde(default)]
@@ -312,6 +371,7 @@ mod tests {
     fn config_validation_rejects_unsafe_bid_ratio() {
         let cfg = AppConfig {
             config_hash: String::new(),
+            marketdata: MarketDataConfig::default(),
             probe: ProbeConfig {
                 schema_log_path: PathBuf::from("logs/test.jsonl"),
                 far_bid_ratio: Decimal::from_str("1.01").unwrap(),

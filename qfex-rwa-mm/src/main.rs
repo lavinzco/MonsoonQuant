@@ -5,6 +5,8 @@ mod live;
 mod marketdata;
 mod probe;
 mod protocol;
+mod risk;
+mod storage;
 mod strategy;
 mod telemetry;
 
@@ -18,7 +20,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "qfex-rwa-mm",
-    about = "QFEX 0 bps ALO US Equities Perp MM (Stage 1 Probe + Stage 2 Live Engine)"
+    about = "QFEX 0 bps ALO Strategy, Risk & Order Persistence Engine (Go UDS Gateway -> Rust Engine -> SQLite/JSONL)"
 )]
 struct Cli {
     /// Target environment (default: uat)
@@ -29,21 +31,37 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     confirm_mainnet: bool,
 
-    /// Path to TOML config (stage1_probe.toml or sandbox_100u.toml)
+    /// Path to TOML config (e.g. ../config/qfex_300u.toml or config/live_300u.toml)
     #[arg(long, default_value = "config/stage1_probe.toml")]
     config: PathBuf,
 
+    /// Override Unix Domain Socket path for Go marketdata gateway (forces external gateway mode)
+    #[arg(long)]
+    uds: Option<PathBuf>,
+
     /// Mode 1: zero-write connectivity, /refdata precision & private auth/balance check
-    #[arg(long, conflicts_with_all = ["probe_rtt", "live"])]
+    #[arg(long, conflicts_with_all = ["probe_rtt", "live", "paper"])]
     dry_run: bool,
 
     /// Mode 2: far-off Post-Only (ALO) place + cancel RTT & raw JSON Schema probe
-    #[arg(long, conflicts_with_all = ["dry_run", "live"])]
+    #[arg(long, conflicts_with_all = ["dry_run", "live", "paper"])]
     probe_rtt: bool,
 
-    /// Mode 3: Stage 2 live 0 bps ALO market making with Lighter 2.84ms fast anchor
-    #[arg(long, conflicts_with_all = ["dry_run", "probe_rtt"])]
+    /// Mode 3: Stage 2 live 0 bps ALO market making (Go UDS gateway or built-in WS)
+    #[arg(long, conflicts_with_all = ["dry_run", "probe_rtt", "paper"])]
     live: bool,
+
+    /// Mode 4: Local paper-trading engine consuming Go UDS marketdata + full SQLite/JSONL persistence
+    #[arg(long, conflicts_with_all = ["dry_run", "probe_rtt", "live"])]
+    paper: bool,
+
+    /// Optional duration limit (seconds) for --paper mode
+    #[arg(long)]
+    paper_duration_secs: Option<u64>,
+
+    /// Treat all timestamps as US RTH in --paper mode so quoting works 24/7 during local testing
+    #[arg(long, default_value_t = false)]
+    ignore_rth: bool,
 
     /// Target symbol for --probe-rtt
     #[arg(long, default_value = "MSTR-USD")]
@@ -97,9 +115,12 @@ async fn main() -> Result<()> {
         )
         .await?;
     } else if cli.live {
-        live::run_live(cli.env, &cfg).await?;
+        live::run_live(cli.env, &cfg, cli.uds).await?;
+    } else if cli.paper {
+        execution::paper_exec::run_paper(&cfg, cli.uds, cli.paper_duration_secs, cli.ignore_rth)
+            .await?;
     } else {
-        bail!("must specify one of --dry-run, --probe-rtt, or --live");
+        bail!("must specify one of --dry-run, --probe-rtt, --live, or --paper");
     }
 
     Ok(())

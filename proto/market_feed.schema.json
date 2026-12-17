@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fhft.local/proto/market_feed.schema.json",
+  "title": "fHFT QFEX Market Data IPC Wire Protocol (NDJSON over Unix Domain Socket)",
+  "description": "Line-delimited JSON messages published by go-marketdata and consumed by qfex-rwa-mm (Rust) and optional tape recorders.",
+  "oneOf": [
+    {
+      "type": "object",
+      "title": "QfexBboEvent",
+      "required": ["type", "symbol", "best_bid", "best_bid_qty", "best_ask", "best_ask_qty", "mid", "spread_bps", "recv_ms", "seq"],
+      "properties": {
+        "type": { "const": "qfex_bbo" },
+        "symbol": { "type": "string" },
+        "best_bid": { "type": "string" },
+        "best_bid_qty": { "type": "string" },
+        "best_ask": { "type": "string" },
+        "best_ask_qty": { "type": "string" },
+        "mid": { "type": "string" },
+        "spread_bps": { "type": "string" },
+        "bids": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "string" }
+          }
+        },
+        "asks": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "string" }
+          }
+        },
+        "depth_levels": { "type": "integer", "minimum": 1 },
+        "recv_ms": { "type": "integer", "minimum": 0 },
+        "seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "title": "LighterBookEvent",
+      "required": ["type", "symbol", "market_id", "best_bid", "best_bid_qty", "best_ask", "best_ask_qty", "mid", "spread_bps", "recv_ms", "ws_recv_ms", "seq"],
+      "properties": {
+        "type": { "const": "lighter_book" },
+        "symbol": { "type": "string" },
+        "market_id": { "type": "integer", "minimum": 0 },
+        "best_bid": { "type": "string" },
+        "best_bid_qty": { "type": "string" },
+        "best_ask": { "type": "string" },
+        "best_ask_qty": { "type": "string" },
+        "mid": { "type": "string" },
+        "spread_bps": { "type": "string" },
+        "ret_50ms_bps": { "type": ["string", "null"] },
+        "ret_150ms_bps": { "type": ["string", "null"] },
+        "ret_500ms_bps": { "type": ["string", "null"] },
+        "nonce": { "type": ["integer", "null"] },
+        "recv_ms": { "type": "integer", "minimum": 0 },
+        "ws_recv_ms": { "type": "integer", "minimum": 0 },
+        "seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "title": "FeedStatusEvent",
+      "required": ["type", "venue", "connected", "ws_recv_ms", "reason"],
+      "properties": {
+        "type": { "const": "feed_status" },
+        "venue": { "enum": ["qfex_mds", "lighter"] },
+        "connected": { "type": "boolean" },
+        "ws_recv_ms": { "type": "integer", "minimum": 0 },
+        "symbol": { "type": ["string", "null"] },
+        "reason": { "type": "string" }
+      }
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 pub mod lighter_ws;
 pub mod qfex_mds_ws;
+pub mod uds_client;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

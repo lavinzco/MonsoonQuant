@@ -8,8 +8,11 @@ use crate::marketdata::lighter_ws::{
     LIGHTER_MAINNET_WS_URL,
 };
 use crate::marketdata::qfex_mds_ws::{spawn_qfex_mds_ws_task, QfexMarketStore};
+use crate::marketdata::uds_client::spawn_uds_marketdata_task;
 use crate::marketdata::{now_ms, MarketWake};
 use crate::protocol::{parse_refdata_response, RefDataInstrument};
+use crate::risk::StopLossGuard;
+use crate::storage::{OrderPersistRecord, RiskEventRecord, SessionRecord, SqliteStore};
 use crate::strategy::quote_engine::{
     evaluate_quote, is_us_rth_epoch_secs, update_basis_ema, DesiredOrder, MarketRuntimeState,
     QuoteAction,
@@ -48,121 +51,6 @@ impl PerMarketTracker {
     }
 }
 
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-struct StopLossGuard {
-    start_equity: Option<Decimal>,
-    hour_start_equity: Option<Decimal>,
-    hour_start_ms: u64,
-    day_start_ms: u64,
-    tripped_reason: Option<String>,
-}
-
-impl StopLossGuard {
-    fn new(now: u64) -> Self {
-        Self {
-            start_equity: None,
-            hour_start_equity: None,
-            hour_start_ms: now,
-            day_start_ms: now,
-            tripped_reason: None,
-        }
-    }
-
-    fn restore(path: &std::path::Path, now: u64) -> Result<Self> {
-        if path.with_extension("pending").try_exists()? {
-            bail!("interrupted stop-loss checkpoint; reconcile before restarting");
-        }
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::new(now));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let state: Self = serde_json::from_slice(&bytes).context("invalid stop-loss checkpoint")?;
-        if let Some(reason) = &state.tripped_reason {
-            bail!("stop-loss remains latched: {reason}; reconcile before restarting");
-        }
-        if !state.start_equity.is_some_and(|v| v > Decimal::ZERO)
-            || !state.hour_start_equity.is_some_and(|v| v > Decimal::ZERO)
-            || state.hour_start_ms > now
-            || state.day_start_ms > now
-        {
-            bail!("invalid stop-loss checkpoint baseline or clock");
-        }
-        info!(day = ?state.start_equity, hour = ?state.hour_start_equity, "restored stop-loss baselines");
-        Ok(state)
-    }
-
-    fn checkpoint(&self, path: &std::path::Path) -> Result<()> {
-        use std::io::Write;
-        let pending = path.with_extension("pending");
-        let mut file = std::fs::File::create(&pending)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(pending, path)?;
-        #[cfg(unix)]
-        if let Some(dir) = path.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
-        }
-        Ok(())
-    }
-
-    fn update_and_check(
-        &mut self,
-        equity: Decimal,
-        now: u64,
-        hourly_limit: Decimal,
-        daily_limit: Decimal,
-    ) -> Option<String> {
-        if let Some(ref r) = self.tripped_reason {
-            return Some(r.clone());
-        }
-        if equity <= Decimal::ZERO {
-            let reason = "INVALID_OR_NONPOSITIVE_EQUITY".to_owned();
-            self.tripped_reason = Some(reason.clone());
-            return Some(reason);
-        }
-        if self.start_equity.is_none() {
-            self.start_equity = Some(equity);
-            self.hour_start_equity = Some(equity);
-            self.hour_start_ms = now;
-            self.day_start_ms = now;
-            info!(start_equity_usd = %equity.round_dp(4), "initialized hard stop-loss baseline");
-            return None;
-        }
-        let hour_dd = self.hour_start_equity.unwrap() - equity;
-        if hour_dd >= hourly_limit {
-            let reason = format!(
-                "HOURLY_STOP_LOSS_BREACHED (dd=${:.4} >= ${:.2})",
-                hour_dd, hourly_limit
-            );
-            self.tripped_reason = Some(reason.clone());
-            return Some(reason);
-        }
-        let day_dd = self.start_equity.unwrap() - equity;
-        if day_dd >= daily_limit {
-            let reason = format!(
-                "DAILY_STOP_LOSS_BREACHED (dd=${:.4} >= ${:.2})",
-                day_dd, daily_limit
-            );
-            self.tripped_reason = Some(reason.clone());
-            return Some(reason);
-        }
-        // Check the first observation across a boundary before advancing the baseline.
-        if now.saturating_sub(self.hour_start_ms) >= 3_600_000 {
-            self.hour_start_equity = Some(equity);
-            self.hour_start_ms = now;
-        }
-        if now.saturating_sub(self.day_start_ms) >= 86_400_000 {
-            self.start_equity = Some(equity);
-            self.day_start_ms = now;
-        }
-        None
-    }
-}
-
 async fn fetch_refdata_map(env: NetworkEnv) -> Result<HashMap<String, RefDataInstrument>> {
     let url = format!("{}/refdata", env.rest_base());
     let client = reqwest::Client::builder()
@@ -198,8 +86,11 @@ fn next_client_order_id(symbol: &str, side: &str) -> String {
     format!("qf-{base}-{s}-{}", &nonce[..10])
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_side(
     exec: &QfexExecHandle,
+    sqlite: &SqliteStore,
+    session_id: &str,
     symbol: &str,
     side: &str,
     desired: Option<&DesiredOrder>,
@@ -218,6 +109,21 @@ async fn reconcile_side(
         None => {
             for ord in active {
                 if ord.state != LocalOrderState::PendingCancel {
+                    let _ = sqlite.upsert_order(&OrderPersistRecord {
+                        session_id: session_id.to_string(),
+                        client_order_id: ord.client_order_id.clone(),
+                        order_id: ord.order_id.clone(),
+                        symbol: symbol.to_string(),
+                        side: side.to_string(),
+                        order_type: "ALO".into(),
+                        price: ord.price.to_string(),
+                        qty: ord.qty.to_string(),
+                        filled_qty: ord.filled_qty.to_string(),
+                        reduce_only: ord.reduce_only,
+                        status: "PENDING_CANCEL".into(),
+                        ts_ms: now,
+                        reason: Some(reason.to_string()),
+                    });
                     exec.send_cancel_order(
                         symbol.to_string(),
                         ord.order_id.clone(),
@@ -249,6 +155,21 @@ async fn reconcile_side(
             if !active.is_empty() {
                 for ord in active {
                     if ord.state != LocalOrderState::PendingCancel {
+                        let _ = sqlite.upsert_order(&OrderPersistRecord {
+                            session_id: session_id.to_string(),
+                            client_order_id: ord.client_order_id.clone(),
+                            order_id: ord.order_id.clone(),
+                            symbol: symbol.to_string(),
+                            side: side.to_string(),
+                            order_type: "ALO".into(),
+                            price: ord.price.to_string(),
+                            qty: ord.qty.to_string(),
+                            filled_qty: ord.filled_qty.to_string(),
+                            reduce_only: ord.reduce_only,
+                            status: "PENDING_CANCEL".into(),
+                            ts_ms: now,
+                            reason: Some(reason.to_string()),
+                        });
                         exec.send_cancel_order(
                             symbol.to_string(),
                             ord.order_id.clone(),
@@ -262,6 +183,21 @@ async fn reconcile_side(
 
             let cid = next_client_order_id(symbol, side);
             *last_quote_ms = now;
+            let _ = sqlite.upsert_order(&OrderPersistRecord {
+                session_id: session_id.to_string(),
+                client_order_id: cid.clone(),
+                order_id: None,
+                symbol: symbol.to_string(),
+                side: side.to_string(),
+                order_type: "ALO".into(),
+                price: target.price.to_string(),
+                qty: target.qty.to_string(),
+                filled_qty: "0".into(),
+                reduce_only: target.reduce_only,
+                status: "PENDING_PLACE".into(),
+                ts_ms: now,
+                reason: None,
+            });
             exec.send_place_alo(
                 symbol.to_string(),
                 side.to_string(),
@@ -275,8 +211,12 @@ async fn reconcile_side(
     }
 }
 
-/// Stage 2 实盘主循环（严格 0 bps ALO + Lighter 2.84ms 快锚 + 4 条工程防坑红线）
-pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
+/// Stage 2 实盘主循环（严格 0 bps ALO + Go UDS 行情网关/直连回退 + 独立风控 + SQLite/JSONL 双写持久化）
+pub async fn run_live(
+    env: NetworkEnv,
+    cfg: &AppConfig,
+    uds_override: Option<PathBuf>,
+) -> Result<()> {
     let (runtime_cfg, risk_cfg, filter_cfg, live_markets) = cfg.require_live_sections()?;
     let creds = Credentials::require_from_env()?;
 
@@ -349,6 +289,8 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
 
     // A config change or rebuild must not reset an active risk window.
     std::fs::create_dir_all(&runtime_cfg.log_dir)?;
+    let db_path = runtime_cfg.log_dir.join(&runtime_cfg.sqlite_db_name);
+    let sqlite = Arc::new(SqliteStore::open(&db_path)?);
     let risk_path = runtime_cfg
         .log_dir
         .join(format!("stop_loss_{}.json", env.as_str()));
@@ -356,6 +298,17 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         .with_context(|| format!("cannot restore {}", risk_path.display()))?;
     let mut risk_checked = false;
     let session = generate_nonce();
+    sqlite.record_session(&SessionRecord {
+        session_id: session.clone(),
+        network: env.as_str().to_string(),
+        mode: "live".to_string(),
+        started_ms: now_ms(),
+        git_commit: env!("BUILD_COMMIT").to_string(),
+        dirty: env!("BUILD_DIRTY") == "true",
+        strategy_version: env!("CARGO_PKG_VERSION").to_string(),
+        config_hash: cfg.config_hash.clone(),
+        symbols_json: serde_json::to_string(&symbols)?,
+    })?;
     let write_event = |mut event: serde_json::Value| {
         event["session_id"] = serde_json::json!(session);
         append_ledger_jsonl(&ledger_path, &event);
@@ -367,7 +320,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         "strategy_version":env!("CARGO_PKG_VERSION"), "config_hash":cfg.config_hash,
         "symbols":symbols, "network":env.as_str(),
     });
-    info!(metadata=%startup, "live session");
+    info!(metadata=%startup, sqlite_db=%db_path.display(), "live session");
     write_event(startup);
 
     let (wake_tx, mut wake_rx) = broadcast::channel::<MarketWake>(2048);
@@ -378,23 +331,37 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
     let counters = Arc::new(StrategyTelemetryCounters::default());
     let ledger = Arc::new(RwLock::new(DualLedger::default()));
 
-    // 1. 拉起 QFEX MDS 行情 WS (2 Hz level2)
-    let _mds_task = spawn_qfex_mds_ws_task(
-        env.mds_ws_url(),
-        symbols.clone(),
-        Arc::clone(&qfex_store),
-        wake_tx.clone(),
-    );
-
-    // 2. 拉起 Lighter 2.84ms 快锚 WS
-    let _lighter_task = spawn_lighter_ws_task(
-        LIGHTER_MAINNET_REST_DETAILS_URL.to_string(),
-        LIGHTER_MAINNET_WS_URL.to_string(),
-        symbols.clone(),
-        lighter_fallbacks,
-        Arc::clone(&lighter_store),
-        wake_tx.clone(),
-    );
+    // 1 & 2. 行情接入：优先从 Go 行情网关 (UDS) 订阅 QFEX + Lighter，否则回退内置直连 WS
+    let use_uds = cfg.marketdata.use_external_gateway || uds_override.is_some();
+    let _md_tasks: Vec<tokio::task::JoinHandle<()>> = if use_uds {
+        let uds_path = uds_override.unwrap_or_else(|| cfg.marketdata.uds_path.clone());
+        info!(uds = %uds_path.display(), "subscribing marketdata from Go UDS gateway");
+        vec![spawn_uds_marketdata_task(
+            uds_path,
+            symbols.clone(),
+            Arc::clone(&qfex_store),
+            Arc::clone(&lighter_store),
+            wake_tx.clone(),
+        )]
+    } else {
+        info!("using built-in direct WS feeds (QFEX MDS + Lighter)");
+        vec![
+            spawn_qfex_mds_ws_task(
+                env.mds_ws_url(),
+                symbols.clone(),
+                Arc::clone(&qfex_store),
+                wake_tx.clone(),
+            ),
+            spawn_lighter_ws_task(
+                LIGHTER_MAINNET_REST_DETAILS_URL.to_string(),
+                LIGHTER_MAINNET_WS_URL.to_string(),
+                symbols.clone(),
+                lighter_fallbacks,
+                Arc::clone(&lighter_store),
+                wake_tx.clone(),
+            ),
+        ]
+    };
 
     // 3. 拉起 QFEX 私有交易 WS（自动鉴权 + COD + 首帧门控 + REDUCE_ONLY 自愈）
     let (exec_handle, trade_task) = spawn_qfex_trade_ws_task(
@@ -485,6 +452,22 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                                 "lighter_ret_500ms_bps":ret[2],
                             });
                         }
+                        let _ = sqlite.record_fill_event(&session, &event);
+                        let _ = sqlite.upsert_order(&OrderPersistRecord {
+                            session_id: session.clone(),
+                            client_order_id: fill.client_order_id.clone(),
+                            order_id: Some(fill.order_id.clone()),
+                            symbol: fill.symbol.clone(),
+                            side: fill.side.clone(),
+                            order_type: "ALO".into(),
+                            price: fill.price.to_string(),
+                            qty: fill.qty.to_string(),
+                            filled_qty: fill.qty.to_string(),
+                            reduce_only: fill.reduce_only,
+                            status: "FILLED".into(),
+                            ts_ms: fill.context.received_ms,
+                            reason: None,
+                        });
                         write_event(event);
                         symbols_to_eval.push(fill.symbol);
                     }
@@ -519,6 +502,15 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         }
                         if let Some(reason) = breach {
                             error!(reason = %reason, equity_usd = %equity, "HARD STOP LOSS triggered; cancelling all & halting");
+                            let _ = sqlite.record_risk_event(&RiskEventRecord {
+                                session_id: session.clone(),
+                                ts_ms: now_ms(),
+                                event_type: "hard_stop_loss".into(),
+                                symbol: None,
+                                severity: "CRITICAL".into(),
+                                reason: reason.clone(),
+                                details_json: serde_json::json!({"equity_usd": equity}).to_string(),
+                            });
                             for sym in &symbols {
                                 exec_handle.send_cancel_all(sym.clone());
                             }
@@ -541,6 +533,15 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 let drift = exec_handle.state.write().await.check_positions(now, runtime_cfg.pending_order_timeout_ms);
                 if let Some(details) = &drift {
                     warn!(%details, "persistent position mismatch; blocking quotes for resync");
+                    let _ = sqlite.record_risk_event(&RiskEventRecord {
+                        session_id: session.clone(),
+                        ts_ms: now,
+                        event_type: "position_mismatch".into(),
+                        symbol: None,
+                        severity: "ERROR".into(),
+                        reason: "POSITION_MISMATCH".into(),
+                        details_json: details.to_string(),
+                    });
                     write_event(serde_json::json!({"event":"position_mismatch","ts_ms":now,"details":details}));
                 }
                 let stale = exec_handle
@@ -597,6 +598,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     l.drain_due_markouts(now, |sym| mids.get(sym).copied().unwrap_or_default())
                 };
                 for ev in emitted {
+                    let _ = sqlite.record_markout_event(&session, &ev);
                     write_event(ev);
                 }
             }
@@ -640,6 +642,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 }
                 summary["session_id"] = serde_json::json!(session);
                 append_ledger_jsonl(&ledger_path, &summary);
+                let _ = sqlite.record_account_snapshot(&session, &summary);
                 info!(summary = %summary, "ledger_summary");
             }
         }
@@ -696,6 +699,8 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 ] {
                     reconcile_side(
                         &exec_handle,
+                        &sqlite,
+                        &session,
                         &sym,
                         side,
                         None,
@@ -787,9 +792,20 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         warn!(symbol = %sym, reason = reason, "per-market halt active; cancelling open orders");
                         tracker.halt_since_ms.get_or_insert(now);
                         tracker.last_halt_reason = Some(reason);
+                        let _ = sqlite.record_risk_event(&RiskEventRecord {
+                            session_id: session.clone(),
+                            ts_ms: now,
+                            event_type: "market_halt".into(),
+                            symbol: Some(sym.clone()),
+                            severity: "WARN".into(),
+                            reason: reason.to_string(),
+                            details_json: "{}".into(),
+                        });
                     }
                     reconcile_side(
                         &exec_handle,
+                        &sqlite,
+                        &session,
                         &sym,
                         "BUY",
                         None,
@@ -802,6 +818,8 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     .await;
                     reconcile_side(
                         &exec_handle,
+                        &sqlite,
+                        &session,
                         &sym,
                         "SELL",
                         None,
@@ -847,6 +865,8 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
 
                     reconcile_side(
                         &exec_handle,
+                        &sqlite,
+                        &session,
                         &sym,
                         "BUY",
                         bid.as_ref(),
@@ -865,6 +885,8 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     .await;
                     reconcile_side(
                         &exec_handle,
+                        &sqlite,
+                        &session,
                         &sym,
                         "SELL",
                         ask.as_ref(),

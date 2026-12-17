@@ -30,3 +30,13 @@ config.toml
 __pycache__/
 *.py[cod]
 /paper-sim/target/
+
+# Polyglot QFEX build & runtime outputs
+/go-marketdata/bin/
+/data/
+/reports/
+*.db
+*.db-wal
+*.db-shm
+*.sock
+.DS_Store
