@@ -311,15 +311,16 @@ pub fn evaluate_quote(
 
     // 2. 盘外只减仓门控（红线 3）
     let outside_rth_ro = !is_rth && risk.outside_rth_reduce_only;
+    let exit_only = outside_rth_ro || mcfg.reduce_only;
     let spread_too_tight = spread_bps < mcfg.min_open_spread_bps;
 
-    let can_open_long = !outside_rth_ro
+    let can_open_long = !exit_only
         && !spread_too_tight
         && pos_notional_usd < mcfg.one_side_halt_usd
         && pos_notional_usd < mcfg.max_net_inventory_usd
         && (pos_qty < Decimal::ZERO
             || total_combined_notional + mcfg.order_notional_usd <= risk.max_combined_notional_usd);
-    let can_open_short = !outside_rth_ro
+    let can_open_short = !exit_only
         && !spread_too_tight
         && (-pos_notional_usd) < mcfg.one_side_halt_usd
         && (-pos_notional_usd) < mcfg.max_net_inventory_usd
@@ -425,7 +426,9 @@ pub fn evaluate_quote(
     }
     .filter(within_limits);
 
-    let note = if outside_rth_ro {
+    let note = if mcfg.reduce_only {
+        "MARKET_REDUCE_ONLY"
+    } else if outside_rth_ro {
         "OUTSIDE_RTH_REDUCE_ONLY"
     } else if lighter_jump {
         "LIGHTER_JUMP_DEFEND"
@@ -490,6 +493,7 @@ mod tests {
             min_requote_ms: 500,
             inventory_aging_secs: 600,
             allow_pennying: false,
+            reduce_only: false,
             lighter_max_spread_bps: None,
         }
     }
@@ -566,11 +570,50 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
+        let mut restricted = mock_mcfg();
+        restricted.reduce_only = true;
+        assert!(matches!(
+            evaluate_quote(
+                &spec,
+                &restricted,
+                &risk,
+                &filter,
+                &book,
+                None,
+                &st_flat,
+                true
+            ),
+            QuoteAction::Quote {
+                bid: None,
+                ask: None,
+                ..
+            }
+        ));
         // 盘外持多 0.28（<= 1.25 * 0.24）：只挂 SELL reduce_only 且一次性对齐 0.28 防灰尘仓
         let st_long = MarketRuntimeState {
             position_qty: Decimal::from_str("0.28").unwrap(),
             ..st_flat
         };
+        assert!(matches!(
+            evaluate_quote(
+                &spec,
+                &restricted,
+                &risk,
+                &filter,
+                &book,
+                None,
+                &st_long,
+                true
+            ),
+            QuoteAction::Quote {
+                bid: None,
+                ask: Some(DesiredOrder {
+                    reduce_only: true,
+                    ..
+                }),
+                ..
+            }
+        ));
         match evaluate_quote(&spec, &mcfg, &risk, &filter, &book, None, &st_long, false) {
             QuoteAction::Quote { bid, ask, .. } => {
                 assert!(bid.is_none());

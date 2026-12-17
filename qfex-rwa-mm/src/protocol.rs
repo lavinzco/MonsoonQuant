@@ -506,7 +506,8 @@ pub fn parse_trade_ws_event(msg: &Value) -> TradeWsEvent {
     }
 
     if let Some(arr) = msg
-        .get("user_orders_response")
+        .get("all_orders_response")
+        .or_else(|| msg.get("user_orders_response"))
         .or_else(|| msg.get("orders"))
         .and_then(|v| {
             v.as_array()

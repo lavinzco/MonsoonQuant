@@ -48,6 +48,7 @@ impl PerMarketTracker {
     }
 }
 
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StopLossGuard {
     start_equity: Option<Decimal>,
     hour_start_equity: Option<Decimal>,
@@ -65,6 +66,47 @@ impl StopLossGuard {
             day_start_ms: now,
             tripped_reason: None,
         }
+    }
+
+    fn restore(path: &std::path::Path, now: u64) -> Result<Self> {
+        if path.with_extension("pending").try_exists()? {
+            bail!("interrupted stop-loss checkpoint; reconcile before restarting");
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::new(now));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let state: Self = serde_json::from_slice(&bytes).context("invalid stop-loss checkpoint")?;
+        if let Some(reason) = &state.tripped_reason {
+            bail!("stop-loss remains latched: {reason}; reconcile before restarting");
+        }
+        if !state.start_equity.is_some_and(|v| v > Decimal::ZERO)
+            || !state.hour_start_equity.is_some_and(|v| v > Decimal::ZERO)
+            || state.hour_start_ms > now
+            || state.day_start_ms > now
+        {
+            bail!("invalid stop-loss checkpoint baseline or clock");
+        }
+        info!(day = ?state.start_equity, hour = ?state.hour_start_equity, "restored stop-loss baselines");
+        Ok(state)
+    }
+
+    fn checkpoint(&self, path: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        let pending = path.with_extension("pending");
+        let mut file = std::fs::File::create(&pending)?;
+        file.write_all(&serde_json::to_vec(self)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(pending, path)?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
     }
 
     fn update_and_check(
@@ -269,6 +311,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
             lighter_id = mcfg.lighter_market_id,
             order_notional = %mcfg.order_notional_usd,
             max_inv = %mcfg.max_net_inventory_usd,
+            reduce_only = mcfg.reduce_only,
             "loaded live market spec"
         );
         symbols.push(spec.symbol.clone());
@@ -304,6 +347,14 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         "starting qfex-rwa-mm Stage 2 live engine"
     );
 
+    // A config change or rebuild must not reset an active risk window.
+    std::fs::create_dir_all(&runtime_cfg.log_dir)?;
+    let risk_path = runtime_cfg
+        .log_dir
+        .join(format!("stop_loss_{}.json", env.as_str()));
+    let mut stop_loss = StopLossGuard::restore(&risk_path, now_ms())
+        .with_context(|| format!("cannot restore {}", risk_path.display()))?;
+    let mut risk_checked = false;
     let session = generate_nonce();
     let write_event = |mut event: serde_json::Value| {
         event["session_id"] = serde_json::json!(session);
@@ -365,7 +416,6 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
     summary_interval.tick().await;
     let mut markout_interval = tokio::time::interval(Duration::from_millis(500));
 
-    let mut stop_loss = StopLossGuard::new(now_ms());
     let mut ready_logged = false;
     // 在线自愈重连滑窗：5 分钟内最多允许 5 次 stale-pending 自愈，避免偶发竞态杀进程，同时防死循环
     let mut resync_timestamps_ms: std::collections::VecDeque<u64> =
@@ -448,12 +498,26 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         }
                     }
                     Ok(ExecEvent::AccountUpdated(equity)) => {
-                        if let Some(reason) = stop_loss.update_and_check(
+                        let previous = stop_loss.clone();
+                        let breach = stop_loss.update_and_check(
                             equity,
                             now_ms(),
                             risk_cfg.hourly_stop_loss_usd,
                             risk_cfg.daily_stop_loss_usd,
-                        ) {
+                        );
+                        if breach.is_some() {
+                            exec_handle.state.write().await.sub_positions = false;
+                        }
+                        if stop_loss != previous {
+                            if let Err(e) = stop_loss.checkpoint(&risk_path) {
+                                exec_handle.state.write().await.sub_positions = false;
+                                for sym in &symbols { exec_handle.send_cancel_all(sym.clone()); }
+                                exec_handle.send_shutdown();
+                                let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
+                                bail!("stop-loss checkpoint failed; quotes blocked: {e}");
+                            }
+                        }
+                        if let Some(reason) = breach {
                             error!(reason = %reason, equity_usd = %equity, "HARD STOP LOSS triggered; cancelling all & halting");
                             for sym in &symbols {
                                 exec_handle.send_cancel_all(sym.clone());
@@ -462,6 +526,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                             let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
                             break;
                         }
+                        risk_checked = true;
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         exec_handle.send_shutdown();
@@ -563,6 +628,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     let l = ledger.read().await;
                     l.build_summary(now, eq, rpnl, upnl, fund, pos_snap, &counters)
                 };
+                summary["stop_loss"] = serde_json::json!(stop_loss);
                 summary["order_lifecycle"] = stats.into();
                 summary["position_audit"] = audits.into();
                 for (sym, tracker) in &trackers {
@@ -578,7 +644,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
             }
         }
 
-        if symbols_to_eval.is_empty() {
+        if !risk_checked || symbols_to_eval.is_empty() {
             continue;
         }
 
@@ -827,6 +893,38 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_survives_restart_and_fails_closed() {
+        let dir = std::env::temp_dir().join(generate_nonce());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("risk.json");
+        let mut g = StopLossGuard::restore(&path, 1).unwrap();
+        g.update_and_check(300.into(), 1, 6.into(), 12.into());
+        g.checkpoint(&path).unwrap();
+        let mut restored = StopLossGuard::restore(&path, 100).unwrap();
+        assert!(restored
+            .update_and_check(294.into(), 100, 6.into(), 12.into())
+            .unwrap()
+            .contains("HOURLY"));
+        restored.checkpoint(&path).unwrap();
+        assert!(StopLossGuard::restore(&path, 101).is_err());
+        g.update_and_check(295.into(), 3_600_001, 6.into(), 12.into());
+        g.checkpoint(&path).unwrap();
+        let mut restarted = StopLossGuard::restore(&path, 3_600_002).unwrap();
+        assert!(restarted
+            .update_and_check(288.into(), 3_600_003, 10.into(), 12.into())
+            .unwrap()
+            .contains("DAILY"));
+        let pending = path.with_extension("pending");
+        std::fs::write(&pending, b"interrupted").unwrap();
+        assert!(StopLossGuard::restore(&path, 3_600_004).is_err());
+        std::fs::remove_file(pending).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(StopLossGuard::restore(&path, 3_600_004).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn stop_loss_is_latched_and_checks_boundary_before_reset() {

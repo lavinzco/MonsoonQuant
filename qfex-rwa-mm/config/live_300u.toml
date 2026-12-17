@@ -1,6 +1,7 @@
-# QFEX Stage 2 300u 美股 RTH 实盘配置（稳健 2.3x 档）
-# 主攻 MSTR-USD + NBIS-USD，严格 0 bps ALO + Lighter 2.84ms 快锚防御
-# 注意：入金至 300u 并确认到账后再启动本配置，确保 StopLossGuard 基线锁定在 ~300u
+# QFEX Stage 2 300u 美股 RTH 实盘配置（NBIS 主力 + AMD / SILVER 小仓并行上新）
+# 严格 0 bps ALO + Lighter 2.84ms 快锚防御（含单频道静默自愈）
+# 2026-12-17：基于 12-16 10 标的 7h RTH 双录与 300u 实盘复盘，撤下结构性弱势的 MSTR-USD，
+# 保留连续 3 天正收益的 NBIS-USD 作主力，并以 15u 小仓并行灰度验真 AMD-USD 与 SILVER-USD。
 
 [runtime]
 log_dir = "logs"
@@ -10,12 +11,13 @@ pending_order_timeout_ms = 5000
 
 [risk]
 total_capital_usd = "300"
+# 三标的 max_net_inventory 合计 100 + 45 + 45 = 190 <= 210（维持 0.70x 保守有效杠杆）
 max_combined_notional_usd = "210"
 hourly_stop_loss_usd = "6.0"
 daily_stop_loss_usd = "12.0"
 # QFEX mds.qfex.com level2 固定 2 Hz（500ms/帧），容忍 5 帧防误熔断
 qfex_bbo_max_age_ms = 2500
-# 红线 3：盘外严格只减仓不新开仓
+# 红线 3：首轮统一只在美股 RTH 开仓，盘外严格只减仓不新开仓
 outside_rth_reduce_only = true
 # 要求 Lighter 2.84ms 快锚在线才开仓报价（避免无快锚裸奔）
 require_lighter_online = true
@@ -28,34 +30,13 @@ max_spread_bps = "8.0"
 max_abs_ret_150ms_bps = "25.0"
 
 [[live_markets]]
-symbol = "MSTR-USD"
-lighter_market_id = 122
-order_notional_usd = "35"
-max_net_inventory_usd = "105"
-soft_skew_usd = "40"
-one_side_halt_usd = "80"
-# RTH 点差 P50 ~3.30 bps；点差过窄 (<1.8 bps) 时不开新仓
-min_open_spread_bps = "1.80"
-max_abnormal_spread_bps = "25.0"
-# Lighter 150ms 跳价 >= 1.5 bps 立即 5ms 撤单（相对 QFEX 500ms Speed Bump 余量 ~495ms）
-lighter_jump_cancel_bps = "1.50"
-lighter_jump_cooldown_ms = 600
-basis_ema_window_secs = 60
-basis_defend_bps = "2.50"
-min_requote_ms = 500
-inventory_aging_secs = 600
-# 2026-12-16 A/B 实盘调优：先关 pennying 回退纯跟一档观测防毒效果
-allow_pennying = false
-lighter_max_spread_bps = "10.0"
-
-[[live_markets]]
 symbol = "NBIS-USD"
 lighter_market_id = 189
 order_notional_usd = "35"
 max_net_inventory_usd = "100"
 soft_skew_usd = "38"
 one_side_halt_usd = "75"
-# RTH 点差 P50 ~3.55 bps，1 档深度偏薄（~$350-$1,150），单笔控在 35u 防部分成交过多
+# 主力标的：RTH 点差中位 4.33 bp vs Lighter 3.49 bp，1 档 ~$1,019，连续 3 日正收益
 min_open_spread_bps = "2.00"
 max_abnormal_spread_bps = "30.0"
 lighter_jump_cancel_bps = "1.50"
@@ -67,3 +48,44 @@ inventory_aging_secs = 600
 allow_pennying = false
 # NBIS 在 Lighter 盘中偶发 9-12 bps 点差跳宽，放宽至 15 bps 避免频繁清掉 QFEX 队头
 lighter_max_spread_bps = "15.0"
+
+[[live_markets]]
+symbol = "AMD-USD"
+lighter_market_id = 138
+order_notional_usd = "15"
+max_net_inventory_usd = "45"
+soft_skew_usd = "18"
+one_side_halt_usd = "35"
+# 小仓上新 #1（唯一 PROMOTE）：RTH 成交 $10.36M，点差 3.42 bp(15t) vs Lighter 2.26 bp，1 档仅 $270
+min_open_spread_bps = "2.00"
+max_abnormal_spread_bps = "25.0"
+lighter_jump_cancel_bps = "1.50"
+lighter_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.50"
+min_requote_ms = 500
+inventory_aging_secs = 600
+# 1 档仅 ~$270，跟一档即可抢队头，不主动插队
+allow_pennying = false
+lighter_max_spread_bps = "8.0"
+
+[[live_markets]]
+symbol = "SILVER-USD"
+# 对应 Lighter XAG 永续（resolve_lighter_market_ids 已内置 SILVER -> XAG 别名映射）
+lighter_market_id = 93
+order_notional_usd = "15"
+max_net_inventory_usd = "45"
+soft_skew_usd = "18"
+one_side_halt_usd = "35"
+# 小仓上新 #2（白银）：RTH 成交 $3.07M，点差 2.40 bp vs Lighter 1.25 bp，基差 +0.31 bp，过滤后 30s 中位 +1.19 bp
+min_open_spread_bps = "1.80"
+max_abnormal_spread_bps = "25.0"
+# 白银 Lighter 点差紧（1.25 bp）且近零基差，跳价与基差防线略收紧以提升防毒精度
+lighter_jump_cancel_bps = "1.20"
+lighter_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.00"
+min_requote_ms = 500
+inventory_aging_secs = 600
+allow_pennying = false
+lighter_max_spread_bps = "6.0"

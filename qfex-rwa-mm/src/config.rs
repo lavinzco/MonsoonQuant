@@ -197,6 +197,8 @@ pub struct LiveMarketConfig {
     pub inventory_aging_secs: u64,
     #[serde(default)]
     pub allow_pennying: bool,
+    #[serde(default)]
+    pub reduce_only: bool,
     /// 可选分标的 Lighter 最大允许点差（bps）；未配置时回退至 [lighter_filter].max_spread_bps
     #[serde(default)]
     pub lighter_max_spread_bps: Option<Decimal>,
@@ -342,5 +344,13 @@ mod tests {
         assert_eq!(live_mkts[1].symbol, "NBIS-USD");
         p2.live_markets[1].symbol = "mstr-usd".into();
         assert!(p2.require_live_sections().is_err());
+
+        let p3 = AppConfig::load(Path::new("config/live_300u.toml")).unwrap();
+        let (_, risk3, _, live_mkts3) = p3.require_live_sections().unwrap();
+        assert_eq!(risk3.total_capital_usd, Decimal::from(300));
+        assert_eq!(live_mkts3.len(), 3);
+        assert_eq!(live_mkts3[0].symbol, "NBIS-USD");
+        assert_eq!(live_mkts3[1].symbol, "AMD-USD");
+        assert_eq!(live_mkts3[2].symbol, "SILVER-USD");
     }
 }

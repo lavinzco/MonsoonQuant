@@ -221,6 +221,42 @@ impl LighterMarketStore {
         }
     }
 
+    pub async fn reset_symbol(&self, symbol: &str) {
+        let mut guard = self.books.write().await;
+        if let Some(book) = guard.get_mut(symbol) {
+            book.reset();
+        }
+    }
+
+    /// 检测半边频道掉订阅（如 Lighter 1012 重启后部分频道未回快照，或单频道静默超时），
+    /// 返回需要主动 unsubscribe + subscribe 刷新快照的 `(market_id, symbol, reason)` 列表。
+    pub async fn stale_or_uninitialized_markets(
+        &self,
+        id_to_symbol: &HashMap<u64, String>,
+        now_ms: u64,
+        connected_ms: u64,
+        uninit_grace_ms: u64,
+        silent_ms: u64,
+    ) -> Vec<(u64, String, &'static str)> {
+        let guard = self.books.read().await;
+        let mut out = Vec::new();
+        for (&mid, sym) in id_to_symbol {
+            match guard.get(sym) {
+                Some(book) if book.initialized => {
+                    if now_ms.saturating_sub(book.last_recv_ms) >= silent_ms {
+                        out.push((mid, sym.clone(), "SILENT_CHANNEL"));
+                    }
+                }
+                _ => {
+                    if now_ms.saturating_sub(connected_ms) >= uninit_grace_ms {
+                        out.push((mid, sym.clone(), "UNINITIALIZED_SUBSCRIPTION"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub async fn at_fill(
         &self,
         symbol: &str,
@@ -353,9 +389,17 @@ pub fn resolve_lighter_market_ids(
     for sym in qfex_symbols {
         let upper = sym.trim().to_ascii_uppercase();
         let stripped = upper.strip_suffix("-USD").unwrap_or(&upper);
+        let alias = match stripped {
+            "SILVER" => Some("XAG"),
+            "GOLD" => Some("XAU"),
+            "CL" => Some("WTI"),
+            "BRENT" => Some("BRENTOIL"),
+            _ => None,
+        };
         if let Some(&mid) = active_by_upper
             .get(&upper)
             .or_else(|| active_by_upper.get(stripped))
+            .or_else(|| alias.and_then(|a| active_by_upper.get(a)))
         {
             out.insert(mid, sym.clone());
         } else if let Some(&mid) = fallback_ids.get(sym) {
@@ -483,6 +527,11 @@ pub fn spawn_lighter_ws_task(
                     // 每 2s 主动发一次应用层 ping，确保盘口安静时 ws_age_ms 依然精确反映连接活性
                     let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
                     ping_interval.tick().await;
+                    // 每 10s 巡检单频道订阅健康度，防止 Lighter 1012 重启后部分频道静默断流
+                    let mut sub_health_interval = tokio::time::interval(Duration::from_secs(10));
+                    sub_health_interval.tick().await;
+                    let connected_ms = now_ms();
+                    let mut last_resub_ms: HashMap<u64, u64> = HashMap::new();
                     let idle = tokio::time::sleep(Duration::from_secs(15));
                     tokio::pin!(idle);
 
@@ -497,6 +546,53 @@ pub fn spawn_lighter_ws_task(
                                 let hb = json!({"type": "ping"});
                                 if let Err(e) = ws.send(Message::Text(hb.to_string())).await {
                                     warn!(err = %e, "Lighter WS app ping failed");
+                                    break;
+                                }
+                            }
+                            _ = sub_health_interval.tick() => {
+                                let now = now_ms();
+                                let stale = store
+                                    .stale_or_uninitialized_markets(
+                                        &id_to_symbol,
+                                        now,
+                                        connected_ms,
+                                        10_000,
+                                        90_000,
+                                    )
+                                    .await;
+                                let mut send_failed = false;
+                                for (mid, sym, reason) in stale {
+                                    let cooldown = if reason == "UNINITIALIZED_SUBSCRIPTION" {
+                                        10_000
+                                    } else {
+                                        90_000
+                                    };
+                                    if last_resub_ms
+                                        .get(&mid)
+                                        .is_some_and(|&prev| now.saturating_sub(prev) < cooldown)
+                                    {
+                                        continue;
+                                    }
+                                    last_resub_ms.insert(mid, now);
+                                    warn!(
+                                        symbol = %sym,
+                                        market_id = mid,
+                                        reason,
+                                        "Lighter channel stale/uninitialized; resetting book & resubscribing"
+                                    );
+                                    store.reset_symbol(&sym).await;
+                                    let _ = wake_tx.send(MarketWake::LighterTick { symbol: sym });
+                                    let unsub = json!({"type":"unsubscribe","channel":format!("order_book/{mid}")});
+                                    let resub = json!({"type":"subscribe","channel":format!("order_book/{mid}")});
+                                    if ws.send(Message::Text(unsub.to_string())).await.is_err()
+                                        || ws.send(Message::Text(resub.to_string())).await.is_err()
+                                    {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                if send_failed {
+                                    warn!("Lighter WS resubscribe send failed; reconnecting");
                                     break;
                                 }
                             }
@@ -638,5 +734,58 @@ mod tests {
         assert_eq!(store.fill_returns("X", 3000).await, [None; 3]);
         store.reset_all().await;
         assert_eq!(store.fill_returns("X", 1000).await, [None; 3]);
+    }
+
+    #[test]
+    fn resolve_lighter_market_ids_handles_commodity_aliases() {
+        let raw = json!({
+            "order_book_details": [
+                {"symbol": "XAG", "market_id": 93, "status": "active"},
+                {"symbol": "AMD", "market_id": 138, "status": "active"},
+                {"symbol": "NBIS", "market_id": 189, "status": "active"}
+            ]
+        });
+        let syms = vec![
+            "SILVER-USD".to_string(),
+            "AMD-USD".to_string(),
+            "NBIS-USD".to_string(),
+        ];
+        let map = resolve_lighter_market_ids(&raw, &syms, &HashMap::new());
+        assert_eq!(map.get(&93).map(String::as_str), Some("SILVER-USD"));
+        assert_eq!(map.get(&138).map(String::as_str), Some("AMD-USD"));
+        assert_eq!(map.get(&189).map(String::as_str), Some("NBIS-USD"));
+    }
+
+    #[tokio::test]
+    async fn detects_uninitialized_and_silent_single_channels() {
+        let syms = vec![
+            "AMD-USD".to_string(),
+            "NBIS-USD".to_string(),
+            "SILVER-USD".to_string(),
+        ];
+        let store = LighterMarketStore::new(&syms);
+        let id_map = HashMap::from([
+            (138_u64, "AMD-USD".to_string()),
+            (189_u64, "NBIS-USD".to_string()),
+            (93_u64, "SILVER-USD".to_string()),
+        ]);
+        {
+            let mut books = store.books.write().await;
+            // AMD 正常刷新
+            let amd = books.get_mut("AMD-USD").unwrap();
+            amd.initialized = true;
+            amd.last_recv_ms = 100_000;
+            // NBIS 静默超过 90s（模拟 Lighter 1012 重启后半边频道卡死）
+            let nbis = books.get_mut("NBIS-USD").unwrap();
+            nbis.initialized = true;
+            nbis.last_recv_ms = 5_000;
+            // SILVER 从未初始化
+        }
+        let stale = store
+            .stale_or_uninitialized_markets(&id_map, 100_500, 1_000, 10_000, 90_000)
+            .await;
+        assert_eq!(stale.len(), 2);
+        assert!(stale.iter().any(|(id, s, r)| *id == 189 && s == "NBIS-USD" && *r == "SILENT_CHANNEL"));
+        assert!(stale.iter().any(|(id, s, r)| *id == 93 && s == "SILVER-USD" && *r == "UNINITIALIZED_SUBSCRIPTION"));
     }
 }

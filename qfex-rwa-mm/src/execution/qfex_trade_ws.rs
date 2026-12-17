@@ -99,6 +99,8 @@ pub struct AccountExecutionState {
     seen_trade_order: VecDeque<String>,
     /// 最近订单已记账累计成交量缓存（按 client_order_id / order_id 索引，防撤单竞态漏记尾单）
     recent_order_filled: HashMap<String, Decimal>,
+    // Sum of unique executions, independent of the cumulative order/snapshot watermark.
+    executions: HashMap<String, Decimal>,
     recent_order_keys: VecDeque<String>,
 }
 
@@ -223,6 +225,7 @@ impl AccountExecutionState {
         while self.recent_order_keys.len() > 2048 {
             if let Some(old) = self.recent_order_keys.pop_front() {
                 self.recent_order_filled.remove(&old);
+                self.executions.remove(&old);
             }
         }
     }
@@ -876,7 +879,11 @@ async fn handle_trade_ws_message(
                     "QFEX fill/partial order_response frame"
                 );
             }
-            let (retry_cancel, _) = apply_order_response(&ord, state, event_tx, now, false).await;
+            let (retry_cancel, resync) =
+                apply_order_response(&ord, state, event_tx, now, false).await;
+            if resync {
+                return (Some(ord.symbol.unwrap_or_default()), retry_cancel);
+            }
             if status_up.contains("REJECT")
                 && ord
                     .rejection_reason
@@ -925,7 +932,13 @@ async fn handle_trade_ws_message(
                 } else if (live_partial
                     || matches!(
                         order.status.to_ascii_uppercase().as_str(),
-                        "OPEN" | "NEW" | "PARTIALLY_FILLED" | "PARTIAL" | "PARTIAL_FILL"
+                        "ACK"
+                            | "ACCEPTED"
+                            | "OPEN"
+                            | "NEW"
+                            | "PARTIALLY_FILLED"
+                            | "PARTIAL"
+                            | "PARTIAL_FILL"
                     ))
                     && order
                         .client_order_id
@@ -1043,6 +1056,71 @@ async fn apply_order_response(
             })
         });
 
+    // Tokyo mainnet FILLED carries the size of ONE trade, even if leaves > size.
+    // A cancellation or order query instead describes cumulative progress. Taking
+    // the higher watermark prevents a delayed execution duplicating a snapshot.
+    let execution = !from_snapshot && status_up == "FILLED" && ord.trade_id.is_some();
+    let mut execution_total = None;
+    if execution {
+        let tid = ord.trade_id.as_deref().unwrap();
+        if st.seen_trade_ids.contains(tid) {
+            return (None, false);
+        }
+        let tracked = key.as_ref().and_then(|k| st.active_orders.get(k));
+        let cid = key.as_deref().or(ord.client_order_id.as_deref());
+        let oid = ord
+            .order_id
+            .as_deref()
+            .or_else(|| tracked.and_then(|o| o.order_id.as_deref()));
+        if tracked.is_none() {
+            let ours = cid.is_some_and(|id| id.starts_with("qf-"))
+                || oid.is_some_and(|id| st.recent_order_filled.contains_key(id));
+            if !ours {
+                return (None, false);
+            }
+            if ord.symbol.is_none()
+                || !ord.price.is_some_and(|p| p > Decimal::ZERO)
+                || !ord.side.as_deref().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("BUY") || s.eq_ignore_ascii_case("SELL")
+                })
+            {
+                warn!(%tid,"invalid tail execution; resync required");
+                st.sub_orders = false;
+                return (None, true);
+            }
+        }
+        let Some(qty) = ord.quantity.filter(|q| *q > Decimal::ZERO) else {
+            warn!(%tid,"missing or invalid execution quantity; resync required");
+            st.sub_orders = false;
+            return (None, true);
+        };
+        let prior = [cid, oid]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| st.executions.get(id))
+            .copied()
+            .max()
+            .unwrap_or_default();
+        let total = prior + qty;
+        if ord.quantity_remaining.is_some_and(|q| q < Decimal::ZERO)
+            || tracked.is_some_and(|o| total > o.qty)
+        {
+            warn!(%tid, %total, "inconsistent execution quantity; resync required");
+            st.sub_orders = false;
+            return (None, true);
+        }
+        let ids = [cid.map(str::to_owned), oid.map(str::to_owned)];
+        let booked = st.get_recent_filled(cid, oid);
+        st.set_recent_filled(ids[0].as_deref(), ids[1].as_deref(), booked);
+        for id in ids.into_iter().flatten() {
+            st.executions.insert(id, total);
+        }
+        if total <= booked {
+            st.mark_trade_id_seen(tid);
+        }
+        execution_total = Some(total);
+    }
+
     let mut emit_fill: Option<FillRecord> = None;
     let mut emit_rtt: Option<(ExecOpKind, bool, f64)> = None;
     let mut remove_key = false;
@@ -1065,7 +1143,9 @@ async fn apply_order_response(
 
                 // 检测成交增量（quantity - quantity_remaining 或 FILLED）
                 let total_q = ord.quantity.unwrap_or(tracked.qty);
-                if let Some(cum_filled) = cumulative_fill(total_q, ord.quantity_remaining, &status_up) {
+                if let Some(cum_filled) = execution_total
+                    .or_else(|| cumulative_fill(total_q, ord.quantity_remaining, &status_up))
+                {
                     let fill_qty = cum_filled - tracked.filled_qty;
                     if fill_qty > Decimal::ZERO {
                         let tid = ord.trade_id.clone().unwrap_or_else(|| {
@@ -1180,7 +1260,9 @@ async fn apply_order_response(
             ord.quantity,
         ) {
             // Never infer a full execution from a partial update with missing leaves.
-            let Some(cum_filled) = cumulative_fill(total_q, ord.quantity_remaining, &status_up) else {
+            let Some(cum_filled) = execution_total
+                .or_else(|| cumulative_fill(total_q, ord.quantity_remaining, &status_up))
+            else {
                 warn!(order_id = ?ord.order_id, "ambiguous tail quantity; skipping fill");
                 return (None, false);
             };
@@ -1246,6 +1328,14 @@ async fn apply_order_response(
         }
     }
 
+    // Legacy PARTIAL aliases use cumulative quantity minus leaves.
+    if !from_snapshot && status_up.starts_with("PARTIAL") && ord.trade_id.is_some() {
+        if let Some((cid, oid, cum)) = &filled_update {
+            for id in [cid, oid].into_iter().flatten() {
+                st.executions.insert(id.clone(), *cum);
+            }
+        }
+    }
     let first_fill = key
         .as_ref()
         .and_then(|k| st.active_orders.get(k))
@@ -1620,7 +1710,7 @@ mod tests {
                     "side": "BUY",
                     "status": "FILLED",
                     "price": 60.0,
-                    "quantity": 0.26,
+                    "quantity": 0.06,
                     "quantity_remaining": 0.0,
                     "trade_id": "t-part-2",
                     "type": "ALO"
@@ -1642,7 +1732,7 @@ mod tests {
                     "side": "BUY",
                     "status": "FILLED",
                     "price": 60.0,
-                    "quantity": 0.26,
+                    "quantity": 0.06,
                     "quantity_remaining": 0.0,
                     "trade_id": "t-part-2",
                     "type": "ALO"
@@ -1680,7 +1770,7 @@ mod tests {
                     "side": "BUY",
                     "status": "FILLED",
                     "price": 85.71,
-                    "quantity": 0.176,
+                    "quantity": 0.080,
                     "quantity_remaining": 0.096,
                     "trade_id": "t-pf-1",
                     "type": "ALO"
@@ -1703,7 +1793,7 @@ mod tests {
                     "side": "BUY",
                     "status": "FILLED",
                     "price": 85.71,
-                    "quantity": 0.176,
+                    "quantity": 0.096,
                     "quantity_remaining": 0.0,
                     "trade_id": "t-pf-2",
                     "type": "ALO"
@@ -1763,7 +1853,7 @@ mod tests {
                     "side": "BUY",
                     "status": "FILLED",
                     "price": 57.90,
-                    "quantity": 0.26,
+                    "quantity": 0.08,
                     "quantity_remaining": 0.0,
                     "trade_id": "t-alias-2",
                     "type": "ALO"
@@ -1798,7 +1888,7 @@ mod tests {
             order.last_update_ms = 1;
         }
         let order = json!({"client_order_id":"qf-MSTR","order_id":"ex1","symbol":"MSTR",
-            "quantity":2,"quantity_remaining":1,"status":"FILLED","trade_id":"t1"});
+            "quantity":1,"quantity_remaining":1,"status":"FILLED","trade_id":"t1"});
         for msg in [json!({"order_response":order}), json!({"orders":[order]})] {
             let (resync, retry) =
                 handle_trade_ws_message(&msg, &handle.state, &Arc::default(), &tx).await;
@@ -1853,5 +1943,148 @@ mod tests {
         let (resync, _) = handle_trade_ws_message(&msg, &handle.state, &Arc::default(), &tx).await;
         assert_eq!(resync.as_deref(), Some("MSTR"));
         assert!(!handle.state.read().await.is_ready_to_quote(now_ms()));
+    }
+
+    #[tokio::test]
+    async fn late_execution_after_cancel_does_not_duplicate_cumulative_progress() {
+        let (handle, _rx) = fixture().await;
+        let (tx, mut rx) = broadcast::channel(16);
+        for (status, qty, tid) in [("CANCELLED", 2, None), ("FILLED", 1, Some("late"))] {
+            let msg = json!({"order_response":{"symbol":"MSTR","client_order_id":"qf-MSTR",
+                "side":"BUY","quantity":qty,"quantity_remaining":1,"price":10,"status":status,"trade_id":tid}});
+            handle_trade_ws_message(&msg, &handle.state, &Arc::default(), &tx).await;
+        }
+        assert_eq!(handle.state.read().await.position_qty("MSTR"), Decimal::ONE);
+        assert!(matches!(rx.try_recv(), Ok(ExecEvent::Fill(_))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn tokyo_20261216_replay() {
+        // Sanitized in wire order: order, trade, market, side, status, price, size, leaves.
+        type Row = (
+            u32,
+            Option<u32>,
+            String,
+            String,
+            String,
+            Decimal,
+            Decimal,
+            Decimal,
+        );
+        let rows: Vec<Row> =
+            serde_json::from_str(include_str!("../../tests/fixtures/tokyo_20261216.json")).unwrap();
+        let (handle, _commands) = fixture().await;
+        handle.state.write().await.active_orders.clear();
+        let (tx, mut events) = broadcast::channel(16);
+        let mut seen = HashSet::new();
+        let mut cash = HashMap::<String, Decimal>::new();
+        let mut count = 0;
+        for (oid, tid, sym, side, status, price, qty, leaves) in rows {
+            let cid = format!("qf-test-{oid}");
+            if seen.insert(oid) {
+                handle
+                    .send_place_alo(
+                        sym.clone(),
+                        side.clone(),
+                        price,
+                        qty + leaves,
+                        cid.clone(),
+                        false,
+                    )
+                    .await;
+                assert!(handle.state.read().await.active_orders.contains_key(&cid));
+            }
+            let frame = json!({"order_response":{"client_order_id":cid,"order_id":format!("ord-{oid}"),
+                "trade_id":tid,"symbol":sym,"side":side,"status":status,"price":price,
+                "quantity":qty,"quantity_remaining":leaves,"type":"ALO"}});
+            for repeat in [false, true] {
+                let (resync, _) =
+                    handle_trade_ws_message(&frame, &handle.state, &Arc::default(), &tx).await;
+                assert!(resync.is_none(), "{frame}");
+                let mut received = 0;
+                while let Ok(event) = events.try_recv() {
+                    if let ExecEvent::Fill(fill) = event {
+                        assert_eq!(fill.qty, qty, "{frame}");
+                        assert_eq!(fill.trade_id, tid.unwrap().to_string());
+                        let sign = if fill.side == "BUY" {
+                            -Decimal::ONE
+                        } else {
+                            Decimal::ONE
+                        };
+                        *cash.entry(fill.symbol).or_default() += sign * fill.qty * fill.price;
+                        received += 1;
+                        count += 1;
+                    }
+                }
+                assert_eq!(
+                    received,
+                    usize::from(!repeat && status == "FILLED"),
+                    "{frame}"
+                );
+            }
+        }
+        assert_eq!(count, 122);
+        assert_eq!(cash["MSTR-USD"], Decimal::new(-22501, 4));
+        assert_eq!(cash["NBIS-USD"], Decimal::new(65595, 5));
+        let st = handle.state.read().await;
+        assert!(st.active_orders.is_empty());
+        for sym in ["MSTR-USD", "NBIS-USD"] {
+            assert!(st.position_qty(sym).is_zero());
+            assert!(st.audits[sym].ledger.is_zero());
+        }
+    }
+
+    #[tokio::test]
+    async fn all_orders_ack_reconciles_known_and_blocks_orphan() {
+        let (handle, _rx) = fixture().await;
+        let (tx, _) = broadcast::channel(8);
+        let msg = |cid: &str, oid: &str| {
+            json!({"all_orders_response":{"orders":[{
+                "client_order_id":cid,"order_id":oid,"symbol":"MSTR","status":"ACK",
+                "quantity":2,"quantity_remaining":2,"trade_id":null
+            }]}})
+        };
+        let (resync, _) =
+            handle_trade_ws_message(&msg("qf-MSTR", "1"), &handle.state, &Arc::default(), &tx)
+                .await;
+        assert!(resync.is_none());
+        assert_eq!(
+            handle.state.read().await.active_orders["qf-MSTR"].state,
+            LocalOrderState::Open
+        );
+        let (resync, _) =
+            handle_trade_ws_message(&msg("qf-other", "2"), &handle.state, &Arc::default(), &tx)
+                .await;
+        assert!(resync.is_some());
+        assert!(!handle.state.read().await.sub_orders);
+    }
+
+    #[tokio::test]
+    async fn query_before_late_execution_does_not_charge_twice() {
+        let (handle, _rx) = fixture().await;
+        let (tx, mut rx) = broadcast::channel(8);
+        let order = json!({"client_order_id":"qf-MSTR","order_id":"1","symbol":"MSTR",
+            "side":"BUY","price":10,"status":"ACK","quantity":2,"quantity_remaining":1});
+        handle_trade_ws_message(
+            &json!({"all_orders_response":{"orders":[order]}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        for (id, rem) in [(1, 1), (2, 0)] {
+            let frame = json!({"order_response":{"client_order_id":"qf-MSTR","order_id":"1",
+                "symbol":"MSTR","side":"BUY","price":10,"status":"FILLED","trade_id":id,
+                "quantity":1,"quantity_remaining":rem}});
+            handle_trade_ws_message(&frame, &handle.state, &Arc::default(), &tx).await;
+        }
+        let mut fills = vec![];
+        while let Ok(ev) = rx.try_recv() {
+            if let ExecEvent::Fill(fill) = ev {
+                fills.push((fill.from_snapshot, fill.qty));
+            }
+        }
+        assert_eq!(fills, vec![(true, Decimal::ONE), (false, Decimal::ONE)]);
     }
 }
