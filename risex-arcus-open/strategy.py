@@ -15,8 +15,8 @@ import datetime
 import logging
 import math
 import statistics
-from collections import deque
-from dataclasses import dataclass
+from collections import Counter, deque
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from typing import Any, Protocol
 
@@ -138,6 +138,16 @@ def _is_price_aligned(p1: float, p2: float, max_rel_dev: float) -> bool:
     return abs(p1 - p2) / min(p1, p2) <= max_rel_dev
 
 
+@dataclass
+class _EntryStats:
+    outcomes: Counter[str] = field(default_factory=Counter)
+    anchor_bps: float | None = None
+    zero_qty: int = 0
+    max_abs_dev_bps: float | None = None
+    max_persist_s: float | None = None
+    max_persisted_net_bps: float | None = None
+
+
 class UsOpenLiveEngine:
     def __init__(
         self,
@@ -175,6 +185,47 @@ class UsOpenLiveEngine:
         self.session_trades = 0
         self.closed_trades: list[dict] = []
         self._tasks: set[asyncio.Task[None]] = set()
+        self._stats: dict[str, _EntryStats] = {}
+        self._window_start: int | None = None
+        self._last_report = 0
+
+    def _observe_window(self, now: int, start: int, end: int) -> bool:
+        sec = now // 1_000_000_000
+        if not self.telemetry or not start <= sec % 86400 <= end:
+            return False
+        epoch = sec - sec % 86400 + start
+        if self._window_start != epoch:
+            self._window_start = epoch
+            self._stats = {s: _EntryStats(anchor_bps=self._cached_mu[s]) for s in self.active_symbols}
+            self._last_report = epoch
+        return True
+
+    def report_entries(self, *, shutdown: bool = False) -> None:
+        if not self.telemetry:
+            return
+        now = self._clock_ns()
+        active = self._observe_window(now, *self._window_bounds(now))
+        sec = now // 1_000_000_000
+        if not self._stats or (active and not shutdown and sec - self._last_report < 30):
+            return
+        self._last_report = sec
+        try:
+            for sym, stats in self._stats.items():
+                self.telemetry.write("entry_diagnostics", {
+                    "symbol": sym, "window_start_utc_s": self._window_start,
+                    "phase": "shutdown" if shutdown else "progress" if active else "end",
+                    "config": asdict(self.cfg), "anchor_bps": stats.anchor_bps,
+                    "zero_qty": stats.zero_qty,
+                    "updates": sum(stats.outcomes.values()), "outcomes": dict(stats.outcomes),
+                    "max_abs_dev_bps": stats.max_abs_dev_bps,
+                    "max_persist_s": stats.max_persist_s,
+                    "max_persisted_net_bps": stats.max_persisted_net_bps,
+                })
+        except OSError:
+            log.exception("Cannot write entry diagnostics")
+        if not active or shutdown:
+            self._stats.clear()
+            self._window_start = None
 
     def get_anchors(self) -> dict[str, float]:
         return {s: mu for s, mu in self._cached_mu.items() if mu is not None}
@@ -249,6 +300,11 @@ class UsOpenLiveEngine:
         bk_rx = self.risex.books.get(sym)
         bk_ax = self.arcus.books.get(sym)
         st = self._state[sym]
+        w_start, w_end = self._window_bounds(now)
+        in_window = w_start <= (now // 1_000_000_000) % 86400 <= w_end
+        stats = self._stats[sym] if self._observe_window(now, w_start, w_end) else None
+        if stats and st.status != "FLAT":
+            stats.outcomes[st.status] += 1
 
         # 1) ALWAYS evaluate OPEN & RESIDUAL exits BEFORE entry-only freshness/alignment filters!
         if st.status == "OPEN":
@@ -287,17 +343,20 @@ class UsOpenLiveEngine:
 
         # 2) Entry-quality filters (only for anchor sampling and FLAT entry evaluation)
         if bk_rx is None or bk_ax is None or not bk_rx.valid or not bk_ax.valid:
+            if stats:
+                stats.outcomes["risex_invalid" if not bk_rx or not bk_rx.valid else "arcus_invalid"] += 1
             return
         max_age_ns = int(self.cfg.max_book_age_s * 1e9)
         if (now - bk_rx.local_ts_ns) > max_age_ns or (now - bk_ax.local_ts_ns) > max_age_ns:
+            if stats:
+                stats.outcomes["risex_stale" if now - bk_rx.local_ts_ns > max_age_ns else "arcus_stale"] += 1
             return
         if not _is_price_aligned(bk_rx.mid, bk_ax.mid, self.cfg.max_price_align_dev):
+            if stats:
+                stats.outcomes["misaligned"] += 1
             return
 
         basis = (bk_rx.mid / bk_ax.mid - 1.0) * 10_000.0
-        sec_of_day = int((now // 1_000_000_000) % 86_400)
-        w_start, w_end = self._window_bounds(now)
-        in_window = w_start <= sec_of_day <= w_end
 
         # Update causal 10s anchor ONLY outside active open-auction spike window
         sec10 = now // 10_000_000_000
@@ -310,10 +369,16 @@ class UsOpenLiveEngine:
 
         mu = self._cached_mu[sym]
         if mu is None:
+            if stats:
+                stats.outcomes["anchor_missing"] += 1
             return
 
         dev = basis - mu
+        if stats:
+            stats.max_abs_dev_bps = max(stats.max_abs_dev_bps or 0, abs(dev))
         if not in_window or now < st.cooldown_until_ns or self.session_trades >= self.cfg.max_trades_per_session:
+            if stats:
+                stats.outcomes["cooldown" if now < st.cooldown_until_ns else "trade_cap"] += 1
             st.persist_count = 0
             return
 
@@ -326,9 +391,19 @@ class UsOpenLiveEngine:
             else:
                 st.persist_count += 1
             held_persist = (now - st.persist_start_ns) / 1e9
+            if stats:
+                stats.max_persist_s = max(stats.max_persist_s or 0, held_persist)
+                if st.persist_count < self.cfg.persist_min_ticks:
+                    stats.outcomes["persist_ticks"] += 1
+                elif held_persist < self.cfg.persist_min_s:
+                    stats.outcomes["persist_time"] += 1
             if st.persist_count >= self.cfg.persist_min_ticks and held_persist >= self.cfg.persist_min_s:
                 rt_spd = bk_rx.spread_bps + bk_ax.spread_bps
                 net_edge = abs(dev) - rt_spd
+                if stats:
+                    if stats.max_persisted_net_bps is None or net_edge > stats.max_persisted_net_bps:
+                        stats.max_persisted_net_bps = net_edge
+                    stats.outcomes["passed" if net_edge >= self.cfg.net_edge_min_bps else "net_edge"] += 1
                 if net_edge >= self.cfg.net_edge_min_bps:
                     # Synchronously reserve slot & transition to ENTERING BEFORE spawning task
                     # so buffered frames for other symbols cannot bypass max_trades_per_session!
@@ -337,6 +412,8 @@ class UsOpenLiveEngine:
                     st.persist_count = 0
                     self._spawn(self._enter_pair(sym, st, -sgn, mu, dev, bk_rx, bk_ax))
         else:
+            if stats:
+                stats.outcomes["deviation"] += 1
             st.persist_count = 0
 
     def _spawn(self, coro) -> None:
@@ -441,6 +518,8 @@ class UsOpenLiveEngine:
         ax_spec = self.arcus.specs[sym]
         qty = compute_common_qty(self.cfg.notional_usd, bk_ax.mid, rx_spec, ax_spec)
         if qty <= 0:
+            if sym in self._stats:
+                self._stats[sym].zero_qty += 1
             log.warning("[%s] Computed qty=0 for notional=$%.2f; skipping", sym, self.cfg.notional_usd)
             self.session_trades = max(0, self.session_trades - 1)
             st.status = "FLAT"

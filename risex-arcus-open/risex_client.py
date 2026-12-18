@@ -129,6 +129,9 @@ class RiseXExecClient:
         self.books: dict[str, BookTop] = {}
         self.connected = asyncio.Event()
         self._sdk: Any = None
+        # One writer per account. Place and cancel share the same permit bitmap.
+        self._nonce_lock = asyncio.Lock()
+        self._last_nonce: tuple[int, int] | None = None
         self._account_address: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._stop = False
@@ -299,6 +302,24 @@ class RiseXExecClient:
         except Exception:
             return None
 
+    async def _reserve_nonce(self):
+        from risex._signing import MAX_BITMAP_INDEX
+        from risex.models import NonceState
+
+        # Fetch concurrently, reserve atomically. Never recycle a slot on timeout.
+        state = await self._sdk.get_nonce_state()
+        anchor, index = int(state.nonce_anchor), state.current_bitmap_index
+        if index > MAX_BITMAP_INDEX:
+            anchor, index = anchor + 1, 0
+        async with self._nonce_lock:
+            if self._last_nonce and (anchor, index) <= self._last_nonce:
+                anchor, index = self._last_nonce
+                index += 1
+                if index > MAX_BITMAP_INDEX:
+                    anchor, index = anchor + 1, 0
+            self._last_nonce = anchor, index
+            return NonceState(nonce_anchor=str(anchor), current_bitmap_index=index)
+
     async def place_order(
         self,
         symbol: str,
@@ -314,6 +335,7 @@ class RiseXExecClient:
         if self._sdk is None:
             raise RuntimeError("RiseXExecClient not authenticated")
         from risex import OrderType, Side, TimeInForce
+        from risex.exceptions import RiseXAPIError
 
         spec = self.specs[symbol]
         side_u = side.upper()
@@ -334,22 +356,29 @@ class RiseXExecClient:
         pre_pos = None if is_post_only else await self._get_signed_position(spec.market_id)
 
         t0 = time.monotonic()
-        try:
-            res = await asyncio.wait_for(
-                self._sdk.place_order(
-                    market_id=spec.market_id,
-                    side=rx_side,
-                    size_steps=size_steps,
-                    price_ticks=price_ticks,
-                    order_type=OrderType.LIMIT,
-                    time_in_force=rx_tif,
-                    post_only=is_post_only,
-                    reduce_only=reduce_only,
-                ),
-                timeout=timeout_s,
+
+        async def submit():
+            nonce = await self._reserve_nonce()
+            log.info("RISEx permit %s %s anchor=%s index=%s", symbol, side_u,
+                     nonce.nonce_anchor, nonce.current_bitmap_index)
+            return await self._sdk.place_order(
+                market_id=spec.market_id, side=rx_side, size_steps=size_steps,
+                price_ticks=price_ticks, order_type=OrderType.LIMIT,
+                time_in_force=rx_tif, post_only=is_post_only,
+                reduce_only=reduce_only, nonce=nonce,
             )
-        except asyncio.TimeoutError:
-            # Broadcast may have landed on-chain; NEVER treat timeout as confirmed 0 fill!
+
+        try:
+            res = await asyncio.wait_for(submit(), timeout=timeout_s)
+        except (asyncio.TimeoutError, RiseXAPIError) as exc:
+            rejected = (
+                isinstance(exc, RiseXAPIError) and exc.status == 400
+                and exc.path == "/v1/orders/place"
+                and "permit nonce already used or stale" in str(exc.message).lower()
+            )
+            # Only an explicit revert proves zero fill. Never replay an uncertain POST.
+            error = "submit_timeout" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            log.warning("RISEx %s submit: %s", symbol, error)
             return OrderExecutionResult(
                 venue="risex",
                 symbol=symbol,
@@ -359,11 +388,11 @@ class RiseXExecClient:
                 filled_qty=Decimal("0"),
                 avg_price=Decimal("0"),
                 fee_usd=Decimal("0"),
-                status="UNKNOWN",
+                status="REJECTED" if rejected else "UNKNOWN",
                 ack_rtt_ms=(time.monotonic() - t0) * 1000.0,
                 fill_rtt_ms=(time.monotonic() - t0) * 1000.0,
                 expected_ref_price=expected_ref_price,
-                error="submit_timeout",
+                error=error,
             )
 
         ack_rtt_ms = (time.monotonic() - t0) * 1000.0
@@ -493,5 +522,6 @@ class RiseXExecClient:
             raise RuntimeError("RiseXExecClient not authenticated")
         spec = self.specs[symbol]
         t0 = time.monotonic()
-        await self._sdk.cancel_order(market_id=spec.market_id, order_id=order_id)
+        await self._sdk.cancel_order(market_id=spec.market_id, order_id=order_id,
+                                     nonce=await self._reserve_nonce())
         return (time.monotonic() - t0) * 1000.0

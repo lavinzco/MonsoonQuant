@@ -144,6 +144,7 @@ async def run(args: argparse.Namespace) -> None:
                 await asyncio.wait_for(stop_event.wait(), timeout=1.0)
             except asyncio.TimeoutError:
                 engine.check_timers()
+                engine.report_entries()
                 if time.monotonic() - last_hb >= args.status_interval_s:
                     last_hb = time.monotonic()
                     anchors = engine.get_anchors()
@@ -178,6 +179,7 @@ async def run(args: argparse.Namespace) -> None:
                 encoding="utf-8",
             )
         await asyncio.gather(rx.close(), ax.close())
+        engine.report_entries(shutdown=True)
         telemetry.close()
         log.info("Shutdown complete. Closed trades: %d", len(engine.closed_trades))
 

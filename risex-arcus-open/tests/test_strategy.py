@@ -88,6 +88,103 @@ def _specs(syms=("NVDA",)) -> tuple[dict[str, MarketSpec], dict[str, MarketSpec]
 
 
 class TestAuditRegressions(unittest.TestCase):
+    def test_shared_permit_slots_and_nonce_revert(self):
+        from risex.exceptions import RiseXAPIError
+        from unittest.mock import AsyncMock
+
+        async def run():
+            symbols = ("CRCL", "MU", "MSTR")
+            rs, ars = _specs(symbols)
+            rx = RiseXExecClient(rs)
+            rx._get_signed_position = AsyncMock(return_value=Decimal(0))
+            seen = []
+
+            async def record(*, nonce, **kwargs):
+                seen.append((int(nonce.nonce_anchor), nonce.current_bitmap_index))
+                await asyncio.sleep(0)
+                return SimpleNamespace(order_id="1", tx_hash="a", sc_order_id="2")
+
+            rx._sdk = SimpleNamespace(
+                get_nonce_state=AsyncMock(return_value=SimpleNamespace(nonce_anchor="2", current_bitmap_index=206)),
+                place_order=record, cancel_order=record,
+            )
+            await asyncio.gather(*(rx.place_order(s, "BUY", Decimal(100), Decimal(1), tif="ALO")
+                                   for s in symbols), rx.cancel_order("MU", "1"))
+            self.assertEqual(sorted(seen), [(2, 206), (2, 207), (3, 0), (3, 1)])
+
+            msg = "PlaceOrder reverted: permit nonce already used or stale (anchor=2, index=10)"
+            for error, expected in [
+                (RiseXAPIError(msg, 400, "/v1/orders/place"), "FLAT"),
+                (RiseXAPIError(msg, 500, "/v1/orders/place"), "RECONCILE_REQUIRED"),
+                (RiseXAPIError("other", 400, "/v1/orders/place"), "RECONCILE_REQUIRED"),
+                (asyncio.TimeoutError(), "RECONCILE_REQUIRED"),
+            ]:
+                rx._sdk.place_order = AsyncMock(side_effect=error)
+                ax = FakeVenue("arcus", ars)
+                eng = UsOpenLiveEngine(StrategyConfig(symbols=symbols, dry_run=False), rx, ax)
+                st = eng._state["MSTR"]
+                st.status = "ENTERING"
+                book = BookTop("arcus", "MSTR", 99.99, 1, 100.01, 1, 1)
+                await eng._enter_pair("MSTR", st, 1, 0, -40, book, book)
+                self.assertEqual(st.status, expected)
+                rx._sdk.place_order.assert_awaited_once()
+                if expected == "FLAT":
+                    self.assertEqual(len(ax.orders), 2)
+                    self.assertEqual(ax.orders[1]["side"], "BUY")
+                    self.assertTrue(ax.orders[1]["reduce_only"])
+                    self.assertEqual(ax.orders[1]["qty"], ax.orders[0]["qty"])
+                else:
+                    self.assertEqual(len(ax.orders), 1)
+
+        asyncio.run(run())
+
+    def test_entry_diagnostics_count_first_blocker_and_silent_symbols(self):
+        symbols = ("NVDA", "MU")
+        rs, ars = _specs(symbols)
+        rx, ax = FakeVenue("risex", rs), FakeVenue("arcus", ars)
+        cfg = StrategyConfig(symbols=symbols, window_start_utc_sec=100, window_end_utc_sec=400)
+        t = [99_000_000_000]
+        events = []
+        sink = SimpleNamespace(write=lambda event, row: events.append((event, row)))
+        eng = UsOpenLiveEngine(cfg, rx, ax, sink, {"NVDA": 0.0}, lambda: t[0])
+
+        def tick(mid, spread=0.02):
+            rx.books["NVDA"] = BookTop("risex", "NVDA", mid-spread/2, 1, mid+spread/2, 1, t[0])
+            eng.on_book(rx.books["NVDA"])
+
+        tick(100)
+        eng.report_entries()
+        self.assertFalse(events)
+        t[0] = 100_000_000_000
+        tick(100)
+        ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 1, 100.01, 1, 0)
+        tick(100)
+        ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 1, 100.01, 1, t[0])
+        tick(103)
+        tick(100)
+        tick(100.4)
+        tick(100.4)
+        t[0] += 1_000_000_000
+        tick(100.4, 0.3)
+        t[0] = 130_000_000_000
+        eng.report_entries()
+        self.assertEqual(events[0][0], "entry_diagnostics")
+        row = events[0][1]
+        self.assertEqual(row["outcomes"], {
+            "arcus_invalid": 1, "arcus_stale": 1, "misaligned": 1, "deviation": 1,
+            "persist_ticks": 1, "persist_time": 1, "net_edge": 1,
+        })
+        self.assertAlmostEqual(row["max_abs_dev_bps"], 40)
+        self.assertLess(row["max_persisted_net_bps"], 20)
+        self.assertEqual(events[1][1]["updates"], 0)
+        t[0] = 401_000_000_000
+        eng.report_entries()
+        eng.report_entries()
+        self.assertEqual(len(events), 4)
+        self.assertEqual(events[2][1]["phase"], "end")
+        self.assertEqual(events[2][1]["updates"], 7)
+        self.assertFalse(rx.orders or ax.orders)
+
     # Finding #14: strict IOC slippage cap (never overshoot cap by a tick)
     def test_strict_ioc_slippage_cap(self) -> None:
         rx_s, ax_s = _specs()
@@ -328,6 +425,9 @@ class TestAuditRegressions(unittest.TestCase):
 
             class StubSDK:
                 info = StubInfo()
+
+                async def get_nonce_state(self):
+                    return SimpleNamespace(nonce_anchor="2", current_bitmap_index=10)
 
                 async def place_order(self, **kwargs):
                     return SimpleNamespace(order_id="777", tx_hash="0x1", sc_order_id="1")
