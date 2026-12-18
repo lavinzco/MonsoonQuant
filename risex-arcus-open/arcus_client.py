@@ -541,6 +541,8 @@ class ArcusClient:
         tif_u = tif.upper()
         cid = f"open-{symbol.lower()}-{uuid.uuid4().hex[:12]}"
         ts_ns = now_ns()
+        if self.creds.env == "mainnet" and GOOD_TIL_AHEAD_US <= 31 * 86_400 * 1_000_000:
+            raise ValueError("Arcus mainnet expiry requires a full month plus clock margin")
         good_til_us = (ts_ns // 1_000) + GOOD_TIL_AHEAD_US
 
         sign_payload = self.signer.build_place_payload(

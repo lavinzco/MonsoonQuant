@@ -4,7 +4,7 @@ Pre-open smoke test for AWS deployment:
 2. Prints real-time risex - arcus basis (bps) & combined spreads
 3. Verifies authenticated balances & open positions on both venues
 4. Optional --live-tiny-test: places & immediately cancels a far-from-mid post-only order
-   on BOTH venues (zero fill risk) to measure real AWS end-to-end RTT before 22:30 CST!
+   on BOTH venues (fills remain possible) to measure real AWS end-to-end RTT before 22:30 CST!
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from decimal import Decimal
 from dotenv import load_dotenv
 
 from arcus_client import ArcusClient, ArcusCredentials, fetch_arcus_markets, resolve_arcus_urls
+from probe_receipts import definite_reject, reason, receipt
 from common import DEFAULT_SYMBOLS, compute_common_qty, floor_to_step
 from risex_client import RISEX_REST_URL, RiseXCredentials, RiseXExecClient, fetch_risex_markets
 
@@ -95,10 +96,18 @@ async def run_smoke(args: argparse.Namespace) -> None:
                 print(f"\n=== LIVE POST-ONLY RTT BENCHMARK ({test_sym} BUY qty={qty} @ -5% below bid) ===")
 
                 ax_res = await ax.place_order(test_sym, "BUY", ax_px, qty, tif="ALO")
+                if definite_reject(ax_res):
+                    receipt("place", ax_res.client_id, status=ax_res.status, ms=ax_res.ack_rtt_ms,
+                            code=ax_res.raw.get("status"), reason=reason(ax_res.raw))
+                    raise RuntimeError("Arcus rejected probe, skipping cancellation and RISEx order")
                 ax_c_status, ax_c_rtt = await ax.cancel_by_client_id(test_sym, ax_res.client_id)
+                if ax_res.status != "ACKED" or ax_c_status not in (200, 202):
+                    raise RuntimeError("Arcus probe uncertain, verify orders and positions")
                 print(f"  Arcus: place status={ax_res.status} rtt={ax_res.ack_rtt_ms:.1f}ms | cancel status={ax_c_status} rtt={ax_c_rtt:.1f}ms")
 
                 rx_res = await rx.place_order(test_sym, "BUY", rx_px, qty, tif="ALO", post_only=True)
+                if rx_res.status != "ACKED" or not rx_res.order_id:
+                    raise RuntimeError("RISEx probe uncertain, verify orders and positions")
                 rx_c_rtt = await rx.cancel_order(test_sym, rx_res.order_id)
                 print(f"  RISEx: place status={rx_res.status} order_id={rx_res.order_id} rtt={rx_res.ack_rtt_ms:.1f}ms | cancel rtt={rx_c_rtt:.1f}ms")
     finally:
@@ -114,7 +123,10 @@ def main() -> None:
     p.add_argument("--public-only", action="store_true", help="Skip auth / balance checks")
     p.add_argument("--live-tiny-test", action="store_true", help="Place+cancel far-from-mid post-only order to measure RTT")
     p.add_argument("--test-symbol", default="NVDA")
+    p.add_argument("--confirm-mainnet", action="store_true")
     args = p.parse_args()
+    if args.live_tiny_test and not args.confirm_mainnet:
+        p.error("--live-tiny-test requires --confirm-mainnet")
     asyncio.run(run_smoke(args))
 
 

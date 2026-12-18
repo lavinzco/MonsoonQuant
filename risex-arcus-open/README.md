@@ -33,14 +33,16 @@ cp .env.example .env
 # 第一步：仅查行情、余额与持仓（不下单）
 python smoke_test.py --notional 60
 
-# 第二步：远价挂撤 RTT 实测（买一价下方 -5% 挂 post-only 后立即撤单，0 成交风险）
-python smoke_test.py --notional 60 --live-tiny-test --test-symbol NVDA
+# 第二步：远价挂撤 RTT 实测（买一价下方 -5% 挂 post-only 后立即撤单，仍有成交风险）
+python smoke_test.py --notional 60 --live-tiny-test --confirm-mainnet --test-symbol NVDA
 ```
 
 确认：
 - 两所余额充足、当前无意外残留持仓；
 - 8 个标的实时基差正常（通常 `+10 ~ +18 bps`）；
 - 记录 AWS 实例到 Arcus / RISEx 的实测下单/撤单 RTT。
+
+单次 BTC 挂撤探测使用 `python latency_once.py --live --confirm-mainnet`，会向 RISEx 和 Arcus 发送真实订单，每所最多一笔开仓委托，单笔名义金额上限 10 USDC。仅限获得实盘授权后运行。Arcus 使用客户端默认 40 天有效期，断线后订单可能仍然有效。若未确认终态，请立即核对交易所挂单和持仓。网关响应、拒单和订单频道状态分开记录在本地 `arcus_latency_receipts.jsonl`，撤单请求被接受不代表订单已经撤销。
 
 ### 3. 启动开盘实盘（建议最晚 `22:15 CST` / `14:15 UTC` 启动，留足 15 分钟预热基差锚）
 
