@@ -1,0 +1,5 @@
+eth-account==0.14.0
+eth-utils==6.0.0
+httpx==0.29.0
+msgpack==1.2.4
+websockets==17.4
