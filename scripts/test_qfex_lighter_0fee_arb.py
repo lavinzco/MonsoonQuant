@@ -223,6 +223,168 @@ class TestQfexLighterArb(unittest.TestCase):
             if old_env is not None:
                 os.environ["MAINNET_LIVE"] = old_env
 
+    def test_qfex_trade_ws_readiness_and_error_clearing(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                st = make_state(warmup_secs=1.0)
+                st.cfg.mode = "live"
+                st.cfg.out_dir = Path(td)
+                engine = arb.QfexLighterArbEngine(st.cfg, {st.symbol: st})
+                engine.qfex_trade_ws = object()  # 非空占位
+
+                # 未鉴权、未完成 order_responses/positions 订阅前严禁报价
+                self.assertFalse(engine.qfex_trade_ready())
+                engine._handle_qfex_trade_msg({"authenticated": True})
+                self.assertFalse(engine.qfex_trade_ready())
+                engine._handle_qfex_trade_msg({"subscribed": "order_responses"})
+                self.assertFalse(engine.qfex_trade_ready())
+                engine._handle_qfex_trade_msg({"subscribed": "positions"})
+                self.assertTrue(engine.qfex_trade_ready())
+
+                # 模拟 add_order 被拒：本地挂单必须立即清理，不能卡死
+                st.bid_order = arb.RestingOrder(
+                    client_order_id="qf_sndk_rej_1",
+                    symbol="SNDK-USD",
+                    side="BUY",
+                    price=99.98,
+                    qty=0.4,
+                    is_unwinding=False,
+                    decision_edge_bps=2.0,
+                    decision_basis_bps=0.0,
+                    placed_mono=10.0,
+                )
+                engine._handle_qfex_trade_msg({
+                    "err": {
+                        "error_code": "POST_ONLY_REJECT",
+                        "message": "would cross",
+                        "incoming_message": {
+                            "type": "add_order",
+                            "params": {"symbol": "SNDK-USD", "client_order_id": "qf_sndk_rej_1"},
+                        },
+                    }
+                })
+                self.assertIsNone(st.bid_order)
+
+                # subscribe 报错必须立刻阻断报价
+                engine._handle_qfex_trade_msg({
+                    "err": {
+                        "error_code": "INVALID_CHANNEL",
+                        "message": "unknown channel",
+                        "incoming_message": {"type": "subscribe", "params": {"channels": ["orders"]}},
+                    }
+                })
+                self.assertFalse(engine.qfex_trade_ready())
+
+        asyncio.run(_run())
+
+    def test_qfex_partial_fill_trade_id_and_snapshot_reconcile(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                st = make_state(warmup_secs=1.0)
+                st.cfg.out_dir = Path(td)
+                st.q_book = arb.QfexBbo(99.98, 1.0, 100.02, 1.0, ts_mono=10.0)
+                st.l_book.apply_update([(100.00, 10.0)], [(100.02, 10.0)], True, ts_mono=10.0)
+                engine = arb.QfexLighterArbEngine(st.cfg, {st.symbol: st})
+
+                st.bid_order = arb.RestingOrder(
+                    client_order_id="qf_sndk_p1",
+                    symbol="SNDK-USD",
+                    side="BUY",
+                    price=99.98,
+                    qty=0.4,
+                    is_unwinding=False,
+                    decision_edge_bps=2.0,
+                    decision_basis_bps=0.0,
+                    placed_mono=10.0,
+                )
+
+                # 1. 东京主网部分成交：status=FILLED + trade_id + quantity=单笔量(0.15) + remaining=0.25
+                engine._handle_qfex_trade_msg({
+                    "order_response": {
+                        "symbol": "SNDK-USD",
+                        "client_order_id": "qf_sndk_p1",
+                        "order_id": "ex-100",
+                        "side": "BUY",
+                        "status": "FILLED",
+                        "price": 99.98,
+                        "quantity": 0.15,
+                        "quantity_remaining": 0.25,
+                        "trade_id": "t-1",
+                    }
+                })
+                # 重复 trade_id 必须去重
+                engine._handle_qfex_trade_msg({
+                    "order_response": {
+                        "symbol": "SNDK-USD",
+                        "client_order_id": "qf_sndk_p1",
+                        "order_id": "ex-100",
+                        "side": "BUY",
+                        "status": "FILLED",
+                        "price": 99.98,
+                        "quantity": 0.15,
+                        "quantity_remaining": 0.25,
+                        "trade_id": "t-1",
+                    }
+                })
+                await asyncio.gather(*list(engine._hedge_tasks))
+                self.assertEqual(engine.fill_count, 1)
+                self.assertIsNotNone(st.bid_order)  # 仍有 0.25 挂在盘口，未清除
+                self.assertAlmostEqual(st.q_qty, 0.15, places=6)
+
+                # 2. 15s get_user_orders 快照补齐剩余 0.25 成交并清理终态挂单
+                engine._handle_qfex_trade_msg({
+                    "user_orders_response": [
+                        {
+                            "symbol": "SNDK-USD",
+                            "client_order_id": "qf_sndk_p1",
+                            "order_id": "ex-100",
+                            "side": "BUY",
+                            "status": "FILLED",
+                            "price": 99.98,
+                            "quantity": 0.4,
+                            "quantity_remaining": 0.0,
+                        }
+                    ]
+                })
+                await asyncio.gather(*list(engine._hedge_tasks))
+                self.assertEqual(engine.fill_count, 2)
+                self.assertIsNone(st.bid_order)
+                self.assertAlmostEqual(st.q_qty, 0.4, places=6)
+                self.assertAlmostEqual(st.l_qty, -0.4, places=6)
+
+        asyncio.run(_run())
+
+    def test_qfex_late_ack_while_pending_cancel_triggers_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = make_state(warmup_secs=1.0)
+            st.cfg.out_dir = Path(td)
+            engine = arb.QfexLighterArbEngine(st.cfg, {st.symbol: st})
+            st.ask_order = arb.RestingOrder(
+                client_order_id="qf_sndk_c1",
+                symbol="SNDK-USD",
+                side="SELL",
+                price=100.02,
+                qty=0.4,
+                is_unwinding=False,
+                decision_edge_bps=2.0,
+                decision_basis_bps=0.0,
+                placed_mono=10.0,
+                pending_cancel=True,
+            )
+            retry = engine._handle_qfex_trade_msg({
+                "order_response": {
+                    "symbol": "SNDK-USD",
+                    "client_order_id": "qf_sndk_c1",
+                    "order_id": "ex-200",
+                    "side": "SELL",
+                    "status": "OPEN",
+                    "price": 100.02,
+                    "quantity": 0.4,
+                    "quantity_remaining": 0.4,
+                }
+            })
+            self.assertEqual(retry, ("SNDK-USD", "ex-200"))
+
 
 if __name__ == "__main__":
     unittest.main()

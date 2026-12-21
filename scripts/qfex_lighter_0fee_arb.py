@@ -297,8 +297,11 @@ class RestingOrder:
     decision_basis_bps: float
     placed_mono: float
     order_id: Optional[str] = None
+    acked: bool = False
     filled_qty: float = 0.0
+    exec_filled_qty: float = 0.0
     pending_cancel: bool = False
+    cancel_sent_mono: float = 0.0
 
 
 @dataclasses.dataclass
@@ -857,6 +860,12 @@ class QfexLighterArbEngine:
         self.stop_loss.assert_unlocked()
 
         self.qfex_trade_ws: Any = None
+        self.qfex_authenticated = False
+        self.sub_order_responses = False
+        self.sub_balances = False
+        self.sub_positions = False
+        self.seen_trade_ids: set[str] = set()
+        self._seen_trade_order: Deque[str] = collections.deque()
         self.lighter_hedger: Optional[LighterLiveHedger] = None
         self.qfex_mds_connected = False
         self.lighter_ws_connected = False
@@ -872,6 +881,26 @@ class QfexLighterArbEngine:
         self.shield_cancels = 0
         self.order_seq = 0
         self._hedge_tasks: set[asyncio.Task[Any]] = set()
+
+    def qfex_trade_ready(self) -> bool:
+        if self.cfg.mode != "live":
+            return True
+        return (
+            self.qfex_trade_ws is not None
+            and self.qfex_authenticated
+            and self.sub_order_responses
+            and self.sub_positions
+        )
+
+    def _mark_trade_id_seen(self, tid: str) -> bool:
+        if tid in self.seen_trade_ids:
+            return False
+        self.seen_trade_ids.add(tid)
+        self._seen_trade_order.append(tid)
+        while len(self._seen_trade_order) > 4096:
+            old = self._seen_trade_order.popleft()
+            self.seen_trade_ids.discard(old)
+        return True
 
     def total_inv_usd(self) -> float:
         return sum(st.q_inv_usd for st in self.states.values())
@@ -938,16 +967,18 @@ class QfexLighterArbEngine:
         if order is None or order.pending_cancel:
             return
         order.pending_cancel = True
+        order.cancel_sent_mono = time.monotonic()
         if "jump" in reason or "deteriorated" in reason:
             self.shield_cancels += 1
 
         if self.cfg.mode == "live" and self.qfex_trade_ws is not None:
+            use_oid = bool(order.order_id)
             msg = {
                 "type": "cancel_order",
                 "params": {
-                    "order_id": order.client_order_id,
+                    "order_id": order.order_id if use_oid else order.client_order_id,
                     "symbol": st.symbol,
-                    "cancel_order_id_type": "client_order_id",
+                    "cancel_order_id_type": "order_id" if use_oid else "client_order_id",
                 },
             }
             try:
@@ -1128,7 +1159,7 @@ class QfexLighterArbEngine:
                     await self.cancel_qfex_order(st, side, reason)
 
     async def evaluate_quotes(self, st: SymbolState, now_mono: float) -> None:
-        if not (self.qfex_mds_connected and self.lighter_ws_connected):
+        if not (self.qfex_mds_connected and self.lighter_ws_connected and self.qfex_trade_ready()):
             return
         total_inv = self.total_inv_usd()
         for side in ("BUY", "SELL"):
@@ -1298,6 +1329,11 @@ class QfexLighterArbEngine:
             try:
                 async with websockets.connect(ws_url, ping_interval=20, ping_timeout=10) as ws:
                     self.qfex_trade_ws = ws
+                    self.qfex_authenticated = False
+                    self.sub_order_responses = False
+                    self.sub_balances = False
+                    self.sub_positions = False
+
                     nonce = secrets.token_hex(16)
                     unix_ts = int(time.time())
                     sig = hmac.new(
@@ -1320,83 +1356,225 @@ class QfexLighterArbEngine:
                         "type": "cancel_on_disconnect",
                         "params": {"cancel_on_disconnect": True},
                     }))
+                    # 与 qfex-rwa-mm/src/execution/qfex_trade_ws.rs 保持一致的实测私有频道名
                     await ws.send(json.dumps({
                         "type": "subscribe",
-                        "params": {"channels": ["orders", "fills", "positions"]},
+                        "params": {"channels": ["order_responses", "balances", "positions"]},
                     }))
-                    logging.info("QFEX Trade WS authenticated & subscribed")
+                    for sym in self.states:
+                        await ws.send(json.dumps({
+                            "type": "cancel_all_orders",
+                            "params": {"symbol": sym},
+                        }))
+                    logging.info("QFEX Trade WS handshake sent (waiting for auth + order_responses/positions ACK)")
 
-                    last_poll = time.monotonic()
                     async for raw in ws:
                         if self.stop_event.is_set():
                             break
                         msg = json.loads(raw)
-                        self._handle_qfex_trade_msg(msg)
-                        if time.monotonic() - last_poll >= 15.0:
-                            last_poll = time.monotonic()
-                            for sym in self.states:
-                                await ws.send(json.dumps({
-                                    "type": "get_user_orders",
-                                    "params": {"symbol": sym, "limit": 20, "offset": 0},
-                                }))
+                        retry_cancel = self._handle_qfex_trade_msg(msg)
+                        if retry_cancel is not None:
+                            sym, oid = retry_cancel
+                            await ws.send(json.dumps({
+                                "type": "cancel_order",
+                                "params": {
+                                    "order_id": oid,
+                                    "symbol": sym,
+                                    "cancel_order_id_type": "order_id",
+                                },
+                            }))
             except Exception as exc:
                 logging.warning("QFEX Trade WS disconnected: %s", exc)
             finally:
                 self.qfex_trade_ws = None
+                self.qfex_authenticated = False
+                self.sub_order_responses = False
+                self.sub_balances = False
+                self.sub_positions = False
                 for st in self.states.values():
                     st.bid_order = None
                     st.ask_order = None
             if not self.stop_event.is_set():
                 await asyncio.sleep(2.0)
 
-    def _handle_qfex_trade_msg(self, msg: Dict[str, Any]) -> None:
-        if "err" in msg or "error" in msg:
-            err = msg.get("err") or msg.get("error")
-            logging.warning("QFEX Trade WS error: %s", err)
-            return
+    def _find_resting_order(
+        self, sym: str, cid: str, oid: str, side: str
+    ) -> Tuple[Optional[SymbolState], Optional[RestingOrder]]:
+        candidates = [self.states[sym]] if sym in self.states else list(self.states.values())
+        for st in candidates:
+            for o in (st.bid_order, st.ask_order):
+                if o is None:
+                    continue
+                if cid and o.client_order_id == cid:
+                    return st, o
+                if oid and o.order_id and o.order_id == oid:
+                    return st, o
+        if sym in self.states and side in ("BUY", "SELL"):
+            st = self.states[sym]
+            o = st.bid_order if side == "BUY" else st.ask_order
+            if o is not None and (not cid or o.client_order_id == cid):
+                return st, o
+        return None, None
 
-        ord_obj = msg.get("order_response")
-        if not isinstance(ord_obj, dict):
-            return
+    def _clear_resting_order(self, st: SymbolState, order: RestingOrder) -> None:
+        if st.bid_order is order:
+            st.bid_order = None
+        elif st.ask_order is order:
+            st.ask_order = None
+
+    def _apply_order_response(
+        self, ord_obj: Dict[str, Any], from_snapshot: bool
+    ) -> Optional[Tuple[str, str]]:
+        """解析单条 QFEX order_response / user_orders_response 订单记录。
+        返回可选 (symbol, order_id) 表示 PendingCancel 期间迟到 ACK 需按 order_id 重发撤单。
+        """
         sym = str(ord_obj.get("symbol") or "")
-        st = self.states.get(sym)
-        if st is None:
-            return
         cid = str(ord_obj.get("client_order_id") or ord_obj.get("clientOrderId") or "")
+        oid = str(ord_obj.get("order_id") or ord_obj.get("orderId") or "")
         side = str(ord_obj.get("side") or "").upper()
         status = str(ord_obj.get("status") or ord_obj.get("order_status") or "").upper()
-        order = st.bid_order if side == "BUY" else st.ask_order
-        if order is None or (cid and order.client_order_id != cid):
-            return
+        trade_id_raw = ord_obj.get("trade_id", ord_obj.get("tradeId"))
+        trade_id = str(trade_id_raw).strip() if trade_id_raw not in (None, "") else None
 
-        if ord_obj.get("order_id"):
-            order.order_id = str(ord_obj["order_id"])
+        st, order = self._find_resting_order(sym, cid, oid, side)
+        if st is None or order is None:
+            return None
 
-        total_qty = float(ord_obj.get("quantity") or order.qty)
+        retry_cancel: Optional[Tuple[str, str]] = None
+        was_unacked = not order.acked
+        if oid:
+            order.order_id = oid
+        if status in ("ACK", "ACCEPTED", "OPEN", "NEW", "PARTIALLY_FILLED", "PARTIAL", "PARTIAL_FILL"):
+            order.acked = True
+            if was_unacked and order.pending_cancel and order.order_id:
+                retry_cancel = (st.symbol, order.order_id)
+
+        qty_raw = ord_obj.get("quantity")
         rem_raw = ord_obj.get("quantity_remaining", ord_obj.get("quantityRemaining"))
         fill_px = float(ord_obj.get("price") or order.price)
 
-        if rem_raw is not None:
-            cum_filled = max(0.0, total_qty - float(rem_raw))
-            delta_fill = cum_filled - order.filled_qty
-            if delta_fill > 1e-12:
-                order.filled_qty = cum_filled
-                self._spawn_hedge(st, order, delta_fill, fill_px)
-        elif status == "FILLED":
-            delta_fill = max(0.0, order.qty - order.filled_qty)
-            if delta_fill > 1e-12:
-                order.filled_qty = order.qty
-                self._spawn_hedge(st, order, delta_fill, fill_px)
+        # 对齐 qfex_trade_ws.rs: 东京主网 live FILLED + trade_id 的 quantity 是单笔成交量，
+        # 且 quantity_remaining > 0 表示部分成交（订单仍在盘口，不可清除本地挂单）。
+        is_live_exec = (not from_snapshot) and status == "FILLED" and trade_id is not None
+        if is_live_exec:
+            assert trade_id is not None
+            if not self._mark_trade_id_seen(trade_id):
+                return retry_cancel
+            exec_qty = float(qty_raw or 0.0)
+            if exec_qty > 1e-12:
+                order.exec_filled_qty += exec_qty
+                new_cum = max(order.filled_qty, min(order.qty, order.exec_filled_qty))
+                delta_fill = new_cum - order.filled_qty
+                if delta_fill > 1e-12:
+                    order.filled_qty = new_cum
+                    self._spawn_hedge(st, order, delta_fill, fill_px)
+        else:
+            total_qty = float(qty_raw) if qty_raw is not None else order.qty
+            cum_filled: Optional[float] = None
+            if rem_raw is not None:
+                rem = float(rem_raw)
+                if 0.0 <= rem <= total_qty + 1e-12:
+                    cum_filled = max(0.0, total_qty - rem)
+            elif status == "FILLED":
+                cum_filled = order.qty
+            if cum_filled is not None:
+                delta_fill = cum_filled - order.filled_qty
+                if delta_fill > 1e-12:
+                    order.filled_qty = cum_filled
+                    self._spawn_hedge(st, order, delta_fill, fill_px)
 
-        if status in ("FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED"):
-            if side == "BUY":
-                st.bid_order = None
-            else:
-                st.ask_order = None
+        is_partial_live = status == "FILLED" and rem_raw is not None and float(rem_raw) > 1e-12
+        if status in ("CANCELLED", "CANCELED", "REJECTED", "EXPIRED") or (status == "FILLED" and not is_partial_live):
+            self._clear_resting_order(st, order)
+
+        return retry_cancel
+
+    def _handle_qfex_trade_msg(self, msg: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+        # 1. 错误回报：清理被拒的 add_order / 识别订阅或保护指令失败
+        if "err" in msg or "error" in msg:
+            err = msg.get("err") or msg.get("error")
+            logging.warning("QFEX Trade WS error: %s", err)
+            if isinstance(err, dict):
+                inc = err.get("incoming_message") if isinstance(err.get("incoming_message"), dict) else {}
+                inc_type = str(inc.get("type") or "").lower()
+                inc_params = inc.get("params") if isinstance(inc.get("params"), dict) else {}
+                inc_sym = str(inc_params.get("symbol") or "")
+                inc_cid = str(inc_params.get("client_order_id") or inc_params.get("order_id") or "")
+                if inc_type in ("subscribe", "cancel_on_disconnect", "cancel_all_orders"):
+                    logging.critical("QFEX protective/subscribe command rejected (%s); blocking quotes", inc_type)
+                    self.sub_order_responses = False
+                elif inc_type == "add_order" and inc_cid:
+                    st, order = self._find_resting_order(inc_sym, inc_cid, inc_cid, "")
+                    if st is not None and order is not None:
+                        logging.info("Clearing rejected QFEX order %s (%s)", inc_cid, inc_sym)
+                        self._clear_resting_order(st, order)
+            return None
+
+        # 2. 鉴权与订阅确认（live 模式报价门控）
+        if isinstance(msg.get("authenticated"), bool):
+            self.qfex_authenticated = bool(msg["authenticated"])
+            logging.info("QFEX Trade WS authenticated=%s", self.qfex_authenticated)
+            return None
+
+        if isinstance(msg.get("subscribed"), str):
+            ch = msg["subscribed"]
+            if ch == "order_responses":
+                self.sub_order_responses = True
+            elif ch == "balances":
+                self.sub_balances = True
+            elif ch == "positions":
+                self.sub_positions = True
+            logging.info(
+                "QFEX Trade WS subscribed=%s (ready=%s)",
+                ch, self.qfex_trade_ready(),
+            )
+            return None
+
+        # 3. 单笔订单回报
+        ord_obj = msg.get("order_response")
+        if isinstance(ord_obj, dict):
+            return self._apply_order_response(ord_obj, from_snapshot=False)
+
+        # 4. get_user_orders 定时查单快照（补齐漏掉的成交并清理终态挂单）
+        snap_raw = (
+            msg.get("all_orders_response")
+            or msg.get("user_orders_response")
+            or msg.get("orders")
+        )
+        if isinstance(snap_raw, dict):
+            snap_raw = snap_raw.get("orders")
+        if isinstance(snap_raw, list):
+            retry_cancel: Optional[Tuple[str, str]] = None
+            for item in snap_raw:
+                if isinstance(item, dict):
+                    rc = self._apply_order_response(item, from_snapshot=True)
+                    if rc is not None:
+                        retry_cancel = rc
+            return retry_cancel
+
+        # 5. 仓位回报（同步初始仓位并告警异常偏移）
+        pos = msg.get("position_response")
+        if isinstance(pos, dict):
+            sym = str(pos.get("symbol") or "")
+            st = self.states.get(sym)
+            if st is not None and pos.get("position") is not None:
+                ex_qty = float(pos["position"])
+                if self.fill_count == 0 and abs(st.q_qty) <= 1e-12 and abs(ex_qty) > 1e-12:
+                    st.q_qty = ex_qty
+                    logging.warning("Seeded initial QFEX position %s qty=%s from exchange", sym, ex_qty)
+                elif abs(ex_qty - st.q_qty) > st.qfex.lot_size * 0.5:
+                    logging.warning(
+                        "QFEX position drift on %s: exchange=%.6f local=%.6f",
+                        sym, ex_qty, st.q_qty,
+                    )
+            return None
+
+        return None
 
     async def _run_1s_loop(self) -> None:
         start_mono = time.monotonic()
         last_status_log = start_mono
+        last_order_poll = start_mono
         while not self.stop_event.is_set():
             await asyncio.sleep(1.0)
             now_mono = time.monotonic()
@@ -1405,6 +1583,23 @@ class QfexLighterArbEngine:
                 logging.info("Duration %.1fs reached; shutting down cleanly", self.cfg.duration_secs)
                 self.stop_event.set()
                 break
+
+            # Live 模式独立 15s 定时查单兜底（不依赖 WS 是否有新推送到达）
+            if (
+                self.cfg.mode == "live"
+                and self.qfex_trade_ready()
+                and self.qfex_trade_ws is not None
+                and now_mono - last_order_poll >= 15.0
+            ):
+                last_order_poll = now_mono
+                for sym in self.states:
+                    try:
+                        await self.qfex_trade_ws.send(json.dumps({
+                            "type": "get_user_orders",
+                            "params": {"symbol": sym, "limit": 50, "offset": 0},
+                        }))
+                    except Exception as exc:
+                        logging.warning("get_user_orders poll failed for %s: %s", sym, exc)
 
             for st in self.states.values():
                 # 断流/陈旧盘口熔断撤单
