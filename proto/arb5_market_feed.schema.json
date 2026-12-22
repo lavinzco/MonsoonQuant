@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://monsoonquant.local/proto/arb5_market_feed.schema.json",
+  "title": "MonsoonQuant 5-Exchange Funding Arbitrage Market Feed Event",
+  "description": "Normalized NDJSON events broadcast over 0600 UDS (or local TCP dev bridge) from go-marketdata/cmd/arb5-gateway to Rust funding-arb-5ex.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["type", "venue", "symbol", "raw_symbol", "bids", "asks", "mid", "spread_bps", "recv_ms", "seq"],
+      "properties": {
+        "type": { "const": "arb5_book" },
+        "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex"] },
+        "symbol": { "type": "string", "description": "Canonical normalized base symbol (e.g. BTC, ETH, GOLD, NVDA, SOL)" },
+        "raw_symbol": { "type": "string", "description": "Exchange-native market identifier (e.g. BTC-USD, io:NVDA, BTC)" },
+        "market_id": { "type": "string", "description": "Exchange-native numeric/string market id when applicable (e.g. Lighter market_id, HL asset_id)" },
+        "bids": {
+          "type": "array",
+          "description": "Top-N bid levels [[price, size], ...] sorted descending",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number" }
+          }
+        },
+        "asks": {
+          "type": "array",
+          "description": "Top-N ask levels [[price, size], ...] sorted ascending",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number" }
+          }
+        },
+        "mid": { "type": "number" },
+        "spread_bps": { "type": "number" },
+        "recv_ms": { "type": "integer" },
+        "seq": { "type": "integer" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["type", "venue", "symbol", "raw_symbol", "rate_1h_dec", "mark_px", "index_px", "funding_interval_h", "recv_ms", "seq"],
+      "properties": {
+        "type": { "const": "arb5_funding" },
+        "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex"] },
+        "symbol": { "type": "string" },
+        "raw_symbol": { "type": "string" },
+        "market_id": { "type": "string" },
+        "category": { "type": "string", "enum": ["crypto", "rwa", "unknown"] },
+        "rate_1h_dec": { "type": "number", "description": "Normalized 1-hour funding rate as decimal (e.g. 0.0001 = 1 bp/h)" },
+        "mark_px": { "type": "number" },
+        "index_px": { "type": "number" },
+        "funding_interval_h": { "type": "number" },
+        "next_funding_ms": { "type": "integer" },
+        "tick_size": { "type": "number" },
+        "step_size": { "type": "number" },
+        "min_qty": { "type": "number" },
+        "min_notional": { "type": "number" },
+        "growth_mode": { "type": "boolean", "description": "Entropy HIP-3 growth mode fee discount flag" },
+        "recv_ms": { "type": "integer" },
+        "seq": { "type": "integer" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["type", "venue", "connected", "ws_recv_ms"],
+      "properties": {
+        "type": { "const": "feed_status" },
+        "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex"] },
+        "connected": { "type": "boolean" },
+        "reason": { "type": "string" },
+        "ws_recv_ms": { "type": "integer" },
+        "active_symbols": { "type": "integer" }
+      }
+    }
+  ]
+}

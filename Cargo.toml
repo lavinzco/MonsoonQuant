@@ -10,6 +10,7 @@ exclude = [
     "bulk-us500-mm",
     "arcus-rwa-mm",
     "qfex-rwa-mm",
+    "funding-arb-5ex",
 ]
 resolver = "2"
 

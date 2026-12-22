@@ -1,0 +1,121 @@
+# MonsoonQuant 5-Exchange Funding-Rate Arbitrage Configuration
+# Shared by Go gateway (go-marketdata/cmd/arb5-gateway) and Rust engine (funding-arb-5ex).
+# Secrets/private keys are NEVER stored here; provide them via environment variables (.env).
+
+[transport]
+uds_path = "/tmp/fhft_arb5_md.sock"
+# Optional localhost TCP fallback for Windows development (leave empty on Linux production)
+tcp_addr = ""
+book_levels = 5
+discovery_interval_secs = 300
+min_overlap_venues = 2
+stale_book_ms = 5000
+stale_funding_ms = 60000
+
+[venues.bulk]
+enabled = true
+rest_url = "https://mainnet-api1.bulk.trade"
+ws_url = "wss://mainnet-ws1.bulk.trade"
+maker_fee_bps_crypto = 0.0
+taker_fee_bps_crypto = 3.5
+maker_fee_bps_rwa = 0.0
+taker_fee_bps_rwa = 1.5
+funding_interval_h = 1.0
+
+[venues.arcus]
+enabled = true
+rest_url = "https://api.arcus.xyz"
+ws_url = "wss://api.arcus.xyz/v1/ws"
+maker_fee_bps_crypto = 1.5
+taker_fee_bps_crypto = 4.5
+maker_fee_bps_rwa = 0.0
+taker_fee_bps_rwa = 2.25
+funding_interval_h = 1.0
+
+[venues.lighter]
+enabled = true
+rest_url = "https://mainnet.zklighter.elliot.ai"
+ws_url = "wss://mainnet.zklighter.elliot.ai/stream"
+maker_fee_bps_crypto = 0.0
+taker_fee_bps_crypto = 0.0
+maker_fee_bps_rwa = 0.0
+taker_fee_bps_rwa = 0.0
+funding_interval_h = 1.0
+
+[venues.entropy_hl]
+enabled = true
+rest_url = "https://api.hyperliquid.xyz"
+ws_url = "wss://api.hyperliquid.xyz/ws"
+hip3_dex = "io"
+# Growth Mode ON: 0.3 / 0.9 bps; Pre-listing/Private: 3.0 / 9.0 bps
+maker_fee_bps_crypto = 0.3
+taker_fee_bps_crypto = 0.9
+maker_fee_bps_rwa = 0.3
+taker_fee_bps_rwa = 0.9
+funding_interval_h = 1.0
+
+[venues.risex]
+enabled = true
+rest_url = "https://api.rise.trade"
+ws_url = "wss://ws.rise.trade/ws"
+chain_id = 4153
+maker_fee_bps_crypto = 0.0
+taker_fee_bps_crypto = 3.5
+maker_fee_bps_rwa = 0.0
+taker_fee_bps_rwa = 3.5
+funding_interval_h = 1.0
+
+[strategy]
+# Primary execution mode: "maker_taker" (0bp passive ALO leg + low-fee taker hedge leg) or "dual_taker"
+execution_mode = "maker_taker"
+# Symbol-unrestricted discovery: leave allowlist empty to scan all overlapping symbols
+symbol_allowlist = []
+symbol_blocklist = []
+# Minimum annualized net funding carry (%) after round-trip fees + VWAP slippage
+min_net_apr_pct = 20.0
+# Maximum hours to break even on round-trip entry/exit costs
+max_payback_hours = 48.0
+# Minimum 5-level top-of-book USD liquidity on the bottleneck leg
+min_bottleneck_top5_usd = 5000.0
+# Maximum sum of half-spreads + VWAP slippage (bps) for round-trip
+max_rt_cost_bps = 25.0
+# Hard asset-identity / FX / Quanto collision guard: |mid_A / mid_B - 1| <= max_mid_dev_bps
+max_mid_dev_bps = 100.0
+# Minimum consecutive scanner ticks an opportunity must persist before opening
+min_persistence_ticks = 3
+# Exit hysteresis: close if current net carry drops below exit_min_apr_pct for exit_confirm_ticks
+exit_min_apr_pct = 5.0
+exit_confirm_ticks = 6
+# Rotation (explicitly disabled until multi-pair cost-aware rotation is enabled; P2-2)
+enable_rotation = false
+rotation_min_gain_apr_pct = 15.0
+# Gate RWA symbols to US equity regular trading hours (Mon-Fri 13:30-20:00 UTC)
+rwa_rth_only = true
+# Execution timing & slippage guards
+maker_quote_timeout_ms = 8000
+maker_requote_bps = 3.0
+taker_max_slippage_bps = 20.0
+unhedged_timeout_ms = 5000
+eval_interval_ms = 1000
+
+[risk]
+total_capital_usd = 10000.0
+# Order sizing: min(target_pair_notional_usd, bottleneck_top5_usd * liquidity_fraction)
+target_pair_notional_usd = 1000.0
+liquidity_fraction = 0.15
+max_pair_notional_usd = 2000.0
+max_venue_notional_usd = 4000.0
+max_gross_notional_usd = 8000.0
+max_concurrent_pairs = 4
+max_unhedged_usd = 500.0
+# Persistent rolling peak-to-trough stop-loss (latches across restarts)
+hourly_stop_loss_usd = 150.0
+daily_stop_loss_usd = 350.0
+# Basis divergence emergency alert/close threshold (bps change from entry basis)
+max_basis_jump_bps = 150.0
+
+[storage]
+data_dir = "data/arb5"
+sqlite_filename = "arb5_ledger.db"
+jsonl_filename = "arb5_events.jsonl"
+stop_loss_prefix = "stop_loss"
