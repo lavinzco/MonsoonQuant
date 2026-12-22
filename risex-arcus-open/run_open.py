@@ -11,12 +11,13 @@ import logging
 import os
 import signal
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from arcus_client import ArcusClient, ArcusCredentials, fetch_arcus_markets, resolve_arcus_urls
-from common import DEFAULT_SYMBOLS, JsonlLogger
+from common import DEFAULT_SYMBOLS, JsonlLogger, collect_runtime_fingerprint, new_session_id
 from risex_client import RISEX_REST_URL, RiseXCredentials, RiseXExecClient, fetch_risex_markets
 from strategy import StrategyConfig, UsOpenLiveEngine
 
@@ -59,7 +60,11 @@ async def run(args: argparse.Namespace) -> None:
                 "Reconcile on both venues and clear/remove this file before restarting."
             )
 
-    telemetry = JsonlLogger(out_dir / f"events_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}.jsonl")
+    session_id = new_session_id()
+    telemetry = JsonlLogger(
+        out_dir / f"events_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}.jsonl",
+        session_id=session_id,
+    )
 
     initial_anchors: dict[str, float] | None = None
     if args.anchors_json:
@@ -96,11 +101,35 @@ async def run(args: argparse.Namespace) -> None:
         max_hold_s=args.max_hold_s,
         cooldown_s=args.cooldown_s,
         min_anchor_samples=args.min_anchor_samples,
+        entry_max_book_age_s=args.entry_max_book_age_s,
+        anchor_max_book_age_s=args.anchor_max_book_age_s,
+        shadow_extra_slippage_bps=args.shadow_extra_slippage_bps,
         window_start_utc_sec=w_start,
         window_end_utc_sec=w_end,
         max_trades_per_session=args.max_trades,
         dry_run=not is_live,
     )
+
+    # P0-3: Record loaded code version, key file digests, SDK versions, and non-sensitive config at startup
+    fingerprint = collect_runtime_fingerprint(
+        Path(__file__).resolve().parent,
+        config={
+            **asdict(cfg),
+            "arcus_env": arcus_env,
+            "risex_base_url": risex_base_url,
+            "out_dir": str(out_dir),
+        },
+        session_id=session_id,
+    )
+    log.info(
+        "STARTUP FINGERPRINT | session=%s | git=%s(dirty=%s) | files=%s | pkgs=%s",
+        fingerprint["session_id"],
+        fingerprint["git_commit"],
+        fingerprint["git_dirty"],
+        fingerprint["file_sha256"],
+        fingerprint["packages"],
+    )
+    telemetry.write("session_start", fingerprint)
 
     engine_holder: list[UsOpenLiveEngine] = []
 
@@ -108,9 +137,34 @@ async def run(args: argparse.Namespace) -> None:
         if engine_holder:
             engine_holder[0].on_book(bt)
 
-    rx = RiseXExecClient({s: rx_specs[s] for s in matched}, creds=rx_creds, on_book=_on_book)
-    ax = ArcusClient({s: ax_specs[s] for s in matched}, creds=ax_creds, on_book=_on_book, ws_url=arcus_ws_url)
-    engine = UsOpenLiveEngine(cfg, rx, ax, telemetry=telemetry, initial_anchors=initial_anchors)
+    def _on_book_invalidated(venue: str, sym: str | None, reason: str) -> None:
+        if engine_holder:
+            engine_holder[0].invalidate_book(venue, sym, reason)
+
+    def _on_private_event(venue: str, kind: str, payload: dict) -> None:
+        telemetry.write("ws_private_event", {"venue": venue, "kind": kind, **payload})
+
+    rx = RiseXExecClient(
+        {s: rx_specs[s] for s in matched},
+        creds=rx_creds,
+        on_book=_on_book,
+        on_book_invalidated=_on_book_invalidated,
+        on_private_event=_on_private_event,
+    )
+    ax = ArcusClient(
+        {s: ax_specs[s] for s in matched},
+        creds=ax_creds,
+        on_book=_on_book,
+        ws_url=arcus_ws_url,
+        on_book_invalidated=_on_book_invalidated,
+        on_private_event=_on_private_event,
+    )
+    engine = UsOpenLiveEngine(
+        cfg, rx, ax,
+        telemetry=telemetry,
+        initial_anchors=initial_anchors,
+        session_id=session_id,
+    )
     engine_holder.append(engine)
 
     stop_event = asyncio.Event()
@@ -129,9 +183,11 @@ async def run(args: argparse.Namespace) -> None:
         else "09:30-09:35 America/New_York (DST-aware)"
     )
     log.info(
-        "Starting risex↔arcus US Open engine | mode=%s | notional=$%.0f/leg | window=%s | max_trades=%d",
+        "Starting risex↔arcus US Open engine | mode=%s | notional=$%.0f/leg | entry_age=%.2fs | anchor_age=%.2fs | window=%s | max_trades=%d",
         "LIVE" if is_live else "DRY_RUN",
         cfg.notional_usd,
+        cfg.effective_entry_max_book_age_s,
+        cfg.effective_anchor_max_book_age_s,
         window_label,
         cfg.max_trades_per_session,
     )
@@ -144,6 +200,7 @@ async def run(args: argparse.Namespace) -> None:
                 await asyncio.wait_for(stop_event.wait(), timeout=1.0)
             except asyncio.TimeoutError:
                 engine.check_timers()
+                engine.report_entries()
                 if time.monotonic() - last_hb >= args.status_interval_s:
                     last_hb = time.monotonic()
                     anchors = engine.get_anchors()
@@ -162,6 +219,7 @@ async def run(args: argparse.Namespace) -> None:
         log.info("Shutting down; closing any open/residual pairs and waiting for in-flight orders...")
         await engine.wait_pending_tasks()
         await engine.close_all_open(reason="shutdown")
+        engine.cancel_background_tasks()
 
         # Persist any still-unresolved positions so next start refuses to double-enter blindly
         remaining = engine.get_non_flat_positions()
@@ -178,6 +236,8 @@ async def run(args: argparse.Namespace) -> None:
                 encoding="utf-8",
             )
         await asyncio.gather(rx.close(), ax.close())
+        engine.report_entries(shutdown=True)
+        telemetry.write("window_summary", engine.build_window_report())
         telemetry.close()
         log.info("Shutdown complete. Closed trades: %d", len(engine.closed_trades))
 
@@ -196,6 +256,9 @@ def main() -> None:
     p.add_argument("--max-hold-s", type=float, default=300.0)
     p.add_argument("--cooldown-s", type=float, default=300.0)
     p.add_argument("--min-anchor-samples", type=int, default=30, help="10s samples before anchor activates (30=5min)")
+    p.add_argument("--entry-max-book-age-s", type=float, default=None, help="Entry book freshness cap in seconds (default: 5.0)")
+    p.add_argument("--anchor-max-book-age-s", type=float, default=None, help="Anchor book freshness cap in seconds (default: 5.0)")
+    p.add_argument("--shadow-extra-slippage-bps", type=float, default=2.0)
     p.add_argument("--window-start-utc", default="", help="Optional UTC override HH:MM:SS (default: DST-aware 09:30 ET)")
     p.add_argument("--window-end-utc", default="", help="Optional UTC override HH:MM:SS (default: DST-aware 09:35 ET)")
     p.add_argument("--max-trades", type=int, default=6)
