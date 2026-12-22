@@ -3,6 +3,7 @@
 /bulk-us500-mm/target/
 /arcus-rwa-mm/target/
 /qfex-rwa-mm/target/
+/funding-arb-5ex/target/
 
 # Secrets & local runtime configs (NEVER commit credentials)
 .env
@@ -21,6 +22,7 @@ config.toml
 !/arcus-rwa-mm/logs/.gitkeep
 /qfex-rwa-mm/logs/*
 !/qfex-rwa-mm/logs/.gitkeep
+/funding-arb-5ex/logs/
 
 # Native shared libraries
 *.so
