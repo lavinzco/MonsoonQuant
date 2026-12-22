@@ -168,6 +168,72 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             await self.run_case(0)
         self.cli.cancel_by_client_id.assert_awaited_once_with("BTC", "own")
 
+    async def test_risex_timeout_recovers_oid_by_client_order_id_and_cancels(self):
+        """P1-2 回归：RiseX GTC 提交超时但交易所已接单时，通过保存的 client_order_id 定位并自动撤销。"""
+        p = self.p
+        captured_cid = []
+        open_orders = []
+
+        async def fake_place_order(**kw):
+            cid = kw["client_order_id"]
+            captured_cid.append(cid)
+            # 模拟交易所已接受 GTC 挂单，但客户端等待响应超时
+            open_orders.append(NS(order_id="rx-999", client_order_id=cid, market_id=kw["market_id"]))
+            raise TimeoutError("place timeout")
+
+        async def fake_cancel(sym, oid):
+            self.assertEqual(sym, "BTC")
+            self.assertEqual(oid, "rx-999")
+            open_orders.clear()
+            return 12.5
+
+        sdk = NS(
+            place_order=AsyncMock(side_effect=fake_place_order),
+            get_open_orders=AsyncMock(side_effect=lambda: list(open_orders)),
+        )
+        cli = NS(
+            _sdk=sdk,
+            specs={
+                "BTC": NS(
+                    market_id=1,
+                    min_order_size=D(".00012"),
+                    step_size=D(".00001"),
+                    min_order_notional=D("5"),
+                    tick_size=D(".1"),
+                )
+            },
+            books={"BTC": NS(bid=45000, ask=45001, local_ts_ns=time.time_ns() - 1000000)},
+            get_positions=AsyncMock(return_value={}),
+            get_balance=AsyncMock(return_value=D(20)),
+            cancel_order=AsyncMock(side_effect=fake_cancel),
+            close=AsyncMock(),
+        )
+
+        async def connect(v):
+            return cli
+
+        p.connect = connect
+        fake_risex = NS(
+            OrderType=NS(LIMIT="LIMIT"),
+            Side=NS(LONG="LONG"),
+            TimeInForce=NS(GTC="GTC"),
+        )
+        with patch.dict(sys.modules, {"risex": fake_risex}), patch.object(asyncio, "sleep", AsyncMock()):
+            with self.assertRaisesRegex(RuntimeError, "Order probe failed"):
+                await p.test("rx")
+        self.assertEqual(len(captured_cid), 1)
+        cli.cancel_order.assert_awaited_once_with("BTC", "rx-999")
+        self.assertEqual(open_orders, [])
+
+        # 无法唯一归属时必须拒绝误撤并报错告警
+        oid_none, why = p._match_risex_order(
+            [NS(order_id="a", market_id=1, size_steps=12, price_ticks=436500),
+             NS(order_id="b", market_id=1, size_steps=12, price_ticks=436500)],
+            rx_cid=12345, market_id=1, size_steps=12, price_ticks=436500,
+        )
+        self.assertIsNone(oid_none)
+        self.assertEqual(why, "ambiguous_param_match")
+
 
 if __name__ == "__main__":
     unittest.main()

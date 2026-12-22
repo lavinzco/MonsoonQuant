@@ -1,0 +1,21 @@
+[Unit]
+Description=One BMNR post-only buy with reduce-only cleanup
+After=network-online.target
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=lighter-bmnr
+WorkingDirectory=/var/lib/lighter-bmnr
+EnvironmentFile=/etc/lighter-bmnr/account.env
+Environment=LIGHTER_MAINNET=YES LIGHTER_LIVE=YES
+ExecStartPre=/opt/lighter-bmnr/.venv/bin/python -B /opt/lighter-bmnr/bmnr.py --account
+ExecStart=/opt/lighter-bmnr/.venv/bin/python -Bu /opt/lighter-bmnr/bmnr.py --live
+Restart=no
+TimeoutStartSec=420
+TimeoutStopSec=390
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+LimitCORE=0

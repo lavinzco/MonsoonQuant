@@ -39,6 +39,8 @@ max_spread_bps = "8.0"
 max_abs_ret_150ms_bps = "25.0"
 
 [[live_markets]]
+# 2026-12-19: monitor inventory and permit exits only.
+reduce_only = true
 symbol = "NBIS-USD"
 lighter_market_id = 189
 order_notional_usd = "35"
@@ -57,6 +59,8 @@ allow_pennying = false
 lighter_max_spread_bps = "15.0"
 
 [[live_markets]]
+# 2026-12-19: monitor inventory and permit exits only.
+reduce_only = true
 symbol = "AMD-USD"
 lighter_market_id = 138
 order_notional_usd = "15"
@@ -75,6 +79,8 @@ allow_pennying = false
 lighter_max_spread_bps = "8.0"
 
 [[live_markets]]
+# 2026-12-19: monitor inventory and permit exits only.
+reduce_only = true
 symbol = "SILVER-USD"
 lighter_market_id = 93
 order_notional_usd = "15"

@@ -385,6 +385,184 @@ class TestQfexLighterArb(unittest.TestCase):
             })
             self.assertEqual(retry, ("SNDK-USD", "ex-200"))
 
+    def test_concurrent_two_fills_with_delayed_first_receipt_never_over_hedges(self) -> None:
+        """P0-2 验收：第一笔回执延迟 1.2s，期间连续注入两笔 0.2 买入，Lighter 累计卖出 0.4 且任意时点已成+在途 <= 0.4。"""
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                st = make_state(warmup_secs=1.0)
+                st.cfg.mode = "live"
+                st.cfg.out_dir = Path(td)
+                st.q_book = arb.QfexBbo(99.98, 10.0, 100.02, 10.0, 10.0)
+                st.l_book.apply_update([(100.05, 10.0)], [(100.07, 10.0)], True, 10.0)
+                engine = arb.QfexLighterArbEngine(st.cfg, {st.symbol: st})
+
+                sent_calls: list[tuple[str, float]] = []
+                max_abs_committed = 0.0
+
+                class DelayedMockHedger:
+                    async def send_ioc_hedge(self, market, side, qty, ref_px, slippage_cap_bps):
+                        nonlocal max_abs_committed
+                        sent_calls.append((side, qty))
+                        committed = abs(st.l_qty + st.l_in_flight_signed_qty)
+                        max_abs_committed = max(max_abs_committed, committed)
+                        # 第一笔延迟 1.2s，第二笔快速返回（覆盖并发 + 乱序回执）
+                        delay = 1.2 if len(sent_calls) == 1 else 0.05
+                        await asyncio.sleep(delay)
+                        return True, qty, ref_px, "status=filled"
+
+                engine.lighter_hedger = DelayedMockHedger()
+                order = arb.RestingOrder(
+                    client_order_id="qf_sndk_c2",
+                    symbol="SNDK-USD",
+                    side="BUY",
+                    price=99.98,
+                    qty=0.4,
+                    is_unwinding=False,
+                    decision_edge_bps=2.0,
+                    decision_basis_bps=0.0,
+                    placed_mono=10.0,
+                    acked=True,
+                )
+                st.bid_order = order
+
+                # 连续注入两笔 0.2 买入（第二笔在第一笔 1.2s 回执到达前注入）
+                engine._handle_qfex_trade_msg({
+                    "order_response": {
+                        "symbol": "SNDK-USD",
+                        "client_order_id": "qf_sndk_c2",
+                        "order_id": "ex-c2",
+                        "side": "BUY",
+                        "status": "FILLED",
+                        "price": 99.98,
+                        "quantity": 0.2,
+                        "quantity_remaining": 0.2,
+                        "trade_id": "t-c2-1",
+                    }
+                })
+                await asyncio.sleep(0.05)
+                engine._handle_qfex_trade_msg({
+                    "order_response": {
+                        "symbol": "SNDK-USD",
+                        "client_order_id": "qf_sndk_c2",
+                        "order_id": "ex-c2",
+                        "side": "BUY",
+                        "status": "FILLED",
+                        "price": 99.98,
+                        "quantity": 0.2,
+                        "quantity_remaining": 0.0,
+                        "trade_id": "t-c2-2",
+                    }
+                })
+                # 重复推送必须去重
+                engine._handle_qfex_trade_msg({
+                    "order_response": {
+                        "symbol": "SNDK-USD",
+                        "client_order_id": "qf_sndk_c2",
+                        "order_id": "ex-c2",
+                        "side": "BUY",
+                        "status": "FILLED",
+                        "price": 99.98,
+                        "quantity": 0.2,
+                        "quantity_remaining": 0.0,
+                        "trade_id": "t-c2-2",
+                    }
+                })
+
+                await asyncio.gather(*list(engine._hedge_tasks))
+                self.assertEqual(sent_calls, [("SELL", 0.2), ("SELL", 0.2)])
+                self.assertLessEqual(max_abs_committed, 0.4 + 1e-9)
+                self.assertAlmostEqual(st.q_qty, 0.4, places=6)
+                self.assertAlmostEqual(st.l_qty, -0.4, places=6)
+                self.assertAlmostEqual(st.l_in_flight_signed_qty, 0.0, places=6)
+
+        asyncio.run(_run())
+
+    def test_partial_fill_timeout_late_fill_and_restart_reconcile(self) -> None:
+        """P0-2 验收补测：部分成交不重复算在途、超时锁风险不盲目重发、迟到成交幂等核销、重启恢复。"""
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                st = make_state(warmup_secs=1.0)
+                st.cfg.mode = "live"
+                st.cfg.out_dir = Path(td)
+                st.q_book = arb.QfexBbo(99.98, 10.0, 100.02, 10.0, 10.0)
+                st.l_book.apply_update([(100.05, 10.0)], [(100.07, 10.0)], True, 10.0)
+                st.ewma_basis_bps = 0.0
+                st.basis_warmup_samples = 10
+                engine = arb.QfexLighterArbEngine(st.cfg, {st.symbol: st})
+
+                # 1. 部分成交不与在途剩余量重复计算
+                st.q_qty = 0.4
+                h = arb.InFlightHedge(
+                    hedge_id="lh_test_1",
+                    symbol="SNDK-USD",
+                    side="SELL",
+                    order_qty=0.4,
+                    filled_qty=0.0,
+                )
+                st.in_flight_hedges[h.hedge_id] = h
+                self.assertAlmostEqual(st.pending_hedge_target_qty, 0.0, places=6)
+                st.apply_lighter_fill_update("lh_test_1", cum_filled_qty=0.15, terminal=False)
+                self.assertAlmostEqual(st.l_qty, -0.15, places=6)
+                self.assertAlmostEqual(st.l_in_flight_signed_qty, -0.25, places=6)
+                self.assertAlmostEqual(st.pending_hedge_target_qty, 0.0, places=6)
+                # 乱序更小水位不得回退或重复入账
+                st.apply_lighter_fill_update("lh_test_1", cum_filled_qty=0.10, terminal=False)
+                self.assertAlmostEqual(st.l_qty, -0.15, places=6)
+                st.apply_lighter_fill_update("lh_test_1", cum_filled_qty=0.40, terminal=True)
+                self.assertAlmostEqual(st.l_qty, -0.40, places=6)
+                self.assertEqual(len(st.in_flight_hedges), 0)
+
+                # 2. 超时未确认：禁止盲目重发，锁住该标的新增风险，直到迟到成交核销
+                send_count = 0
+
+                class TimeoutHedger:
+                    async def send_ioc_hedge(self, market, side, qty, ref_px, slippage_cap_bps):
+                        nonlocal send_count
+                        send_count += 1
+                        return False, 0.0, 0.0, "hedge_poll_timeout_3s"
+
+                engine.lighter_hedger = TimeoutHedger()
+                order = arb.RestingOrder(
+                    client_order_id="qf_sndk_to",
+                    symbol="SNDK-USD",
+                    side="BUY",
+                    price=99.98,
+                    qty=0.2,
+                    is_unwinding=False,
+                    decision_edge_bps=2.0,
+                    decision_basis_bps=0.0,
+                    placed_mono=10.0,
+                    acked=True,
+                )
+                engine._spawn_hedge(st, order, 0.2, 99.98, qfex_trade_id="t-to-1")
+                await asyncio.gather(*list(engine._hedge_tasks))
+                self.assertEqual(send_count, 1)  # 严禁盲目重发第二笔
+                self.assertTrue(st.reconciling)
+                self.assertIsNone(st.desired_quote("BUY", 10.5, 0.0))  # 锁住新增风险
+
+                # 迟到成交回报按订单号核销，解锁对账状态
+                hid = next(iter(st.in_flight_hedges))
+                delta = engine.reconcile_lighter_order(st, hid, cum_filled_qty=0.2, terminal=True)
+                self.assertAlmostEqual(delta, 0.2, places=6)
+                self.assertFalse(st.reconciling)
+                self.assertAlmostEqual(st.l_qty, -0.6, places=6)
+
+                # 3. 进程重启恢复：双腿不平进入对账态，双腿匹配正常放行
+                issues = engine.reconcile_on_restart(
+                    qfex_positions={"SNDK-USD": 0.4},
+                    lighter_positions={"SNDK-USD": -0.2},
+                )
+                self.assertIn("SNDK-USD", issues)
+                self.assertTrue(st.reconciling)
+                issues_ok = engine.reconcile_on_restart(
+                    qfex_positions={"SNDK-USD": 0.4},
+                    lighter_positions={"SNDK-USD": -0.4},
+                )
+                self.assertEqual(issues_ok, {})
+                self.assertFalse(st.reconciling)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

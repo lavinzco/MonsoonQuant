@@ -1,4 +1,4 @@
-use crate::config::{LighterFilterConfig, LiveMarketConfig, RiskConfig};
+use crate::config::{PilotRule, LighterFilterConfig, LiveMarketConfig, RiskConfig};
 use crate::marketdata::lighter_ws::FastAnchorSignal;
 use crate::marketdata::qfex_mds_ws::QfexBookTop;
 use crate::protocol::RefDataInstrument;
@@ -236,13 +236,15 @@ fn ceil_to_tick(px: Decimal, tick: Decimal) -> Decimal {
     ((px / tick).round_dp_with_strategy(0, RoundingStrategy::AwayFromZero) * tick).normalize()
 }
 
-/// 红线 3：计算下单数量，反向平仓在 |pos| <= 1.25 * target_qty 时直接对齐 |pos| 一次性平干净防灰尘仓。
+/// 红线 3：计算下单数量，反向平仓在 |pos| <= 1.25 * target_qty 且不突破硬名义上限时直接对齐 |pos| 一次性平干净；
+/// 若整仓名义额超过硬上限（例如 15U 试验上限下持仓涨至 15.4U），则按上限分批减仓而不被硬上限卡死。
 fn compute_order_qty(
     price: Decimal,
     target_notional_usd: Decimal,
     reduce_only: bool,
     abs_pos_qty: Decimal,
     spec: &RefDataInstrument,
+    max_order_notional_usd: Option<Decimal>,
 ) -> Option<Decimal> {
     if price <= Decimal::ZERO {
         return None;
@@ -250,36 +252,60 @@ fn compute_order_qty(
     let min_qty = spec.effective_min_qty();
     let min_notional = spec.min_notional.unwrap_or(Decimal::ZERO);
     let lot = spec.lot_size;
+    let fits_cap = |q: Decimal| max_order_notional_usd.is_none_or(|cap| q * price <= cap);
+    let is_valid = |q: Decimal| q >= min_qty && q * price >= min_notional && fits_cap(q);
+
+    let floor_lots = |raw: Decimal| -> Decimal {
+        let steps = (raw / lot).round_dp_with_strategy(0, RoundingStrategy::ToZero);
+        (steps * lot).normalize()
+    };
 
     let close_all_qty = |pos: Decimal| -> Option<Decimal> {
-        let steps = (pos / lot).round_dp_with_strategy(0, RoundingStrategy::ToZero);
-        let q = (steps * lot).normalize();
-        if q >= min_qty && q * price >= min_notional {
-            Some(q)
-        } else {
-            None
-        }
+        let q = floor_lots(pos);
+        is_valid(q).then_some(q)
     };
 
     if reduce_only {
         if abs_pos_qty <= Decimal::ZERO {
             return None;
         }
-        let raw_target_qty = target_notional_usd / price;
+        let eff_target = max_order_notional_usd
+            .map(|cap| target_notional_usd.min(cap))
+            .unwrap_or(target_notional_usd);
+        let raw_target_qty = eff_target / price;
         let close_all_thresh = raw_target_qty * Decimal::from_str("1.25").unwrap();
         if abs_pos_qty <= close_all_thresh {
-            return close_all_qty(abs_pos_qty);
+            if let Some(q_all) = close_all_qty(abs_pos_qty) {
+                return Some(q_all);
+            }
         }
-        let desired_raw = raw_target_qty.min(abs_pos_qty);
-        let steps = (desired_raw / lot).round_dp_with_strategy(0, RoundingStrategy::ToZero);
-        let q = (steps * lot).normalize();
+        let cap_qty = max_order_notional_usd
+            .map(|cap| floor_lots(cap / price))
+            .unwrap_or(abs_pos_qty);
+        let q = floor_lots(raw_target_qty.min(abs_pos_qty)).min(cap_qty);
         let rem = (abs_pos_qty - q).max(Decimal::ZERO);
         let rem_leaves_dust = rem > Decimal::ZERO && (rem < min_qty || rem * price < min_notional);
-        if !rem_leaves_dust && q >= min_qty && q * price >= min_notional {
-            Some(q)
-        } else {
-            close_all_qty(abs_pos_qty)
+        if !rem_leaves_dust && is_valid(q) {
+            return Some(q);
         }
+        if let Some(q_all) = close_all_qty(abs_pos_qty) {
+            return Some(q_all);
+        }
+        if rem_leaves_dust {
+            let min_rem_notional_qty = if min_notional > Decimal::ZERO {
+                (((min_notional / price) / lot).round_dp_with_strategy(0, RoundingStrategy::AwayFromZero) * lot).normalize()
+            } else {
+                Decimal::ZERO
+            };
+            let min_tradable_rem = min_qty.max(min_rem_notional_qty);
+            if abs_pos_qty > min_tradable_rem {
+                let split_q = floor_lots(abs_pos_qty - min_tradable_rem).min(cap_qty);
+                if is_valid(split_q) {
+                    return Some(split_q);
+                }
+            }
+        }
+        is_valid(q).then_some(q)
     } else {
         let raw = target_notional_usd / price;
         let steps = (raw / lot).round_dp_with_strategy(0, RoundingStrategy::AwayFromZero);
@@ -300,6 +326,21 @@ fn compute_order_qty(
     }
 }
 
+/// 开盘前按最小数量、步长及最新价格检查可交易性：若最小单名义额超过单笔上限则标记仅观察，不自动提额
+pub fn is_observe_only_for_open(
+    spec: &RefDataInstrument,
+    mcfg: &LiveMarketConfig,
+    ref_price: Decimal,
+) -> bool {
+    if ref_price <= Decimal::ZERO {
+        return false;
+    }
+    let min_qty_notional = spec.effective_min_qty() * ref_price;
+    let min_notional = spec.min_notional.unwrap_or(Decimal::ZERO);
+    let required = min_qty_notional.max(min_notional);
+    required > mcfg.order_notional_usd
+}
+
 /// 纯函数严格 0 bps ALO 报价决策器（QFEX 2Hz BBO + Lighter 2.84ms 快锚驱动）
 pub fn evaluate_quote(
     spec: &RefDataInstrument,
@@ -311,6 +352,9 @@ pub fn evaluate_quote(
     state: &MarketRuntimeState,
     is_rth: bool,
 ) -> QuoteAction {
+    if mcfg.pilot.is_some() && (!is_rth || !PilotRule::allowed(state.now_ms, true)) {
+        return QuoteAction::CancelAllHalt { reason: "PILOT_CLOSED" };
+    }
     if spec.tick_size <= Decimal::ZERO || spec.lot_size <= Decimal::ZERO {
         return QuoteAction::CancelAllHalt { reason: "INVALID_MARKET_INCREMENT" };
     }
@@ -390,16 +434,24 @@ pub fn evaluate_quote(
 
     // 2. 盘外只减仓门控（红线 3）
     let outside_rth_ro = !is_rth && risk.outside_rth_reduce_only;
-    let exit_only = outside_rth_ro || mcfg.reduce_only;
+    // No averaging, reversal or dust top-ups. A carried position blocks fresh entry.
+    let exit_only = outside_rth_ro || mcfg.reduce_only || (mcfg.pilot.is_some()
+        && (!pos_qty.is_zero() || !PilotRule::allowed(state.now_ms, false)));
+    let entry_ok = |price: Decimal, own: Decimal, opposite: Decimal| {
+        let Some(rule) = mcfg.pilot else { return true };
+        rule.accepts(price, own, opposite, spread_bps)
+    };
     let spread_too_tight = spread_bps < mcfg.min_open_spread_bps;
 
     let can_open_long = !exit_only
+        && entry_ok(book.best_bid, book.best_bid_qty, book.best_ask_qty)
         && !spread_too_tight
         && pos_notional_usd < mcfg.one_side_halt_usd
         && pos_notional_usd < mcfg.max_net_inventory_usd
         && (pos_qty < Decimal::ZERO
             || total_combined_notional + mcfg.order_notional_usd <= risk.max_combined_notional_usd);
     let can_open_short = !exit_only
+        && entry_ok(book.best_ask, book.best_ask_qty, book.best_bid_qty)
         && !spread_too_tight
         && (-pos_notional_usd) < mcfg.one_side_halt_usd
         && (-pos_notional_usd) < mcfg.max_net_inventory_usd
@@ -415,7 +467,13 @@ pub fn evaluate_quote(
 
     // 3. 买侧定价与数量（严格 ALO 不跨盘）
     // Apply caps to the final lot-rounded order, including minimum-size adjustments.
+    let pilot_cap_usd = mcfg.pilot.map(|_| Decimal::from(15));
     let within_limits = |order: &DesiredOrder| {
+        if let Some(cap) = pilot_cap_usd {
+            if order.qty * order.price > cap {
+                return false;
+            }
+        }
         let projected = abs_pos_notional + order.qty * order.price.max(mid);
         order.reduce_only || (projected <= mcfg.max_net_inventory_usd
             && state.other_markets_abs_notional_usd + projected <= risk.max_combined_notional_usd)
@@ -445,7 +503,7 @@ pub fn evaluate_quote(
         px = floor_to_tick(px.min(max_safe_bid), tick);
         if px > Decimal::ZERO && px < book.best_ask {
             let ro_order = if reduce_only {
-                compute_order_qty(px, mcfg.order_notional_usd, true, abs_pos_qty, spec).map(|qty| {
+                compute_order_qty(px, mcfg.order_notional_usd, true, abs_pos_qty, spec, pilot_cap_usd).map(|qty| {
                     DesiredOrder {
                         price: px,
                         qty,
@@ -459,7 +517,7 @@ pub fn evaluate_quote(
             if ro_order.is_some() {
                 ro_order
             } else if !reduce_only || can_open_long {
-                compute_order_qty(px, mcfg.order_notional_usd, false, abs_pos_qty, spec).map(|qty| {
+                compute_order_qty(px, mcfg.order_notional_usd, false, abs_pos_qty, spec, pilot_cap_usd).map(|qty| {
                     DesiredOrder {
                         price: px,
                         qty,
@@ -501,7 +559,7 @@ pub fn evaluate_quote(
         px = ceil_to_tick(px.max(min_safe_ask), tick);
         if px > book.best_bid {
             let ro_order = if reduce_only {
-                compute_order_qty(px, mcfg.order_notional_usd, true, abs_pos_qty, spec).map(|qty| {
+                compute_order_qty(px, mcfg.order_notional_usd, true, abs_pos_qty, spec, pilot_cap_usd).map(|qty| {
                     DesiredOrder {
                         price: px,
                         qty,
@@ -515,7 +573,7 @@ pub fn evaluate_quote(
             if ro_order.is_some() {
                 ro_order
             } else if !reduce_only || can_open_short {
-                compute_order_qty(px, mcfg.order_notional_usd, false, abs_pos_qty, spec).map(|qty| {
+                compute_order_qty(px, mcfg.order_notional_usd, false, abs_pos_qty, spec, pilot_cap_usd).map(|qty| {
                     DesiredOrder {
                         price: px,
                         qty,
@@ -584,6 +642,7 @@ mod tests {
     fn mock_mcfg() -> LiveMarketConfig {
         LiveMarketConfig {
             symbol: "MSTR-USD".into(),
+            pilot: None,
             lighter_market_id: 122,
             order_notional_usd: Decimal::from(15),
             max_net_inventory_usd: Decimal::from(45),
@@ -656,6 +715,61 @@ mod tests {
         // 2027-01-01 (Friday, New Year's Day): 15:00 UTC = 10:00 EST -> full holiday, NOT RTH
         let new_year = days_from_civil(2027, 1, 1) * 86_400 + 15 * 3600;
         assert!(!is_us_rth_epoch_secs(new_year));
+    }
+
+    #[test]
+    fn monday_scope_and_signal_filters() {
+        use crate::config::AppConfig;
+        let mut cfg = AppConfig::load(std::path::Path::new("../config/qfex_20261221.toml")).unwrap();
+        cfg.require_live_sections().unwrap();
+        assert!(is_us_rth_epoch_secs((PilotRule::OPEN / 1000) as i64));
+        assert!(!PilotRule::allowed(PilotRule::OPEN - 1, false));
+        assert!(!PilotRule::allowed(PilotRule::REDUCE, false));
+        assert!(PilotRule::allowed(PilotRule::REDUCE, true));
+        assert!(!PilotRule::allowed(PilotRule::STOP - 5000, true));
+        assert!(!PilotRule::allowed(PilotRule::OPEN + 86400000, false));
+        let check = |symbol: &str, now, pos: Decimal, bid_qty, ask_qty, ticks, minimum, other| {
+            let m = cfg.live_markets.iter().find(|m| m.symbol == symbol).unwrap();
+            let mut spec = mock_spec();
+            spec.min_quantity = Some(minimum);
+            let mut risk = cfg.risk.clone().unwrap();
+            risk.require_lighter_online = false; // isolate entry logic in this fixture
+            let book = QfexBookTop {
+                best_bid: Decimal::from(100), best_ask: Decimal::from(100) + Decimal::new(ticks, 2),
+                best_bid_qty: Decimal::new(bid_qty, 1), best_ask_qty: Decimal::new(ask_qty, 1),
+                recv_ms: now,
+            };
+            let state = MarketRuntimeState {
+                position_qty: pos, holding_secs: 0, other_markets_abs_notional_usd: Decimal::from(other),
+                basis_ema_bps: None, now_ms: now, bid_cooldown_until_ms: 0, ask_cooldown_until_ms: 0,
+            };
+            match evaluate_quote(&spec, m, &risk, &mock_filter(), &book, None, &state, true) {
+                QuoteAction::Quote { bid, ask, .. } => {
+                    for o in bid.iter().chain(ask.iter()) {
+                        assert!(o.price * o.qty <= Decimal::from(15));
+                        assert_eq!(o.reduce_only, !pos.is_zero());
+                    }
+                    (bid.is_some(), ask.is_some())
+                }
+                QuoteAction::CancelAllHalt { reason: "PILOT_CLOSED" } => (false,false),
+                other => panic!("{other:?}"),
+            }
+        };
+        let t = PilotRule::OPEN;
+        let z = Decimal::ZERO;
+        let min = Decimal::new(1,2);
+        assert_eq!(check("CBRS-USD",t,z,20,10,4,min,0),(true,false));
+        assert_eq!(check("GOOGL-USD",t,z,10,20,4,Decimal::ONE,0),(false,false));
+        assert_eq!(check("MU-USD",t,z,10,9,4,min,0),(false,true));
+        assert_eq!(check("INTC-USD",t,z,10,10,2,min,0),(false,false));
+        assert_eq!(check("INTC-USD",t,z,10,10,4,min,0),(true,true));
+        assert_eq!(check("INTC-USD",t,z,10,10,4,min,62),(false,false));
+        assert_eq!(check("NBIS-USD",t,Decimal::new(-8,3),1,1,4,min,0),(false,false));
+        assert_eq!(check("MU-USD",PilotRule::REDUCE,Decimal::new(1,1),1,1,4,min,0),(false,true));
+        assert_eq!(check("MU-USD",PilotRule::REDUCE,z,1,1,4,min,0),(false,false));
+        assert_eq!(check("MU-USD",PilotRule::STOP,Decimal::new(1,1),1,1,4,min,0),(false,false));
+        cfg.live_markets[0].order_notional_usd = Decimal::from(16);
+        assert!(cfg.require_live_sections().is_err());
     }
 
     #[test]
@@ -869,6 +983,82 @@ mod tests {
         ) {
             QuoteAction::Quote { lighter_valid, .. } => assert!(lighter_valid),
             other => panic!("expected Quote with 15bps override, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hard_cutoff_with_open_position_and_observe_only_tradability_check() {
+        let mut spec = mock_spec();
+        spec.lot_size = Decimal::new(1, 1);
+        spec.min_quantity = Some(Decimal::new(1, 1));
+        let mut mcfg = mock_mcfg();
+        mcfg.order_notional_usd = Decimal::from(15);
+        mcfg.pilot = Some(PilotRule::Wide);
+        // GOOGL 最小单 0.1 * 290 = $29 > $15 -> 标记仅观察，不自动提额
+        assert!(is_observe_only_for_open(&spec, &mcfg, Decimal::from(290)));
+        assert!(!is_observe_only_for_open(&spec, &mcfg, Decimal::from(100)));
+
+        let risk = mock_risk();
+        let filter = mock_filter();
+        let book = QfexBookTop {
+            best_bid: Decimal::from_str("101.00").unwrap(),
+            best_bid_qty: Decimal::from(10),
+            best_ask: Decimal::from_str("101.10").unwrap(),
+            best_ask_qty: Decimal::from(10),
+            recv_ms: PilotRule::STOP + 1_000,
+        };
+        let st_open = MarketRuntimeState {
+            position_qty: Decimal::new(138, 3),
+            holding_secs: 600,
+            other_markets_abs_notional_usd: Decimal::ZERO,
+            basis_ema_bps: None,
+            now_ms: PilotRule::STOP + 1_100,
+            bid_cooldown_until_ms: 0,
+            ask_cooldown_until_ms: 0,
+        };
+        match evaluate_quote(&spec, &mcfg, &risk, &filter, &book, None, &st_open, true) {
+            QuoteAction::CancelAllHalt { reason } => {
+                assert_eq!(reason, "PILOT_CLOSED")
+            }
+            other => panic!("expected PILOT_CLOSED, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pilot_15u_cap_splits_appreciated_position_instead_of_blocking_reduce() {
+        // P2-1 回归：单笔目标 14U、持仓因价格上涨升至 15.4U 时，按 15U 硬上限分批减仓而不是被拒绝成 None
+        let mut spec = mock_spec();
+        spec.lot_size = Decimal::new(1, 3);
+        spec.min_quantity = Some(Decimal::new(1, 2)); // 0.01 (~$1.10)
+        let mut mcfg = mock_mcfg();
+        mcfg.order_notional_usd = Decimal::from(14);
+        mcfg.pilot = Some(PilotRule::Wide);
+        let risk = mock_risk();
+        let filter = mock_filter();
+        let book = QfexBookTop {
+            best_bid: Decimal::from_str("109.90").unwrap(),
+            best_bid_qty: Decimal::from(10),
+            best_ask: Decimal::from_str("110.00").unwrap(),
+            best_ask_qty: Decimal::from(10),
+            recv_ms: PilotRule::OPEN + 1_000,
+        };
+        // 0.140 * 110.00 = $15.40 > $15 硬上限
+        let st_open = MarketRuntimeState {
+            position_qty: Decimal::new(140, 3),
+            holding_secs: 60,
+            other_markets_abs_notional_usd: Decimal::ZERO,
+            basis_ema_bps: None,
+            now_ms: PilotRule::OPEN + 1_100,
+            bid_cooldown_until_ms: 0,
+            ask_cooldown_until_ms: 0,
+        };
+        match evaluate_quote(&spec, &mcfg, &risk, &filter, &book, None, &st_open, true) {
+            QuoteAction::Quote { ask: Some(ask), .. } => {
+                assert!(ask.reduce_only);
+                assert!(ask.qty > Decimal::ZERO && ask.qty < Decimal::new(140, 3));
+                assert!(ask.qty * ask.price <= Decimal::from(15));
+            }
+            other => panic!("expected executable partial reduce order under $15 cap, got {other:?}"),
         }
     }
 }

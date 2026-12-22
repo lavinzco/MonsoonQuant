@@ -267,10 +267,44 @@ fn default_lighter_max_ws_age_ms() -> u64 {
     5_000
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PilotRule {
+    Imbalance,
+    Thin,
+    Wide,
+}
+
+impl PilotRule {
+    pub fn accepts(self, price: Decimal, own: Decimal, opposite: Decimal, spread: Decimal) -> bool {
+        if price <= Decimal::ZERO || own <= Decimal::ZERO || opposite <= Decimal::ZERO {
+            return false;
+        }
+        match self {
+            Self::Imbalance => own >= Decimal::TWO * opposite,
+            Self::Thin => own * price < Decimal::from(100),
+            Self::Wide => spread >= Decimal::from(3),
+        }
+    }
+
+    // One-time authorization. UTC 2026-12-21, never repeat on subsequent sessions.
+    pub const OPEN: u64 = 1_797_863_400_000;
+    pub const REDUCE: u64 = 1_797_886_200_000;
+    pub const STOP: u64 = 1_797_886_800_000;
+    pub fn allowed(now: u64, reduce: bool) -> bool {
+        let cutoff = if reduce { Self::STOP - 5000 } else { Self::REDUCE };
+        (Self::OPEN..cutoff).contains(&now)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct LiveMarketConfig {
     pub symbol: String,
+    #[serde(default)]
+    pub pilot: Option<PilotRule>,
     pub lighter_market_id: u64,
+    // The dated config uses this alias so legacy executables fail to parse it.
+    #[serde(alias = "pilot_order_usd")]
     pub order_notional_usd: Decimal,
     pub max_net_inventory_usd: Decimal,
     pub soft_skew_usd: Decimal,
@@ -376,6 +410,30 @@ impl AppConfig {
                 bail!("order and inventory limits must be positive for {}", market.symbol);
             }
         }
+        if self.live_markets.iter().any(|m| m.pilot.is_some()) {
+            use PilotRule::*;
+            let expected = [
+                ("CBRS-USD", 175, Imbalance), ("MU-USD", 164, Thin),
+                ("INTC-USD", 137, Wide), ("GOOGL-USD", 116, Imbalance),
+                ("NBIS-USD", 189, Thin),
+            ];
+            if self.live_markets.len() != expected.len()
+                || risk.max_combined_notional_usd > Decimal::from(75)
+                || risk.hourly_stop_loss_usd > Decimal::from(6)
+                || risk.daily_stop_loss_usd > Decimal::from(12)
+                || !risk.outside_rth_reduce_only || !risk.require_lighter_online
+                || !self.marketdata.use_external_gateway {
+                bail!("invalid pilot scope or risk limits");
+            }
+            for m in &self.live_markets {
+                if !expected.iter().any(|&(s,id,r)| m.symbol == s
+                    && m.lighter_market_id == id && m.pilot == Some(r))
+                    || m.allow_pennying || m.order_notional_usd > Decimal::from(15)
+                    || m.max_net_inventory_usd > Decimal::from(15) {
+                    bail!("invalid pilot market {}", m.symbol);
+                }
+            }
+        }
         Ok((runtime, risk, filter, &self.live_markets))
     }
 }
@@ -440,6 +498,12 @@ mod tests {
         let (_, risk3, _, live_mkts3) = p3.require_live_sections().unwrap();
         assert_eq!(risk3.total_capital_usd, Decimal::from(300));
         assert_eq!(live_mkts3.len(), 3);
+        for path in ["config/live_300u.toml", "../config/qfex_300u.toml"] {
+            let cfg = AppConfig::load(Path::new(path)).unwrap();
+            let (_, _, _, markets) = cfg.require_live_sections().unwrap();
+            assert_eq!(markets.len(), 3);
+            assert!(markets.iter().all(|m| m.reduce_only));
+        }
         assert_eq!(live_mkts3[0].symbol, "NBIS-USD");
         assert_eq!(live_mkts3[1].symbol, "AMD-USD");
         assert_eq!(live_mkts3[2].symbol, "SILVER-USD");

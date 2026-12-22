@@ -88,6 +88,134 @@ def _specs(syms=("NVDA",)) -> tuple[dict[str, MarketSpec], dict[str, MarketSpec]
 
 
 class TestAuditRegressions(unittest.TestCase):
+    def test_risex_parallel_preflight_and_timeout_boundary(self):
+        from unittest.mock import AsyncMock
+
+        async def run():
+            rx = RiseXExecClient(_specs()[0])
+            position_started, nonce_started = asyncio.Event(), asyncio.Event()
+
+            async def position(mid):
+                position_started.set()
+                await nonce_started.wait()
+                return Decimal(0)
+
+            async def nonce():
+                nonce_started.set()
+                await position_started.wait()
+                return SimpleNamespace(nonce_anchor="2", current_bitmap_index=11)
+
+            rx._get_signed_position = position
+            rx._sdk = SimpleNamespace(get_nonce_state=nonce, place_order=AsyncMock(side_effect=asyncio.TimeoutError))
+            args = ("NVDA", "BUY", Decimal(100), Decimal(1))
+            result = await rx.place_order(*args, timeout_s=1)
+            self.assertEqual(result.status, "UNKNOWN")
+            rx._sdk.place_order.assert_awaited_once()
+            rx._sdk.get_nonce_state = AsyncMock(side_effect=asyncio.TimeoutError)
+            result = await rx.place_order(*args)
+            self.assertEqual(result.status, "REJECTED")
+            self.assertIn("not_submitted", result.error)
+            rx._sdk.place_order.assert_awaited_once()
+
+        asyncio.run(run())
+
+    def test_shared_permit_slots_and_nonce_revert(self):
+        from risex.exceptions import RiseXAPIError
+        from unittest.mock import AsyncMock
+
+        async def run():
+            symbols = ("CRCL", "MU", "MSTR")
+            rs, ars = _specs(symbols)
+            rx = RiseXExecClient(rs)
+            rx._get_signed_position = AsyncMock(return_value=Decimal(0))
+            seen = []
+
+            async def record(*, nonce, **kwargs):
+                seen.append((int(nonce.nonce_anchor), nonce.current_bitmap_index))
+                await asyncio.sleep(0)
+                return SimpleNamespace(order_id="1", tx_hash="a", sc_order_id="2")
+
+            rx._sdk = SimpleNamespace(
+                get_nonce_state=AsyncMock(return_value=SimpleNamespace(nonce_anchor="2", current_bitmap_index=206)),
+                place_order=record, cancel_order=record,
+            )
+            await asyncio.gather(*(rx.place_order(s, "BUY", Decimal(100), Decimal(1), tif="ALO")
+                                   for s in symbols), rx.cancel_order("MU", "1"))
+            self.assertEqual(sorted(seen), [(2, 206), (2, 207), (3, 0), (3, 1)])
+
+            msg = "PlaceOrder reverted: permit nonce already used or stale (anchor=2, index=10)"
+            for error, expected in [
+                (RiseXAPIError(msg, 400, "/v1/orders/place"), "FLAT"),
+                (RiseXAPIError(msg, 500, "/v1/orders/place"), "RECONCILE_REQUIRED"),
+                (RiseXAPIError("other", 400, "/v1/orders/place"), "RECONCILE_REQUIRED"),
+                (asyncio.TimeoutError(), "RECONCILE_REQUIRED"),
+            ]:
+                rx._sdk.place_order = AsyncMock(side_effect=error)
+                ax = FakeVenue("arcus", ars)
+                eng = UsOpenLiveEngine(StrategyConfig(symbols=symbols, dry_run=False), rx, ax)
+                st = eng._state["MSTR"]
+                st.status = "ENTERING"
+                book = BookTop("arcus", "MSTR", 99.99, 1, 100.01, 1, 1)
+                await eng._enter_pair("MSTR", st, 1, 0, -40, book, book)
+                self.assertEqual(st.status, expected)
+                rx._sdk.place_order.assert_awaited_once()
+                if expected == "FLAT":
+                    self.assertEqual(len(ax.orders), 2)
+                    self.assertEqual(ax.orders[1]["side"], "BUY")
+                    self.assertTrue(ax.orders[1]["reduce_only"])
+                    self.assertEqual(ax.orders[1]["qty"], ax.orders[0]["qty"])
+                else:
+                    self.assertEqual(len(ax.orders), 1)
+
+        asyncio.run(run())
+
+    def test_entry_diagnostics_count_first_blocker_and_silent_symbols(self):
+        symbols = ("NVDA", "MU")
+        rs, ars = _specs(symbols)
+        rx, ax = FakeVenue("risex", rs), FakeVenue("arcus", ars)
+        cfg = StrategyConfig(symbols=symbols, window_start_utc_sec=100, window_end_utc_sec=400)
+        t = [99_000_000_000]
+        events = []
+        sink = SimpleNamespace(write=lambda event, row: events.append((event, row)))
+        eng = UsOpenLiveEngine(cfg, rx, ax, sink, {"NVDA": 0.0}, lambda: t[0])
+
+        def tick(mid, spread=0.02):
+            rx.books["NVDA"] = BookTop("risex", "NVDA", mid-spread/2, 1, mid+spread/2, 1, t[0])
+            eng.on_book(rx.books["NVDA"])
+
+        tick(100)
+        eng.report_entries()
+        self.assertFalse(events)
+        t[0] = 100_000_000_000
+        tick(100)
+        ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 1, 100.01, 1, 0)
+        tick(100)
+        ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 1, 100.01, 1, t[0])
+        tick(103)
+        tick(100)
+        tick(100.4)
+        tick(100.4)
+        t[0] += 1_000_000_000
+        tick(100.4, 0.3)
+        t[0] = 130_000_000_000
+        eng.report_entries()
+        self.assertEqual(events[0][0], "entry_diagnostics")
+        row = events[0][1]
+        self.assertEqual(row["outcomes"], {
+            "arcus_invalid": 1, "arcus_stale": 1, "misaligned": 1, "deviation": 1,
+            "persist_ticks": 1, "persist_time": 1, "net_edge": 1,
+        })
+        self.assertAlmostEqual(row["max_abs_dev_bps"], 40)
+        self.assertLess(row["max_persisted_net_bps"], 20)
+        self.assertEqual(events[1][1]["updates"], 0)
+        t[0] = 401_000_000_000
+        eng.report_entries()
+        eng.report_entries()
+        self.assertEqual(len(events), 4)
+        self.assertEqual(events[2][1]["phase"], "end")
+        self.assertEqual(events[2][1]["updates"], 7)
+        self.assertFalse(rx.orders or ax.orders)
+
     # Finding #14: strict IOC slippage cap (never overshoot cap by a tick)
     def test_strict_ioc_slippage_cap(self) -> None:
         rx_s, ax_s = _specs()
@@ -329,6 +457,9 @@ class TestAuditRegressions(unittest.TestCase):
             class StubSDK:
                 info = StubInfo()
 
+                async def get_nonce_state(self):
+                    return SimpleNamespace(nonce_anchor="2", current_bitmap_index=10)
+
                 async def place_order(self, **kwargs):
                     return SimpleNamespace(order_id="777", tx_hash="0x1", sc_order_id="1")
 
@@ -401,6 +532,124 @@ class TestAuditRegressions(unittest.TestCase):
             res_c = await client.place_order("NVDA", "BUY", Decimal("100.10"), Decimal("0.6"), tif="IOC")
             self.assertEqual(res_c.status, "FILLED")
             self.assertEqual(res_c.filled_qty, Decimal("0.6"))
+
+        asyncio.run(_run())
+
+    def test_p1_1_single_leg_stale_resets_persist_and_mstr_mu_recheck_and_partial_diff(self) -> None:
+        """覆盖 REQUIREMENTS_20261221 验收：单边刷新不放行、MSTR 复核跳过、MU 直接价差、准备失败名额仅释一次、1.0/0.6 仅平 0.4。"""
+        async def _run() -> None:
+            rx_specs, ax_specs = _specs()
+            rx = FakeVenue("risex", rx_specs)
+            ax = FakeVenue("arcus", ax_specs)
+            now = [14 * 3600 * 10**9 + 31 * 60 * 10**9]
+            cfg = StrategyConfig(
+                symbols=("NVDA",),
+                notional_usd=60.0,
+                entry_dev_bps=25.0,
+                net_edge_min_bps=20.0,
+                persist_min_s=1.0,
+                persist_min_ticks=2,
+                entry_max_book_age_s=0.3,
+                max_book_age_s=5.0,
+                window_start_utc_sec=14 * 3600 + 30 * 60,
+                window_end_utc_sec=14 * 3600 + 35 * 60,
+                dry_run=False,
+            )
+            eng = UsOpenLiveEngine(cfg, rx, ax, initial_anchors={"NVDA": 0.0}, clock_ns=lambda: now[0])
+
+            # 1) 仅一边更新、另一边停在旧时间戳/超龄 -> 零提交且持续计时归零
+            rx.books["NVDA"] = BookTop("risex", "NVDA", 100.00, 10.0, 100.02, 10.0, now[0], mono_ts_ns=now[0], book_version=1)
+            ax.books["NVDA"] = BookTop("arcus", "NVDA", 100.40, 10.0, 100.42, 10.0, now[0], mono_ts_ns=now[0], book_version=1)
+            eng.on_book(rx.books["NVDA"])
+            now[0] += int(1.2e9)
+            ax.books["NVDA"] = BookTop("arcus", "NVDA", 100.40, 10.0, 100.42, 10.0, now[0], mono_ts_ns=now[0], book_version=2)
+            eng.on_book(ax.books["NVDA"])
+            await eng.wait_pending_tasks()
+            self.assertEqual(len(rx.orders), 0)
+            self.assertEqual(len(ax.orders), 0)
+            self.assertEqual(eng._state["NVDA"].persist_count, 0)
+
+            # 2) MSTR 复核时卖一升至 58.54（偏离消失），双腿跳过且名额仅释放一次
+            rx_m = MarketSpec("risex", "MSTR", 2, "MSTR", Decimal("0.01"), Decimal("0.001"), Decimal("0.001"))
+            ax_m = MarketSpec("arcus", "MSTR", 2, "MSTR", Decimal("0.01"), Decimal("0.001"), Decimal("0.001"))
+            rx2, ax2 = FakeVenue("risex", {"MSTR": rx_m}), FakeVenue("arcus", {"MSTR": ax_m})
+            cfg2 = StrategyConfig(
+                symbols=("MSTR",),
+                notional_usd=60.0,
+                entry_dev_bps=25.0,
+                net_edge_min_bps=20.0,
+                persist_min_s=1.0,
+                persist_min_ticks=2,
+                window_start_utc_sec=14 * 3600 + 30 * 60,
+                window_end_utc_sec=14 * 3600 + 35 * 60,
+                dry_run=False,
+            )
+            eng2 = UsOpenLiveEngine(cfg2, rx2, ax2, initial_anchors={"MSTR": 0.0}, clock_ns=lambda: now[0])
+
+            async def _move_ask_during_prepare(_sym: str) -> None:
+                rx2.books["MSTR"] = BookTop("risex", "MSTR", 58.52, 10.0, 58.54, 10.0, now[0], book_version=3)
+
+            rx2.prepare_entry = _move_ask_during_prepare
+            rx2.books["MSTR"] = BookTop("risex", "MSTR", 58.37, 10.0, 58.39, 10.0, now[0], book_version=1)
+            ax2.books["MSTR"] = BookTop("arcus", "MSTR", 58.55, 10.0, 58.57, 10.0, now[0], book_version=1)
+            eng2.on_book(rx2.books["MSTR"])
+            now[0] += int(1.1e9)
+            rx2.books["MSTR"] = BookTop("risex", "MSTR", 58.37, 10.0, 58.39, 10.0, now[0], book_version=2)
+            ax2.books["MSTR"] = BookTop("arcus", "MSTR", 58.55, 10.0, 58.57, 10.0, now[0], book_version=2)
+            eng2.on_book(ax2.books["MSTR"])
+            await eng2.wait_pending_tasks()
+            self.assertEqual(len(rx2.orders), 0)
+            self.assertEqual(len(ax2.orders), 0)
+            self.assertEqual(eng2.session_trades, 0)
+            self.assertEqual(eng2._state["MSTR"].status, "FLAT")
+
+            # 3) 准备失败时双腿零提交且名额只释放一次
+            async def _fail_prepare(_sym: str) -> None:
+                raise RuntimeError("nonce_query_timeout")
+
+            rx2.prepare_entry = _fail_prepare
+            rx2.books["MSTR"] = BookTop("risex", "MSTR", 58.37, 10.0, 58.39, 10.0, now[0], book_version=4)
+            ax2.books["MSTR"] = BookTop("arcus", "MSTR", 58.55, 10.0, 58.57, 10.0, now[0], book_version=4)
+            eng2.on_book(rx2.books["MSTR"])
+            now[0] += int(1.1e9)
+            rx2.books["MSTR"] = BookTop("risex", "MSTR", 58.37, 10.0, 58.39, 10.0, now[0], book_version=5)
+            ax2.books["MSTR"] = BookTop("arcus", "MSTR", 58.55, 10.0, 58.57, 10.0, now[0], book_version=5)
+            eng2.on_book(ax2.books["MSTR"])
+            await eng2.wait_pending_tasks()
+            self.assertEqual(len(rx2.orders), 0)
+            self.assertEqual(eng2.session_trades, 0)
+
+            # 4) 不对称部分成交：一腿成交 1.0、另一腿成交 0.6 -> 仅减仓 0.4 差额，保留已配对 0.6
+            rx3, ax3 = FakeVenue("risex", rx_specs), FakeVenue("arcus", ax_specs)
+            cfg3 = StrategyConfig(
+                symbols=("NVDA",),
+                notional_usd=100.0,
+                entry_dev_bps=25.0,
+                net_edge_min_bps=20.0,
+                persist_min_s=1.0,
+                persist_min_ticks=2,
+                window_start_utc_sec=14 * 3600 + 30 * 60,
+                window_end_utc_sec=14 * 3600 + 35 * 60,
+                dry_run=False,
+            )
+            rx3.scripted.append(OrderExecutionResult("risex", "NVDA", "BUY", Decimal("1.0"), Decimal("100.1"), Decimal("1.0"), Decimal("100.02"), Decimal("0.03"), "FILLED"))
+            ax3.scripted.append(OrderExecutionResult("arcus", "NVDA", "SELL", Decimal("1.0"), Decimal("100.3"), Decimal("0.6"), Decimal("100.40"), Decimal("0.0135"), "PARTIAL"))
+            rx3.scripted.append(OrderExecutionResult("risex", "NVDA", "SELL", Decimal("0.4"), Decimal("99.9"), Decimal("0.4"), Decimal("100.00"), Decimal("0.012"), "FILLED"))
+            eng3 = UsOpenLiveEngine(cfg3, rx3, ax3, initial_anchors={"NVDA": 0.0}, clock_ns=lambda: now[0])
+            rx3.books["NVDA"] = BookTop("risex", "NVDA", 100.00, 10.0, 100.02, 10.0, now[0], book_version=1)
+            ax3.books["NVDA"] = BookTop("arcus", "NVDA", 100.40, 10.0, 100.42, 10.0, now[0], book_version=1)
+            eng3.on_book(rx3.books["NVDA"])
+            now[0] += int(1.1e9)
+            rx3.books["NVDA"] = BookTop("risex", "NVDA", 100.00, 10.0, 100.02, 10.0, now[0], book_version=2)
+            ax3.books["NVDA"] = BookTop("arcus", "NVDA", 100.40, 10.0, 100.42, 10.0, now[0], book_version=2)
+            eng3.on_book(ax3.books["NVDA"])
+            await eng3.wait_pending_tasks()
+            self.assertEqual(len(rx3.orders), 2)
+            self.assertEqual(rx3.orders[1]["qty"], Decimal("0.4"))
+            self.assertTrue(rx3.orders[1]["reduce_only"])
+            self.assertEqual(eng3._state["NVDA"].status, "OPEN")
+            self.assertEqual(eng3._state["NVDA"].rx_qty, Decimal("0.6"))
+            self.assertEqual(eng3._state["NVDA"].ax_qty, Decimal("0.6"))
 
         asyncio.run(_run())
 

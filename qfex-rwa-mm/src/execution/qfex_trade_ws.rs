@@ -76,6 +76,16 @@ impl PositionState {
     }
 }
 
+/// 控制台与日志可读的实盘就绪模式（区分进程在线、可开仓、可减仓、对账中、仓位未知）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessMode {
+    CanOpen,
+    CanReduceOnly,
+    Reconciling,
+    PositionUnknown,
+}
+
 #[derive(Debug, Default)]
 pub struct AccountExecutionState {
     pub connected: bool,
@@ -89,6 +99,26 @@ pub struct AccountExecutionState {
     // Only exchange position frames contribute, never optimistic local fills.
     snapshot_open_orders: HashSet<String>,
     snapshot_margins: HashMap<String, Option<Decimal>>,
+    /// 独立查询已验证活动订单的标的集合（用于在共享账户存在外部策略挂单保证金时自证本策略无遗留挂单）
+    verified_order_symbols: HashSet<String>,
+    /// 独立查询中发现属于本策略（qf- 前缀）的活动挂单标的
+    own_open_orders_in_snapshot: HashSet<String>,
+    /// 独立查询中发现属于外部策略（非 qf- 前缀）的活动挂单标的
+    foreign_open_orders_in_snapshot: HashSet<String>,
+    /// 独立查询已证明的标的实际持仓（不把空值转成零，仅接受显式独立查询回执）
+    verified_positions: HashMap<String, Decimal>,
+    /// 断线前最后已知的非零持仓（用于在断线/重连/收盘期间持续告警，绝不静默遗忘）
+    pub last_known_positions: HashMap<String, PositionState>,
+    /// 断线时已发出但尚未确认终态的本策略订单（严禁自动标记为已撤）
+    pub unconfirmed_orders: HashMap<String, TrackedOrder>,
+    /// 同步阻断状态与退避/告警追踪
+    pub first_blocked_at_ms: Option<u64>,
+    pub last_sync_ok_ms: Option<u64>,
+    pub sync_retry_count: u64,
+    pub last_sync_outage_ms: Option<u64>,
+    last_sync_alert_ms: Option<u64>,
+    suppressed_sync_alerts: u64,
+    open_pos_alert_sent: bool,
     pub balance: Option<BalanceResponseEvent>,
     pub positions: HashMap<String, PositionState>,
     pub audits: HashMap<String, PositionAudit>,
@@ -105,6 +135,293 @@ pub struct AccountExecutionState {
 }
 
 impl AccountExecutionState {
+    /// 判断 client_order_id 是否归属本做市策略（qf- 前缀）
+    pub fn is_own_client_order_id(cid: Option<&str>) -> bool {
+        cid.is_some_and(|id| id.starts_with("qf-"))
+    }
+
+    /// 显式记录独立查询验证后的标的持仓（例如交易所省略零仓或非零仓缺失 margin_alloc 时由独立查询补证）
+    pub fn record_verified_position(
+        &mut self,
+        symbol: &str,
+        qty: Decimal,
+        average_price: Option<Decimal>,
+        now: u64,
+    ) {
+        self.verified_positions.insert(symbol.to_string(), qty);
+        let audit = self.audits.entry(symbol.to_string()).or_default();
+        audit.exchange = qty;
+        if self.initial_sync_complete {
+            audit.compare(now);
+        }
+        let entry = self.positions.entry(symbol.to_string()).or_default();
+        if average_price.is_some() {
+            entry.average_price = average_price;
+        }
+        entry.update_qty(qty, now);
+    }
+
+    /// 显式标记指定标的已完成独立活动订单查询（用于共享账户下区分本策略与外部策略挂单）
+    pub fn mark_orders_verified_for_symbol(&mut self, symbol: &str, has_own_open: bool, has_foreign_open: bool) {
+        self.verified_order_symbols.insert(symbol.to_string());
+        if has_own_open {
+            self.own_open_orders_in_snapshot.insert(symbol.to_string());
+        } else {
+            self.own_open_orders_in_snapshot.remove(symbol);
+            // 若该标的已由独立订单查询证明无本策略挂单，则清除仅由 position_response 带来的 open_orders 阻断
+            if has_foreign_open {
+                self.snapshot_open_orders.remove(symbol);
+            }
+        }
+        if has_foreign_open {
+            self.foreign_open_orders_in_snapshot.insert(symbol.to_string());
+        } else {
+            self.foreign_open_orders_in_snapshot.remove(symbol);
+        }
+    }
+
+    /// 计算当前所有未满足同步条件的明确阻断项（禁止删除保证金检查或把空值静默转零）
+    pub fn blocking_reasons(&self, now: u64, symbols: &[String]) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if !self.connected {
+            reasons.push("disconnected".to_string());
+        }
+        if !self.authenticated {
+            reasons.push("unauthenticated".to_string());
+        }
+        if !self.sub_orders {
+            reasons.push("sub_orders_pending".to_string());
+        }
+        if !self.sub_balances {
+            reasons.push("sub_balances_pending".to_string());
+        }
+        if !self.sub_positions {
+            reasons.push("sub_positions_pending".to_string());
+        }
+        if !self.balances_synced || self.balance.is_none() {
+            reasons.push("balance_unsynced".to_string());
+        }
+        if self.positions_sync_ready_at_ms == 0 || now < self.positions_sync_ready_at_ms {
+            reasons.push("positions_sync_window_open".to_string());
+        }
+
+        let Some(balance) = &self.balance else {
+            return reasons;
+        };
+        if balance.total_equity_usd().is_none_or(|eq| eq <= Decimal::ZERO) {
+            reasons.push("equity_unavailable_or_non_positive".to_string());
+        }
+
+        let all_orders_verified =
+            !symbols.is_empty() && symbols.iter().all(|s| self.verified_order_symbols.contains(s));
+
+        // 1. 本策略活动挂单检查
+        for sym in &self.own_open_orders_in_snapshot {
+            reasons.push(format!("own_open_orders_remaining:{sym}"));
+        }
+        for sym in &self.snapshot_open_orders {
+            if !self.verified_order_symbols.contains(sym) {
+                reasons.push(format!("unverified_open_orders_on_symbol:{sym}"));
+            }
+        }
+
+        // 2. 挂单保证金检查（边界情况 1：其他策略占用挂单保证金时，必须由独立查询证明本策略目标标的无遗留挂单且账户风险可控）
+        if balance.order_margin != Some(Decimal::ZERO) {
+            let foreign_only_proven = all_orders_verified
+                && self.own_open_orders_in_snapshot.is_empty()
+                && balance.available_balance.is_some_and(|ab| ab > Decimal::ZERO);
+            if !foreign_only_proven {
+                reasons.push("foreign_order_margin_unverified".to_string());
+            }
+        }
+
+        // 3. 仓位覆盖与保证金字段检查（边界情况 2：交易所省略零仓标的；边界情况 3：非零仓缺少 margin_alloc）
+        let allocated: Option<Decimal> = self.snapshot_margins.values().copied().sum();
+        let exact_margin_match = allocated.is_some() && allocated == balance.position_margin;
+        let all_targets_in_ws = symbols.iter().all(|s| self.snapshot_margins.contains_key(s));
+
+        if !exact_margin_match && !all_targets_in_ws {
+            for sym in symbols {
+                if !self.snapshot_margins.contains_key(sym) && !self.verified_positions.contains_key(sym) {
+                    reasons.push(format!("missing_target_position_snapshot:{sym}"));
+                }
+            }
+        }
+
+        for sym in symbols {
+            let missing_margin_alloc = self
+                .positions
+                .get(sym)
+                .is_some_and(|p| !p.qty.is_zero())
+                && matches!(self.snapshot_margins.get(sym), Some(None));
+            if missing_margin_alloc && !(all_orders_verified && self.verified_positions.contains_key(sym)) {
+                reasons.push(format!("missing_position_margin:{sym}"));
+            }
+        }
+
+        let has_nonzero_pos = self.positions.values().any(|p| !p.qty.is_zero());
+        let inconsistent_flat = balance
+            .position_margin
+            .is_some_and(|margin| margin.is_zero() == has_nonzero_pos);
+        if inconsistent_flat {
+            reasons.push("position_margin_inconsistent".to_string());
+        }
+
+        // 4. 本地账本对账检查
+        for sym in symbols {
+            if self.audits.get(sym).is_some_and(|a| a.since.is_some()) {
+                reasons.push(format!("ledger_position_mismatch:{sym}"));
+            }
+        }
+
+        reasons
+    }
+
+    /// 计算某标的指定平仓方向的在途只减仓剩余量（用于扣除在途减仓量，防重复减仓反向翻仓）
+    pub fn in_flight_reduce_qty(&self, symbol: &str, close_side: &str) -> Decimal {
+        self.active_orders
+            .values()
+            .filter(|o| {
+                o.reduce_only
+                    && o.symbol.eq_ignore_ascii_case(symbol)
+                    && o.side.eq_ignore_ascii_case(close_side)
+            })
+            .map(|o| (o.qty - o.filled_qty).max(Decimal::ZERO))
+            .sum()
+    }
+
+    /// 扣除在途减仓量后的可继续减仓净数量
+    pub fn remaining_reducible_qty(&self, symbol: &str) -> Decimal {
+        let pos = self.position_qty(symbol);
+        if pos.is_zero() {
+            return Decimal::ZERO;
+        }
+        let close_side = if pos > Decimal::ZERO { "SELL" } else { "BUY" };
+        let in_flight = self.in_flight_reduce_qty(symbol, close_side);
+        (pos.abs() - in_flight).max(Decimal::ZERO)
+    }
+
+    /// 是否存在已知或断线前残留的非零持仓（用于断线/收盘/重启后持续告警）
+    pub fn has_any_open_or_carried_position(&self, symbols: &[String]) -> bool {
+        symbols.iter().any(|s| {
+            !self.position_qty(s).is_zero()
+                || self
+                    .last_known_positions
+                    .get(s)
+                    .is_some_and(|p| !p.qty.is_zero())
+        })
+    }
+
+    /// 计算控制台就绪模式：区分可开仓、可减仓、对账中和仓位未知
+    pub fn readiness_mode(
+        &self,
+        now: u64,
+        symbols: &[String],
+        can_open_window: bool,
+        can_reduce_window: bool,
+    ) -> ReadinessMode {
+        if !self.initial_sync_complete {
+            let blockers = self.blocking_reasons(now, symbols);
+            let pos_unknown = blockers.iter().any(|r| {
+                r.starts_with("missing_target_position_snapshot:")
+                    || r.starts_with("missing_position_margin:")
+                    || r == "disconnected"
+                    || r == "positions_sync_window_open"
+                    || r == "position_margin_inconsistent"
+            });
+            return if pos_unknown {
+                ReadinessMode::PositionUnknown
+            } else {
+                ReadinessMode::Reconciling
+            };
+        }
+        if !self.is_ready_to_quote(now)
+            || symbols
+                .iter()
+                .any(|s| self.audits.get(s).is_some_and(|a| a.since.is_some()))
+        {
+            return ReadinessMode::Reconciling;
+        }
+        if can_open_window {
+            ReadinessMode::CanOpen
+        } else if can_reduce_window {
+            ReadinessMode::CanReduceOnly
+        } else {
+            ReadinessMode::Reconciling
+        }
+    }
+
+    /// 导出分项同步状态与阻断诊断（供日志、告警与控制台展示）
+    pub fn sync_status_json(&self, now: u64, symbols: &[String]) -> Value {
+        let blockers = if self.initial_sync_complete && self.is_ready_to_quote(now) {
+            Vec::new()
+        } else {
+            self.blocking_reasons(now, symbols)
+        };
+        let blocked_duration_ms = self
+            .first_blocked_at_ms
+            .map(|t0| now.saturating_sub(t0))
+            .unwrap_or(0);
+        let target_positions_synced = symbols
+            .iter()
+            .all(|s| self.snapshot_margins.contains_key(s) || self.verified_positions.contains_key(s));
+        let active_orders_synced =
+            !symbols.is_empty() && symbols.iter().all(|s| self.verified_order_symbols.contains(s));
+        let ledger_synced = symbols
+            .iter()
+            .all(|s| self.audits.get(s).is_none_or(|a| a.since.is_none()));
+        json!({
+            "connected": self.connected,
+            "authenticated": self.authenticated,
+            "sub_orders": self.sub_orders,
+            "sub_balances": self.sub_balances,
+            "sub_positions": self.sub_positions,
+            "balances_synced": self.balances_synced,
+            "target_positions_synced": target_positions_synced,
+            "active_orders_synced": active_orders_synced,
+            "ledger_synced": ledger_synced,
+            "initial_sync_complete": self.initial_sync_complete,
+            "blocking_reasons": blockers,
+            "first_blocked_at_ms": self.first_blocked_at_ms,
+            "blocked_duration_ms": blocked_duration_ms,
+            "last_sync_ok_ms": self.last_sync_ok_ms,
+            "last_sync_outage_ms": self.last_sync_outage_ms,
+            "retry_count": self.sync_retry_count,
+            "unconfirmed_orders": self.unconfirmed_orders.len(),
+            "foreign_open_order_symbols": self.foreign_open_orders_in_snapshot.iter().cloned().collect::<Vec<_>>(),
+        })
+    }
+
+    /// 同步失败告警合并：首次失败且有持仓时立即告警，后续重复告警按间隔合并
+    pub fn evaluate_sync_alert(&mut self, now: u64, symbols: &[String], repeat_interval_ms: u64) -> Option<Value> {
+        if self.initial_sync_complete && self.is_ready_to_quote(now) {
+            return None;
+        }
+        let has_pos = self.has_any_open_or_carried_position(symbols);
+        let first_with_pos = has_pos && !self.open_pos_alert_sent;
+        let due_repeat = self
+            .last_sync_alert_ms
+            .is_none_or(|last| now.saturating_sub(last) >= repeat_interval_ms);
+        if first_with_pos || due_repeat {
+            let suppressed = self.suppressed_sync_alerts;
+            self.suppressed_sync_alerts = 0;
+            self.last_sync_alert_ms = Some(now);
+            if has_pos {
+                self.open_pos_alert_sent = true;
+            }
+            Some(json!({
+                "event": "sync_blocked_alert",
+                "ts_ms": now,
+                "has_open_position": has_pos,
+                "suppressed_repeats": suppressed,
+                "sync_status": self.sync_status_json(now, symbols),
+            }))
+        } else {
+            self.suppressed_sync_alerts += 1;
+            None
+        }
+    }
+
     /// 红线 2：私有 WS 必须完成鉴权、订阅、余额首帧同步以及仓位首帧同步窗口后，才允许放行报价。
     pub fn is_ready_to_quote(&self, now: u64) -> bool {
         self.initial_sync_complete
@@ -121,26 +438,30 @@ impl AccountExecutionState {
 
     fn try_finish_sync(&mut self, now: u64, symbols: &[String]) -> bool {
         if !self.initial_sync_complete {
-            if !self.connected || !self.authenticated || !self.sub_orders || !self.sub_positions
-                || !self.sub_balances || !self.balances_synced || !self.snapshot_open_orders.is_empty()
-                || now < self.positions_sync_ready_at_ms || self.positions_sync_ready_at_ms == 0 {
-                return false;
-            }
-            let Some(balance) = &self.balance else { return false };
-            // A flat symbol can be omitted. Require either every target snapshot
-            // or an exact account-wide allocation match, including explicit flat.
-            let allocated: Option<Decimal> = self.snapshot_margins.values().copied().sum();
-            let covered = symbols.iter().all(|s| self.snapshot_margins.contains_key(s))
-                || (allocated.is_some() && allocated == balance.position_margin);
-            let inconsistent_flat = balance.position_margin.is_some_and(|margin|
-                margin.is_zero() == self.positions.values().any(|p| !p.qty.is_zero()));
-            if balance.order_margin != Some(Decimal::ZERO) || !covered || inconsistent_flat {
+            let blockers = self.blocking_reasons(now, symbols);
+            if !blockers.is_empty() {
+                self.first_blocked_at_ms.get_or_insert(now);
                 return false;
             }
             for sym in symbols {
                 self.audits.entry(sym.clone()).or_default().seed();
             }
             self.initial_sync_complete = true;
+            self.last_sync_outage_ms = self
+                .first_blocked_at_ms
+                .take()
+                .map(|t0| now.saturating_sub(t0));
+            self.last_sync_ok_ms = Some(now);
+            self.open_pos_alert_sent = false;
+            self.suppressed_sync_alerts = 0;
+            self.last_sync_alert_ms = None;
+            // 同步完成后，以当前真实仓位刷新 last_known_positions
+            self.last_known_positions.clear();
+            for (sym, pos) in &self.positions {
+                if !pos.qty.is_zero() {
+                    self.last_known_positions.insert(sym.clone(), pos.clone());
+                }
+            }
         }
         self.is_ready_to_quote(now)
     }
@@ -303,6 +624,19 @@ impl AccountExecutionState {
         Some(details)
     }
 
+    fn disconnect_with_audit(&mut self, tx: &broadcast::Sender<ExecEvent>) {
+        let ts_ms = now_ms();
+        for o in self.active_orders.values().filter(|o| o.sent) {
+            let _ = tx.send(ExecEvent::OrderStateChanged(Box::new(OrderStateEvent {
+                client_order_id: o.client_order_id.clone(), order_id: o.order_id.clone(),
+                symbol: o.symbol.clone(), side: o.side.clone(), price: o.price, qty: o.qty,
+                filled_qty: o.filled_qty, reduce_only: o.reduce_only, ts_ms,
+                status: "UNCONFIRMED".into(), reason: Some("trade_ws_disconnect".into()),
+            })));
+        }
+        self.disconnect();
+    }
+
     fn disconnect(&mut self) {
         self.connected = false;
         self.authenticated = false;
@@ -310,11 +644,21 @@ impl AccountExecutionState {
         self.sub_positions = false;
         self.sub_balances = false;
         self.positions_sync_ready_at_ms = 0;
+        self.first_blocked_at_ms.get_or_insert_with(now_ms);
+        // 保留断线前已知的非零持仓供持续告警；实时仓位清空等待重连重新核实
+        for (sym, pos) in &self.positions {
+            if !pos.qty.is_zero() {
+                self.last_known_positions.insert(sym.clone(), pos.clone());
+            }
+        }
         for order in self.active_orders.values().filter(|o| o.sent) {
             self.stats
                 .entry(order.symbol.clone())
                 .or_default()
                 .unconfirmed += 1;
+            // 严禁将断线期间的未知订单自动标为已撤，保留至 unconfirmed_orders 等待重连补查
+            self.unconfirmed_orders
+                .insert(order.client_order_id.clone(), order.clone());
         }
         self.audits.clear();
         self.active_orders.clear();
@@ -322,6 +666,10 @@ impl AccountExecutionState {
         self.initial_sync_complete = false;
         self.snapshot_margins.clear();
         self.snapshot_open_orders.clear();
+        self.verified_order_symbols.clear();
+        self.own_open_orders_in_snapshot.clear();
+        self.foreign_open_orders_in_snapshot.clear();
+        self.verified_positions.clear();
         self.balance = None;
         self.balances_synced = false;
     }
@@ -390,6 +738,18 @@ pub enum ExecEvent {
 pub struct QfexExecHandle {
     pub state: Arc<RwLock<AccountExecutionState>>,
     cmd_tx: mpsc::UnboundedSender<ExecCommand>,
+}
+
+impl TrackedOrder {
+    // A partial fill may leave less than the minimum for a NEW order.
+    // Only retain a confirmed reduce-only remainder matching the entire position.
+    pub fn closes_dust(&self, pos: Decimal, min_qty: Decimal, min_value: Decimal) -> bool {
+        let leaves = self.qty - self.filled_qty;
+        self.state == LocalOrderState::Open && self.reduce_only
+            && self.filled_qty > Decimal::ZERO && leaves > Decimal::ZERO
+            && ((self.side == "BUY" && pos == -leaves) || (self.side == "SELL" && pos == leaves))
+            && (leaves < min_qty || leaves * self.price < min_value)
+    }
 }
 
 impl QfexExecHandle {
@@ -481,6 +841,7 @@ pub fn spawn_qfex_trade_ws_task(
     base_ws_url: String,
     creds: Credentials,
     target_symbols: Vec<String>,
+    pilot: bool,
     counters: Arc<StrategyTelemetryCounters>,
     event_tx: broadcast::Sender<ExecEvent>,
 ) -> (QfexExecHandle, tokio::task::JoinHandle<()>) {
@@ -496,7 +857,7 @@ pub fn spawn_qfex_trade_ws_task(
         let mut shutdown = false;
 
         'session: while !shutdown {
-            state.write().await.disconnect();
+            state.write().await.disconnect_with_audit(&event_tx);
             let connect_url = build_trade_ws_url(&base_ws_url, &creds.api_key);
             info!(
                 url = %base_ws_url,
@@ -506,7 +867,6 @@ pub fn spawn_qfex_trade_ws_task(
 
             match connect_async(&connect_url).await {
                 Ok((mut ws, _)) => {
-                    backoff_ms = 500;
                     {
                         let mut st = state.write().await;
                         st.connected = true;
@@ -533,7 +893,7 @@ pub fn spawn_qfex_trade_ws_task(
                     let cod_msg = build_cancel_on_disconnect_msg(true);
                     if let Err(err) = ws.send(Message::Text(cod_msg.to_string())).await {
                         warn!(%err, "COD setup failed");
-                        state.write().await.disconnect();
+                        state.write().await.disconnect_with_audit(&event_tx);
                         sleep(Duration::from_millis(backoff_ms)).await;
                         continue;
                     }
@@ -542,18 +902,33 @@ pub fn spawn_qfex_trade_ws_task(
                     let sub_msg =
                         build_trade_subscribe_msg(&["order_responses", "balances", "positions"]);
                     if ws.send(Message::Text(sub_msg.to_string())).await.is_err() {
-                        state.write().await.disconnect();
+                        state.write().await.disconnect_with_audit(&event_tx);
                         sleep(Duration::from_millis(backoff_ms)).await;
                         continue;
                     }
 
-                    // 4. 启动前全撤目标标的可能遗留的历史挂单
+                    // 4. 重连先补查目标标的订单/成交/撤单状态，避免误撤其他策略挂单并补齐掉线期间回报
                     for sym in &target_symbols {
-                        let ca = build_cancel_all_orders_msg(sym);
-                        if ws.send(Message::Text(ca.to_string())).await.is_err() {
-                            state.write().await.disconnect();
+                        let q = build_get_user_orders_msg(sym, 50, 0);
+                        if ws.send(Message::Text(q.to_string())).await.is_err() {
+                            state.write().await.disconnect_with_audit(&event_tx);
                             sleep(Duration::from_millis(backoff_ms)).await;
                             continue 'session;
+                        }
+                    }
+                    // 仅对本策略已确认归属且需要清理的目标标的发撤单（共享账户下不盲目跨策略误撤）
+                    if std::env::var("QFEX_SHARED_ACCOUNT_OWN_CANCEL_ONLY")
+                        .ok()
+                        .as_deref()
+                        != Some("1")
+                    {
+                        for sym in &target_symbols {
+                            let ca = build_cancel_all_orders_msg(sym);
+                            if ws.send(Message::Text(ca.to_string())).await.is_err() {
+                                state.write().await.disconnect_with_audit(&event_tx);
+                                sleep(Duration::from_millis(backoff_ms)).await;
+                                continue 'session;
+                            }
                         }
                     }
 
@@ -570,14 +945,29 @@ pub fn spawn_qfex_trade_ws_task(
                     loop {
                         tokio::select! {
                             _ = sync_tick.tick(), if syncing => {
+                                let now = now_ms();
                                 let mut st = state.write().await;
-                                if st.try_finish_sync(now_ms(), &target_symbols) {
+                                if st.try_finish_sync(now, &target_symbols) {
                                     syncing = false;
+                                    backoff_ms = 500;
+                                    if let Some(outage_ms) = st.last_sync_outage_ms {
+                                        info!(
+                                            outage_ms,
+                                            retry_count = st.sync_retry_count,
+                                            "QFEX private sync recovered"
+                                        );
+                                    }
                                 } else if sync_start.elapsed() >= Duration::from_secs(15) {
-                                    warn!(snapshot_margins = ?st.snapshot_margins,
-                                        order_margin = ?st.balance.as_ref().and_then(|b| b.order_margin),
-                                        position_margin = ?st.balance.as_ref().and_then(|b| b.position_margin),
-                                        "private snapshot incomplete; quotes blocked, restarting sync");
+                                    st.sync_retry_count += 1;
+                                    let diag = st.sync_status_json(now, &target_symbols);
+                                    if let Some(alert) = st.evaluate_sync_alert(now, &target_symbols, 60_000) {
+                                        warn!(alert = %alert, "QFEX sync blocked alert");
+                                    }
+                                    warn!(
+                                        sync_status = %diag,
+                                        backoff_ms,
+                                        "private snapshot incomplete; quotes blocked, restarting sync with backoff"
+                                    );
                                     break;
                                 }
                             }
@@ -637,7 +1027,12 @@ pub fn spawn_qfex_trade_ws_task(
                                             let mut st = state.write().await;
                                             // Disconnect invalidates reservations. Never replay an old quote.
                                             let Some(order) = st.active_orders.get(&client_order_id) else { continue };
-                                            if !st.is_ready_to_quote(now_ms())
+                                            let now = now_ms();
+                                            // Recheck at dispatch, including queued commands crossing the cutoff.
+                                            if !st.is_ready_to_quote(now)
+                                                || (pilot && (!crate::config::PilotRule::allowed(now, reduce_only)
+                                                    || price * qty > Decimal::from(15)
+                                                    || (!reduce_only && !st.position_qty(&symbol).is_zero())))
                                                 || order.place_sent_at.elapsed() > Duration::from_millis(250)
                                             {
                                                 st.active_orders.remove(&client_order_id);
@@ -804,10 +1199,10 @@ pub fn spawn_qfex_trade_ws_task(
                 }
             }
 
-            state.write().await.disconnect();
+            state.write().await.disconnect_with_audit(&event_tx);
             if !shutdown {
                 sleep(Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(10_000);
+                backoff_ms = (backoff_ms * 2).min(30_000);
             }
         }
     });
@@ -949,24 +1344,81 @@ async fn handle_trade_ws_message(
         TradeWsEvent::UserOrdersSnapshot(orders) => {
             // A scoped, paginated response cannot prove absence for any other order.
             // Only process positive matches, including terminal and partial-fill updates.
+            // Never auto-mark unknown/unconfirmed orders as cancelled.
             let mut resync = None;
             let mut retry = None;
+            let mut seen_symbols: HashMap<String, (bool, bool)> = HashMap::new();
             for order in orders {
-                let live_partial = order.status.eq_ignore_ascii_case("FILLED")
+                let status_up = order.status.to_ascii_uppercase();
+                let live_partial = status_up == "FILLED"
                     && order.quantity_remaining.is_some_and(|r| r > Decimal::ZERO);
-                let (known, terminal_tail) = {
-                    let st = state.read().await;
+                let is_open_like = live_partial
+                    || matches!(
+                        status_up.as_str(),
+                        "ACK"
+                            | "ACCEPTED"
+                            | "OPEN"
+                            | "NEW"
+                            | "PARTIALLY_FILLED"
+                            | "PARTIAL"
+                            | "PARTIAL_FILL"
+                    );
+                let is_terminal = !live_partial
+                    && matches!(
+                        status_up.as_str(),
+                        "FILLED" | "CANCELLED" | "CANCELED" | "EXPIRED" | "REJECTED"
+                    );
+                let is_own = AccountExecutionState::is_own_client_order_id(
+                    order.client_order_id.as_deref(),
+                );
+                if let Some(ref sym) = order.symbol {
+                    let entry = seen_symbols.entry(sym.clone()).or_insert((false, false));
+                    if is_open_like {
+                        if is_own {
+                            entry.0 = true;
+                        } else {
+                            entry.1 = true;
+                        }
+                    }
+                }
+                let (known, terminal_tail, was_unconfirmed) = {
+                    let mut st = state.write().await;
                     let active = st.active_orders.values().any(|o| {
                         order.client_order_id.as_ref() == Some(&o.client_order_id)
                             || (order.order_id.is_some() && o.order_id == order.order_id)
                     });
+                    let unconf_key = order
+                        .client_order_id
+                        .clone()
+                        .filter(|cid| st.unconfirmed_orders.contains_key(cid))
+                        .or_else(|| {
+                            order.order_id.as_ref().and_then(|oid| {
+                                st.unconfirmed_orders
+                                    .iter()
+                                    .find(|(_, v)| v.order_id.as_deref() == Some(oid.as_str()))
+                                    .map(|(k, _)| k.clone())
+                            })
+                        });
+                    if is_terminal {
+                        if let Some(ref uk) = unconf_key {
+                            st.unconfirmed_orders.remove(uk);
+                        }
+                    }
                     let partial = st.get_recent_filled(
-                        order.client_order_id.as_deref(), order.order_id.as_deref(),
+                        order.client_order_id.as_deref(),
+                        order.order_id.as_deref(),
                     ) > Decimal::ZERO;
-                    (active, partial && matches!(order.status.to_ascii_uppercase().as_str(),
-                        "FILLED" | "CANCELLED" | "CANCELED" | "EXPIRED"))
+                    (
+                        active,
+                        partial
+                            && matches!(
+                                status_up.as_str(),
+                                "FILLED" | "CANCELLED" | "CANCELED" | "EXPIRED"
+                            ),
+                        unconf_key.is_some(),
+                    )
                 };
-                if known || (terminal_tail && !live_partial) {
+                if known || was_unconfirmed || (terminal_tail && !live_partial) {
                     let (cancel, recovered) =
                         apply_order_response(&order, state, event_tx, now, true).await;
                     if cancel.is_some() {
@@ -979,25 +1431,16 @@ async fn handle_trade_ws_message(
                     if recovered {
                         resync = Some(order.symbol.unwrap_or_default());
                     }
-                } else if (live_partial
-                    || matches!(
-                        order.status.to_ascii_uppercase().as_str(),
-                        "ACK"
-                            | "ACCEPTED"
-                            | "OPEN"
-                            | "NEW"
-                            | "PARTIALLY_FILLED"
-                            | "PARTIAL"
-                            | "PARTIAL_FILL"
-                    ))
-                    && order
-                        .client_order_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("qf-"))
-                {
+                } else if is_open_like && is_own {
                     warn!("untracked active bot order; cancelling and resyncing");
                     state.write().await.sub_orders = false;
                     resync = Some(order.symbol.unwrap_or_default());
+                }
+            }
+            if !seen_symbols.is_empty() {
+                let mut st = state.write().await;
+                for (sym, (has_own_open, has_foreign_open)) in seen_symbols {
+                    st.mark_orders_verified_for_symbol(&sym, has_own_open, has_foreign_open);
                 }
             }
             (resync, retry)
@@ -1692,6 +2135,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_exit_and_disconnect_are_audited() {
+        let (handle, _rx) = fixture().await;
+        let mut st = handle.state.write().await;
+        let o = st.active_orders.get_mut("qf-NBIS").unwrap();
+        o.qty = Decimal::new(23, 3);
+        o.filled_qty = Decimal::new(15, 3);
+        o.state = LocalOrderState::Open;
+        o.sent = true;
+        let pos = Decimal::new(-8, 3);
+        let min = Decimal::new(1, 2);
+        assert!(!o.closes_dust(pos, min, Decimal::ZERO));
+        o.reduce_only = true;
+        assert!(o.closes_dust(pos, min, Decimal::ZERO));
+        assert!(!o.closes_dust(-pos, min, Decimal::ZERO));
+        assert!(!o.closes_dust(pos, Decimal::new(1, 3), Decimal::ZERO));
+        o.state = LocalOrderState::PendingCancel;
+        assert!(!o.closes_dust(pos, min, Decimal::ZERO));
+        let (tx, mut events) = broadcast::channel(8);
+        st.disconnect_with_audit(&tx);
+        assert!(matches!(events.try_recv(), Ok(ExecEvent::OrderStateChanged(o))
+            if o.status == "UNCONFIRMED" && o.client_order_id == "qf-NBIS"));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn disconnect_invalidates_queued_orders_and_snapshot_window() {
         let (handle, mut rx) = fixture().await;
         let mut st = handle.state.write().await;
@@ -2272,5 +2740,161 @@ mod tests {
                 ("qf-NBIS".into(), None, "REJECTED".into(), Decimal::ZERO),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn replay_nbis_long_googl_omitted_and_foreign_order_margin_reports_blockers_and_recovers_only_when_proven() {
+        let (handle, mut cmd_rx) = fixture().await;
+        while cmd_rx.try_recv().is_ok() {}
+        let symbols = vec!["NBIS-USD".to_string(), "GOOGL-USD".to_string()];
+        let (tx, _) = broadcast::channel(16);
+        {
+            let mut st = handle.state.write().await;
+            st.initial_sync_complete = false;
+            st.active_orders.clear();
+            st.positions.clear();
+            st.snapshot_margins.clear();
+            st.snapshot_open_orders.clear();
+            st.balance = None;
+            st.balances_synced = false;
+        }
+
+        // 1. 回放：其他策略占用挂单保证金 (order_margin=5)、NBIS 多仓 0.138 但缺少 margin_alloc、GOOGL 无快照
+        handle_trade_ws_message(
+            &json!({"balance_response":{"available_balance":120,"order_margin":5,"position_margin":14}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        handle_trade_ws_message(
+            &json!({"position_response":{"symbol":"NBIS-USD","position":"0.138","average_price":"101.51","open_orders":0}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+
+        let now = now_ms();
+        {
+            let mut st = handle.state.write().await;
+            assert!(!st.try_finish_sync(now, &symbols));
+            let blockers = st.blocking_reasons(now, &symbols);
+            assert!(blockers.contains(&"foreign_order_margin_unverified".to_string()), "{blockers:?}");
+            assert!(blockers.contains(&"missing_target_position_snapshot:GOOGL-USD".to_string()), "{blockers:?}");
+            assert!(blockers.contains(&"missing_position_margin:NBIS-USD".to_string()), "{blockers:?}");
+            assert_eq!(st.readiness_mode(now, &symbols, true, true), ReadinessMode::PositionUnknown);
+            // 仓位快照在未同步完成前必须保持 null，绝不把空值转成 0
+            assert!(st.positions_snapshot(&symbols)["GOOGL-USD"]["qty"].is_null());
+        }
+
+        // 无法证明仓位时零新增订单
+        handle
+            .send_place_alo("NBIS-USD".into(), "SELL".into(), 102.into(), Decimal::new(138, 3), "qf-nbis-exit".into(), true)
+            .await;
+        assert!(cmd_rx.try_recv().is_err());
+
+        // 2. 独立查询证明：目标标的无本策略挂单（仅存在外部策略订单），且独立查明 NBIS=0.138, GOOGL=0
+        handle_trade_ws_message(
+            &json!({"all_orders_response":{"orders":[
+                {"client_order_id":"arb-nbis-1","order_id":"ext-1","symbol":"NBIS-USD","status":"OPEN","quantity":"0.1","quantity_remaining":"0.1"}
+            ]}}),
+            &handle.state,
+            &Arc::default(),
+            &tx,
+        )
+        .await;
+        {
+            let mut st = handle.state.write().await;
+            st.mark_orders_verified_for_symbol("GOOGL-USD", false, false);
+            st.record_verified_position("NBIS-USD", Decimal::new(138, 3), Some(Decimal::new(10151, 2)), now);
+            st.record_verified_position("GOOGL-USD", Decimal::ZERO, None, now);
+            assert!(st.try_finish_sync(now + 10, &symbols));
+            // 开仓窗口关闭但减仓窗口有效时，仅允许 CanReduceOnly
+            assert_eq!(st.readiness_mode(now + 10, &symbols, false, true), ReadinessMode::CanReduceOnly);
+            assert_eq!(st.readiness_mode(now + 10, &symbols, true, true), ReadinessMode::CanOpen);
+            assert_eq!(st.remaining_reducible_qty("NBIS-USD"), Decimal::new(138, 3));
+        }
+
+        // 下发只减仓挂单后，在途减仓量应立即从可减仓量中扣除
+        handle
+            .send_place_alo("NBIS-USD".into(), "SELL".into(), 102.into(), Decimal::new(100, 3), "qf-nbis-ro1".into(), true)
+            .await;
+        assert!(cmd_rx.try_recv().is_ok());
+        assert_eq!(
+            handle.state.read().await.remaining_reducible_qty("NBIS-USD"),
+            Decimal::new(38, 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_preserves_open_position_alert_unconfirmed_orders_and_dedups_fills() {
+        let (handle, _rx) = fixture().await;
+        let symbols = vec!["NBIS-USD".to_string()];
+        let (tx, mut rx) = broadcast::channel(16);
+        let t0 = 100_000u64;
+        {
+            let mut st = handle.state.write().await;
+            st.active_orders.clear();
+            st.positions.entry("NBIS-USD".into()).or_default().update_qty(Decimal::new(138, 3), t0);
+            st.active_orders.insert(
+                "qf-nbis-1".into(),
+                TrackedOrder {
+                    client_order_id: "qf-nbis-1".into(),
+                    order_id: Some("ex-nbis-1".into()),
+                    symbol: "NBIS-USD".into(),
+                    side: "SELL".into(),
+                    price: Decimal::new(102, 0),
+                    qty: Decimal::new(138, 3),
+                    filled_qty: Decimal::ZERO,
+                    seen_trade_ids: HashSet::new(),
+                    reduce_only: true,
+                    state: LocalOrderState::Open,
+                    sent: true,
+                    place_sent_at: Instant::now(),
+                    cancel_sent_at: None,
+                    last_update_ms: t0,
+                },
+            );
+            st.disconnect_with_audit(&tx);
+            // 未知订单不得自动标记为已撤，保留在 unconfirmed_orders
+            assert!(st.unconfirmed_orders.contains_key("qf-nbis-1"));
+            assert!(st.has_any_open_or_carried_position(&symbols));
+            // 首次失败且有持仓时立即告警，后续重复告警合并
+            let a1 = st.evaluate_sync_alert(t0 + 1_000, &symbols, 60_000);
+            assert!(a1.is_some());
+            assert_eq!(a1.unwrap()["has_open_position"], true);
+            assert!(st.evaluate_sync_alert(t0 + 5_000, &symbols, 60_000).is_none());
+            let a2 = st.evaluate_sync_alert(t0 + 62_000, &symbols, 60_000).unwrap();
+            assert_eq!(a2["suppressed_repeats"], 1);
+        }
+
+        // 重连后补查收到同一笔成交的重复回执，只入账一次并核销 unconfirmed_orders
+        let fill_frame = json!({
+            "all_orders_response": {
+                "orders": [{
+                    "client_order_id": "qf-nbis-1",
+                    "order_id": "ex-nbis-1",
+                    "symbol": "NBIS-USD",
+                    "side": "SELL",
+                    "price": "102.0",
+                    "quantity": "0.138",
+                    "quantity_remaining": "0",
+                    "status": "FILLED",
+                    "trade_id": "tid-nbis-dup"
+                }]
+            }
+        });
+        handle_trade_ws_message(&fill_frame, &handle.state, &Arc::default(), &tx).await;
+        handle_trade_ws_message(&fill_frame, &handle.state, &Arc::default(), &tx).await;
+        assert!(handle.state.read().await.unconfirmed_orders.is_empty());
+
+        let mut fill_count = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, ExecEvent::Fill(_)) {
+                fill_count += 1;
+            }
+        }
+        assert_eq!(fill_count, 1);
     }
 }

@@ -93,6 +93,10 @@ class BookTop:
     ask_sz: float
     local_ts_ns: int
     exch_ts_ns: int = 0
+    mono_ts_ns: int = 0
+    book_version: int = 0
+    bids: tuple[tuple[float, float], ...] = ()
+    asks: tuple[tuple[float, float], ...] = ()
 
     @property
     def valid(self) -> bool:
@@ -112,6 +116,51 @@ class BookTop:
     def spread_bps(self) -> float:
         m = self.mid
         return ((self.ask - self.bid) / m * 10_000.0) if m > 0 else 9999.0
+
+
+def evaluate_depth_vwap(
+    book: BookTop,
+    side: str,
+    qty: Decimal,
+    limit_px: Decimal,
+) -> tuple[float | None, float, bool]:
+    """
+    Evaluate executable VWAP and covered quantity within limit_px.
+    - When multi-level depth is available, walks levels within limit_px.
+    - When only L1 is available and L1 size is positive, does NOT assume remaining qty fills at L1.
+    Returns (vwap_or_none, covered_qty, sufficient).
+    """
+    target = float(qty)
+    lim = float(limit_px)
+    if target <= 0 or lim <= 0 or not book.valid:
+        return None, 0.0, False
+    is_buy = side.upper() == "BUY"
+    levels = book.asks if is_buy else book.bids
+    if levels:
+        rem = target
+        cost = 0.0
+        filled = 0.0
+        for px, sz in levels:
+            if px <= 0 or sz <= 0:
+                continue
+            if (is_buy and px > lim) or (not is_buy and px < lim):
+                break
+            take = min(rem, sz)
+            cost += take * px
+            filled += take
+            rem -= take
+            if rem <= 1e-12:
+                break
+        vwap = (cost / filled) if filled > 0 else None
+        return vwap, filled, filled + 1e-12 >= target
+    # L1-only book
+    l1_px = book.ask if is_buy else book.bid
+    l1_sz = book.ask_sz if is_buy else book.bid_sz
+    if (is_buy and l1_px > lim) or (not is_buy and l1_px < lim):
+        return None, 0.0, False
+    if l1_sz > 0 and l1_sz + 1e-12 < target:
+        return l1_px, l1_sz, False
+    return l1_px, target, True
 
 
 @dataclass

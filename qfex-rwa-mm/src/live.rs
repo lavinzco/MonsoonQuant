@@ -14,8 +14,8 @@ use crate::protocol::{parse_refdata_response, RefDataInstrument};
 use crate::risk::StopLossGuard;
 use crate::storage::{OrderPersistRecord, RiskEventRecord, SessionRecord, SqliteStore};
 use crate::strategy::quote_engine::{
-    evaluate_quote, is_us_rth_epoch_secs, update_basis_ema, DesiredOrder, MarketRuntimeState,
-    QuoteAction,
+    evaluate_quote, is_observe_only_for_open, is_us_rth_epoch_secs, update_basis_ema, DesiredOrder,
+    MarketRuntimeState, QuoteAction,
 };
 use crate::telemetry::ledger::{append_ledger_jsonl, DualLedger, StrategyTelemetryCounters};
 use anyhow::{anyhow, bail, Context, Result};
@@ -40,6 +40,9 @@ struct PerMarketTracker {
     halt_since_ms: Option<u64>,
     halted_ms: u64,
     last_halt_reason: Option<&'static str>,
+    pilot_checks: u64,
+    pilot_quotes: u64,
+    pilot_signals: u64,
 }
 
 impl PerMarketTracker {
@@ -150,6 +153,7 @@ async fn reconcile_side(
     symbol: &str,
     side: &str,
     desired: Option<&DesiredOrder>,
+    retain_partial: Option<&RefDataInstrument>,
     emergency_cancel: bool,
     reason: &'static str,
     min_requote_ms: u64,
@@ -158,7 +162,15 @@ async fn reconcile_side(
 ) {
     let active = {
         let st = exec.state.read().await;
-        st.active_orders_for_side(symbol, side)
+        let orders = st.active_orders_for_side(symbol, side);
+        if let (Some(spec), [o]) = (retain_partial, orders.as_slice()) {
+            if !emergency_cancel && desired.is_none() && o.closes_dust(
+                st.position_qty(symbol), spec.effective_min_qty(), spec.min_notional.unwrap_or_default(),
+            ) {
+                return;
+            }
+        }
+        orders
     };
 
     match desired {
@@ -180,7 +192,7 @@ async fn reconcile_side(
                 let cur = &active[0];
                 if cur.state != LocalOrderState::PendingCancel
                     && cur.price == target.price
-                    && cur.qty == target.qty
+                    && cur.qty - cur.filled_qty == target.qty
                     && cur.reduce_only == target.reduce_only
                 {
                     return;
@@ -207,13 +219,24 @@ async fn reconcile_side(
                 return;
             }
 
+            // 只减仓下单前扣除在途减仓量，防重复减仓反向翻仓
+            let place_qty = if target.reduce_only {
+                let rem = exec.state.read().await.remaining_reducible_qty(symbol);
+                if rem <= Decimal::ZERO {
+                    return;
+                }
+                target.qty.min(rem)
+            } else {
+                target.qty
+            };
+
             let cid = next_client_order_id(symbol, side);
             *last_quote_ms = now;
             exec.send_place_alo(
                 symbol.to_string(),
                 side.to_string(),
                 target.price,
-                target.qty,
+                place_qty,
                 cid,
                 target.reduce_only,
             )
@@ -281,6 +304,9 @@ pub async fn run_live(
                 halt_since_ms: None,
                 halted_ms: 0,
                 last_halt_reason: None,
+                pilot_checks: 0,
+                pilot_quotes: 0,
+                pilot_signals: 0,
             },
         );
     }
@@ -385,6 +411,7 @@ pub async fn run_live(
         env.trade_ws_url(),
         creds,
         symbols.clone(),
+        live_markets.iter().any(|m| m.pilot.is_some()),
         Arc::clone(&counters),
         exec_tx,
     );
@@ -408,21 +435,29 @@ pub async fn run_live(
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
+    let mut draining = false;
+    let mut drain_exit_err: Option<String> = None;
+    let drain_timeout = tokio::time::sleep(Duration::from_secs(3));
+    tokio::pin!(drain_timeout);
 
     loop {
         let mut symbols_to_eval: Vec<String> = Vec::new();
 
         tokio::select! {
-            _ = &mut shutdown => {
+            _ = &mut drain_timeout, if draining => {
+                bail!("shutdown timed out while draining execution events; reconcile orders");
+            }
+            _ = &mut shutdown, if !draining => {
                 warn!("received SIGINT/SIGTERM; cancelling all open orders and shutting down");
                 for sym in &symbols {
                     exec_handle.send_cancel_all(sym.clone());
                 }
                 exec_handle.send_shutdown();
-                let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
-                break;
+                // Keep persisting fills and final order events until the WS sender closes.
+                draining = true;
+                drain_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(3));
             }
-            wake = wake_rx.recv() => {
+            wake = wake_rx.recv(), if !draining => {
                 match wake {
                     Ok(MarketWake::QfexBbo { symbol }) | Ok(MarketWake::LighterTick { symbol }) => {
                         symbols_to_eval.push(symbol);
@@ -522,14 +557,24 @@ pub async fn run_live(
                         if stop_loss != previous {
                             if let Err(e) = stop_loss.checkpoint(&risk_path) {
                                 exec_handle.state.write().await.sub_positions = false;
-                                for sym in &symbols { exec_handle.send_cancel_all(sym.clone()); }
-                                exec_handle.send_shutdown();
-                                let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
-                                bail!("stop-loss checkpoint failed; quotes blocked: {e}");
+                                if !draining {
+                                    for sym in &symbols {
+                                        exec_handle.send_cancel_all(sym.clone());
+                                    }
+                                    exec_handle.send_shutdown();
+                                    draining = true;
+                                    drain_exit_err = Some(format!(
+                                        "stop-loss checkpoint failed; quotes blocked: {e}"
+                                    ));
+                                    drain_timeout.as_mut().reset(
+                                        tokio::time::Instant::now() + Duration::from_secs(3),
+                                    );
+                                }
+                                continue;
                             }
                         }
                         if let Some(reason) = breach {
-                            error!(reason = %reason, equity_usd = %equity, "HARD STOP LOSS triggered; cancelling all & halting");
+                            error!(reason = %reason, equity_usd = %equity, "HARD STOP LOSS triggered; cancelling all & draining execution events");
                             let _ = sqlite.record_risk_event(&RiskEventRecord {
                                 session_id: session.clone(),
                                 ts_ms: now_ms(),
@@ -539,12 +584,18 @@ pub async fn run_live(
                                 reason: reason.clone(),
                                 details_json: serde_json::json!({"equity_usd": equity}).to_string(),
                             });
-                            for sym in &symbols {
-                                exec_handle.send_cancel_all(sym.clone());
+                            if !draining {
+                                for sym in &symbols {
+                                    exec_handle.send_cancel_all(sym.clone());
+                                }
+                                exec_handle.send_shutdown();
+                                // 复用事件排空逻辑，确保硬止损退出前落盘最后成交与撤单回执
+                                draining = true;
+                                drain_timeout.as_mut().reset(
+                                    tokio::time::Instant::now() + Duration::from_secs(3),
+                                );
                             }
-                            exec_handle.send_shutdown();
-                            let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
-                            break;
+                            continue;
                         }
                         risk_checked = true;
                     }
@@ -556,7 +607,7 @@ pub async fn run_live(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            _ = tick_interval.tick() => {
+            _ = tick_interval.tick(), if !draining => {
                 let now = now_ms();
                 let drift = exec_handle.state.write().await.check_positions(now, runtime_cfg.pending_order_timeout_ms);
                 if let Some(details) = &drift {
@@ -604,7 +655,7 @@ pub async fn run_live(
                 }
                 symbols_to_eval.extend(symbols.iter().cloned());
             }
-            _ = reconcile_interval.tick() => {
+            _ = reconcile_interval.tick(), if !draining => {
                 for sym in &symbols {
                     exec_handle.send_query_user_orders(sym.clone());
                 }
@@ -632,7 +683,17 @@ pub async fn run_live(
             }
             _ = summary_interval.tick() => {
                 let now = now_ms();
-                let (eq, rpnl, upnl, fund, exch_fees, pos_snap, stats, audits) = {
+                let unix_secs_sum = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("clock")
+                    .as_secs() as i64;
+                let is_rth_sum = is_us_rth_epoch_secs(unix_secs_sum);
+                let any_pilot = trackers.values().any(|t| t.cfg.pilot.is_some());
+                let can_open_win = is_rth_sum
+                    && (!any_pilot || crate::config::PilotRule::allowed(now, false));
+                let can_reduce_win = (!any_pilot && (!risk_cfg.outside_rth_reduce_only || is_rth_sum || true))
+                    || (any_pilot && is_rth_sum && crate::config::PilotRule::allowed(now, true));
+                let (eq, rpnl, upnl, fund, exch_fees, pos_snap, stats, audits, sync_status, readiness_mode, has_open_pos) = {
                     let st = exec_handle.state.read().await;
                     let mut stats = serde_json::Map::new();
                     let mut audits = serde_json::Map::new();
@@ -652,18 +713,50 @@ pub async fn run_live(
                         st.balance.as_ref().and_then(|b| b.unrealised_pnl),
                         st.balance.as_ref().and_then(|b| b.net_funding),
                         st.balance.as_ref().and_then(|b| b.fees),
-                        st.positions_snapshot(&symbols), stats, audits,
+                        st.positions_snapshot(&symbols),
+                        stats,
+                        audits,
+                        st.sync_status_json(now, &symbols),
+                        st.readiness_mode(now, &symbols, can_open_win, can_reduce_win),
+                        st.has_any_open_or_carried_position(&symbols),
                     )
                 };
                 let mut summary = {
                     let l = ledger.read().await;
                     l.build_summary(now, eq, rpnl, upnl, fund, pos_snap, &counters)
                 };
+                summary["process_online"] = serde_json::json!(true);
+                summary["readiness_mode"] = serde_json::json!(readiness_mode);
+                summary["sync_status"] = sync_status;
+                summary["has_open_or_carried_position"] = serde_json::json!(has_open_pos);
                 summary["exchange_fees_usd"] = serde_json::json!(exch_fees.map(|d| d.to_string()));
                 summary["stop_loss"] = serde_json::json!(stop_loss);
                 summary["order_lifecycle"] = stats.into();
                 summary["position_audit"] = audits.into();
                 for (sym, tracker) in &trackers {
+                    if let Some(qty) = summary["positions"][sym.as_str()]["qty"].as_str()
+                        .and_then(|v| v.parse::<Decimal>().ok())
+                    {
+                        if !qty.is_zero() && qty.abs() < tracker.spec.effective_min_qty() {
+                            summary["below_minimum"][sym.as_str()] = serde_json::json!({
+                                "qty":qty, "min_qty":tracker.spec.effective_min_qty()
+                            });
+                        }
+                    }
+                    let ref_bid = qfex_store.get(sym).await.map(|b| b.best_bid);
+                    let observe_only = ref_bid
+                        .map(|px| is_observe_only_for_open(&tracker.spec, &tracker.cfg, px))
+                        .unwrap_or(false);
+                    if let Some(rule) = tracker.cfg.pilot {
+                        summary["pilot"][sym.as_str()] = serde_json::json!({
+                            "rule":format!("{rule:?}"), "checks":tracker.pilot_checks,
+                            "entry_quote_ticks":tracker.pilot_quotes,
+                            "raw_signal_ticks":tracker.pilot_signals,
+                            "min_qty":tracker.spec.effective_min_qty(),
+                            "min_order_usd":ref_bid.map(|px| px * tracker.spec.effective_min_qty()),
+                            "observe_only": observe_only,
+                        });
+                    }
                     let elapsed = tracker.halt_since_ms.map_or(0, |start| now.saturating_sub(start));
                     summary["market_halts"][sym.as_str()] = serde_json::json!({
                         "reason": tracker.last_halt_reason,
@@ -677,7 +770,7 @@ pub async fn run_live(
             }
         }
 
-        if !risk_checked || symbols_to_eval.is_empty() {
+        if draining || !risk_checked || symbols_to_eval.is_empty() {
             continue;
         }
 
@@ -687,6 +780,15 @@ pub async fn run_live(
             st.is_ready_to_quote(now)
         };
         if !is_ready {
+            if let Some(alert) = exec_handle
+                .state
+                .write()
+                .await
+                .evaluate_sync_alert(now, &symbols, 60_000)
+            {
+                warn!(alert = %alert, "QFEX sync blocked; quoting frozen");
+                write_event(alert);
+            }
             if ready_logged {
                 ready_logged = false;
                 for tracker in trackers.values_mut() {
@@ -731,6 +833,7 @@ pub async fn run_live(
                         &exec_handle,
                         &sym,
                         side,
+                        None,
                         None,
                         true,
                         "missing_book",
@@ -797,6 +900,15 @@ pub async fn run_live(
                 ask_cooldown_until_ms: tracker.ask_cooldown_until_ms,
             };
 
+            if let Some(rule) = tracker.cfg.pilot {
+                if is_rth && crate::config::PilotRule::allowed(now, false)
+                    && book.age_ms(now) <= risk_cfg.qfex_bbo_max_age_ms
+                    && (rule.accepts(book.best_bid, book.best_bid_qty, book.best_ask_qty, book.spread_bps())
+                        || rule.accepts(book.best_ask, book.best_ask_qty, book.best_bid_qty, book.spread_bps()))
+                {
+                    tracker.pilot_signals += 1;
+                }
+            }
             match evaluate_quote(
                 &tracker.spec,
                 &tracker.cfg,
@@ -820,20 +932,35 @@ pub async fn run_live(
                         warn!(symbol = %sym, reason = reason, "per-market halt active; cancelling open orders");
                         tracker.halt_since_ms.get_or_insert(now);
                         tracker.last_halt_reason = Some(reason);
+                        let is_hard_cutoff_open = reason == "PILOT_CLOSED" && !pos_qty.is_zero();
                         let _ = sqlite.record_risk_event(&RiskEventRecord {
                             session_id: session.clone(),
                             ts_ms: now,
-                            event_type: "market_halt".into(),
+                            event_type: if is_hard_cutoff_open {
+                                "manual_intervention_required".into()
+                            } else {
+                                "market_halt".into()
+                            },
                             symbol: Some(sym.clone()),
-                            severity: "WARN".into(),
+                            severity: if is_hard_cutoff_open { "CRITICAL" } else { "WARN" }.into(),
                             reason: reason.to_string(),
-                            details_json: "{}".into(),
+                            details_json: serde_json::json!({"position_qty": pos_qty.to_string()}).to_string(),
                         });
+                        if is_hard_cutoff_open {
+                            write_event(serde_json::json!({
+                                "event": "unclosed_position_manual_handoff",
+                                "ts_ms": now,
+                                "symbol": sym,
+                                "position_qty": pos_qty.to_string(),
+                                "reason": reason,
+                            }));
+                        }
                     }
                     reconcile_side(
                         &exec_handle,
                         &sym,
                         "BUY",
+                        None,
                         None,
                         true,
                         reason,
@@ -846,6 +973,7 @@ pub async fn run_live(
                         &exec_handle,
                         &sym,
                         "SELL",
+                        None,
                         None,
                         true,
                         reason,
@@ -868,6 +996,12 @@ pub async fn run_live(
                     ..
                 } => {
                     tracker.end_halt(now);
+                    if tracker.cfg.pilot.is_some() {
+                        tracker.pilot_checks += 1;
+                        if bid.iter().chain(ask.iter()).any(|o| !o.reduce_only) {
+                            tracker.pilot_quotes += 1;
+                        }
+                    }
                     tracker.bid_cooldown_until_ms = new_bid_cooldown_until_ms;
                     tracker.ask_cooldown_until_ms = new_ask_cooldown_until_ms;
 
@@ -892,6 +1026,7 @@ pub async fn run_live(
                         &sym,
                         "BUY",
                         bid.as_ref(),
+                        (lighter_valid && now >= tracker.bid_cooldown_until_ms).then_some(&tracker.spec),
                         emergency_cancel_bid,
                         if emergency_cancel_bid {
                             "emergency"
@@ -910,6 +1045,7 @@ pub async fn run_live(
                         &sym,
                         "SELL",
                         ask.as_ref(),
+                        (lighter_valid && now >= tracker.ask_cooldown_until_ms).then_some(&tracker.spec),
                         emergency_cancel_ask,
                         if emergency_cancel_ask {
                             "emergency"
@@ -928,6 +1064,10 @@ pub async fn run_live(
         }
     }
 
+    let _ = tokio::time::timeout(Duration::from_secs(3), trade_task).await;
+    if let Some(err_msg) = drain_exit_err {
+        bail!("{err_msg}");
+    }
     info!("qfex-rwa-mm live engine stopped cleanly");
     Ok(())
 }

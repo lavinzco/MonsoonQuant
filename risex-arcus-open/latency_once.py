@@ -98,6 +98,31 @@ class ProbeArcusClient(ArcusClient):
     _send_json = record
 
 
+def _match_risex_order(orders, rx_cid, market_id, size_steps, price_ticks):
+    """按保存的 client_order_id 优先定位挂单；仅在字段缺失且唯一匹配时回退，模糊匹配拒绝误撤。"""
+    if rx_cid is not None:
+        by_cid = [
+            o for o in orders
+            if getattr(o, "client_order_id", None) not in (None, "")
+            and str(getattr(o, "client_order_id", "")) == str(rx_cid)
+        ]
+        if len(by_cid) == 1:
+            return getattr(by_cid[0], "order_id", None), "matched_by_client_order_id"
+        if len(by_cid) > 1:
+            return None, "ambiguous_client_order_id"
+    by_spec = [
+        o for o in orders
+        if getattr(o, "market_id", None) == market_id
+        and getattr(o, "size_steps", None) == size_steps
+        and getattr(o, "price_ticks", None) == price_ticks
+    ]
+    if len(by_spec) == 1:
+        return getattr(by_spec[0], "order_id", None), "matched_by_unique_params"
+    if len(by_spec) > 1:
+        return None, "ambiguous_param_match"
+    return None, "not_found"
+
+
 async def test(v):
     events.clear()
     sent.clear()
@@ -136,6 +161,9 @@ async def test(v):
         assert 0 < px * q <= bid * q <= 10 and q % spec.step_size == 0
         print("BTC BUY ALO", px, q, px * q, flush=True)
         oid = None
+        rx_cid = None
+        rx_size_steps = int(q / spec.step_size)
+        rx_price_ticks = int(px / spec.tick_size)
         res = None
         rejected = False
         cancel_ack = None
@@ -145,18 +173,19 @@ async def test(v):
             if rx:
                 from risex import OrderType, Side, TimeInForce
 
+                rx_cid = secrets.randbelow(2**31 - 1) + 1
                 start = time.monotonic()
 
                 res = await asyncio.wait_for(
                     c._sdk.place_order(
                         market_id=spec.market_id,
                         side=Side.LONG,
-                        size_steps=int(q / spec.step_size),
-                        price_ticks=int(px / spec.tick_size),
+                        size_steps=rx_size_steps,
+                        price_ticks=rx_price_ticks,
                         order_type=OrderType.LIMIT,
                         time_in_force=TimeInForce.GTC,
                         post_only=True,
-                        client_order_id=secrets.randbelow(2**31 - 1) + 1,
+                        client_order_id=rx_cid,
                     ),
                     8,
                 )
@@ -166,6 +195,8 @@ async def test(v):
                     round((time.monotonic() - start) * 1000, 3),
                     "id returned",
                     bool(oid),
+                    "cid",
+                    rx_cid,
                 )
             else:
                 res = await c.place_order(s, "BUY", px, q, tif="ALO")
@@ -175,6 +206,26 @@ async def test(v):
             submit_error = type(exc).__name__
             print("submit exception", submit_error)
         finally:
+            if rx and not oid and rx_cid is not None:
+                try:
+                    open_now = await c._sdk.get_open_orders()
+                    recovered_oid, match_reason = _match_risex_order(
+                        open_now, rx_cid, spec.market_id, rx_size_steps, rx_price_ticks
+                    )
+                    if recovered_oid:
+                        oid = recovered_oid
+                        print("recovered risex oid", oid, match_reason, "cid", rx_cid)
+                    elif open_now:
+                        print(
+                            "ALERT: unable to attribute risex open orders after timeout",
+                            match_reason,
+                            "cid",
+                            rx_cid,
+                            "open_count",
+                            len(open_now),
+                        )
+                except Exception as e:
+                    print("open order recovery exception", type(e).__name__)
             if rx and oid:
                 try:
                     r = await c.cancel_order(s, oid)
@@ -205,10 +256,28 @@ async def test(v):
         await asyncio.sleep(2)
         if rx:
             orders = await c._sdk.get_open_orders()
+            if not oid and orders and rx_cid is not None:
+                recovered_oid, match_reason = _match_risex_order(
+                    orders, rx_cid, spec.market_id, rx_size_steps, rx_price_ticks
+                )
+                if recovered_oid:
+                    oid = recovered_oid
+                    print("late recovered risex oid", oid, match_reason, "cid", rx_cid)
             if oid and any(str(o.order_id) == str(oid) for o in orders):
                 print("retry own cancel", await c.cancel_order(s, oid))
                 await asyncio.sleep(1)
-            print("open after", len(await c._sdk.get_open_orders()))
+            remaining_open = await c._sdk.get_open_orders()
+            print("open after", len(remaining_open))
+            if remaining_open:
+                unresolved = [
+                    {
+                        "order_id": getattr(o, "order_id", None),
+                        "client_order_id": getattr(o, "client_order_id", None),
+                        "market_id": getattr(o, "market_id", None),
+                    }
+                    for o in remaining_open
+                ]
+                print("ALERT: UNRESOLVED_RISEX_OPEN_ORDERS", unresolved, "submitted_cid", rx_cid)
             pos = (await c.get_positions()).get(s, D(0))
         else:
             for cid, st, t, why in events:
@@ -240,8 +309,11 @@ async def test(v):
             print("final position", pos)
         assert not pos
         if rx:
-            if not oid or await c._sdk.get_open_orders():
-                raise RuntimeError("RISEx order not reconciled")
+            remaining_final = await c._sdk.get_open_orders()
+            if remaining_final or (not oid and submit_error):
+                raise RuntimeError(
+                    f"RISEx order not reconciled (cid={rx_cid}, oid={oid}, open={len(remaining_final)}, err={submit_error})"
+                )
         elif (
             sent
             and not rejected

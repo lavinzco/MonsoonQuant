@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +26,22 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("run_open")
+
+
+def collect_runtime_fingerprint(extra_config: dict | None = None) -> dict:
+    """Record code file SHA256 digests and non-sensitive runtime metadata at startup."""
+    base_dir = Path(__file__).resolve().parent
+    files = ("common.py", "strategy.py", "risex_client.py", "arcus_client.py", "run_open.py")
+    digests: dict[str, str] = {}
+    for fname in files:
+        fp = base_dir / fname
+        if fp.exists():
+            digests[fname] = hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
+    return {
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "file_sha256_prefix": digests,
+        "config": extra_config or {},
+    }
 
 
 def _parse_hhmm_utc(hhmm: str) -> int:
@@ -60,6 +77,14 @@ async def run(args: argparse.Namespace) -> None:
             )
 
     telemetry = JsonlLogger(out_dir / f"events_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}.jsonl")
+    fp = collect_runtime_fingerprint({
+        "symbols": list(syms),
+        "live": is_live,
+        "notional_usd": args.notional,
+        "max_slippage_bps": getattr(args, "max_slippage_bps", 15.0),
+    })
+    telemetry.write("runtime_fingerprint", fp)
+    log.info("Runtime fingerprint: %s", json.dumps(fp))
 
     initial_anchors: dict[str, float] | None = None
     if args.anchors_json:
@@ -144,6 +169,7 @@ async def run(args: argparse.Namespace) -> None:
                 await asyncio.wait_for(stop_event.wait(), timeout=1.0)
             except asyncio.TimeoutError:
                 engine.check_timers()
+                engine.report_entries()
                 if time.monotonic() - last_hb >= args.status_interval_s:
                     last_hb = time.monotonic()
                     anchors = engine.get_anchors()
@@ -178,6 +204,7 @@ async def run(args: argparse.Namespace) -> None:
                 encoding="utf-8",
             )
         await asyncio.gather(rx.close(), ax.close())
+        engine.report_entries(shutdown=True)
         telemetry.close()
         log.info("Shutdown complete. Closed trades: %d", len(engine.closed_trades))
 

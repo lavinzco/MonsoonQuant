@@ -1,0 +1,137 @@
+# One session: 2026-12-21 14:30-21:00 UTC. Legacy binaries must fail closed.
+[marketdata]
+# Go 行情网关发布的 Unix Domain Socket 路径；Rust 策略引擎从此订阅 QFEX + Lighter 行情流
+uds_path = "/tmp/mq_qfex_20261221.sock"
+# 是否启用外部 Go 行情网关（true = 从 Go UDS 订阅；false = 回退到 Rust 内置 WS 直连）
+use_external_gateway = true
+# 发布到下游的订单簿最大档位深度
+publish_depth_levels = 5
+# 行情源地址（Go 网关 live 模式使用）
+qfex_mds_ws_url = "wss://mds.qfex.com"
+lighter_rest_details_url = "https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails"
+lighter_ws_url = "wss://mainnet.zklighter.elliot.ai/stream"
+# 可选：Go 网关同时落盘压缩行情录像，供 Python 离线复盘/回测（空字符串表示关闭）
+tape_output_path = ""
+
+[runtime]
+log_dir = "data/qfex"
+# Rust 引擎订单/成交/风控 SQLite WAL 数据库文件名（位于 log_dir 下）
+sqlite_db_name = "qfex_trading.db"
+reconcile_interval_secs = 15
+summary_interval_secs = 60
+pending_order_timeout_ms = 5000
+
+[risk]
+total_capital_usd = "300"
+max_combined_notional_usd = "75"
+hourly_stop_loss_usd = "6.0"
+daily_stop_loss_usd = "12.0"
+qfex_bbo_max_age_ms = 1000
+outside_rth_reduce_only = true
+require_lighter_online = true
+
+[lighter_filter]
+max_age_ms = 500
+max_ws_age_ms = 1500
+max_spread_bps = "8.0"
+max_abs_ret_150ms_bps = "25.0"
+
+[[live_markets]]
+symbol = "CBRS-USD"
+lighter_market_id = 175
+pilot = "imbalance"
+pilot_order_usd = "14"
+max_net_inventory_usd = "15"
+soft_skew_usd = "12"
+one_side_halt_usd = "15"
+min_open_spread_bps = "0"
+max_abnormal_spread_bps = "30"
+lighter_jump_cancel_bps = "1.50"
+lighter_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.50"
+min_requote_ms = 500
+inventory_aging_secs = 600
+allow_pennying = false
+lighter_max_spread_bps = "15"
+reduce_only = false
+
+[[live_markets]]
+symbol = "MU-USD"
+lighter_market_id = 164
+pilot = "thin"
+pilot_order_usd = "14"
+max_net_inventory_usd = "15"
+soft_skew_usd = "12"
+one_side_halt_usd = "15"
+min_open_spread_bps = "0"
+max_abnormal_spread_bps = "30"
+lighter_jump_cancel_bps = "1.50"
+lighter_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.50"
+min_requote_ms = 500
+inventory_aging_secs = 600
+allow_pennying = false
+lighter_max_spread_bps = "15"
+reduce_only = false
+
+[[live_markets]]
+symbol = "INTC-USD"
+lighter_market_id = 137
+pilot = "wide"
+pilot_order_usd = "14"
+max_net_inventory_usd = "15"
+soft_skew_usd = "12"
+one_side_halt_usd = "15"
+min_open_spread_bps = "3"
+max_abnormal_spread_bps = "30"
+lighter_jump_cancel_bps = "1.50"
+lighter_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.50"
+min_requote_ms = 500
+inventory_aging_secs = 600
+allow_pennying = false
+lighter_max_spread_bps = "15"
+reduce_only = false
+
+[[live_markets]]
+symbol = "GOOGL-USD"
+lighter_market_id = 116
+pilot = "imbalance"
+pilot_order_usd = "14"
+max_net_inventory_usd = "15"
+soft_skew_usd = "12"
+one_side_halt_usd = "15"
+min_open_spread_bps = "0"
+max_abnormal_spread_bps = "30"
+lighter_jump_cancel_bps = "1.50"
+lighter_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.50"
+min_requote_ms = 500
+inventory_aging_secs = 600
+allow_pennying = false
+lighter_max_spread_bps = "15"
+reduce_only = false
+
+[[live_markets]]
+symbol = "NBIS-USD"
+lighter_market_id = 189
+pilot = "thin"
+pilot_order_usd = "14"
+max_net_inventory_usd = "15"
+soft_skew_usd = "12"
+one_side_halt_usd = "15"
+min_open_spread_bps = "0"
+max_abnormal_spread_bps = "30"
+lighter_jump_cancel_bps = "1.50"
+lighter_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.50"
+min_requote_ms = 500
+inventory_aging_secs = 600
+allow_pennying = false
+lighter_max_spread_bps = "15"
+reduce_only = false
