@@ -40,17 +40,43 @@ description: >-
 > **“谁是我的对手盘？为什么他愿意亏钱给我？”**
 
 合法的 Edge 来源（至少命中其一）：
-1. **费率 / 返佣不对称**：自身具备 Maker 现金返佣，或双腿对冲中存在 0 费率吃单腿（如 Lighter Standard 0 bps Taker）+ 对侧宽点差/积分补贴。
-2. **规则 / Infra Quirk（物理时间优势）**：目标所存在撮合缓冲（如 QFEX 500ms Speed Bump）、协议/端点延迟洼地（如 FIX 替代 REST、特定云区域更近撮合引擎）、预言机重定价节奏差。
-3. **极端散户噪声流**：新币 / 新 RWA 上市初期、或高散户占比盘口（非纯搬砖/机构对杀盘）。
-4. **统计 / 资金费 / 基差回归（中频及以上）**：经过样本外检验的跨所价差或资金费率差（此时优先直接双腿 Taking / 锁仓对冲，绝不裸奔做市）。
+1. **费率 / 返佣不对称**：自身具备 Maker 现金返佣、白名单 0 费率，或双腿对冲中存在 0 费率吃单腿（如 QFEX 21 标的 0-fee 白名单 + Lighter 0-fee 账户对冲，须计入 Lighter 300ms 延迟滑点）。
+2. **规则 / Infra Quirk（物理时间优势）**：目标所存在正向撮合缓冲（如 QFEX **500ms Taker Speed Bump** + Maker 0ms 撤单，配合 Lighter 实时 WS 快锚）、协议/端点延迟洼地（如 FIX 替代 REST、特定云区域更近撮合引擎）、预言机重定价节奏差。注意反向延迟劣势（如 Lighter 0 资费账户固定 **300ms** 下单/撤单延迟）属于**负向 Quirk**。
+3. **极端散户噪声流**：新币 / 新 RWA 上市初期、或极薄墙宽点差高散户占比盘口（非纯搬砖/机构对杀盘）。
+4. **统计 / 资金费 / 基差回归（中频及以上）**：经过样本外检验的跨所价差或资金费率差（此时优先直接双腿 Taking / 锁仓对冲，或基差门控挂单 + 立即对冲，绝不裸奔做市）。
 
-**红线黑名单（已实盘证伪，严禁重蹈覆辙）**：
+### 2.1 已核实交易所资费、API 可用性与物理延迟硬约束（回测与上线强制核对表）
+
+- **`Lighter`**：
+  - **0 资费账户（Standard 档）**：`0.00 bps Maker / 0.00 bps Taker`，但下单与撤单均有 **固定 300ms 延迟**（叠网络 RTT 实效撤挂盲区约 `350–450ms`），而同盘口付费 Premium 账户为 `0ms` 低延迟。
+  - **硬约束**：公开行情 WS 流无 300ms 延迟（东京 `~2.84ms`，可作全市场免费实时快锚）；但 **300ms 0 资费账户严禁在主流/高联动标的上做裸单所被动做市**（`<400ms` 跳价时 0ms 账户先撤，300ms 账户留队头硬吃毒流；仅 `L1 < $150` 且点差 `> 8 bps` 的极微盘散户流例外但容量极小）。用作跨所 `0 bps` Taker 对冲腿时，必须在入场阈值中计入 `+300ms`（实效约 `+450ms`）吃单延迟滑点。
+- **`QFEX`**：
+  - **物理机制**：**500ms Taker Speed Bump**（Maker 撤单无缓冲；`mds.qfex.com` L2 为 2 Hz，必须绑 Lighter 等实时 WS 快锚撤单防毒）。
+  - **0-Fee 白名单（严格仅限以下 21 个标的为 `0.00 bps`）**：
+    `USA500`（数据归一化常记为 `US500`）、`SKHYNIX`、`US100`、`SPCX`、`SNDK`、`GOOGL`、`NVDA`、`MU`、`SKHY`、`INTC`、`SAMSUNG`、`NBIS`、`CRCL`、`CBRS`、`META`、`TSLA`、`MRVL`、`AAPL`、`AMZN`、`MSFT`、`MSTR`。
+  - **非白名单真实费率红线（严禁误当 0-fee 上线！）**：
+    - 非白名单单股（如 `OPENAI`、`AMD`、`ORCL`、`COIN`、`PLTR`、`HOOD`、`BABA`、`AVGO`、`IBM`、`ARM` 等）：**Maker `5.00 bps` / Taker `10.00 bps`**。
+    - 非白名单指数 / 大宗 / 杠杆 ETF（如 `SILVER`、`GOLD`、`BRENT`、`WTI`、`NATGAS`、`SOXL`、`SOXS`、`DRAM`）：**Maker `2.00 bps` / Taker `5.00 bps`**；FX：**Maker `1.00 bps` / Taker `2.00 bps`**。
+    - 亚洲本币计价标的（`SKHYNIX`、`SAMSUNG` 等）跨所比价必须开启 `<1%–2%` 价格量级一致性保护。
+- **`TxFlow`（不可脚本交易红线）**：
+  - **不开放交易 API，无法通过脚本自动下单或程序化实盘执行**（虽可采集公开行情且 Base 费率为 `1.50 / 4.50 bps`，但**严禁设计或回测任何以 `TxFlow` 作为下单执行腿的策略**，如 `Coinbase → TxFlow` 狙击，避免无效研发）。
+- **其他常驻场所 Base/Tier-0 实测费率**：
+  - **`Arcus`**：RWA/美股（`custom=True`）`0.00 / 2.25 bps`；**Crypto（`custom=False`）`1.50 / 4.50 bps`**（注意 Crypto 非 0 Maker）。
+  - **`BULK`**（Growth Mode）：RWA `0.00 / 1.50 bps`，Crypto `0.00 / 3.50 bps`（约 `25ms` Taker Speed Bump）。
+  - **`Risex`**：`1.00 / 3.00 bps`；**`Derive Perp`**：`1.00 / 3.00 bps + $0.01/单`（Taker）。
+
+**红线黑名单（已实盘 / 样本外状态机证伪，严禁重蹈覆辙）**：
 - ❌ **0 现金返佣 + 0ms Speed Bump + 高 Taker 费（如 3.5–4.5 bps）的单所纯被动 ALO 做市**：
-  - 主流低波标的（如 BULK `US500` / `BTC` / `ETH`）：VIP 返佣做市商把点差压成 `0.001–0.10 bps` + `$3,000+` L1 队列墙，无返佣必亏且平仓被锁死 20 分钟。
+  - `Arcus` / `BULK` / `Risex` / `Derive` 共 182 个标的 14h 无盾被动穿透回测 **182/182 全部 `E5_gross < 0`**。
+  - 主流低波标的（如 BULK `US500` / `BTC` / `ETH`、QFEX `US500/US100/SNDK` 单所裸挂）：VIP 返佣做市商把点差压成 `0.001–0.36 bps` + `$3,000–$8,000+` L1 队列墙，无返佣必亏且平仓易被锁死。
   - 高波宽点差标的（如 BULK `ANT`、`arcus` 加密 `1.5/4.5 bps`）：Taker 跨盘高成本过滤掉所有散户，主动成交几乎全是极毒流（`M1 = -3.5 ~ -4.1 bps`、`M5 = -4.6 ~ -6.2 bps`），远超 `SC = +1.8 bps`。
-- ❌ **宽点差做市 + 立即 Taker 对冲**（回测全线净亏 `-2.5 ~ -10.7 bps/笔`）。
-- ❌ **已被高速回归或 Speed Bump 击穿的单边吃单狙击**（如 `BTC binance→bulk`、`risex↔bulk` 开盘抢跑、`bulk→qfex` 吃单狙击）。
+- ❌ **`QFEX` 单所无对冲裸被动 ALO 做市的全天候运行或盲目扩标**：
+  - 即便限制在 21 个 0-fee 白名单内、叠加 `Lighter SB0.5` 快锚撤单盾与 `Spd >= 2.0 bp` 严筛，2026-12-20/21 样本外状态机回测在**周日休市（`-0.46 bp`）与周一期货/亚盘重开（`-1.92 bp`）两个时段均净亏**——开盘后 L1 墙暴增 5–10 倍至 `$13k–$27k`，且无对冲单边库存持仓数分钟内的趋势漂移（`E30` 衰减）吃光 `5s` 微弱正 Markout。仅美股 RTH 极窄窗口下的个别薄墙标的（如 `NBIS-USD`）可防守观察，**必须带跨所零费率立即对冲腿（如 QFEX Maker + Lighter 0-fee Taker）才能全天候稳定正期望**。
+- ❌ **负向延迟账户裸单所做市**：`Lighter` 0-fee 固定 `300ms` 延迟账户跑主流/高联动标的（`ORCL/MSTR/CRCL/HOOD/SOXL/NVDA` 等 400ms 实效挂撤模拟 `E5` 全线 `-0.6 ~ -2.0 bps`）。
+- ❌ **`QFEX` 非 21 白名单标的误按 0-fee 做市**：如 `OPENAI`（扣 5bp 后净 `-1.13 bp`）、`AMD`（净 `-4.09 bp`）、`SILVER`（收 2bp）、`ORCL`、`SOXL` 等。
+- ❌ **Base 费率下的 `carry_mm_v2` 跨所资金费做市 & `BULK → Arcus NVDA` 滞后狙击**：95h 前向实盘模拟中 `carry_mm_v2` 净亏 `-$3.82`（PF `0.65`，MDD `$126.29`，Base 手续费吃穿资金费）；`BULK → Arcus NVDA` 70 笔净 `-0.46 bps`（跳价不足覆盖 `2.25 bps` Taker 费）。
+- ❌ **无交易 API 场所的自动化策略**：`TxFlow` 不开放 API，一切以 `TxFlow` 为执行腿的套利/狙击均不可脚本落地。
+- ❌ **宽点差做市 + 立即付费 Taker 对冲**（回测全线净亏 `-2.5 ~ -10.7 bps/笔`）及**已被高速回归或 Speed Bump 击穿的单边吃单狙击**（如 `BTC binance→bulk`、`risex↔bulk` 开盘抢跑、`bulk→qfex` 吃单狙击）。
 
 ---
 
