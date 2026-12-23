@@ -20,21 +20,21 @@ import (
 // SafeSymbolAliases maps verified equivalent base symbols across the 5 venues.
 // Rust still enforces a hard |mid_A/mid_B - 1| <= 1% identity guard to block collisions.
 var SafeSymbolAliases = map[string]string{
-	"XAU":      "GOLD",
-	"XAUUSD":   "GOLD",
-	"XAG":      "SILVER",
-	"XAGUSD":   "SILVER",
-	"WTI":      "CL",
-	"USOIL":    "CL",
-	"BRENTOIL": "BRENT",
-	"UKOIL":    "BRENT",
-	"SPACEX":   "SPCX",
-	"OPENAI":   "OAI",
-	"ANTHROPIC":"ANTH",
-	"SP500":    "US500",
-	"SPX500":   "US500",
-	"NAS100":   "US100",
-	"NDX100":   "US100",
+	"XAU":       "GOLD",
+	"XAUUSD":    "GOLD",
+	"XAG":       "SILVER",
+	"XAGUSD":    "SILVER",
+	"WTI":       "CL",
+	"USOIL":     "CL",
+	"BRENTOIL":  "BRENT",
+	"UKOIL":     "BRENT",
+	"SPACEX":    "SPCX",
+	"OPENAI":    "OAI",
+	"ANTHROPIC": "ANTH",
+	"SP500":     "US500",
+	"SPX500":    "US500",
+	"NAS100":    "US100",
+	"NDX100":    "US100",
 }
 
 // KnownRWASymbols classifies equities, commodities, FX, and pre-IPO stocks so fee tiers & RTH gates apply accurately.
@@ -60,7 +60,13 @@ func NormBase(raw string) string {
 		s = s[idx+1:]
 	}
 	// Strip perpetual suffixes
-	for _, suf := range []string{"-USD-PERP", "-USDC-PERP", "-USDT-PERP", "-PERP", "_PERP", "/PERP", "-USD", "-USDC", "-USDT", "_USD", "_USDC", "_USDT", "/USD", "/USDC", "/USDT"} {
+	for _, suf := range []string{
+		"-USD-PERP", "-USDC-PERP", "-USDT-PERP",
+		"-PERP", "_PERP", "/PERP",
+		"-USD", "-USDC", "-USDT",
+		"_USD", "_USDC", "_USDT",
+		"/USD", "/USDC", "/USDT",
+	} {
 		if strings.HasSuffix(s, suf) {
 			s = strings.TrimSuffix(s, suf)
 			break
@@ -73,7 +79,6 @@ func NormBase(raw string) string {
 			break
 		}
 	}
-	// Keep FX pairs like EURUSD intact, strip trailing USD only if mapped or > 5 chars
 	if alias, ok := SafeSymbolAliases[s]; ok {
 		return alias
 	}
@@ -90,19 +95,19 @@ func ClassifyCategory(canonical string) string {
 
 // Arb5DiscoveryResult holds the dynamically discovered markets per venue and the overlapping universe.
 type Arb5DiscoveryResult struct {
-	ByVenue       map[string][]protocol.Arb5MarketSpec
-	OverlapBySym  map[string][]protocol.Arb5MarketSpec
-	OverlapSyms   []string
+	ByVenue      map[string][]protocol.Arb5MarketSpec
+	OverlapBySym map[string][]protocol.Arb5MarketSpec
+	OverlapSyms  []string
 }
 
 // Arb5Endpoints holds the REST base URLs for the 5 venues.
 type Arb5Endpoints struct {
-	BulkRest      string
-	ArcusRest     string
-	LighterRest   string
-	EntropyRest   string
-	EntropyDex    string
-	RisexRest     string
+	BulkRest    string
+	ArcusRest   string
+	LighterRest string
+	EntropyRest string
+	EntropyDex  string
+	RisexRest   string
 }
 
 func DefaultArb5Endpoints() Arb5Endpoints {
@@ -230,11 +235,11 @@ func discoverBulk(ctx context.Context, client *http.Client, baseURL string) ([]p
 	}
 	out := make([]protocol.Arb5MarketSpec, 0, len(raw))
 	for _, m := range raw {
-		rawSym := firstString(m, "symbol", "name", "market")
+		rawSym := arb5FirstString(m, "symbol", "name", "market")
 		if rawSym == "" {
 			continue
 		}
-		if status := strings.ToUpper(firstString(m, "status")); status != "" && status != "TRADING" && status != "ACTIVE" && status != "OPEN" {
+		if status := strings.ToUpper(arb5FirstString(m, "status")); status != "" && status != "TRADING" && status != "ACTIVE" && status != "OPEN" {
 			continue
 		}
 		sym := NormBase(rawSym)
@@ -244,14 +249,52 @@ func discoverBulk(ctx context.Context, client *http.Client, baseURL string) ([]p
 			RawSymbol:        rawSym,
 			MarketID:         rawSym,
 			Category:         ClassifyCategory(sym),
-			TickSize:         firstFloat(m, "tickSize", "tick_size", "priceIncrement"),
-			StepSize:         firstFloat(m, "lotSize", "stepSize", "step_size", "sizeIncrement"),
-			MinQty:           firstFloat(m, "minQty", "min_qty", "minOrderSize"),
-			MinNotional:      firstFloat(m, "minNotional", "min_notional"),
+			TickSize:         arb5FirstFloat(m, "tickSize", "tick_size", "priceIncrement"),
+			StepSize:         arb5FirstFloat(m, "lotSize", "stepSize", "step_size", "sizeIncrement"),
+			MinQty:           arb5FirstFloat(m, "minQty", "min_qty", "minOrderSize"),
+			MinNotional:      arb5FirstFloat(m, "minNotional", "min_notional"),
 			FundingIntervalH: 1.0,
 		})
 	}
 	return out, nil
+}
+
+// ParseArcusMarketsPayload decodes Arcus `GET /v1/markets` JSON (`{"markets":[{"marketDisplayName":...,"marketId":...}]}`).
+func ParseArcusMarketsPayload(body []byte) ([]protocol.Arb5MarketSpec, []map[string]any, error) {
+	raw, err := arb5ExtractMarketsArray(body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("decode arcus markets: %w", err)
+	}
+	out := make([]protocol.Arb5MarketSpec, 0, len(raw))
+	for _, m := range raw {
+		// Arcus mainnet returns `marketDisplayName` (e.g. "BTC-USD", "NVDA-USD")
+		rawSym := arb5FirstString(m, "marketDisplayName", "market_display_name", "displayName", "symbol", "market", "name")
+		if rawSym == "" {
+			continue
+		}
+		if status := strings.ToUpper(arb5FirstString(m, "status")); status != "" &&
+			status != "ONLINE" && status != "ACTIVE" && status != "TRADING" && status != "OPEN" {
+			continue
+		}
+		sym := NormBase(rawSym)
+		cat := ClassifyCategory(sym)
+		if c := strings.ToLower(arb5FirstString(m, "category", "assetClass", "asset_class")); strings.Contains(c, "rwa") || strings.Contains(c, "equit") || strings.Contains(c, "stock") || strings.Contains(c, "commod") || strings.Contains(c, "fx") {
+			cat = protocol.CategoryRWA
+		}
+		out = append(out, protocol.Arb5MarketSpec{
+			Venue:            protocol.VenueArcus,
+			Symbol:           sym,
+			RawSymbol:        rawSym,
+			MarketID:         arb5FirstString(m, "marketId", "market_id", "id", "marketDisplayName", "symbol"),
+			Category:         cat,
+			TickSize:         arb5FirstFloat(m, "tickSize", "tick_size"),
+			StepSize:         arb5FirstFloat(m, "stepSize", "step_size", "lotSize"),
+			MinQty:           arb5FirstFloat(m, "minOrderSize", "min_order_size", "min_qty"),
+			MinNotional:      arb5FirstFloat(m, "minOrderNotional", "minNotional", "min_notional"),
+			FundingIntervalH: 1.0,
+		})
+	}
+	return out, raw, nil
 }
 
 func discoverArcus(ctx context.Context, client *http.Client, baseURL string) ([]protocol.Arb5MarketSpec, error) {
@@ -272,46 +315,8 @@ func discoverArcus(ctx context.Context, client *http.Client, baseURL string) ([]
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("arcus markets status %d", resp.StatusCode)
 	}
-	var raw []map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
-		var wrapped struct {
-			Data    []map[string]any `json:"data"`
-			Markets []map[string]any `json:"markets"`
-		}
-		if err2 := json.Unmarshal(body, &wrapped); err2 != nil {
-			return nil, fmt.Errorf("decode arcus markets: %w", err)
-		}
-		if len(wrapped.Markets) > 0 {
-			raw = wrapped.Markets
-		} else {
-			raw = wrapped.Data
-		}
-	}
-	out := make([]protocol.Arb5MarketSpec, 0, len(raw))
-	for _, m := range raw {
-		rawSym := firstString(m, "symbol", "market", "name")
-		if rawSym == "" {
-			continue
-		}
-		sym := NormBase(rawSym)
-		cat := ClassifyCategory(sym)
-		if c := strings.ToLower(firstString(m, "category", "assetClass", "asset_class")); strings.Contains(c, "rwa") || strings.Contains(c, "equit") || strings.Contains(c, "stock") || strings.Contains(c, "commod") || strings.Contains(c, "fx") {
-			cat = protocol.CategoryRWA
-		}
-		out = append(out, protocol.Arb5MarketSpec{
-			Venue:            protocol.VenueArcus,
-			Symbol:           sym,
-			RawSymbol:        rawSym,
-			MarketID:         firstString(m, "marketId", "market_id", "id", "symbol"),
-			Category:         cat,
-			TickSize:         firstFloat(m, "tickSize", "tick_size"),
-			StepSize:         firstFloat(m, "stepSize", "step_size", "lotSize"),
-			MinQty:           firstFloat(m, "minOrderSize", "min_qty"),
-			MinNotional:      firstFloat(m, "minNotional", "min_notional"),
-			FundingIntervalH: 1.0,
-		})
-	}
-	return out, nil
+	specs, _, err := ParseArcusMarketsPayload(body)
+	return specs, err
 }
 
 func discoverLighter(ctx context.Context, client *http.Client, baseURL string) ([]protocol.Arb5MarketSpec, error) {
@@ -340,19 +345,19 @@ func discoverLighter(ctx context.Context, client *http.Client, baseURL string) (
 	}
 	out := make([]protocol.Arb5MarketSpec, 0, len(payload.OrderBookDetails))
 	for _, m := range payload.OrderBookDetails {
-		if status := strings.ToLower(firstString(m, "status")); status != "" && status != "active" {
+		if status := strings.ToLower(arb5FirstString(m, "status")); status != "" && status != "active" {
 			continue
 		}
-		if mtype := strings.ToLower(firstString(m, "market_type")); mtype != "" && mtype != "perp" {
+		if mtype := strings.ToLower(arb5FirstString(m, "market_type")); mtype != "" && mtype != "perp" {
 			continue
 		}
-		rawSym := firstString(m, "symbol")
+		rawSym := arb5FirstString(m, "symbol")
 		if rawSym == "" {
 			continue
 		}
 		sym := NormBase(rawSym)
-		priceDec := int(firstFloat(m, "price_decimals", "supported_price_decimals"))
-		sizeDec := int(firstFloat(m, "size_decimals", "supported_size_decimals"))
+		priceDec := int(arb5FirstFloat(m, "price_decimals", "supported_price_decimals"))
+		sizeDec := int(arb5FirstFloat(m, "size_decimals", "supported_size_decimals"))
 		tick := 0.0
 		if priceDec > 0 {
 			tick = math.Pow10(-priceDec)
@@ -365,12 +370,12 @@ func discoverLighter(ctx context.Context, client *http.Client, baseURL string) (
 			Venue:            protocol.VenueLighter,
 			Symbol:           sym,
 			RawSymbol:        rawSym,
-			MarketID:         firstString(m, "market_id"),
+			MarketID:         arb5FirstString(m, "market_id"),
 			Category:         ClassifyCategory(sym),
 			TickSize:         tick,
 			StepSize:         step,
-			MinQty:           firstFloat(m, "min_base_amount"),
-			MinNotional:      firstFloat(m, "min_quote_amount"),
+			MinQty:           arb5FirstFloat(m, "min_base_amount"),
+			MinNotional:      arb5FirstFloat(m, "min_quote_amount"),
 			FundingIntervalH: 1.0,
 		})
 	}
@@ -385,7 +390,7 @@ func discoverEntropyHL(ctx context.Context, client *http.Client, baseURL, dex st
 
 	// 1. Resolve perp_dex_index for HIP-3 asset ID formula: 100000 + perp_dex_index * 10000 + idx
 	dexIdx := 0
-	if rawDexs, err := postJSON(ctx, client, infoURL, map[string]any{"type": "perpDexs"}); err == nil {
+	if rawDexs, err := arb5PostJSON(ctx, client, infoURL, map[string]any{"type": "perpDexs"}); err == nil {
 		var dexs []json.RawMessage
 		if json.Unmarshal(rawDexs, &dexs) == nil {
 			for i, item := range dexs {
@@ -401,7 +406,7 @@ func discoverEntropyHL(ctx context.Context, client *http.Client, baseURL, dex st
 	}
 
 	// 2. Fetch metaAndAssetCtxs for the HIP-3 dex
-	body, err := postJSON(ctx, client, infoURL, map[string]any{"type": "metaAndAssetCtxs", "dex": dex})
+	body, err := arb5PostJSON(ctx, client, infoURL, map[string]any{"type": "metaAndAssetCtxs", "dex": dex})
 	if err != nil {
 		return nil, err
 	}
@@ -444,12 +449,70 @@ func discoverEntropyHL(ctx context.Context, client *http.Client, baseURL, dex st
 	return out, nil
 }
 
+// ParseRisexMarketsPayload decodes RISEx `GET /v1/markets` JSON (`{"data":{"markets":[...]}}` or `{"markets":[...]}`).
+func ParseRisexMarketsPayload(body []byte) ([]protocol.Arb5MarketSpec, []map[string]any, error) {
+	raw, err := arb5ExtractMarketsArray(body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("decode risex markets: %w", err)
+	}
+	out := make([]protocol.Arb5MarketSpec, 0, len(raw))
+	for _, m := range raw {
+		cfgMap, _ := m["config"].(map[string]any)
+		// Match risex-arcus-open/risex_client.py::_extract_base priority
+		rawSym := ""
+		if cfgMap != nil {
+			rawSym = arb5FirstString(cfgMap, "name", "symbol")
+		}
+		if rawSym == "" {
+			rawSym = arb5FirstString(m, "display_name", "base_asset_symbol", "underlying", "symbol", "market", "name", "ticker")
+		}
+		if rawSym == "" {
+			continue
+		}
+		mid := arb5FirstString(m, "market_id", "marketId", "id")
+		if mid == "" {
+			mid = rawSym
+		}
+		sym := NormBase(rawSym)
+		tick := arb5FirstFloat(cfgMap, "step_price", "tick_size", "tickSize")
+		if tick == 0 {
+			tick = arb5FirstFloat(m, "step_price", "tick_size", "tickSize", "price_step")
+		}
+		step := arb5FirstFloat(cfgMap, "step_size", "stepSize")
+		if step == 0 {
+			step = arb5FirstFloat(m, "step_size", "stepSize", "size_step")
+		}
+		minQty := arb5FirstFloat(cfgMap, "min_order_size", "min_size", "min_qty")
+		if minQty == 0 {
+			minQty = arb5FirstFloat(m, "min_order_size", "min_size", "min_qty", "minOrderSize")
+		}
+		minNotional := arb5FirstFloat(cfgMap, "min_notional", "minNotional")
+		if minNotional == 0 {
+			minNotional = arb5FirstFloat(m, "min_notional", "minNotional")
+		}
+		out = append(out, protocol.Arb5MarketSpec{
+			Venue:            protocol.VenueRisex,
+			Symbol:           sym,
+			RawSymbol:        rawSym,
+			MarketID:         mid,
+			Category:         ClassifyCategory(sym),
+			TickSize:         tick,
+			StepSize:         step,
+			MinQty:           minQty,
+			MinNotional:      minNotional,
+			FundingIntervalH: 1.0,
+		})
+	}
+	return out, raw, nil
+}
+
 func discoverRisex(ctx context.Context, client *http.Client, baseURL string) ([]protocol.Arb5MarketSpec, error) {
 	url := strings.TrimRight(baseURL, "/") + "/v1/markets"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -462,45 +525,56 @@ func discoverRisex(ctx context.Context, client *http.Client, baseURL string) ([]
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("risex markets status %d", resp.StatusCode)
 	}
-	var raw []map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
-		var wrapped struct {
-			Data    []map[string]any `json:"data"`
-			Markets []map[string]any `json:"markets"`
-		}
-		if err2 := json.Unmarshal(body, &wrapped); err2 != nil {
-			return nil, fmt.Errorf("decode risex markets: %w", err)
-		}
-		if len(wrapped.Markets) > 0 {
-			raw = wrapped.Markets
-		} else {
-			raw = wrapped.Data
-		}
-	}
-	out := make([]protocol.Arb5MarketSpec, 0, len(raw))
-	for _, m := range raw {
-		rawSym := firstString(m, "symbol", "market", "name", "ticker")
-		if rawSym == "" {
-			continue
-		}
-		sym := NormBase(rawSym)
-		out = append(out, protocol.Arb5MarketSpec{
-			Venue:            protocol.VenueRisex,
-			Symbol:           sym,
-			RawSymbol:        rawSym,
-			MarketID:         firstString(m, "market_id", "marketId", "id", "symbol"),
-			Category:         ClassifyCategory(sym),
-			TickSize:         firstFloat(m, "tick_size", "tickSize", "price_step"),
-			StepSize:         firstFloat(m, "step_size", "stepSize", "size_step"),
-			MinQty:           firstFloat(m, "min_size", "min_qty", "minOrderSize"),
-			MinNotional:      firstFloat(m, "min_notional", "minNotional"),
-			FundingIntervalH: 1.0,
-		})
-	}
-	return out, nil
+	specs, _, err := ParseRisexMarketsPayload(body)
+	return specs, err
 }
 
-func postJSON(ctx context.Context, client *http.Client, url string, payload any) ([]byte, error) {
+// arb5ExtractMarketsArray handles all common REST shapes:
+// - `[...]`
+// - `{"markets": [...]}`
+// - `{"data": [...]}`
+// - `{"data": {"markets": [...]}}` (RISEx mainnet)
+func arb5ExtractMarketsArray(body []byte) ([]map[string]any, error) {
+	var list []map[string]any
+	if err := json.Unmarshal(body, &list); err == nil {
+		return list, nil
+	}
+	var env struct {
+		Markets []map[string]any `json:"markets"`
+		Symbols []map[string]any `json:"symbols"`
+		Data    json.RawMessage  `json:"data"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil, err
+	}
+	if len(env.Markets) > 0 {
+		return env.Markets, nil
+	}
+	if len(env.Symbols) > 0 {
+		return env.Symbols, nil
+	}
+	if len(env.Data) > 0 && string(env.Data) != "null" {
+		if err := json.Unmarshal(env.Data, &list); err == nil {
+			return list, nil
+		}
+		var nested struct {
+			Markets []map[string]any `json:"markets"`
+			Symbols []map[string]any `json:"symbols"`
+		}
+		if err := json.Unmarshal(env.Data, &nested); err == nil {
+			if len(nested.Markets) > 0 {
+				return nested.Markets, nil
+			}
+			if len(nested.Symbols) > 0 {
+				return nested.Symbols, nil
+			}
+			return []map[string]any{}, nil
+		}
+	}
+	return nil, fmt.Errorf("no markets array found in response")
+}
+
+func arb5PostJSON(ctx context.Context, client *http.Client, url string, payload any) ([]byte, error) {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -525,7 +599,10 @@ func postJSON(ctx context.Context, client *http.Client, url string, payload any)
 	return body, nil
 }
 
-func firstString(m map[string]any, keys ...string) string {
+func arb5FirstString(m map[string]any, keys ...string) string {
+	if m == nil {
+		return ""
+	}
 	for _, k := range keys {
 		v, ok := m[k]
 		if !ok || v == nil {
@@ -543,7 +620,10 @@ func firstString(m map[string]any, keys ...string) string {
 	return ""
 }
 
-func firstFloat(m map[string]any, keys ...string) float64 {
+func arb5FirstFloat(m map[string]any, keys ...string) float64 {
+	if m == nil {
+		return 0
+	}
 	for _, k := range keys {
 		v, ok := m[k]
 		if !ok || v == nil {
