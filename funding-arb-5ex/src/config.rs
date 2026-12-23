@@ -174,6 +174,7 @@ impl Arb5Config {
                 || u.contains("api.arcus.xyz")
                 || u.contains("api.rise.trade")
                 || u.contains("ws.rise.trade")
+                || u.contains("api.ondoperps.xyz")
         })
     }
 }
@@ -222,6 +223,8 @@ pub struct LiveCredentials {
     pub risex_account_address: Option<String>,
     pub risex_target_address: Option<String>,
     pub risex_verifying_contract: Option<String>,
+    pub ondo_api_key_id: Option<String>,
+    pub ondo_api_secret: Option<String>,
 }
 
 impl std::fmt::Debug for LiveCredentials {
@@ -232,6 +235,7 @@ impl std::fmt::Debug for LiveCredentials {
             .field("lighter", &self.lighter_api_private_key_hex.as_ref().map(|_| "[REDACTED]"))
             .field("entropy", &self.entropy_eth_private_key_hex.as_ref().map(|_| "[REDACTED]"))
             .field("risex", &self.risex_eth_private_key_hex.as_ref().map(|_| "[REDACTED]"))
+            .field("ondo", &self.ondo_api_secret.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -268,6 +272,8 @@ impl LiveCredentials {
             risex_account_address: non_empty("RISEX_ACCOUNT_ADDRESS"),
             risex_target_address: non_empty("RISEX_TARGET_ADDRESS"),
             risex_verifying_contract: non_empty("RISEX_VERIFYING_CONTRACT"),
+            ondo_api_key_id: non_empty("ONDO_API_KEY_ID"),
+            ondo_api_secret: non_empty("ONDO_API_SECRET"),
         }
     }
 }

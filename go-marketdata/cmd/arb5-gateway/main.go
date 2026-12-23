@@ -76,6 +76,7 @@ func main() {
 		protocol.VenueLighter:   "wss://mainnet.zklighter.elliot.ai/stream",
 		protocol.VenueEntropyHL: "wss://api.hyperliquid.xyz/ws",
 		protocol.VenueRisex:     "wss://ws.rise.trade/ws",
+		protocol.VenueOndo:      "wss://api.ondoperps.xyz/ws",
 	}
 	restURLs := map[string]string{
 		protocol.VenueBulk:      ep.BulkRest,
@@ -83,6 +84,7 @@ func main() {
 		protocol.VenueLighter:   ep.LighterRest,
 		protocol.VenueEntropyHL: ep.EntropyRest,
 		protocol.VenueRisex:     ep.RisexRest,
+		protocol.VenueOndo:      ep.OndoRest,
 	}
 
 	rediscoverInterval := time.Duration(*discoverySecs) * time.Second
@@ -124,6 +126,7 @@ func main() {
 		"lighter", len(disc.ByVenue[protocol.VenueLighter]),
 		"entropy_hl", len(disc.ByVenue[protocol.VenueEntropyHL]),
 		"risex", len(disc.ByVenue[protocol.VenueRisex]),
+		"ondo", len(disc.ByVenue[protocol.VenueOndo]),
 	)
 	for _, venue := range protocol.AllArb5Venues {
 		startVenue(venue, disc.ByVenue[venue])
@@ -151,6 +154,7 @@ func main() {
 				"lighter", len(nextDisc.ByVenue[protocol.VenueLighter]),
 				"entropy_hl", len(nextDisc.ByVenue[protocol.VenueEntropyHL]),
 				"risex", len(nextDisc.ByVenue[protocol.VenueRisex]),
+				"ondo", len(nextDisc.ByVenue[protocol.VenueOndo]),
 			)
 			for _, venue := range protocol.AllArb5Venues {
 				newSpecs := nextDisc.ByVenue[venue]

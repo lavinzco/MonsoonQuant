@@ -59,6 +59,8 @@ func (r *Arb5VenueRunner) Run(ctx context.Context) {
 			err = r.runArcusWS(ctx)
 		case protocol.VenueRisex:
 			err = r.runRisexWS(ctx)
+		case protocol.VenueOndo:
+			err = r.runOndoWS(ctx)
 		default:
 			slog.Warn("unknown arb5 venue", "venue", r.Venue)
 			return
@@ -872,5 +874,156 @@ func arb5AnyFloat(v any) float64 {
 		return f
 	default:
 		return 0
+	}
+}
+
+// --- 6. ONDO PERPS WS (depthBooksPerps) + REST Funding Poller (/v1/perps/contracts) ---
+type arb5OndoDepthUpdate struct {
+	Market string
+	Bids   [][2]float64
+	Asks   [][2]float64
+}
+
+// ParseOndoDepthMessage decodes Ondo Perps `depthBooksPerps` WS frames:
+// `{"type":"update","channel":"depthBooksPerps","data":[{"market":"BTC-USD.P","asks":[...],"bids":[...]}]}`.
+func ParseOndoDepthMessage(msg []byte) []arb5OndoDepthUpdate {
+	var env map[string]any
+	if json.Unmarshal(msg, &env) != nil {
+		return nil
+	}
+	if arb5FirstString(env, "channel") != "depthBooksPerps" {
+		return nil
+	}
+	arr, ok := env["data"].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]arb5OndoDepthUpdate, 0, len(arr))
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		mkt := arb5FirstString(m, "market")
+		if mkt == "" {
+			continue
+		}
+		bids := arb5ParseGenericSide(m["bids"], true)
+		asks := arb5ParseGenericSide(m["asks"], false)
+		if len(bids) > 0 && len(asks) > 0 {
+			out = append(out, arb5OndoDepthUpdate{Market: mkt, Bids: bids, Asks: asks})
+		}
+	}
+	return out
+}
+
+func (r *Arb5VenueRunner) runOndoWS(ctx context.Context) error {
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, r.WsURL, nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+	go func() { <-connCtx.Done(); _ = conn.Close() }()
+
+	byRaw := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
+	markets := make([]string, 0, len(r.Specs))
+	for _, s := range r.Specs {
+		byRaw[s.RawSymbol] = s
+		markets = append(markets, s.RawSymbol)
+	}
+	// Subscribe in chunks of 30 markets to stay well within WS frame limits.
+	const chunkSize = 30
+	for i := 0; i < len(markets); i += chunkSize {
+		end := i + chunkSize
+		if end > len(markets) {
+			end = len(markets)
+		}
+		if err := conn.WriteJSON(map[string]any{
+			"op":      "subscribe",
+			"channel": "depthBooksPerps",
+			"markets": markets[i:end],
+		}); err != nil {
+			return fmt.Errorf("ondo subscribe depthBooksPerps: %w", err)
+		}
+	}
+	r.publishStatus(true, "ws_connected")
+
+	pollCtx, cancelPoll := context.WithCancel(connCtx)
+	defer cancelPoll()
+	go r.pollOndoFunding(pollCtx)
+
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		updates := ParseOndoDepthMessage(msg)
+		for _, u := range updates {
+			if spec, ok := byRaw[u.Market]; ok {
+				r.publishBook(spec, u.Bids, u.Asks)
+			}
+		}
+	}
+}
+
+func (r *Arb5VenueRunner) pollOndoFunding(ctx context.Context) {
+	client := &http.Client{Timeout: 8 * time.Second}
+	byRaw := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
+	for _, s := range r.Specs {
+		byRaw[s.RawSymbol] = s
+	}
+	pollOnce := func() {
+		url := strings.TrimRight(r.RestURL, "/") + "/v1/perps/contracts"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("User-Agent", "fhft-arb5-gateway/1.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		var env struct {
+			Success bool             `json:"success"`
+			Result  []map[string]any `json:"result"`
+		}
+		if json.Unmarshal(body, &env) != nil || !env.Success {
+			return
+		}
+		for _, m := range env.Result {
+			rawSym := arb5FirstString(m, "market")
+			spec, ok := byRaw[rawSym]
+			if !ok {
+				continue
+			}
+			rate := arb5FirstFloat(m, "fundingRate", "nextFundingRate")
+			mark := arb5FirstFloat(m, "lastPrice", "indexPrice")
+			idx := arb5FirstFloat(m, "indexPrice", "lastPrice")
+			var nextMs int64
+			if tsStr := arb5FirstString(m, "nextFundingRateTimestamp"); tsStr != "" {
+				if parsed, err := time.Parse(time.RFC3339, tsStr); err == nil {
+					nextMs = parsed.UnixMilli()
+				}
+			}
+			if mark > 0 || idx > 0 {
+				r.publishFunding(spec, rate, mark, idx, nextMs)
+			}
+		}
+	}
+	pollOnce()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pollOnce()
+		}
 	}
 }

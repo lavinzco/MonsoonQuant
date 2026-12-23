@@ -65,6 +65,16 @@ maker_fee_bps_rwa = 0.0
 taker_fee_bps_rwa = 3.5
 funding_interval_h = 1.0
 
+[venues.ondo]
+enabled = true
+rest_url = "https://api.ondoperps.xyz"
+ws_url = "wss://api.ondoperps.xyz/ws"
+maker_fee_bps_crypto = 2.0
+taker_fee_bps_crypto = 5.0
+maker_fee_bps_rwa = 2.0
+taker_fee_bps_rwa = 5.0
+funding_interval_h = 1.0
+
 [strategy]
 # Primary execution mode: "maker_taker" (0bp passive ALO leg + low-fee taker hedge leg) or "dual_taker"
 execution_mode = "maker_taker"

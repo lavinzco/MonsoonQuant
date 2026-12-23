@@ -2,6 +2,7 @@ pub mod arcus;
 pub mod bulk;
 pub mod entropy;
 pub mod lighter;
+pub mod ondo;
 pub mod risex;
 
 use crate::config::{Arb5Config, LiveCredentials};
@@ -23,6 +24,9 @@ pub fn normalize_symbol(raw: &str) -> String {
     let mut s = raw.trim().to_ascii_uppercase();
     if let Some((_, rhs)) = s.split_once(':') {
         s = rhs.to_string();
+    }
+    if let Some(stripped) = s.strip_suffix(".P") {
+        s = stripped.to_string();
     }
     if let Some((lhs, _)) = s.split_once('/') {
         s = lhs.to_string();
@@ -273,6 +277,17 @@ impl ExecutionRouter {
                 )?;
                 executors.insert(Venue::Risex, Arc::new(ex));
                 info!("initialized live RISEX executor (V3 Permit EIP-712)");
+            }
+        }
+        if let (Some(vc), Some(key_id), Some(secret)) = (
+            cfg.venue_cfg(Venue::Ondo),
+            creds.ondo_api_key_id.as_deref(),
+            creds.ondo_api_secret.as_deref(),
+        ) {
+            if vc.enabled {
+                let ex = ondo::OndoExecutor::new(&vc.rest_url, key_id, secret)?;
+                executors.insert(Venue::Ondo, Arc::new(ex));
+                info!("initialized live ONDO PERPS executor (HMAC-SHA256)");
             }
         }
 

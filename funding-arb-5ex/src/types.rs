@@ -11,15 +11,17 @@ pub enum Venue {
     Lighter,
     EntropyHl,
     Risex,
+    Ondo,
 }
 
 impl Venue {
-    pub const ALL: [Venue; 5] = [
+    pub const ALL: [Venue; 6] = [
         Venue::Bulk,
         Venue::Arcus,
         Venue::Lighter,
         Venue::EntropyHl,
         Venue::Risex,
+        Venue::Ondo,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -29,6 +31,7 @@ impl Venue {
             Venue::Lighter => "lighter",
             Venue::EntropyHl => "entropy_hl",
             Venue::Risex => "risex",
+            Venue::Ondo => "ondo",
         }
     }
 
@@ -39,6 +42,7 @@ impl Venue {
             "lighter" => Some(Venue::Lighter),
             "entropy_hl" | "entropy" | "io" => Some(Venue::EntropyHl),
             "risex" | "rise" => Some(Venue::Risex),
+            "ondo" | "ondo_perps" | "ondoperps" => Some(Venue::Ondo),
             _ => None,
         }
     }
