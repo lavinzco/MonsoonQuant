@@ -764,6 +764,7 @@ mod tests {
             client_order_id: "c1".into(),
             exchange_order_id: "987654321".into(),
             expected_qty: 2.0,
+            step_size: 0.01,
         };
         let filled_resp = json!({
             "status": "order",

@@ -557,6 +557,7 @@ impl VenueExecutor for LighterExecutor {
                 client_order_id: req.client_order_id.clone(),
                 exchange_order_id: req.exchange_order_id.clone(),
                 expected_qty: 0.0,
+                step_size: 0.0,
             };
             let ack = self.query_order(&q).await?;
             if ack.status.is_terminal() {
@@ -825,6 +826,7 @@ mod tests {
             client_order_id: "c_mon".into(),
             exchange_order_id: "cid:123456:0xabc".into(),
             expected_qty: 500.0,
+            step_size: 0.1,
         };
         let body = serde_json::json!({
             "orders": [{

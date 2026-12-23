@@ -5,9 +5,10 @@ use crate::risk::{PauseReason, RiskDecision, RiskManager};
 use crate::storage::LedgerStore;
 use crate::strategy::scanner::OpportunityScanner;
 use crate::types::{
-    common_step_size, quantize_floor, quantize_price, AssetCategory, CancelRequest, ExecutionMode,
-    FundingSettlement, Opportunity, OrderQuery, OrderRequest, OrderRole, OrderStatus, OrderType,
-    OrderUpdateEvent, PairPosition, PairState, Side, TrackedOrder, Venue,
+    common_step_size, is_qty_filled_within_step, quantize_floor, quantize_price, AssetCategory,
+    CancelRequest, ExecutionMode, FundingSettlement, Opportunity, OrderQuery, OrderRequest,
+    OrderRole, OrderStatus, OrderType, OrderUpdateEvent, PairPosition, PairState, Side,
+    TrackedOrder, Venue,
 };
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +37,9 @@ pub struct Arb5Engine {
     /// Rate-limited periodic account snapshot re-check timestamp & interval (Round 4 static check).
     last_snapshot_reconcile_ms: i64,
     pub snapshot_reconcile_interval_ms: i64,
+    /// Rate-limiter for `CLOSE_LEG_INCOMPLETE` risk events keyed by `pair_id:venue`.
+    close_incomplete_last_alert_ms: HashMap<String, i64>,
+    pub close_incomplete_alert_interval_ms: i64,
 }
 
 impl Arb5Engine {
@@ -58,7 +62,30 @@ impl Arb5Engine {
             pair_cooldown_until_ms: HashMap::new(),
             last_snapshot_reconcile_ms: 0,
             snapshot_reconcile_interval_ms: 15_000,
+            close_incomplete_last_alert_ms: HashMap::new(),
+            close_incomplete_alert_interval_ms: 60_000,
         }
+    }
+
+    fn should_emit_close_incomplete_alert(
+        &mut self,
+        pair_id: &str,
+        venue: Venue,
+        now_ms: i64,
+    ) -> bool {
+        let key = format!("{pair_id}:{venue}");
+        if let Some(&last_ms) = self.close_incomplete_last_alert_ms.get(&key) {
+            if now_ms.saturating_sub(last_ms) < self.close_incomplete_alert_interval_ms {
+                return false;
+            }
+        }
+        self.close_incomplete_last_alert_ms.insert(key, now_ms);
+        true
+    }
+
+    fn clear_close_incomplete_alert(&mut self, pair_id: &str, venue: Venue) {
+        self.close_incomplete_last_alert_ms
+            .remove(&format!("{pair_id}:{venue}"));
     }
 
     /// R4-01: Single canonical order-matching rule shared by BOTH pair lookup and inner order lookup.
@@ -77,11 +104,10 @@ impl Arb5Engine {
     /// Unified state machine transition rule (R2-03, R3-02, R4-02).
     fn recompute_pair_state(pos: &mut PairPosition, now_ms: i64) {
         // Normalize any fully-filled order that an exchange (e.g. BULK `working`/`partiallyFilled`)
-        // reported as PartiallyFilled with cum_filled_qty == qty so it never blocks PairedActive.
+        // reported as PartiallyFilled with cum_filled_qty within step_size of qty so it never blocks PairedActive.
         for o in &mut pos.pending_orders {
-            if o.qty > 0.0
-                && o.cum_filled_qty >= o.qty - 1e-9
-                && o.status == OrderStatus::PartiallyFilled
+            if is_qty_filled_within_step(o.qty, o.cum_filled_qty, o.step_size)
+                && matches!(o.status, OrderStatus::PartiallyFilled | OrderStatus::Resting)
             {
                 o.status = OrderStatus::Filled;
             }
@@ -134,7 +160,18 @@ impl Arb5Engine {
         if pos.state == PairState::Closing {
             return;
         }
-        if pos.unhedged_qty() <= 1e-6 {
+        let min_step = match (pos.long_step_size > 0.0, pos.short_step_size > 0.0) {
+            (true, true) => pos.long_step_size.min(pos.short_step_size),
+            (true, false) => pos.long_step_size,
+            (false, true) => pos.short_step_size,
+            (false, false) => 0.0,
+        };
+        let legs_matched_within_step = pos.unhedged_qty() <= 1e-6
+            || (min_step > 0.0
+                && pos.long_qty > 1e-12
+                && pos.short_qty > 1e-12
+                && pos.unhedged_qty() < min_step * (1.0 - 1e-6));
+        if legs_matched_within_step {
             pos.state = PairState::PairedActive;
             pos.unhedged_since_ms = None;
         } else {
@@ -1532,6 +1569,7 @@ impl Arb5Engine {
                     client_order_id: ord.client_order_id.clone(),
                     exchange_order_id: ord.exchange_order_id.clone(),
                     expected_qty: ord.qty,
+                    step_size: ord.step_size,
                 };
                 if let Ok(ack) = self.router.query_order(&q).await {
                     let has_new_info = ack.status != OrderStatus::Unknown
@@ -1612,14 +1650,13 @@ impl Arb5Engine {
                 }
             }
 
-            // Self-heal any already-persisted pending order that is 100% filled (cum_filled_qty >= qty)
-            // but was recorded as PartiallyFilled (e.g. BULK `working` with remainingSz == 0).
+            // Self-heal any already-persisted pending order whose residual is below step_size
+            // (e.g. BULK IOC `62305.200000000004` vs filled `62305.2` recorded as PartiallyFilled).
             if let Some(pos_mut) = self.positions.get_mut(&key) {
                 let mut completed_orders: Vec<TrackedOrder> = Vec::new();
                 for o in &mut pos_mut.pending_orders {
-                    if o.qty > 0.0
-                        && o.cum_filled_qty >= o.qty - 1e-9
-                        && o.status == OrderStatus::PartiallyFilled
+                    if is_qty_filled_within_step(o.qty, o.cum_filled_qty, o.step_size)
+                        && matches!(o.status, OrderStatus::PartiallyFilled | OrderStatus::Resting)
                     {
                         o.status = OrderStatus::Filled;
                         o.updated_ms = now_ms;
@@ -1866,15 +1903,23 @@ impl Arb5Engine {
                 .close_leg_ioc(pos, pos.long_venue, Side::Sell, qty, state, now_ms)
                 .await
             {
-                LegCloseOutcome::FullyClosed => {}
+                LegCloseOutcome::FullyClosed => {
+                    self.clear_close_incomplete_alert(&pos.pair_id, pos.long_venue);
+                }
                 LegCloseOutcome::Incomplete(reason) => {
                     had_incomplete = true;
-                    warn!(pair_id = %pos.pair_id, venue = %pos.long_venue, %reason, remaining = pos.long_qty, "long leg close incomplete");
-                    let _ = self.ledger.record_risk_event(
-                        now_ms,
-                        "CLOSE_LEG_INCOMPLETE",
-                        &format!("pair={} venue={} rem={} reason={}", pos.pair_id, pos.long_venue, pos.long_qty, reason),
-                    );
+                    if self.should_emit_close_incomplete_alert(&pos.pair_id, pos.long_venue, now_ms)
+                    {
+                        warn!(pair_id = %pos.pair_id, venue = %pos.long_venue, %reason, remaining = pos.long_qty, "long leg close incomplete");
+                        let _ = self.ledger.record_risk_event(
+                            now_ms,
+                            "CLOSE_LEG_INCOMPLETE",
+                            &format!(
+                                "pair={} venue={} rem={} reason={}",
+                                pos.pair_id, pos.long_venue, pos.long_qty, reason
+                            ),
+                        );
+                    }
                 }
                 LegCloseOutcome::Ambiguous(reason) => {
                     had_ambiguous = true;
@@ -1894,15 +1939,23 @@ impl Arb5Engine {
                 .close_leg_ioc(pos, pos.short_venue, Side::Buy, qty, state, now_ms)
                 .await
             {
-                LegCloseOutcome::FullyClosed => {}
+                LegCloseOutcome::FullyClosed => {
+                    self.clear_close_incomplete_alert(&pos.pair_id, pos.short_venue);
+                }
                 LegCloseOutcome::Incomplete(reason) => {
                     had_incomplete = true;
-                    warn!(pair_id = %pos.pair_id, venue = %pos.short_venue, %reason, remaining = pos.short_qty, "short leg close incomplete");
-                    let _ = self.ledger.record_risk_event(
-                        now_ms,
-                        "CLOSE_LEG_INCOMPLETE",
-                        &format!("pair={} venue={} rem={} reason={}", pos.pair_id, pos.short_venue, pos.short_qty, reason),
-                    );
+                    if self.should_emit_close_incomplete_alert(&pos.pair_id, pos.short_venue, now_ms)
+                    {
+                        warn!(pair_id = %pos.pair_id, venue = %pos.short_venue, %reason, remaining = pos.short_qty, "short leg close incomplete");
+                        let _ = self.ledger.record_risk_event(
+                            now_ms,
+                            "CLOSE_LEG_INCOMPLETE",
+                            &format!(
+                                "pair={} venue={} rem={} reason={}",
+                                pos.pair_id, pos.short_venue, pos.short_qty, reason
+                            ),
+                        );
+                    }
                 }
                 LegCloseOutcome::Ambiguous(reason) => {
                     had_ambiguous = true;
@@ -1923,6 +1976,8 @@ impl Arb5Engine {
         } else if pos.is_confirmed_flat() {
             pos.state = PairState::Flat;
             self.risk.clear_pair_reconcile_pause(&pos.pair_id);
+            self.clear_close_incomplete_alert(&pos.pair_id, pos.long_venue);
+            self.clear_close_incomplete_alert(&pos.pair_id, pos.short_venue);
         } else if had_incomplete || pos.long_qty > 1e-9 || pos.short_qty > 1e-9 {
             pos.state = PairState::Closing;
         }
@@ -1987,6 +2042,52 @@ impl Arb5Engine {
             Side::Sell => ref_px * (1.0 - slip),
         };
         let px = quantize_price(raw_px, tick, side);
+        // Paper mode: retire untradable residual dust below minimum tradable qty/notional
+        // so it is recorded separately and never causes infinite CLOSE_LEG_INCOMPLETE loops.
+        if !self.router.is_live() {
+            let fund = state.fundings.get(&(venue, pos.symbol.clone()));
+            let min_qty = fund.map(|f| f.min_qty).unwrap_or(0.0);
+            let min_notional = fund.map(|f| f.min_notional).unwrap_or(0.0);
+            let min_tradable_qty = step.max(min_qty);
+            let notional_usd = qty * ref_px;
+            let below_min_qty =
+                min_tradable_qty > 0.0 && qty < min_tradable_qty * (1.0 - 1e-6);
+            let below_min_notional =
+                min_notional > 0.0 && ref_px > 0.0 && notional_usd < min_notional * (1.0 - 1e-6);
+            let sub_millidollar_dust = min_tradable_qty <= 0.0
+                && min_notional <= 0.0
+                && ref_px > 0.0
+                && notional_usd < 1e-3;
+            if below_min_qty || below_min_notional || sub_millidollar_dust {
+                warn!(
+                    pair_id = %pos.pair_id,
+                    venue = %venue,
+                    symbol = %pos.symbol,
+                    residual_qty = qty,
+                    notional_usd = format!("{notional_usd:.8}"),
+                    step_size = step,
+                    min_qty,
+                    min_notional,
+                    "paper mode: untradable dust residual below minimum tradable size; recording separately and halting close retries"
+                );
+                let _ = self.ledger.record_risk_event(
+                    now_ms,
+                    "PAPER_DUST_RESIDUAL",
+                    &format!(
+                        "pair={} venue={} symbol={} residual_qty={} notional_usd={:.8} step_size={} min_qty={} min_notional={}",
+                        pos.pair_id, venue, pos.symbol, qty, notional_usd, step, min_qty, min_notional
+                    ),
+                );
+                if venue == pos.long_venue && side == Side::Sell {
+                    pos.long_qty = 0.0;
+                } else if venue == pos.short_venue && side == Side::Buy {
+                    pos.short_qty = 0.0;
+                }
+                self.persist_atomic_or_halt(pos, None, now_ms);
+                return LegCloseOutcome::FullyClosed;
+            }
+        }
+
         let mut q = quantize_floor(qty, step);
         if q <= 0.0 {
             if step > 0.0 && qty > 1e-9 {

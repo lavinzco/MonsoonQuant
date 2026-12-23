@@ -1153,6 +1153,95 @@ class TestNewRequirements20261222(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_et_trading_day_persistence_across_restart_and_et_midnight_rollover(self) -> None:
+        import datetime as _dt
+        import tempfile
+        from pathlib import Path
+        from strategy import us_eastern_trading_day
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                count_file = Path(tmp) / "session_trades_et.json"
+                # 2026-12-23 14:30:10 UTC = 2026-12-23 09:30:10 EST (ET trading day 2026-12-23)
+                day1_open_s = int(_dt.datetime(2026, 12, 23, 14, 30, 10, tzinfo=_dt.timezone.utc).timestamp())
+                self.assertEqual(us_eastern_trading_day(day1_open_s), "2026-12-23")
+                # 2026-12-24 04:59:59 UTC = 2026-12-23 23:59:59 EST (still ET day 2026-12-23!)
+                before_et_mid_s = int(_dt.datetime(2026, 12, 24, 4, 59, 59, tzinfo=_dt.timezone.utc).timestamp())
+                self.assertEqual(us_eastern_trading_day(before_et_mid_s), "2026-12-23")
+                # 2026-12-24 05:00:00 UTC = 2026-12-24 00:00:00 EST (new ET day 2026-12-24!)
+                after_et_mid_s = int(_dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+                self.assertEqual(us_eastern_trading_day(after_et_mid_s), "2026-12-24")
+
+                rx_s, ax_s = _specs(("NVDA",))
+                rx = FakeVenue("risex", rx_s)
+                ax = FakeVenue("arcus", ax_s)
+                t = [day1_open_s * 1_000_000_000]
+                cfg = StrategyConfig(
+                    symbols=("NVDA",), notional_usd=60.0, max_trades_per_session=1, dry_run=False,
+                    window_start_utc_sec=52_200, window_end_utc_sec=52_500,
+                    unfilled_sample_delays_ms=(),
+                )
+                eng1 = UsOpenLiveEngine(
+                    cfg, rx, ax, initial_anchors={"NVDA": 0.0},
+                    clock_ns=lambda: t[0], trade_count_path=count_file,
+                )
+                # Execute 1 trade -> hits cap (1/1) and persists to disk
+                ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0], mono_ts_ns=t[0], version=1)
+                rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0], mono_ts_ns=t[0], version=1)
+                eng1.on_book(rx.books["NVDA"])
+                t[0] += 1_200_000_000
+                ax.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0], mono_ts_ns=t[0], version=2)
+                rx.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0], mono_ts_ns=t[0], version=2)
+                eng1.on_book(rx.books["NVDA"])
+                await eng1.wait_pending_tasks()
+                self.assertEqual(eng1.session_trades, 1)
+                await eng1.close_all_open("done")
+
+                # Same-ET-day restart (even after UTC midnight at 04:59:59 UTC): must restore 1/1 and block!
+                t[0] = (day1_open_s + 10) * 1_000_000_000
+                rx2, ax2 = FakeVenue("risex", rx_s), FakeVenue("arcus", ax_s)
+                eng2 = UsOpenLiveEngine(
+                    cfg, rx2, ax2, initial_anchors={"NVDA": 0.0},
+                    clock_ns=lambda: t[0], trade_count_path=count_file,
+                )
+                self.assertEqual(eng2.session_trades, 1)
+                ax2.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0], mono_ts_ns=t[0], version=1)
+                rx2.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0], mono_ts_ns=t[0], version=1)
+                eng2.on_book(rx2.books["NVDA"])
+                t[0] += 1_200_000_000
+                ax2.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0], mono_ts_ns=t[0], version=2)
+                rx2.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0], mono_ts_ns=t[0], version=2)
+                eng2.on_book(rx2.books["NVDA"])
+                await eng2.wait_pending_tasks()
+                self.assertEqual(eng2._state["NVDA"].status, "FLAT", "same-ET-day restart must still enforce trade_cap")
+
+                # Verify crossing UTC midnight (2026-12-24 04:59:59 UTC) does NOT reset ET day yet
+                t[0] = before_et_mid_s * 1_000_000_000
+                eng2.check_timers()
+                self.assertEqual(eng2.session_trades, 1)
+
+                # Restart on next ET trading day (2026-12-24 14:30:10 UTC): must reset to 0 and allow trade
+                day2_open_s = int(_dt.datetime(2026, 12, 24, 14, 30, 10, tzinfo=_dt.timezone.utc).timestamp())
+                t[0] = day2_open_s * 1_000_000_000
+                rx3, ax3 = FakeVenue("risex", rx_s), FakeVenue("arcus", ax_s)
+                eng3 = UsOpenLiveEngine(
+                    cfg, rx3, ax3, initial_anchors={"NVDA": 0.0},
+                    clock_ns=lambda: t[0], trade_count_path=count_file,
+                )
+                self.assertEqual(eng3.session_trades, 0)
+                ax3.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0], mono_ts_ns=t[0], version=1)
+                rx3.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0], mono_ts_ns=t[0], version=1)
+                eng3.on_book(rx3.books["NVDA"])
+                t[0] += 1_200_000_000
+                ax3.books["NVDA"] = BookTop("arcus", "NVDA", 99.99, 10, 100.01, 10, t[0], mono_ts_ns=t[0], version=2)
+                rx3.books["NVDA"] = BookTop("risex", "NVDA", 100.39, 10, 100.41, 10, t[0], mono_ts_ns=t[0], version=2)
+                eng3.on_book(rx3.books["NVDA"])
+                await eng3.wait_pending_tasks()
+                self.assertEqual(eng3.session_trades, 1)
+                self.assertEqual(eng3._state["NVDA"].status, "OPEN")
+
+        asyncio.run(_run())
+
     def test_probe_ioc_dry_run_and_live_auto_flatten(self) -> None:
         from probe_ioc import probe_venue_ioc
 

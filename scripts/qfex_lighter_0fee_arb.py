@@ -170,24 +170,30 @@ def parse_book_levels(raw: Any) -> List[Tuple[float, float]]:
     return out
 
 
-def normalize_epoch_ms(raw: Any) -> Optional[int]:
+def normalize_epoch_ms_with_precision(raw: Any) -> Tuple[Optional[int], str]:
+    """Normalize an epoch timestamp to ms and return its source precision ('ns'|'us'|'ms'|'s'|'missing')."""
     if raw is None or isinstance(raw, bool) or raw == "":
-        return None
+        return None, "missing"
     try:
         v = float(raw)
     except (TypeError, ValueError):
-        return None
+        return None, "missing"
     if v <= 0:
-        return None
+        return None, "missing"
     if v >= 1e17:
-        return int(v / 1e6)
+        return int(v / 1e6), "ns"
     if v >= 1e14:
-        return int(v / 1e3)
+        return int(v / 1e3), "us"
     if v >= 1e11:
-        return int(v)
+        return int(v), "ms"
     if v >= 1e9:
-        return int(v * 1e3)
-    return None
+        return int(v * 1e3), "s"
+    return None, "missing"
+
+
+def normalize_epoch_ms(raw: Any) -> Optional[int]:
+    ts_ms, _ = normalize_epoch_ms_with_precision(raw)
+    return ts_ms
 
 
 @dataclasses.dataclass
@@ -384,6 +390,7 @@ class InFlightHedgeOrder:
     is_unwinding: bool = False
     send_ts_ms: int = 0
     exchange_fill_ts_ms: Optional[int] = None
+    exchange_fill_ts_precision: str = "missing"
     local_confirm_ts_ms: Optional[int] = None
     avg_fill_px: float = 0.0
     retry_count: int = 0
@@ -422,6 +429,7 @@ class InFlightHedgeOrder:
             "is_unwinding": self.is_unwinding,
             "send_ts_ms": self.send_ts_ms,
             "exchange_fill_ts_ms": self.exchange_fill_ts_ms,
+            "exchange_fill_ts_precision": self.exchange_fill_ts_precision,
             "local_confirm_ts_ms": self.local_confirm_ts_ms,
             "avg_fill_px": self.avg_fill_px,
             "retry_count": self.retry_count,
@@ -449,6 +457,7 @@ class InFlightHedgeOrder:
             is_unwinding=bool(d.get("is_unwinding", False)),
             send_ts_ms=int(d.get("send_ts_ms", 0)),
             exchange_fill_ts_ms=d.get("exchange_fill_ts_ms"),
+            exchange_fill_ts_precision=str(d.get("exchange_fill_ts_precision", "missing")),
             local_confirm_ts_ms=d.get("local_confirm_ts_ms"),
             avg_fill_px=float(d.get("avg_fill_px", 0.0)),
             retry_count=int(d.get("retry_count", 0)),
@@ -465,6 +474,7 @@ class HedgeExecResult:
     avg_px: float
     info: str
     exchange_fill_ts_ms: Optional[int] = None
+    exchange_fill_ts_precision: str = "missing"
     fill_id: Optional[str] = None
 
 
@@ -1215,7 +1225,7 @@ class LighterLiveHedger:
                         f_quote = float(o.filled_quote_amount or 0.0)
                         avg_px = (f_quote / float(f_qty)) if f_qty > D0 else 0.0
                         st_raw = str(getattr(o, "status", "") or "").lower()
-                        ex_ts = normalize_epoch_ms(
+                        ex_ts, ex_ts_prec = normalize_epoch_ms_with_precision(
                             getattr(o, "timestamp", None)
                             or getattr(o, "updated_at", None)
                             or getattr(o, "created_at", None)
@@ -1234,6 +1244,7 @@ class LighterLiveHedger:
                             avg_px=avg_px,
                             info=f"rest_inactive:{st_raw}",
                             exchange_fill_ts_ms=ex_ts,
+                            exchange_fill_ts_precision=ex_ts_prec,
                             fill_id=f"l_ord_{market_id}_{cid}_{st_raw}_{f_qty}",
                         )
         except Exception as exc:
@@ -1794,7 +1805,11 @@ class QfexLighterArbEngine:
                 "qfex_order_id": order.order_id,
                 "qfex_trade_id": trade_id,
                 "order_placed_ts_ms": order.placed_ts_ms,
+                "order_age_ms": max(0, fill_ts_ms - order.placed_ts_ms) if order.placed_ts_ms > 0 else None,
                 "cancel_req_ts_ms": order.cancel_req_ts_ms,
+                "cancel_to_fill_ms": (
+                    (fill_ts_ms - order.cancel_req_ts_ms) if order.cancel_req_ts_ms is not None else None
+                ),
                 "side": order.side,
                 "is_unwinding": order.is_unwinding,
                 "qfex_fill_px": fill_px,
@@ -1892,6 +1907,7 @@ class QfexLighterArbEngine:
                 avg_px=hedge_px,
                 info="shadow_450ms_vwap",
                 exchange_fill_ts_ms=ex_ts,
+                exchange_fill_ts_precision="ms",
                 fill_id=f"shadow_{hedge.client_order_index}",
             )
         else:
@@ -1908,6 +1924,7 @@ class QfexLighterArbEngine:
             avg_px=res.avg_px,
             info=res.info,
             exchange_fill_ts_ms=res.exchange_fill_ts_ms,
+            exchange_fill_ts_precision=res.exchange_fill_ts_precision,
             fill_id=res.fill_id,
             is_cumulative=True,
         )
@@ -1921,6 +1938,7 @@ class QfexLighterArbEngine:
         avg_px: float,
         info: str = "",
         exchange_fill_ts_ms: Optional[int] = None,
+        exchange_fill_ts_precision: Optional[str] = None,
         fill_id: Optional[str] = None,
         is_cumulative: bool = True,
     ) -> None:
@@ -1956,6 +1974,13 @@ class QfexLighterArbEngine:
             hedge.last_info = info
             if exchange_fill_ts_ms is not None:
                 hedge.exchange_fill_ts_ms = exchange_fill_ts_ms
+                hedge.exchange_fill_ts_precision = (
+                    exchange_fill_ts_precision
+                    if exchange_fill_ts_precision and exchange_fill_ts_precision != "missing"
+                    else "ms"
+                )
+            elif exchange_fill_ts_precision is not None:
+                hedge.exchange_fill_ts_precision = exchange_fill_ts_precision
             hedge.local_confirm_ts_ms = confirm_ts_ms
 
             if status == HedgeOrderState.UNKNOWN:
@@ -1984,15 +2009,21 @@ class QfexLighterArbEngine:
                     st.active_hedges.pop(cid, None)
 
                 if delta_abs > EPS_DEC and avg_px > 0.0:
-                    # 拆分三个独立时间点（2.2）
+                    # 拆分三个独立时间点（发单 / 交易所成交 / 本地确认）；秒级时间戳标记精度受限，不用于撮合延迟相减
+                    ts_prec = hedge.exchange_fill_ts_precision
+                    ts_precision_limited = ts_prec == "s"
+                    has_ms_exchange_ts = (
+                        hedge.exchange_fill_ts_ms is not None
+                        and ts_prec in ("ms", "us", "ns")
+                    )
                     s2e = (
                         (hedge.exchange_fill_ts_ms - hedge.send_ts_ms)
-                        if hedge.exchange_fill_ts_ms is not None
+                        if has_ms_exchange_ts
                         else None
                     )
                     e2c = (
                         (confirm_ts_ms - hedge.exchange_fill_ts_ms)
-                        if hedge.exchange_fill_ts_ms is not None
+                        if has_ms_exchange_ts
                         else None
                     )
                     tot_ms = confirm_ts_ms - hedge.send_ts_ms
@@ -2045,6 +2076,9 @@ class QfexLighterArbEngine:
                         "qfex_fill_px": q_px,
                         "lighter_hedge_send_ts": hedge.send_ts_ms,
                         "lighter_exchange_fill_ts": hedge.exchange_fill_ts_ms,
+                        "lighter_exchange_fill_ts_precision": ts_prec,
+                        "lighter_exchange_ts_precision_limited": ts_precision_limited,
+                        "lighter_local_confirm_ts": confirm_ts_ms,
                         "lighter_hedge_fill_ts": confirm_ts_ms,
                         "send_to_exchange_ms": s2e,
                         "exchange_to_confirm_ms": e2c,
@@ -2164,6 +2198,7 @@ class QfexLighterArbEngine:
                         avg_px=res.avg_px,
                         info=f"reconciled:{res.info}",
                         exchange_fill_ts_ms=res.exchange_fill_ts_ms,
+                        exchange_fill_ts_precision=res.exchange_fill_ts_precision,
                         fill_id=res.fill_id,
                         is_cumulative=True,
                     )

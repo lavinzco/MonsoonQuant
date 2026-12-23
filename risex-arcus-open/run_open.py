@@ -164,6 +164,7 @@ async def run(args: argparse.Namespace) -> None:
         telemetry=telemetry,
         initial_anchors=initial_anchors,
         session_id=session_id,
+        trade_count_path=out_dir / "session_trades_et.json",
     )
     engine_holder.append(engine)
 

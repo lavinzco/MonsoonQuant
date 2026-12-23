@@ -1,7 +1,7 @@
 use crate::execution::{normalize_symbol, VenueExecutor};
 use crate::types::{
-    CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
-    Venue, VenueSnapshot,
+    is_qty_filled_within_step, CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest,
+    OrderStatus, OrderType, Side, Venue, VenueSnapshot,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
@@ -137,7 +137,8 @@ impl BulkExecutor {
                 .or_else(|| value_to_f64(o.get("avgPrice")).filter(|p| *p > 0.0))
                 .or_else(|| value_to_f64(o.get("price")))
                 .unwrap_or(0.0);
-            let is_fully_filled = req.expected_qty > 0.0 && filled_qty >= req.expected_qty - 1e-9;
+            let is_fully_filled =
+                is_qty_filled_within_step(req.expected_qty, filled_qty, req.step_size);
             let status = if is_fully_filled {
                 OrderStatus::Filled
             } else if filled_qty > 1e-12 {
@@ -210,7 +211,8 @@ impl BulkExecutor {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let is_fully_filled = req.expected_qty > 0.0 && filled_qty >= req.expected_qty - 1e-9;
+            let is_fully_filled =
+                is_qty_filled_within_step(req.expected_qty, filled_qty, req.step_size);
             let status = match status_raw.as_str() {
                 "filled" => OrderStatus::Filled,
                 "partiallyfilled" | "partially_filled" => {
@@ -475,7 +477,23 @@ impl BulkExecutor {
             .map(f64::abs)
             .unwrap_or(0.0);
 
-        let is_fully_filled = req.qty > 0.0 && filled_qty >= req.qty - 1e-9;
+        let remaining_sz = value_to_f64(
+            status_inner
+                .get("remainingSz")
+                .or_else(|| status_inner.get("remainingSize"))
+                .or_else(|| body.get("remainingSize")),
+        )
+        .map(f64::abs);
+        let remaining_sub_step = remaining_sz
+            .map(|r| {
+                r <= 1e-9
+                    || (req.step_size > 0.0
+                        && req.step_size.is_finite()
+                        && r < req.step_size * (1.0 - 1e-6))
+            })
+            .unwrap_or(false);
+        let is_fully_filled = is_qty_filled_within_step(req.qty, filled_qty, req.step_size)
+            || (filled_qty > 1e-12 && remaining_sub_step);
         let status = match status_tag.as_str() {
             "filled" => OrderStatus::Filled,
             "partiallyfilled" => {
@@ -492,6 +510,8 @@ impl BulkExecutor {
                     OrderStatus::Filled
                 } else if filled_qty > 1e-12 {
                     OrderStatus::PartiallyFilled
+                } else if req.order_type == OrderType::Ioc {
+                    OrderStatus::Cancelled
                 } else {
                     OrderStatus::Resting
                 }
@@ -804,6 +824,7 @@ mod tests {
             client_order_id: "c1".into(),
             exchange_order_id: "oid_open_1".into(),
             expected_qty: 0.1,
+            step_size: 0.001,
         };
         let ack = BulkExecutor::parse_order_from_full_account(&q, &raw, 1000).unwrap();
         assert_eq!(ack.status, OrderStatus::PartiallyFilled);

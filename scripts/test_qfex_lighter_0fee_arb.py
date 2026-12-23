@@ -828,6 +828,107 @@ class TestQfexLighterArb(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_lighter_timestamp_precision_separation_and_second_precision_guard(self) -> None:
+        """毫秒级成交时间可计算 send->ex / ex->confirm；秒级成交时间标记精度受限且不产生负延迟。"""
+        ts_ms, prec_ms = arb.normalize_epoch_ms_with_precision(1766500559650)
+        self.assertEqual((ts_ms, prec_ms), (1766500559650, "ms"))
+        ts_s, prec_s = arb.normalize_epoch_ms_with_precision(1766500559)
+        self.assertEqual((ts_s, prec_s), (1766500559000, "s"))
+        ts_none, prec_none = arb.normalize_epoch_ms_with_precision(None)
+        self.assertEqual((ts_none, prec_none), (None, "missing"))
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                st = make_state(symbol="SNDK-USD", market_id=122, mode="live")
+                st.cfg.out_dir = Path(td)
+                st.q_book = arb.QfexBbo(85.50, 10.0, 85.52, 10.0, ts_mono=10.0)
+                st.l_book.apply_update([(85.60, 10.0)], [(85.64, 10.0)], True, ts_mono=10.0)
+                engine = arb.QfexLighterArbEngine(st.cfg, {st.symbol: st})
+
+                # Case 1: second-precision exchange timestamp (would have caused negative s2e = -412ms)
+                send_ts = arb.now_ms() - 500
+                sec_ts_ms = (send_ts // 1000) * 1000
+                h_sec = arb.InFlightHedgeOrder(
+                    client_order_index=901,
+                    symbol="SNDK-USD",
+                    market_id=122,
+                    side="BUY",
+                    signed_requested_qty=D("0.467"),
+                    status=arb.HedgeOrderState.PENDING_CONFIRM,
+                    ref_px=85.64,
+                    limit_px=85.75,
+                    decision_l_px=85.53,
+                    trigger_q_px=85.51,
+                    send_ts_ms=send_ts,
+                )
+                st.active_hedges[901] = h_sec
+                await engine.apply_lighter_hedge_update(
+                    st,
+                    901,
+                    arb.HedgeOrderState.FILLED,
+                    D("0.467"),
+                    85.64,
+                    "rest_inactive:filled",
+                    exchange_fill_ts_ms=sec_ts_ms,
+                    exchange_fill_ts_precision="s",
+                    is_cumulative=True,
+                )
+
+                # Case 2: millisecond-precision exchange timestamp -> valid s2e and e2c
+                send_ts2 = arb.now_ms() - 300
+                ex_ts2 = send_ts2 + 80
+                h_ms = arb.InFlightHedgeOrder(
+                    client_order_index=902,
+                    symbol="SNDK-USD",
+                    market_id=122,
+                    side="BUY",
+                    signed_requested_qty=D("0.200"),
+                    status=arb.HedgeOrderState.PENDING_CONFIRM,
+                    ref_px=85.64,
+                    limit_px=85.75,
+                    decision_l_px=85.53,
+                    trigger_q_px=85.51,
+                    send_ts_ms=send_ts2,
+                )
+                st.active_hedges[902] = h_ms
+                await engine.apply_lighter_hedge_update(
+                    st,
+                    902,
+                    arb.HedgeOrderState.FILLED,
+                    D("0.200"),
+                    85.64,
+                    "rest_inactive:filled",
+                    exchange_fill_ts_ms=ex_ts2,
+                    exchange_fill_ts_precision="ms",
+                    is_cumulative=True,
+                )
+
+                ledger_path = Path(td) / "ledger_live.jsonl"
+                recs = [
+                    json.loads(line)
+                    for line in ledger_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                fills = [r for r in recs if r.get("record_type") == "hedge_fill"]
+                self.assertEqual(len(fills), 2)
+
+                f_sec, f_ms = fills[0], fills[1]
+                self.assertEqual(f_sec["lighter_exchange_fill_ts_precision"], "s")
+                self.assertTrue(f_sec["lighter_exchange_ts_precision_limited"])
+                self.assertIsNone(f_sec["send_to_exchange_ms"])
+                self.assertIsNone(f_sec["exchange_to_confirm_ms"])
+                self.assertEqual(f_sec["lighter_local_confirm_ts"], f_sec["lighter_hedge_fill_ts"])
+                self.assertGreaterEqual(f_sec["hedge_latency_ms"], 0)
+
+                self.assertEqual(f_ms["lighter_exchange_fill_ts_precision"], "ms")
+                self.assertFalse(f_ms["lighter_exchange_ts_precision_limited"])
+                self.assertEqual(f_ms["send_to_exchange_ms"], 80)
+                self.assertIsNotNone(f_ms["exchange_to_confirm_ms"])
+                self.assertEqual(len(engine.send_to_exchange_ms), 1)
+                self.assertEqual(engine.send_to_exchange_ms[0], 80)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

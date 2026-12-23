@@ -1305,6 +1305,7 @@ fn test_r3_static_risex_and_lighter_order_query_resolution() {
         client_order_id: "arb5-1".into(),
         exchange_order_id: "cid:12345:0xabc".into(),
         expected_qty: 1.0,
+        step_size: 0.1,
     };
     let active_body = json!({
         "orders": [{
@@ -1862,4 +1863,381 @@ async fn test_fully_filled_partially_filled_hedge_self_heals_to_paired_active() 
     assert_eq!(updated.state, PairState::PairedActive);
     assert!(updated.pending_orders.is_empty());
     assert!(updated.unhedged_since_ms.is_none());
+}
+
+#[tokio::test]
+async fn test_mon_sample_replay_bulk_ioc_step_residual_and_real_gap_alert() {
+    use crate::execution::bulk::BulkExecutor;
+    use crate::types::{BookSnapshot, FundingQuote, OrderRequest};
+    use serde_json::json;
+
+    // 1. Replay exact MON BULK IOC sample: requested 62305.200000000004, filled 62305.2, step_size 0.1
+    let mon_req = OrderRequest {
+        client_order_id: "arb5-mon-1".into(),
+        venue: Venue::Bulk,
+        symbol: "MON".into(),
+        raw_symbol: "MON-USD".into(),
+        market_id: "MON-USD".into(),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        price: 0.00805,
+        qty: 62305.200000000004,
+        reduce_only: false,
+        tick_size: 0.000001,
+        step_size: 0.1,
+    };
+    let mon_resp = json!({
+        "status": "ok",
+        "response": {
+            "type": "order",
+            "data": {
+                "statuses": [{
+                    "partiallyFilled": {
+                        "oid": "mon_oid_1",
+                        "filledSz": 62305.2,
+                        "remainingSz": 0.000000000004,
+                        "vwap": 0.008033
+                    }
+                }]
+            }
+        }
+    });
+    let ack = BulkExecutor::parse_place_order_response(&mon_req, true, 200, &mon_resp, 1000);
+    assert_eq!(
+        ack.status,
+        OrderStatus::Filled,
+        "MON IOC sub-step float residual must normalize to Filled"
+    );
+
+    // 2. Real shortfall (>= step_size) must remain PartiallyFilled so alert is preserved
+    let gap_resp = json!({
+        "status": "ok",
+        "response": {
+            "type": "order",
+            "data": {
+                "statuses": [{
+                    "partiallyFilled": {
+                        "oid": "mon_oid_gap",
+                        "filledSz": 60000.0,
+                        "remainingSz": 2305.2,
+                        "vwap": 0.008033
+                    }
+                }]
+            }
+        }
+    });
+    let ack_gap = BulkExecutor::parse_place_order_response(&mon_req, true, 200, &gap_resp, 1000);
+    assert_eq!(
+        ack_gap.status,
+        OrderStatus::PartiallyFilled,
+        "real shortfall >= step_size must remain PartiallyFilled"
+    );
+
+    // 3. Engine replay of stuck MON HedgingTaker: matched legs exit HedgingTaker -> PairedActive with 0 new orders
+    let cfg = test_cfg();
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Filled, 62305.2));
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::PartiallyFilled, 62305.2, 0.008033));
+    let lighter_mock = Arc::new(MockVenueExecutor::new(Venue::Lighter, OrderStatus::Filled, 62305.2));
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Lighter, lighter_mock.clone());
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_766_500_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "mon.db", "mon.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    let stuck_mon = crate::types::TrackedOrder {
+        client_order_id: "arb5-mon-ioc".into(),
+        exchange_order_id: "mon_oid_1".into(),
+        pair_id: "arb5-mon-pair".into(),
+        venue: Venue::Bulk,
+        symbol: "MON".into(),
+        raw_symbol: "MON-USD".into(),
+        market_id: "MON-USD".into(),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        role: crate::types::OrderRole::HedgeTaker,
+        price: 0.00805,
+        qty: 62305.200000000004,
+        reduce_only: false,
+        tick_size: 0.000001,
+        step_size: 0.1,
+        status: OrderStatus::PartiallyFilled,
+        cum_filled_qty: 62305.2,
+        cum_filled_notional: 62305.2 * 0.008033,
+        hedged_qty: 0.0,
+        avg_fill_px: 0.008033,
+        cum_fee_usd: 0.0,
+        cancel_requested: false,
+        strategy_owned: true,
+        placed_ms: now_ms - 60_000,
+        updated_ms: now_ms - 60_000,
+    };
+    let mon_pos = crate::types::PairPosition {
+        pair_id: "arb5-mon-pair".into(),
+        symbol: "MON".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Lighter,
+        long_raw_symbol: "MON-USD".into(),
+        short_raw_symbol: "MON".into(),
+        long_market_id: "MON-USD".into(),
+        short_market_id: "91".into(),
+        long_tick_size: 0.000001,
+        long_step_size: 0.1,
+        short_tick_size: 0.000001,
+        short_step_size: 0.1,
+        state: PairState::HedgingTaker,
+        target_notional_usd: 500.0,
+        long_qty: 62305.2,
+        short_qty: 62305.2,
+        long_entry_px: 0.008033,
+        short_entry_px: 0.008030,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 60_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: vec![stuck_mon],
+        unhedged_since_ms: Some(now_ms - 60_000),
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(mon_pos.pair_key(), mon_pos);
+
+    let mut st = MarketState::default();
+    for (venue, raw, mid_id, rate) in [
+        (Venue::Bulk, "MON-USD", "MON-USD", -0.00002),
+        (Venue::Lighter, "MON", "91", 0.00022),
+    ] {
+        st.books.insert(
+            (venue, "MON".into()),
+            BookSnapshot {
+                venue,
+                symbol: "MON".into(),
+                raw_symbol: raw.into(),
+                market_id: mid_id.into(),
+                bids: vec![[0.008030, 200_000.0]],
+                asks: vec![[0.008035, 200_000.0]],
+                mid: 0.0080325,
+                spread_bps: 6.2,
+                recv_ms: now_ms,
+                seq: 1,
+            },
+        );
+        st.fundings.insert(
+            (venue, "MON".into()),
+            FundingQuote {
+                venue,
+                symbol: "MON".into(),
+                raw_symbol: raw.into(),
+                market_id: mid_id.into(),
+                category: crate::types::AssetCategory::Crypto,
+                rate_1h_dec: rate,
+                mark_px: 0.0080325,
+                index_px: 0.0080325,
+                funding_interval_h: 1.0,
+                next_funding_ms: now_ms + 3_600_000,
+                tick_size: 0.000001,
+                step_size: 0.1,
+                min_qty: 0.1,
+                min_notional: 5.0,
+                growth_mode: false,
+                recv_ms: now_ms,
+                seq: 1,
+            },
+        );
+    }
+
+    engine.on_tick(&st, now_ms).await.unwrap();
+    let updated = engine.positions.values().next().unwrap();
+    assert_eq!(updated.state, PairState::PairedActive);
+    assert!(updated.pending_orders.is_empty());
+    assert!(updated.unhedged_since_ms.is_none());
+    assert!(
+        bulk_mock.placed_orders.lock().unwrap().is_empty(),
+        "must not place duplicate BULK hedge order when legs match"
+    );
+    assert!(
+        lighter_mock.placed_orders.lock().unwrap().is_empty(),
+        "must not place duplicate Lighter order when legs match"
+    );
+
+    // 4. Real shortfall keeps HedgingTaker and emits UNHEDGED_TIMEOUT_WHILE_RECONCILING alert
+    let mut gap_pos = updated.clone();
+    gap_pos.pair_id = "arb5-mon-gap".into();
+    gap_pos.state = PairState::HedgingTaker;
+    gap_pos.long_qty = 60000.0;
+    gap_pos.short_qty = 62305.2;
+    gap_pos.unhedged_since_ms = Some(now_ms - 120_000);
+    gap_pos.pending_orders.push(crate::types::TrackedOrder {
+        client_order_id: "arb5-mon-gap-ord".into(),
+        exchange_order_id: "mon_oid_gap".into(),
+        pair_id: "arb5-mon-gap".into(),
+        venue: Venue::Bulk,
+        symbol: "MON".into(),
+        raw_symbol: "MON-USD".into(),
+        market_id: "MON-USD".into(),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        role: crate::types::OrderRole::HedgeTaker,
+        price: 0.00805,
+        qty: 62305.2,
+        reduce_only: false,
+        tick_size: 0.000001,
+        step_size: 0.1,
+        status: OrderStatus::PartiallyFilled,
+        cum_filled_qty: 60000.0,
+        cum_filled_notional: 60000.0 * 0.008033,
+        hedged_qty: 0.0,
+        avg_fill_px: 0.008033,
+        cum_fee_usd: 0.0,
+        cancel_requested: false,
+        strategy_owned: true,
+        placed_ms: now_ms - 120_000,
+        updated_ms: now_ms - 120_000,
+    });
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::PartiallyFilled, 60000.0, 0.008033));
+    engine.positions.clear();
+    engine.positions.insert(gap_pos.pair_key(), gap_pos);
+    engine.on_tick(&st, now_ms + 1000).await.unwrap();
+    let gap_updated = engine.positions.values().next().unwrap();
+    assert_eq!(gap_updated.state, PairState::HedgingTaker);
+    let risk_events = engine.ledger.risk_event_types();
+    assert!(
+        risk_events.iter().any(|e| e.contains("UNHEDGED_TIMEOUT_WHILE_RECONCILING")),
+        "real shortfall must preserve unhedged timeout alert: {risk_events:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_paper_mode_dust_tail_recorded_separately_and_stops_retry_loop() {
+    let cfg = test_cfg();
+    let dir = tempdir().unwrap();
+    let now_ms = 1_766_500_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "paper_dust.db", "paper_dust.jsonl").unwrap();
+    let router = ExecutionRouter::new_paper(cfg.clone());
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    // $0.0000088 dust tail on SOL (qty = 4.75e-8 @ $185 -> ~$0.0000088, well below step_size=0.1)
+    let pos = crate::types::PairPosition {
+        pair_id: "paper-dust-1".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.1,
+        short_tick_size: 0.01,
+        short_step_size: 0.1,
+        state: PairState::Closing,
+        target_notional_usd: 185.0,
+        long_qty: 0.0000000475,
+        short_qty: 0.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 10_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: Some(now_ms - 1_000),
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(pos.pair_key(), pos);
+
+    let st = base_sol_state(now_ms, 0.0, 0.0);
+    for i in 0..5 {
+        engine.on_tick(&st, now_ms + i * 1_000).await.unwrap();
+    }
+
+    assert!(
+        engine.positions.values().all(|p| p.state == PairState::Flat),
+        "paper dust tail must stop retrying and transition to Flat"
+    );
+    let risk_events = engine.ledger.risk_event_types();
+    let dust_count = risk_events
+        .iter()
+        .filter(|e| e.contains("PAPER_DUST_RESIDUAL"))
+        .count();
+    let incomplete_count = risk_events
+        .iter()
+        .filter(|e| e.contains("CLOSE_LEG_INCOMPLETE"))
+        .count();
+    assert_eq!(dust_count, 1, "untradable paper dust must be recorded once as PAPER_DUST_RESIDUAL");
+    assert_eq!(incomplete_count, 0, "paper dust must not spam CLOSE_LEG_INCOMPLETE");
+}
+
+#[tokio::test]
+async fn test_close_leg_incomplete_alerts_are_rate_limited() {
+    let cfg = test_cfg();
+    let dir = tempdir().unwrap();
+    let now_ms = 1_766_500_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "throttle.db", "throttle.jsonl").unwrap();
+    let router = ExecutionRouter::new_paper(cfg.clone());
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    let pos = crate::types::PairPosition {
+        pair_id: "throttle-1".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.1,
+        short_tick_size: 0.01,
+        short_step_size: 0.1,
+        state: PairState::Closing,
+        target_notional_usd: 185.0,
+        long_qty: 1.0,
+        short_qty: 0.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 10_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: Some(now_ms - 1_000),
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(pos.pair_key(), pos);
+
+    // Empty market state -> missing_or_stale_orderbook on every tick
+    let empty_st = MarketState::default();
+    for i in 0..10 {
+        engine.on_tick(&empty_st, now_ms + i * 1_000).await.unwrap();
+    }
+    let risk_events_10s = engine.ledger.risk_event_types();
+    let cnt_10s = risk_events_10s
+        .iter()
+        .filter(|e| e.contains("CLOSE_LEG_INCOMPLETE"))
+        .count();
+    assert_eq!(cnt_10s, 1, "10 ticks within 60s must emit only 1 CLOSE_LEG_INCOMPLETE alert");
+
+    // Advance past 60s throttle interval -> emits 2nd alert
+    engine.on_tick(&empty_st, now_ms + 65_000).await.unwrap();
+    let risk_events_65s = engine.ledger.risk_event_types();
+    let cnt_65s = risk_events_65s
+        .iter()
+        .filter(|e| e.contains("CLOSE_LEG_INCOMPLETE"))
+        .count();
+    assert_eq!(cnt_65s, 2, "tick after 60s throttle interval must emit 2nd alert");
 }

@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import logging
 import math
+import os
 import statistics
 from collections import Counter, deque
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Protocol
 
 from common import (
@@ -59,6 +62,13 @@ def us_open_window_utc_secs(epoch_s: int, duration_s: int = 300) -> tuple[int, i
     open_hour_utc = 13 if is_us_eastern_dst(epoch_s) else 14
     start = open_hour_utc * 3600 + 30 * 60
     return start, start + duration_s
+
+
+def us_eastern_trading_day(epoch_s: int) -> str:
+    """Return YYYY-MM-DD in US Eastern Time (America/New_York, DST-aware without external tzdata)."""
+    offset_h = -4 if is_us_eastern_dst(epoch_s) else -5
+    tz_et = datetime.timezone(datetime.timedelta(hours=offset_h))
+    return datetime.datetime.fromtimestamp(epoch_s, tz=tz_et).strftime("%Y-%m-%d")
 
 
 def _book_key(bk: BookTop) -> tuple[int, int, int]:
@@ -318,6 +328,7 @@ class UsOpenLiveEngine:
         clock_ns=now_ns,
         mono_clock_ns=None,
         session_id: str = "",
+        trade_count_path: str | Path | None = None,
     ) -> None:
         self.cfg = cfg
         self.risex = risex
@@ -352,7 +363,9 @@ class UsOpenLiveEngine:
         self._seq = 0
         self._sig_seq = 0
         self.session_trades = 0
-        self._session_day: int | None = None
+        self._session_day: str | None = None
+        self._trade_count_path: Path | None = Path(trade_count_path) if trade_count_path else None
+        self._load_persisted_trade_count()
         self.closed_trades: list[dict] = []
         self._tasks: set[asyncio.Task[None]] = set()
         self._bg_tasks: set[asyncio.Task[None]] = set()
@@ -495,11 +508,61 @@ class UsOpenLiveEngine:
             return self.cfg.window_start_utc_sec, self.cfg.window_end_utc_sec
         return us_open_window_utc_secs(now // 1_000_000_000)
 
+    def _load_persisted_trade_count(self) -> None:
+        """Restore same-ET-day trade count from disk, or reset to 0 on a new ET trading day."""
+        now = self._clock_ns()
+        today_et = us_eastern_trading_day(now // 1_000_000_000)
+        self._session_day = today_et
+        if self._trade_count_path is None:
+            return
+        if self._trade_count_path.exists():
+            try:
+                raw = json.loads(self._trade_count_path.read_text(encoding="utf-8"))
+                saved_day = str(raw.get("trading_day_et", ""))
+                saved_trades = max(0, int(raw.get("session_trades", 0)))
+                if saved_day == today_et:
+                    self.session_trades = saved_trades
+                    log.info(
+                        "Restored persisted ET session_trades=%d for trading_day_et=%s from %s",
+                        self.session_trades, today_et, self._trade_count_path,
+                    )
+                else:
+                    self.session_trades = 0
+                    log.info(
+                        "Persisted trade count is from prior ET day (%s != %s); resetting session_trades=0",
+                        saved_day, today_et,
+                    )
+                    self._persist_trade_count(now)
+            except Exception as exc:
+                log.warning("Failed to load trade count from %s: %s; starting at 0", self._trade_count_path, exc)
+                self.session_trades = 0
+
+    def _persist_trade_count(self, now: int | None = None) -> None:
+        """Atomically persist current ET trading day and session_trades count."""
+        if self._trade_count_path is None:
+            return
+        if now is None:
+            now = self._clock_ns()
+        day = self._session_day or us_eastern_trading_day(now // 1_000_000_000)
+        payload = {
+            "trading_day_et": day,
+            "session_trades": self.session_trades,
+            "updated_ts_ns": now,
+        }
+        try:
+            self._trade_count_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self._trade_count_path.with_suffix(self._trade_count_path.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._trade_count_path)
+        except OSError as exc:
+            log.warning("Failed to persist ET trade count to %s: %s", self._trade_count_path, exc)
+
     def _maybe_roll_trading_day(self, now: int) -> None:
-        """Reset daily session_trades counter when crossing a UTC trading day boundary."""
-        day = (now // 1_000_000_000) // 86_400
+        """Reset daily session_trades counter when crossing a US Eastern trading day boundary."""
+        day = us_eastern_trading_day(now // 1_000_000_000)
         if self._session_day is None:
             self._session_day = day
+            self._persist_trade_count(now)
             return
         if day != self._session_day:
             prev_day = self._session_day
@@ -507,8 +570,9 @@ class UsOpenLiveEngine:
             in_flight = sum(1 for st in self._state.values() if st.status == "ENTERING")
             self.session_trades = in_flight
             self._session_day = day
+            self._persist_trade_count(now)
             log.info(
-                "TRADING DAY ROLLOVER | prev_day=%d -> new_day=%d | session_trades %d -> %d",
+                "TRADING DAY ROLLOVER (ET) | prev_day=%s -> new_day=%s | session_trades %d -> %d",
                 prev_day, day, prev_trades, self.session_trades,
             )
             if self.telemetry:
@@ -719,6 +783,7 @@ class UsOpenLiveEngine:
                     # Synchronously reserve slot & transition to ENTERING BEFORE spawning task
                     # so buffered frames for other symbols cannot bypass max_trades_per_session!
                     self.session_trades += 1
+                    self._persist_trade_count(now)
                     st.status = "ENTERING"
                     st.reset_persistence()
                     self._spawn(
@@ -936,6 +1001,7 @@ class UsOpenLiveEngine:
             nonlocal slot_released
             if not slot_released:
                 self.session_trades = max(0, self.session_trades - 1)
+                self._persist_trade_count()
                 slot_released = True
             st.status = "FLAT"
             if set_cooldown:

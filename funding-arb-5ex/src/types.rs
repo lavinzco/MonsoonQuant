@@ -543,6 +543,9 @@ pub struct OrderQuery {
     /// Original order quantity so query handlers (e.g. RISEx) can distinguish Filled vs PartiallyFilled.
     #[serde(default)]
     pub expected_qty: f64,
+    /// Venue quantity step size so query handlers (e.g. BULK) can treat sub-step residuals as Filled.
+    #[serde(default)]
+    pub step_size: f64,
 }
 
 /// Account snapshot for startup reconciliation (P1-4).
@@ -561,6 +564,26 @@ pub fn quantize_floor(value: f64, step: f64) -> f64 {
         return value;
     }
     ((value / step) + 1e-12).floor() * step
+}
+
+/// Returns true if `filled_qty` satisfies `requested_qty` within either floating-point noise (1e-9)
+/// or strictly less than 1 tradable quantity step (`step_size * (1.0 - 1e-6)`), provided at least
+/// some positive quantity actually filled (`filled_qty > 1e-12`).
+pub fn is_qty_filled_within_step(requested_qty: f64, filled_qty: f64, step_size: f64) -> bool {
+    if requested_qty <= 0.0 || !requested_qty.is_finite() || !filled_qty.is_finite() {
+        return false;
+    }
+    if filled_qty <= 1e-12 {
+        return false;
+    }
+    let rem = requested_qty - filled_qty;
+    if rem <= 1e-9 {
+        return true;
+    }
+    if step_size > 0.0 && step_size.is_finite() {
+        return rem < step_size * (1.0 - 1e-6);
+    }
+    false
 }
 
 /// Quantizes `price` to nearest `tick` (or floor for buy / ceil for sell if needed).
