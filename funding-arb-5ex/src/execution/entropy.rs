@@ -354,9 +354,68 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn fmt_hl_float(v: f64) -> String {
-    let s = format!("{v:.8}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+/// Formats a Hyperliquid / HIP-3 order price per official exchange tick rules:
+/// - At most 5 significant figures (integer prices are always allowed), AND
+/// - At most `6 - szDecimals` decimal places for perps.
+/// Rounds conservatively by `(order_type, side)` so ALO never crosses and IOC stays marketable.
+pub fn fmt_hl_price(px: f64, step_size: f64, side: Side, order_type: OrderType) -> String {
+    if !px.is_finite() || px <= 0.0 {
+        return "0".to_string();
+    }
+    let sz_decimals = if step_size > 0.0 && step_size.is_finite() {
+        (-step_size.log10()).round().clamp(0.0, 6.0) as i32
+    } else {
+        2
+    };
+    let max_decimals = (6 - sz_decimals).max(0);
+    let decimals = if px >= 100_000.0 {
+        0usize
+    } else {
+        let int_digits = px.log10().floor() as i32 + 1;
+        let sig_decimals = (5 - int_digits).max(0);
+        sig_decimals.min(max_decimals) as usize
+    };
+    let scale = 10f64.powi(decimals as i32);
+    let round_up = matches!(
+        (order_type, side),
+        (OrderType::Alo, Side::Sell) | (OrderType::Ioc | OrderType::Gtc, Side::Buy)
+    );
+    let rounded = if round_up {
+        ((px * scale) - 1e-12).ceil() / scale
+    } else {
+        ((px * scale) + 1e-12).floor() / scale
+    };
+    let s = format!("{rounded:.decimals$}");
+    let trimmed = if decimals > 0 {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s.as_str()
+    };
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Formats a Hyperliquid / HIP-3 order size rounded to `szDecimals` without IEEE-754 dust.
+pub fn fmt_hl_qty(qty: f64, step_size: f64) -> String {
+    if !qty.is_finite() || qty <= 0.0 {
+        return "0".to_string();
+    }
+    let decimals = if step_size > 0.0 && step_size.is_finite() {
+        (-step_size.log10()).round().clamp(0.0, 8.0) as usize
+    } else {
+        6usize
+    };
+    let scale = 10f64.powi(decimals as i32);
+    let rounded = (qty * scale).round() / scale;
+    let s = format!("{rounded:.decimals$}");
+    let trimmed = if decimals > 0 {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s.as_str()
+    };
     if trimmed.is_empty() || trimmed == "-0" {
         "0".to_string()
     } else {
@@ -386,8 +445,8 @@ impl VenueExecutor for EntropyExecutor {
             orders: vec![HlOrderWire {
                 a: asset_id,
                 b: req.side == Side::Buy,
-                p: fmt_hl_float(req.price),
-                s: fmt_hl_float(req.qty),
+                p: fmt_hl_price(req.price, req.step_size, req.side, req.order_type),
+                s: fmt_hl_qty(req.qty, req.step_size),
                 r: req.reduce_only,
                 t: HlOrderType {
                     limit: HlLimitTif { tif: tif.into() },
@@ -760,5 +819,31 @@ mod tests {
         let cid_typed = EntropyExecutor::compute_connection_id(&action, 1700000000000, None).unwrap();
         let cid_json = EntropyExecutor::compute_connection_id(&wrong_json, 1700000000000, None).unwrap();
         assert_ne!(cid_typed, cid_json);
+    }
+
+    #[test]
+    fn test_fmt_hl_price_enforces_5_sig_figs_and_max_decimals() {
+        // NBIS at 93.44 * (1 - 20bps) = 93.25312 with szDecimals=2 (step=0.01) -> max 5 sig figs = 93.253
+        assert_eq!(
+            fmt_hl_price(93.25312, 0.01, Side::Sell, OrderType::Ioc),
+            "93.253"
+        );
+        // NBIS maker buy at exact 93.44 stays 93.44
+        assert_eq!(
+            fmt_hl_price(93.44, 0.01, Side::Buy, OrderType::Alo),
+            "93.44"
+        );
+        // BTC at 95000.5 with szDecimals=4 -> 5 sig figs => integer 95000 (Sell IOC floors)
+        assert_eq!(
+            fmt_hl_price(95000.5, 0.0001, Side::Sell, OrderType::Ioc),
+            "95000"
+        );
+        // Small price 0.00456789 with szDecimals=0 -> max_decimals=6 => 0.004568 (Buy IOC ceils)
+        assert_eq!(
+            fmt_hl_price(0.00456789, 1.0, Side::Buy, OrderType::Ioc),
+            "0.004568"
+        );
+        // Qty strips IEEE-754 dust
+        assert_eq!(fmt_hl_qty(5.340000000000001, 0.01), "5.34");
     }
 }

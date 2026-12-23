@@ -1846,15 +1846,33 @@ impl Arb5Engine {
         state: &MarketState,
         now_ms: i64,
     ) -> LegCloseOutcome {
-        // R4-05: Use fresh_book so reduce-only closes also refuse stale/disconnected quotes
-        let book = match state.fresh_book(
+        // For reduce_only closes, prefer fresh_book (stale_book_ms), but if a quiet RWA/HIP-3
+        // orderbook has not changed for >stale_book_ms while the venue WS is still healthy,
+        // fall back to cached book or fresh funding mark_px (up to 60s) so emergency de-risking
+        // is never blocked on a quiet book.
+        let close_max_age_ms = self.cfg.transport.stale_funding_ms.max(60_000);
+        let ref_px = if let Some(book) = state.fresh_book(
             venue,
             &pos.symbol,
             now_ms,
             self.cfg.transport.stale_book_ms,
         ) {
-            Some(b) => b,
-            None => return LegCloseOutcome::Incomplete("missing_or_stale_orderbook".into()),
+            match side {
+                Side::Buy => book.best_ask().map(|a| a.0).unwrap_or(book.mid),
+                Side::Sell => book.best_bid().map(|b| b.0).unwrap_or(book.mid),
+            }
+        } else if let Some(book) = state.fresh_book(venue, &pos.symbol, now_ms, close_max_age_ms) {
+            match side {
+                Side::Buy => book.best_ask().map(|a| a.0).unwrap_or(book.mid),
+                Side::Sell => book.best_bid().map(|b| b.0).unwrap_or(book.mid),
+            }
+        } else if let Some(fund) = state
+            .fresh_funding(venue, &pos.symbol, now_ms, close_max_age_ms)
+            .filter(|f| f.mark_px > 0.0)
+        {
+            fund.mark_px
+        } else {
+            return LegCloseOutcome::Incomplete("missing_or_stale_orderbook".into());
         };
         let (tick, step, raw_sym, mid_str) = if venue == pos.long_venue {
             (
@@ -1873,8 +1891,8 @@ impl Arb5Engine {
         };
         let slip = self.cfg.strategy.taker_max_slippage_bps / 10_000.0;
         let raw_px = match side {
-            Side::Buy => book.best_ask().map(|a| a.0).unwrap_or(book.mid) * (1.0 + slip),
-            Side::Sell => book.best_bid().map(|b| b.0).unwrap_or(book.mid) * (1.0 - slip),
+            Side::Buy => ref_px * (1.0 + slip),
+            Side::Sell => ref_px * (1.0 - slip),
         };
         let px = quantize_price(raw_px, tick, side);
         let mut q = quantize_floor(qty, step);
