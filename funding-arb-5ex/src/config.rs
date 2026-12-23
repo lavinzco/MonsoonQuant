@@ -206,6 +206,7 @@ pub fn enforce_mainnet_safety_gate(
 #[derive(Default, Clone)]
 pub struct LiveCredentials {
     pub bulk_private_key: Option<String>,
+    pub bulk_account_pubkey: Option<String>,
     pub arcus_api_key: Option<String>,
     pub arcus_private_key_hex: Option<String>,
     pub arcus_account_id: Option<String>,
@@ -215,6 +216,7 @@ pub struct LiveCredentials {
     pub lighter_api_key_index: i32,
     pub lighter_chain_id: i32,
     pub entropy_eth_private_key_hex: Option<String>,
+    pub entropy_user_address: Option<String>,
     pub entropy_vault_address: Option<String>,
     pub risex_eth_private_key_hex: Option<String>,
     pub risex_account_address: Option<String>,
@@ -244,6 +246,7 @@ impl LiveCredentials {
         };
         Self {
             bulk_private_key: non_empty("BULK_PRIVATE_KEY"),
+            bulk_account_pubkey: non_empty("BULK_ACCOUNT_PUBKEY"),
             arcus_api_key: non_empty("ARCUS_API_KEY"),
             arcus_private_key_hex: non_empty("ARCUS_PRIVATE_KEY_HEX"),
             arcus_account_id: non_empty("ARCUS_ACCOUNT_ID"),
@@ -259,6 +262,7 @@ impl LiveCredentials {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(304),
             entropy_eth_private_key_hex: non_empty("ENTROPY_ETH_PRIVATE_KEY_HEX"),
+            entropy_user_address: non_empty("ENTROPY_USER_ADDRESS"),
             entropy_vault_address: non_empty("ENTROPY_VAULT_ADDRESS"),
             risex_eth_private_key_hex: non_empty("RISEX_ETH_PRIVATE_KEY_HEX"),
             risex_account_address: non_empty("RISEX_ACCOUNT_ADDRESS"),

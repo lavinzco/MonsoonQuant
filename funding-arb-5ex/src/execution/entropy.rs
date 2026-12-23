@@ -1,9 +1,9 @@
-use crate::execution::VenueExecutor;
+use crate::execution::{normalize_symbol, VenueExecutor};
 use crate::types::{
     CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
     Venue, VenueSnapshot,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use k256::ecdsa::SigningKey;
 use reqwest::Client;
@@ -16,7 +16,9 @@ use tiny_keccak::{Hasher, Keccak};
 pub struct EntropyExecutor {
     rest_url: String,
     signing_key: SigningKey,
+    query_user_address: String,
     vault_address: Option<String>,
+    hip3_dex: Option<String>,
     http: Client,
 }
 
@@ -49,10 +51,21 @@ struct HlOrderAction {
 }
 
 impl EntropyExecutor {
+    #[allow(dead_code)]
     pub fn new(
         rest_url: &str,
         eth_private_key_hex: &str,
         vault_address: Option<&str>,
+    ) -> Result<Self> {
+        Self::new_with_dex(rest_url, eth_private_key_hex, None, vault_address, Some("io"))
+    }
+
+    pub fn new_with_dex(
+        rest_url: &str,
+        eth_private_key_hex: &str,
+        user_address: Option<&str>,
+        vault_address: Option<&str>,
+        hip3_dex: Option<&str>,
     ) -> Result<Self> {
         let clean = eth_private_key_hex.trim().trim_start_matches("0x");
         let bytes = hex::decode(clean).context("decode ENTROPY_ETH_PRIVATE_KEY_HEX")?;
@@ -61,17 +74,186 @@ impl EntropyExecutor {
         }
         let signing_key =
             SigningKey::from_slice(&bytes).context("invalid secp256k1 private key")?;
+        let derived_addr = derive_eth_address(&signing_key);
+        let vault_opt = vault_address
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let user_opt = user_address
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        // Query account priority: vaultAddress -> explicit ENTROPY_USER_ADDRESS (for API agent keys) -> signer EOA
+        let query_user_address = vault_opt
+            .clone()
+            .or(user_opt)
+            .unwrap_or(derived_addr);
+        let hip3_dex = hip3_dex
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let http = Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()?;
         Ok(Self {
             rest_url: rest_url.trim_end_matches('/').to_string(),
             signing_key,
-            vault_address: vault_address
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            query_user_address,
+            vault_address: vault_opt,
+            hip3_dex,
             http,
         })
+    }
+
+    /// Parses Hyperliquid `/info` `clearinghouseState` + `openOrders` responses into `VenueSnapshot`.
+    pub fn parse_account_snapshot(
+        ch_state: &Value,
+        open_orders: &Value,
+    ) -> Result<VenueSnapshot> {
+        let asset_positions = ch_state
+            .get("assetPositions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                anyhow!("malformed Hyperliquid clearinghouseState (missing assetPositions): {ch_state}")
+            })?;
+        let orders_arr = open_orders.as_array().ok_or_else(|| {
+            anyhow!("malformed Hyperliquid openOrders (expected array): {open_orders}")
+        })?;
+
+        let mut snap = VenueSnapshot {
+            venue: Some(Venue::EntropyHl),
+            ..Default::default()
+        };
+        for item in asset_positions {
+            let pos = item.get("position").unwrap_or(item);
+            let Some(coin) = pos.get("coin").and_then(Value::as_str) else {
+                continue;
+            };
+            let szi = hl_value_to_f64(pos.get("szi")).unwrap_or(0.0);
+            if szi.abs() > 1e-12 {
+                *snap.positions.entry(normalize_symbol(coin)).or_insert(0.0) += szi;
+            }
+        }
+        for o in orders_arr {
+            if let Some(oid_val) = o.get("oid") {
+                let oid = oid_val
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| oid_val.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                if !oid.is_empty() {
+                    snap.open_order_ids.push(oid);
+                }
+            }
+        }
+        Ok(snap)
+    }
+
+    /// Parses Hyperliquid `/info` `orderStatus` response into `OrderAck`.
+    pub fn parse_order_status(req: &OrderQuery, val: &Value, now_ms: i64) -> OrderAck {
+        let top_status = val.get("status").and_then(Value::as_str).unwrap_or("");
+        if top_status != "order" {
+            return OrderAck {
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: req.exchange_order_id.clone(),
+                venue: Venue::EntropyHl,
+                symbol: req.symbol.clone(),
+                side: Side::Buy,
+                status: OrderStatus::Unknown,
+                filled_qty: 0.0,
+                avg_fill_px: 0.0,
+                fee_usd: 0.0,
+                reason: Some(if top_status.is_empty() {
+                    format!("unexpected_order_status: {val}")
+                } else {
+                    top_status.to_string()
+                }),
+                ts_ms: now_ms,
+            };
+        }
+
+        let order_wrap = val.get("order").unwrap_or(&Value::Null);
+        let inner = order_wrap.get("order").unwrap_or(&Value::Null);
+        let ord_status_raw = order_wrap
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ord_status_lc = ord_status_raw.to_ascii_lowercase();
+
+        let side = match inner.get("side").and_then(Value::as_str).unwrap_or("") {
+            "A" | "a" | "sell" | "SELL" => Side::Sell,
+            _ => Side::Buy,
+        };
+        let orig_sz = hl_value_to_f64(inner.get("origSz")).unwrap_or(0.0);
+        let rem_sz = hl_value_to_f64(inner.get("sz")).unwrap_or(0.0);
+        let filled_qty = if orig_sz > 0.0 {
+            (orig_sz - rem_sz).max(0.0)
+        } else if ord_status_lc == "filled" && req.expected_qty > 0.0 {
+            req.expected_qty
+        } else {
+            0.0
+        };
+        let avg_fill_px = hl_value_to_f64(inner.get("avgPx"))
+            .filter(|p| *p > 0.0)
+            .or_else(|| hl_value_to_f64(inner.get("limitPx")))
+            .unwrap_or(0.0);
+        let oid = inner
+            .get("oid")
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| req.exchange_order_id.clone());
+
+        let status = if ord_status_lc == "filled" {
+            OrderStatus::Filled
+        } else if ord_status_lc == "open" || ord_status_lc == "triggered" {
+            if filled_qty > 1e-12 {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::Resting
+            }
+        } else if ord_status_lc.contains("cancel") {
+            OrderStatus::Cancelled
+        } else if ord_status_lc.contains("reject") {
+            OrderStatus::Rejected
+        } else {
+            OrderStatus::Unknown
+        };
+        let reason = if matches!(status, OrderStatus::Rejected | OrderStatus::Unknown) {
+            Some(ord_status_raw.to_string())
+        } else {
+            None
+        };
+
+        OrderAck {
+            client_order_id: req.client_order_id.clone(),
+            exchange_order_id: oid,
+            venue: Venue::EntropyHl,
+            symbol: req.symbol.clone(),
+            side,
+            status,
+            filled_qty,
+            avg_fill_px,
+            fee_usd: 0.0,
+            reason,
+            ts_ms: now_ms,
+        }
+    }
+
+    async fn post_info(&self, payload: Value) -> Result<Value> {
+        let url = format!("{}/info", self.rest_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .context("POST hyperliquid /info")?;
+        let sc = resp.status();
+        ensure!(
+            sc.is_success(),
+            "Hyperliquid /info HTTP {}: refusing to treat error as empty response",
+            sc.as_u16()
+        );
+        resp.json::<Value>()
+            .await
+            .context("decode Hyperliquid /info JSON")
     }
 
     pub fn compute_connection_id<T: Serialize>(
@@ -352,26 +534,87 @@ impl VenueExecutor for EntropyExecutor {
 
     async fn query_order(&self, req: &OrderQuery) -> Result<OrderAck> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        Ok(OrderAck {
-            client_order_id: req.client_order_id.clone(),
-            exchange_order_id: req.exchange_order_id.clone(),
-            venue: Venue::EntropyHl,
-            symbol: req.symbol.clone(),
-            side: Side::Buy,
-            status: OrderStatus::Unknown,
-            filled_qty: 0.0,
-            avg_fill_px: 0.0,
-            fee_usd: 0.0,
-            reason: Some("hl_order_query_pending".into()),
-            ts_ms: now_ms,
-        })
+        let payload = if let Ok(oid_num) = req.exchange_order_id.trim().parse::<u64>() {
+            json!({
+                "type": "orderStatus",
+                "user": self.query_user_address,
+                "oid": oid_num,
+            })
+        } else if req.exchange_order_id.trim().starts_with("0x") {
+            json!({
+                "type": "orderStatus",
+                "user": self.query_user_address,
+                "oid": req.exchange_order_id.trim(),
+            })
+        } else {
+            return Ok(OrderAck {
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: req.exchange_order_id.clone(),
+                venue: Venue::EntropyHl,
+                symbol: req.symbol.clone(),
+                side: Side::Buy,
+                status: OrderStatus::Unknown,
+                filled_qty: 0.0,
+                avg_fill_px: 0.0,
+                fee_usd: 0.0,
+                reason: Some(format!("invalid_hl_oid: {}", req.exchange_order_id)),
+                ts_ms: now_ms,
+            });
+        };
+
+        let val = match self.post_info(payload).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(OrderAck {
+                    client_order_id: req.client_order_id.clone(),
+                    exchange_order_id: req.exchange_order_id.clone(),
+                    venue: Venue::EntropyHl,
+                    symbol: req.symbol.clone(),
+                    side: Side::Buy,
+                    status: OrderStatus::Unknown,
+                    filled_qty: 0.0,
+                    avg_fill_px: 0.0,
+                    fee_usd: 0.0,
+                    reason: Some(format!("hl_order_query_error: {e}")),
+                    ts_ms: now_ms,
+                });
+            }
+        };
+        Ok(Self::parse_order_status(req, &val, now_ms))
     }
 
     async fn query_account_snapshot(&self) -> Result<VenueSnapshot> {
-        Err(anyhow!(
-            "ENTROPY (Hyperliquid HIP-3) account snapshot not yet verified against live endpoint; refusing to return empty snapshot"
-        ))
+        let mut ch_req = json!({
+            "type": "clearinghouseState",
+            "user": self.query_user_address,
+        });
+        let mut oo_req = json!({
+            "type": "openOrders",
+            "user": self.query_user_address,
+        });
+        if let Some(ref dex) = self.hip3_dex {
+            ch_req["dex"] = Value::String(dex.clone());
+            oo_req["dex"] = Value::String(dex.clone());
+        }
+        let ch_state = self.post_info(ch_req).await?;
+        let open_orders = self.post_info(oo_req).await?;
+        Self::parse_account_snapshot(&ch_state, &open_orders)
     }
+}
+
+fn derive_eth_address(sk: &SigningKey) -> String {
+    let vk = sk.verifying_key();
+    let encoded = vk.to_encoded_point(false);
+    let pub_bytes = &encoded.as_bytes()[1..];
+    let hash = keccak256(pub_bytes);
+    format!("0x{}", hex::encode(&hash[12..]))
+}
+
+fn hl_value_to_f64(v: Option<&Value>) -> Option<f64> {
+    let v = v?;
+    v.as_f64()
+        .or_else(|| v.as_i64().map(|n| n as f64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
 }
 
 #[cfg(test)]
@@ -413,5 +656,67 @@ mod tests {
             exchange_order_id: "12345".into(),
         };
         assert!(rt.block_on(ex.cancel_order(&bad_cancel)).is_err());
+    }
+
+    #[test]
+    fn test_entropy_parse_account_snapshot_and_order_status() {
+        let ch = json!({
+            "marginSummary": { "accountValue": "1000.0" },
+            "assetPositions": [
+                { "type": "oneWay", "position": { "coin": "io:NVDA", "szi": "2.5", "entryPx": "138.0" } },
+                { "type": "oneWay", "position": { "coin": "io:XAU", "szi": "-0.5", "entryPx": "2650.0" } },
+                { "type": "oneWay", "position": { "coin": "io:TSLA", "szi": "0.0", "entryPx": "0.0" } }
+            ]
+        });
+        let oo = json!([
+            { "coin": "io:NVDA", "oid": 987654321u64, "side": "B", "limitPx": "137.5", "sz": "1.0" }
+        ]);
+        let snap = EntropyExecutor::parse_account_snapshot(&ch, &oo).unwrap();
+        assert_eq!(snap.venue, Some(Venue::EntropyHl));
+        assert!((snap.positions["NVDA"] - 2.5).abs() < 1e-12);
+        assert!((snap.positions["GOLD"] - (-0.5)).abs() < 1e-12);
+        assert!(!snap.positions.contains_key("TSLA"));
+        assert_eq!(snap.open_order_ids, vec!["987654321"]);
+
+        // Malformed payload must error (never silently treat as empty account)
+        assert!(EntropyExecutor::parse_account_snapshot(&json!({}), &oo).is_err());
+
+        let q = OrderQuery {
+            venue: Venue::EntropyHl,
+            symbol: "NVDA".into(),
+            raw_symbol: "io:NVDA".into(),
+            market_id: "110000".into(),
+            client_order_id: "c1".into(),
+            exchange_order_id: "987654321".into(),
+            expected_qty: 2.0,
+        };
+        let filled_resp = json!({
+            "status": "order",
+            "order": {
+                "order": { "coin": "io:NVDA", "side": "A", "limitPx": "138.25", "sz": "0.0", "origSz": "2.0", "oid": 987654321u64 },
+                "status": "filled",
+                "statusTimestamp": 1730000000000u64
+            }
+        });
+        let ack = EntropyExecutor::parse_order_status(&q, &filled_resp, 1000);
+        assert_eq!(ack.status, OrderStatus::Filled);
+        assert_eq!(ack.side, Side::Sell);
+        assert!((ack.filled_qty - 2.0).abs() < 1e-12);
+        assert!((ack.avg_fill_px - 138.25).abs() < 1e-9);
+
+        let partial_open = json!({
+            "status": "order",
+            "order": {
+                "order": { "coin": "io:NVDA", "side": "B", "limitPx": "137.5", "sz": "0.5", "origSz": "2.0", "oid": 987654321u64 },
+                "status": "open"
+            }
+        });
+        let ack_open = EntropyExecutor::parse_order_status(&q, &partial_open, 1001);
+        assert_eq!(ack_open.status, OrderStatus::PartiallyFilled);
+        assert!((ack_open.filled_qty - 1.5).abs() < 1e-12);
+
+        let unknown = json!({ "status": "unknownOid" });
+        let ack_unk = EntropyExecutor::parse_order_status(&q, &unknown, 1002);
+        assert_eq!(ack_unk.status, OrderStatus::Unknown);
     }
 }
