@@ -144,6 +144,83 @@ func (r *Arb5VenueRunner) publishFunding(spec protocol.Arb5MarketSpec, rate1hDec
 }
 
 // --- 1. BULK Exchange WS ---
+type arb5BulkParsed struct {
+	IsPing  bool
+	Kind    string // "book" | "funding"
+	RawSym  string
+	Bids    [][2]float64
+	Asks    [][2]float64
+	Rate1h  float64
+	MarkPx  float64
+	IndexPx float64
+}
+
+// ParseBulkWSMessage decodes BULK WS frames where payloads live under data.book / data.ticker
+// (falling back to top-level data when unnested).
+func ParseBulkWSMessage(msg []byte) (arb5BulkParsed, bool) {
+	var env map[string]any
+	if json.Unmarshal(msg, &env) != nil {
+		return arb5BulkParsed{}, false
+	}
+	typ := strings.ToLower(arb5FirstString(env, "type", "channel"))
+	if typ == "ping" {
+		return arb5BulkParsed{IsPing: true}, true
+	}
+	data, _ := env["data"].(map[string]any)
+	if data == nil {
+		data = env
+	}
+	switch typ {
+	case "l2snapshot", "l2book", "book":
+		payload := data
+		if nested, ok := data["book"].(map[string]any); ok && nested != nil {
+			payload = nested
+		}
+		rawSym := arb5FirstString(payload, "symbol", "s")
+		if rawSym == "" {
+			rawSym = arb5FirstString(data, "symbol", "s")
+		}
+		if rawSym == "" {
+			return arb5BulkParsed{}, false
+		}
+		var bids, asks [][2]float64
+		if levels, ok := payload["levels"].([]any); ok && len(levels) >= 2 {
+			bids = arb5ParseBulkSide(levels[0], true)
+			asks = arb5ParseBulkSide(levels[1], false)
+		} else {
+			bids = arb5ParseGenericSide(payload["bids"], true)
+			asks = arb5ParseGenericSide(payload["asks"], false)
+		}
+		return arb5BulkParsed{
+			Kind:   "book",
+			RawSym: rawSym,
+			Bids:   bids,
+			Asks:   asks,
+		}, true
+	case "ticker":
+		payload := data
+		if nested, ok := data["ticker"].(map[string]any); ok && nested != nil {
+			payload = nested
+		}
+		rawSym := arb5FirstString(payload, "symbol", "s")
+		if rawSym == "" {
+			rawSym = arb5FirstString(data, "symbol", "s")
+		}
+		if rawSym == "" {
+			return arb5BulkParsed{}, false
+		}
+		return arb5BulkParsed{
+			Kind:    "funding",
+			RawSym:  rawSym,
+			Rate1h:  arb5FirstFloat(payload, "fundingRate", "funding_rate"),
+			MarkPx:  arb5FirstFloat(payload, "markPrice", "mark_price"),
+			IndexPx: arb5FirstFloat(payload, "oraclePrice", "indexPrice", "index_price"),
+		}, true
+	default:
+		return arb5BulkParsed{}, false
+	}
+}
+
 func (r *Arb5VenueRunner) runBulkWS(ctx context.Context) error {
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, r.WsURL, nil)
 	if err != nil {
@@ -152,12 +229,16 @@ func (r *Arb5VenueRunner) runBulkWS(ctx context.Context) error {
 	defer conn.Close()
 	go func() { <-ctx.Done(); _ = conn.Close() }()
 
+	nlevels := r.BookLevels
+	if nlevels < 10 {
+		nlevels = 10
+	}
 	byRaw := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
 	subs := make([]map[string]any, 0, len(r.Specs)*2)
 	for _, s := range r.Specs {
 		byRaw[s.RawSymbol] = s
 		subs = append(subs,
-			map[string]any{"type": "l2Snapshot", "symbol": s.RawSymbol, "nlevels": r.BookLevels},
+			map[string]any{"type": "l2Snapshot", "symbol": s.RawSymbol, "nlevels": nlevels},
 			map[string]any{"type": "ticker", "symbol": s.RawSymbol},
 		)
 	}
@@ -172,36 +253,23 @@ func (r *Arb5VenueRunner) runBulkWS(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		var env map[string]any
-		if json.Unmarshal(msg, &env) != nil {
-			continue
-		}
-		typ := firstString(env, "type", "channel")
-		data, _ := env["data"].(map[string]any)
-		if data == nil {
-			data = env
-		}
-		rawSym := firstString(data, "symbol", "s")
-		spec, ok := byRaw[rawSym]
+		parsed, ok := ParseBulkWSMessage(msg)
 		if !ok {
 			continue
 		}
-		switch strings.ToLower(typ) {
-		case "l2snapshot", "l2book", "book":
-			if levels, ok := data["levels"].([]any); ok && len(levels) >= 2 {
-				bids := parseBulkSide(levels[0], true)
-				asks := parseBulkSide(levels[1], false)
-				r.publishBook(spec, bids, asks)
-			} else {
-				bids := parseGenericSide(data["bids"], true)
-				asks := parseGenericSide(data["asks"], false)
-				r.publishBook(spec, bids, asks)
-			}
-		case "ticker":
-			rate := firstFloat(data, "fundingRate", "funding_rate")
-			mark := firstFloat(data, "markPrice", "mark_price")
-			idx := firstFloat(data, "oraclePrice", "indexPrice", "index_price")
-			r.publishFunding(spec, rate, mark, idx, 0)
+		if parsed.IsPing {
+			_ = conn.WriteJSON(map[string]any{"type": "pong"})
+			continue
+		}
+		spec, ok := byRaw[parsed.RawSym]
+		if !ok {
+			continue
+		}
+		switch parsed.Kind {
+		case "book":
+			r.publishBook(spec, parsed.Bids, parsed.Asks)
+		case "funding":
+			r.publishFunding(spec, parsed.Rate1h, parsed.MarkPx, parsed.IndexPx, 0)
 		}
 	}
 }
@@ -235,12 +303,12 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 		if json.Unmarshal(msg, &env) != nil {
 			continue
 		}
-		typ := firstString(env, "type")
+		typ := arb5FirstString(env, "type")
 		if typ == "ping" {
 			_ = conn.WriteJSON(map[string]any{"type": "pong"})
 			continue
 		}
-		channel := firstString(env, "channel")
+		channel := arb5FirstString(env, "channel")
 		parts := strings.Split(channel, ":")
 		if len(parts) < 2 {
 			parts = strings.Split(channel, "/")
@@ -261,11 +329,11 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 			book := books[mid]
 			nowMs := uint64(time.Now().UnixMilli())
 			if strings.HasPrefix(typ, "subscribed") {
-				book.ApplySnapshot(parseLighterLevels(ob["bids"]), parseLighterLevels(ob["asks"]), nil, nowMs)
+				book.ApplySnapshot(arb5ParseLighterLevels(ob["bids"]), arb5ParseLighterLevels(ob["asks"]), nil, nowMs)
 			} else {
-				book.ApplyDelta(parseLighterLevels(ob["bids"]), parseLighterLevels(ob["asks"]), nil, nil, nowMs)
+				book.ApplyDelta(arb5ParseLighterLevels(ob["bids"]), arb5ParseLighterLevels(ob["asks"]), nil, nil, nowMs)
 			}
-			bids, asks := topNFromOrderbook(book, r.BookLevels)
+			bids, asks := arb5TopNFromOrderbook(book, r.BookLevels)
 			r.publishBook(spec, bids, asks)
 		} else if strings.Contains(channel, "market_stats") {
 			ms, _ := env["market_stats"].(map[string]any)
@@ -273,11 +341,11 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 				continue
 			}
 			// Lighter WS reports current_funding_rate in PERCENTAGE (e.g. "0.0012" => 0.0012% = 0.000012 decimal)
-			ratePct := firstFloat(ms, "current_funding_rate", "funding_rate")
+			ratePct := arb5FirstFloat(ms, "current_funding_rate", "funding_rate")
 			rate1hDec := ratePct / 100.0
-			mark := firstFloat(ms, "mark_price")
-			idx := firstFloat(ms, "index_price")
-			nextMs := int64(firstFloat(ms, "funding_timestamp"))
+			mark := arb5FirstFloat(ms, "mark_price")
+			idx := arb5FirstFloat(ms, "index_price")
+			nextMs := int64(arb5FirstFloat(ms, "funding_timestamp"))
 			r.publishFunding(spec, rate1hDec, mark, idx, nextMs)
 		}
 	}
@@ -329,12 +397,12 @@ func (r *Arb5VenueRunner) runEntropyHLWS(ctx context.Context) error {
 		if json.Unmarshal(msg, &env) != nil {
 			continue
 		}
-		ch := firstString(env, "channel")
+		ch := arb5FirstString(env, "channel")
 		data, _ := env["data"].(map[string]any)
 		if data == nil {
 			continue
 		}
-		coin := firstString(data, "coin")
+		coin := arb5FirstString(data, "coin")
 		spec, ok := byRaw[coin]
 		if !ok {
 			continue
@@ -342,8 +410,8 @@ func (r *Arb5VenueRunner) runEntropyHLWS(ctx context.Context) error {
 		switch ch {
 		case "l2Book":
 			if levels, ok := data["levels"].([]any); ok && len(levels) >= 2 {
-				bids := parseBulkSide(levels[0], true)
-				asks := parseBulkSide(levels[1], false)
+				bids := arb5ParseBulkSide(levels[0], true)
+				asks := arb5ParseBulkSide(levels[1], false)
 				r.publishBook(spec, bids, asks)
 			}
 		case "activeAssetCtx":
@@ -351,15 +419,16 @@ func (r *Arb5VenueRunner) runEntropyHLWS(ctx context.Context) error {
 			if ctxMap == nil {
 				continue
 			}
-			rate := firstFloat(ctxMap, "funding")
-			mark := firstFloat(ctxMap, "markPx")
-			idx := firstFloat(ctxMap, "oraclePx")
+			rate := arb5FirstFloat(ctxMap, "funding")
+			mark := arb5FirstFloat(ctxMap, "markPx")
+			idx := arb5FirstFloat(ctxMap, "oraclePx")
 			r.publishFunding(spec, rate, mark, idx, 0)
 		}
 	}
 }
 
-// --- 4. ARCUS WS + REST Funding Poller ---
+// --- 4. ARCUS WS (l2Orderbook) + REST Funding Poller ---
+// Matches verified protocol in risex-arcus-open/arcus_client.py & arcus-rwa-mm/src/marketdata/arcus_ws.rs.
 func (r *Arb5VenueRunner) runArcusWS(ctx context.Context) error {
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, r.WsURL, nil)
 	if err != nil {
@@ -371,10 +440,19 @@ func (r *Arb5VenueRunner) runArcusWS(ctx context.Context) error {
 	byRaw := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
 	for _, s := range r.Specs {
 		byRaw[s.RawSymbol] = s
-		_ = conn.WriteJSON(map[string]any{"op": "subscribe", "channel": "orderbook", "symbol": s.RawSymbol})
-		_ = conn.WriteJSON(map[string]any{"op": "subscribe", "channel": "ticker", "symbol": s.RawSymbol})
+		if err := conn.WriteJSON(map[string]any{
+			"type":    "subscribe",
+			"channel": "l2Orderbook",
+			"id":      s.RawSymbol,
+		}); err != nil {
+			return err
+		}
 	}
 	r.publishStatus(true, "ws_connected")
+
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	defer cancelPoll()
+	go r.pollArcusFunding(pollCtx)
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
@@ -386,30 +464,78 @@ func (r *Arb5VenueRunner) runArcusWS(ctx context.Context) error {
 		if json.Unmarshal(msg, &env) != nil {
 			continue
 		}
-		ch := strings.ToLower(firstString(env, "channel", "type"))
-		data, _ := env["data"].(map[string]any)
-		if data == nil {
-			data = env
+		mtype := arb5FirstString(env, "type")
+		if mtype != "subscribed" && mtype != "channel_data" {
+			continue
 		}
-		rawSym := firstString(data, "symbol", "market")
+		ch := arb5FirstString(env, "channel")
+		if ch != "l2Orderbook" {
+			continue
+		}
+		rawSym := arb5FirstString(env, "id")
 		spec, ok := byRaw[rawSym]
 		if !ok {
 			continue
 		}
-		if strings.Contains(ch, "book") {
-			bids := parseGenericSide(data["bids"], true)
-			asks := parseGenericSide(data["asks"], false)
-			r.publishBook(spec, bids, asks)
-		} else if strings.Contains(ch, "tick") || strings.Contains(ch, "fund") || strings.Contains(ch, "stat") {
-			rate := firstFloat(data, "fundingRate", "funding_rate")
-			mark := firstFloat(data, "markPrice", "mark_price")
-			idx := firstFloat(data, "indexPrice", "oraclePrice", "index_price")
-			r.publishFunding(spec, rate, mark, idx, 0)
+		contents, _ := env["contents"].(map[string]any)
+		if contents == nil {
+			continue
+		}
+		bids := arb5ParseGenericSide(contents["bids"], true)
+		asks := arb5ParseGenericSide(contents["asks"], false)
+		r.publishBook(spec, bids, asks)
+	}
+}
+
+func (r *Arb5VenueRunner) pollArcusFunding(ctx context.Context) {
+	client := &http.Client{Timeout: 8 * time.Second}
+	byRaw := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
+	for _, s := range r.Specs {
+		byRaw[s.RawSymbol] = s
+	}
+	pollOnce := func() {
+		url := strings.TrimRight(r.RestURL, "/") + "/v1/markets"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		_, list, err := ParseArcusMarketsPayload(body)
+		if err != nil {
+			return
+		}
+		for _, m := range list {
+			rawSym := arb5FirstString(m, "marketDisplayName", "market_display_name", "symbol", "market")
+			if spec, ok := byRaw[rawSym]; ok {
+				rate := arb5FirstFloat(m, "fundingRate", "nextFundingRate", "currentFundingRate", "funding_rate")
+				mark := arb5FirstFloat(m, "markPrice", "mark_price")
+				idx := arb5FirstFloat(m, "oraclePrice", "indexPrice", "index_price")
+				if mark > 0 || idx > 0 {
+					r.publishFunding(spec, rate, mark, idx, 0)
+				}
+			}
+		}
+	}
+	pollOnce()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pollOnce()
 		}
 	}
 }
 
-// --- 5. RISEX WS + REST Funding Poller ---
+// --- 5. RISEX WS (incremental orderbook by integer market_ids) + REST Funding Poller ---
+// Matches verified protocol in risex-arcus-open/risex_client.py.
 func (r *Arb5VenueRunner) runRisexWS(ctx context.Context) error {
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, r.WsURL, nil)
 	if err != nil {
@@ -418,15 +544,30 @@ func (r *Arb5VenueRunner) runRisexWS(ctx context.Context) error {
 	defer conn.Close()
 	go func() { <-ctx.Done(); _ = conn.Close() }()
 
-	byRaw := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
+	byID := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
+	books := make(map[string]*orderbook.LocalBook, len(r.Specs))
+	marketIDsInt := make([]int, 0, len(r.Specs))
 	for _, s := range r.Specs {
-		byRaw[s.RawSymbol] = s
-		_ = conn.WriteJSON(map[string]any{"method": "subscribe", "channel": "orderbook", "market": s.RawSymbol})
-		_ = conn.WriteJSON(map[string]any{"method": "subscribe", "channel": "ticker", "market": s.RawSymbol})
+		byID[s.MarketID] = s
+		books[s.MarketID] = orderbook.NewLocalBook(s.Symbol)
+		if idInt, err := strconv.Atoi(s.MarketID); err == nil {
+			marketIDsInt = append(marketIDsInt, idInt)
+		}
+	}
+	if len(marketIDsInt) == 0 {
+		return fmt.Errorf("risex has no numeric market_ids to subscribe")
+	}
+	if err := conn.WriteJSON(map[string]any{
+		"method": "subscribe",
+		"params": map[string]any{
+			"channel":    "orderbook",
+			"market_ids": marketIDsInt,
+		},
+	}); err != nil {
+		return err
 	}
 	r.publishStatus(true, "ws_connected")
 
-	// Lightweight REST funding poller fallback in case WS ticker omits funding fields.
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
 	go r.pollRisexFunding(pollCtx)
@@ -441,85 +582,86 @@ func (r *Arb5VenueRunner) runRisexWS(ctx context.Context) error {
 		if json.Unmarshal(msg, &env) != nil {
 			continue
 		}
-		ch := strings.ToLower(firstString(env, "channel", "type"))
+		if arb5FirstString(env, "channel") != "orderbook" {
+			continue
+		}
 		data, _ := env["data"].(map[string]any)
 		if data == nil {
-			data = env
+			continue
 		}
-		rawSym := firstString(data, "market", "symbol")
-		spec, ok := byRaw[rawSym]
+		mid := arb5FirstString(env, "market_id")
+		if mid == "" {
+			mid = arb5FirstString(data, "market_id")
+		}
+		spec, ok := byID[mid]
 		if !ok {
 			continue
 		}
-		if strings.Contains(ch, "book") {
-			bids := parseGenericSide(data["bids"], true)
-			asks := parseGenericSide(data["asks"], false)
-			r.publishBook(spec, bids, asks)
-		} else if strings.Contains(ch, "tick") || strings.Contains(ch, "fund") {
-			rate := firstFloat(data, "funding_rate", "fundingRate")
-			mark := firstFloat(data, "mark_price", "markPrice")
-			idx := firstFloat(data, "index_price", "indexPrice")
-			r.publishFunding(spec, rate, mark, idx, 0)
+		book := books[mid]
+		nowMs := uint64(time.Now().UnixMilli())
+		mtype := strings.ToLower(arb5FirstString(env, "type"))
+		method := strings.ToLower(arb5FirstString(env, "method"))
+		if mtype == "snapshot" || method == "snapshot" {
+			book.ApplySnapshot(arb5ParseRisexLevels(data["bids"]), arb5ParseRisexLevels(data["asks"]), nil, nowMs)
+		} else {
+			book.ApplyDelta(arb5ParseRisexLevels(data["bids"]), arb5ParseRisexLevels(data["asks"]), nil, nil, nowMs)
 		}
+		bids, asks := arb5TopNFromOrderbook(book, r.BookLevels)
+		r.publishBook(spec, bids, asks)
 	}
 }
 
 func (r *Arb5VenueRunner) pollRisexFunding(ctx context.Context) {
 	client := &http.Client{Timeout: 8 * time.Second}
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
-	byRaw := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
+	byID := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
 	for _, s := range r.Specs {
-		byRaw[s.RawSymbol] = s
+		byID[s.MarketID] = s
 	}
+	pollOnce := func() {
+		url := strings.TrimRight(r.RestURL, "/") + "/v1/markets"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("Accept", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		_, list, err := ParseRisexMarketsPayload(body)
+		if err != nil {
+			return
+		}
+		for _, m := range list {
+			mid := arb5FirstString(m, "market_id", "marketId", "id")
+			if spec, ok := byID[mid]; ok {
+				rate := arb5FirstFloat(m, "funding_rate", "next_funding_rate", "current_funding_rate", "fundingRate")
+				mark := arb5FirstFloat(m, "mark_price", "markPrice")
+				idx := arb5FirstFloat(m, "index_price", "oracle_price", "indexPrice")
+				if mark > 0 || idx > 0 {
+					r.publishFunding(spec, rate, mark, idx, 0)
+				}
+			}
+		}
+	}
+	pollOnce()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			url := strings.TrimRight(r.RestURL, "/") + "/v1/markets"
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-			if err != nil {
-				continue
-			}
-			resp, err := client.Do(req)
-			if err != nil {
-				continue
-			}
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-			_ = resp.Body.Close()
-			var list []map[string]any
-			if json.Unmarshal(body, &list) != nil {
-				var wrapped struct {
-					Markets []map[string]any `json:"markets"`
-					Data    []map[string]any `json:"data"`
-				}
-				if json.Unmarshal(body, &wrapped) == nil {
-					if len(wrapped.Markets) > 0 {
-						list = wrapped.Markets
-					} else {
-						list = wrapped.Data
-					}
-				}
-			}
-			for _, m := range list {
-				rawSym := firstString(m, "symbol", "market", "name")
-				if spec, ok := byRaw[rawSym]; ok {
-					rate := firstFloat(m, "funding_rate", "fundingRate")
-					mark := firstFloat(m, "mark_price", "markPrice")
-					idx := firstFloat(m, "index_price", "indexPrice")
-					if mark > 0 {
-						r.publishFunding(spec, rate, mark, idx, 0)
-					}
-				}
-			}
+			pollOnce()
 		}
 	}
 }
 
-// --- Parsing helpers ---
+// --- Parsing helpers (arb5-prefixed to avoid package feed symbol collisions) ---
 
-func parseBulkSide(raw any, desc bool) [][2]float64 {
+func arb5ParseBulkSide(raw any, desc bool) [][2]float64 {
 	arr, ok := raw.([]any)
 	if !ok {
 		return nil
@@ -530,17 +672,17 @@ func parseBulkSide(raw any, desc bool) [][2]float64 {
 		if !ok {
 			continue
 		}
-		px := firstFloat(m, "px", "price", "p")
-		sz := firstFloat(m, "sz", "size", "s", "qty")
+		px := arb5FirstFloat(m, "px", "price", "p")
+		sz := arb5FirstFloat(m, "sz", "size", "s", "qty")
 		if px > 0 && sz > 0 {
 			out = append(out, [2]float64{px, sz})
 		}
 	}
-	sortSide(out, desc)
+	arb5SortSide(out, desc)
 	return out
 }
 
-func parseGenericSide(raw any, desc bool) [][2]float64 {
+func arb5ParseGenericSide(raw any, desc bool) [][2]float64 {
 	arr, ok := raw.([]any)
 	if !ok {
 		return nil
@@ -550,25 +692,25 @@ func parseGenericSide(raw any, desc bool) [][2]float64 {
 		switch t := item.(type) {
 		case []any:
 			if len(t) >= 2 {
-				px := anyFloat(t[0])
-				sz := anyFloat(t[1])
+				px := arb5AnyFloat(t[0])
+				sz := arb5AnyFloat(t[1])
 				if px > 0 && sz > 0 {
 					out = append(out, [2]float64{px, sz})
 				}
 			}
 		case map[string]any:
-			px := firstFloat(t, "price", "px", "p")
-			sz := firstFloat(t, "size", "sz", "qty", "quantity", "s")
+			px := arb5FirstFloat(t, "price", "px", "p")
+			sz := arb5FirstFloat(t, "size", "sz", "qty", "quantity", "s")
 			if px > 0 && sz > 0 {
 				out = append(out, [2]float64{px, sz})
 			}
 		}
 	}
-	sortSide(out, desc)
+	arb5SortSide(out, desc)
 	return out
 }
 
-func parseLighterLevels(raw any) []orderbook.Level {
+func arb5ParseLighterLevels(raw any) []orderbook.Level {
 	arr, ok := raw.([]any)
 	if !ok {
 		return nil
@@ -579,8 +721,8 @@ func parseLighterLevels(raw any) []orderbook.Level {
 		if !ok {
 			continue
 		}
-		px := firstFloat(m, "price", "px")
-		sz := firstFloat(m, "size", "sz")
+		px := arb5FirstFloat(m, "price", "px")
+		sz := arb5FirstFloat(m, "size", "sz")
 		if px > 0 {
 			out = append(out, orderbook.Level{
 				Price: px,
@@ -591,7 +733,30 @@ func parseLighterLevels(raw any) []orderbook.Level {
 	return out
 }
 
-func topNFromOrderbook(b *orderbook.LocalBook, n int) (bids, asks [][2]float64) {
+func arb5ParseRisexLevels(raw any) []orderbook.Level {
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]orderbook.Level, 0, len(arr))
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		px := arb5FirstFloat(m, "price", "px")
+		sz := arb5FirstFloat(m, "quantity", "size", "sz")
+		if px > 0 {
+			out = append(out, orderbook.Level{
+				Price: px,
+				Size:  sz,
+			})
+		}
+	}
+	return out
+}
+
+func arb5TopNFromOrderbook(b *orderbook.LocalBook, n int) (bids, asks [][2]float64) {
 	bidStrs, askStrs := b.TopLevels(n)
 	bids = make([][2]float64, 0, len(bidStrs))
 	for _, l := range bidStrs {
@@ -612,7 +777,7 @@ func topNFromOrderbook(b *orderbook.LocalBook, n int) (bids, asks [][2]float64) 
 	return bids, asks
 }
 
-func sortSide(levels [][2]float64, desc bool) {
+func arb5SortSide(levels [][2]float64, desc bool) {
 	sort.Slice(levels, func(i, j int) bool {
 		if desc {
 			return levels[i][0] > levels[j][0]
@@ -621,7 +786,7 @@ func sortSide(levels [][2]float64, desc bool) {
 	})
 }
 
-func anyFloat(v any) float64 {
+func arb5AnyFloat(v any) float64 {
 	switch t := v.(type) {
 	case float64:
 		return t

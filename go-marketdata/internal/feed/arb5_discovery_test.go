@@ -19,6 +19,8 @@ func TestNormBase(t *testing.T) {
 		"SPACEX-USD":    "SPCX",
 		"SOLUSDT":       "SOL",
 		"EURUSD":        "EURUSD",
+		"BTC/USD":       "BTC",
+		"NVDA-PERP":     "NVDA",
 	}
 	for raw, want := range cases {
 		if got := NormBase(raw); got != want {
@@ -36,5 +38,144 @@ func TestClassifyCategory(t *testing.T) {
 	}
 	if got := ClassifyCategory("BTC"); got != protocol.CategoryCrypto {
 		t.Fatalf("expected BTC to be crypto, got %s", got)
+	}
+}
+
+func TestParseArcusMarketsPayload(t *testing.T) {
+	body := []byte(`{
+		"markets": [
+			{
+				"marketId": 1,
+				"marketDisplayName": "BTC-USD",
+				"status": "ONLINE",
+				"tickSize": "0.1",
+				"stepSize": "0.001",
+				"minOrderSize": "0.001",
+				"minOrderNotional": "5"
+			},
+			{
+				"marketId": 2,
+				"marketDisplayName": "NVDA-USD",
+				"status": "ONLINE",
+				"tickSize": "0.01",
+				"stepSize": "0.1",
+				"minOrderSize": "0.1",
+				"minOrderNotional": "5"
+			},
+			{
+				"marketId": 99,
+				"marketDisplayName": "OLD-USD",
+				"status": "DELISTED",
+				"tickSize": "0.01",
+				"stepSize": "0.1"
+			}
+		]
+	}`)
+	specs, _, err := ParseArcusMarketsPayload(body)
+	if err != nil {
+		t.Fatalf("ParseArcusMarketsPayload error: %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("expected 2 ONLINE Arcus markets, got %d", len(specs))
+	}
+	if specs[0].Symbol != "BTC" || specs[0].RawSymbol != "BTC-USD" || specs[0].MarketID != "1" {
+		t.Fatalf("unexpected first Arcus spec: %+v", specs[0])
+	}
+	if specs[1].Symbol != "NVDA" || specs[1].Category != protocol.CategoryRWA {
+		t.Fatalf("unexpected second Arcus spec: %+v", specs[1])
+	}
+}
+
+func TestParseRisexMarketsPayloadNestedData(t *testing.T) {
+	body := []byte(`{
+		"data": {
+			"markets": [
+				{
+					"market_id": 1,
+					"display_name": "BTC/USD",
+					"base_asset_symbol": "BTC",
+					"funding_rate": "0.0001",
+					"mark_price": "95000.5",
+					"config": {
+						"name": "BTC-PERP",
+						"step_price": "0.1",
+						"step_size": "0.001",
+						"min_order_size": "0.001"
+					}
+				},
+				{
+					"market_id": 3,
+					"display_name": "SOL/USD",
+					"config": {
+						"name": "SOL-PERP",
+						"step_price": "0.01",
+						"step_size": "0.1",
+						"min_order_size": "0.1"
+					}
+				}
+			]
+		}
+	}`)
+	specs, _, err := ParseRisexMarketsPayload(body)
+	if err != nil {
+		t.Fatalf("ParseRisexMarketsPayload error: %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("expected 2 RISEx markets, got %d", len(specs))
+	}
+	if specs[0].Symbol != "BTC" || specs[0].MarketID != "1" || specs[0].TickSize != 0.1 || specs[0].StepSize != 0.001 {
+		t.Fatalf("unexpected first RISEx spec: %+v", specs[0])
+	}
+	if specs[1].Symbol != "SOL" || specs[1].MarketID != "3" || specs[1].MinQty != 0.1 {
+		t.Fatalf("unexpected second RISEx spec: %+v", specs[1])
+	}
+}
+
+func TestParseBulkWSMessage(t *testing.T) {
+	bookFrame := []byte(`{
+		"type": "l2Snapshot",
+		"data": {
+			"book": {
+				"symbol": "BTC-USD",
+				"timestamp": 1730000000000000000,
+				"updateType": "snapshot",
+				"levels": [
+					[{"px": "95000.5", "sz": "1.2"}, {"px": "95000.0", "sz": "2.0"}],
+					[{"px": "95001.0", "sz": "0.8"}, {"px": "95002.0", "sz": "1.5"}]
+				]
+			}
+		}
+	}`)
+	parsed, ok := ParseBulkWSMessage(bookFrame)
+	if !ok || parsed.Kind != "book" || parsed.RawSym != "BTC-USD" {
+		t.Fatalf("unexpected parsed BULK book: ok=%v %+v", ok, parsed)
+	}
+	if len(parsed.Bids) != 2 || parsed.Bids[0][0] != 95000.5 || len(parsed.Asks) != 2 || parsed.Asks[0][0] != 95001.0 {
+		t.Fatalf("unexpected BULK book levels: bids=%v asks=%v", parsed.Bids, parsed.Asks)
+	}
+
+	tickerFrame := []byte(`{
+		"type": "ticker",
+		"data": {
+			"ticker": {
+				"symbol": "BTC-USD",
+				"timestamp": 1730000000000000000,
+				"fundingRate": 0.00012,
+				"markPrice": 95000.75,
+				"oraclePrice": 95000.25
+			}
+		}
+	}`)
+	parsed, ok = ParseBulkWSMessage(tickerFrame)
+	if !ok || parsed.Kind != "funding" || parsed.RawSym != "BTC-USD" {
+		t.Fatalf("unexpected parsed BULK ticker: ok=%v %+v", ok, parsed)
+	}
+	if parsed.Rate1h != 0.00012 || parsed.MarkPx != 95000.75 || parsed.IndexPx != 95000.25 {
+		t.Fatalf("unexpected BULK ticker values: %+v", parsed)
+	}
+
+	pingParsed, ok := ParseBulkWSMessage([]byte(`{"type":"ping"}`))
+	if !ok || !pingParsed.IsPing {
+		t.Fatalf("expected ping to parse, got ok=%v %+v", ok, pingParsed)
 	}
 }
