@@ -137,7 +137,10 @@ impl BulkExecutor {
                 .or_else(|| value_to_f64(o.get("avgPrice")).filter(|p| *p > 0.0))
                 .or_else(|| value_to_f64(o.get("price")))
                 .unwrap_or(0.0);
-            let status = if filled_qty > 1e-12 {
+            let is_fully_filled = req.expected_qty > 0.0 && filled_qty >= req.expected_qty - 1e-9;
+            let status = if is_fully_filled {
+                OrderStatus::Filled
+            } else if filled_qty > 1e-12 {
                 OrderStatus::PartiallyFilled
             } else {
                 OrderStatus::Resting
@@ -207,13 +210,22 @@ impl BulkExecutor {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let is_fully_filled = req.expected_qty > 0.0 && filled_qty >= req.expected_qty - 1e-9;
             let status = match status_raw.as_str() {
                 "filled" => OrderStatus::Filled,
-                "partiallyfilled" | "partially_filled" => OrderStatus::PartiallyFilled,
+                "partiallyfilled" | "partially_filled" => {
+                    if is_fully_filled {
+                        OrderStatus::Filled
+                    } else {
+                        OrderStatus::PartiallyFilled
+                    }
+                }
                 "cancelled" | "canceled" | "expired" => OrderStatus::Cancelled,
                 s if s.starts_with("rejected") => OrderStatus::Rejected,
                 "resting" | "working" | "open" | "new" => {
-                    if filled_qty > 1e-12 {
+                    if is_fully_filled {
+                        OrderStatus::Filled
+                    } else if filled_qty > 1e-12 {
                         OrderStatus::PartiallyFilled
                     } else {
                         OrderStatus::Resting
@@ -463,13 +475,22 @@ impl BulkExecutor {
             .map(f64::abs)
             .unwrap_or(0.0);
 
+        let is_fully_filled = req.qty > 0.0 && filled_qty >= req.qty - 1e-9;
         let status = match status_tag.as_str() {
             "filled" => OrderStatus::Filled,
-            "partiallyfilled" => OrderStatus::PartiallyFilled,
+            "partiallyfilled" => {
+                if is_fully_filled {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::PartiallyFilled
+                }
+            }
             "cancelled" | "canceled" => OrderStatus::Cancelled,
             s if s.starts_with("rejected") || s == "error" => OrderStatus::Rejected,
             "resting" | "working" | "triggered" => {
-                if filled_qty > 1e-12 {
+                if is_fully_filled {
+                    OrderStatus::Filled
+                } else if filled_qty > 1e-12 {
                     OrderStatus::PartiallyFilled
                 } else {
                     OrderStatus::Resting
@@ -849,5 +870,26 @@ mod tests {
         let reason = ack.reason.expect("rejection reason must never be empty");
         assert!(reason.contains("rejectedrisklimit"));
         assert!(reason.contains("insufficient margin"));
+
+        // BULK `working` / `partiallyFilled` with filledSz == req.qty must normalize to Filled
+        let full_working = json!({
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": {
+                    "statuses": [{
+                        "working": {
+                            "oid": "oid_full_1",
+                            "filledSz": 500.0,
+                            "remainingSz": 0.0,
+                            "vwap": 0.995
+                        }
+                    }]
+                }
+            }
+        });
+        let ack_full = BulkExecutor::parse_place_order_response(&req, true, 200, &full_working, 3001);
+        assert_eq!(ack_full.status, OrderStatus::Filled);
+        assert!((ack_full.filled_qty - 500.0).abs() < 1e-9);
     }
 }

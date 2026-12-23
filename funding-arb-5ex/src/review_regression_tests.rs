@@ -1776,3 +1776,90 @@ async fn test_ghost_submitted_cid_order_self_heals_via_empty_live_snapshot() {
         "new opens must resume automatically after ghost order self-heals"
     );
 }
+
+#[tokio::test]
+async fn test_fully_filled_partially_filled_hedge_self_heals_to_paired_active() {
+    let cfg = test_cfg();
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Filled, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 0.0));
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::Unknown, 0.0, 0.0));
+
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "full_pf.db", "full_pf.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    let stuck_hedge = crate::types::TrackedOrder {
+        client_order_id: "c_hedge_full".into(),
+        exchange_order_id: "oid_bulk_full".into(),
+        pair_id: "arb5-bc03d0d8".into(),
+        venue: Venue::Bulk,
+        symbol: "SOL".into(),
+        raw_symbol: "SOL-USD".into(),
+        market_id: "SOL-USD".into(),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        role: crate::types::OrderRole::HedgeTaker,
+        price: 185.0,
+        qty: 2.0,
+        reduce_only: false,
+        tick_size: 0.01,
+        step_size: 0.1,
+        status: OrderStatus::PartiallyFilled,
+        cum_filled_qty: 2.0,
+        cum_filled_notional: 370.0,
+        hedged_qty: 0.0,
+        avg_fill_px: 185.0,
+        cum_fee_usd: 0.0,
+        cancel_requested: false,
+        strategy_owned: true,
+        placed_ms: now_ms - 60_000,
+        updated_ms: now_ms - 60_000,
+    };
+    let pos = crate::types::PairPosition {
+        pair_id: "arb5-bc03d0d8".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.1,
+        short_tick_size: 0.01,
+        short_step_size: 0.1,
+        state: PairState::HedgingTaker,
+        target_notional_usd: 370.0,
+        long_qty: 2.0,
+        short_qty: 2.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 60_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: vec![stuck_hedge],
+        unhedged_since_ms: Some(now_ms - 60_000),
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(pos.pair_key(), pos);
+
+    // Positive carry so pair stays open (PairedActive) rather than exiting
+    let st = base_sol_state(now_ms, -0.00002, 0.00022);
+    engine.on_tick(&st, now_ms).await.unwrap();
+
+    let updated = engine.positions.values().next().unwrap();
+    assert_eq!(updated.state, PairState::PairedActive);
+    assert!(updated.pending_orders.is_empty());
+    assert!(updated.unhedged_since_ms.is_none());
+}

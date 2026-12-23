@@ -76,6 +76,18 @@ impl Arb5Engine {
 
     /// Unified state machine transition rule (R2-03, R3-02, R4-02).
     fn recompute_pair_state(pos: &mut PairPosition, now_ms: i64) {
+        // Normalize any fully-filled order that an exchange (e.g. BULK `working`/`partiallyFilled`)
+        // reported as PartiallyFilled with cum_filled_qty == qty so it never blocks PairedActive.
+        for o in &mut pos.pending_orders {
+            if o.qty > 0.0
+                && o.cum_filled_qty >= o.qty - 1e-9
+                && o.status == OrderStatus::PartiallyFilled
+            {
+                o.status = OrderStatus::Filled;
+            }
+        }
+        pos.pending_orders.retain(|o| !o.status.is_terminal());
+
         if pos
             .pending_orders
             .iter()
@@ -1596,6 +1608,36 @@ impl Arb5Engine {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Self-heal any already-persisted pending order that is 100% filled (cum_filled_qty >= qty)
+            // but was recorded as PartiallyFilled (e.g. BULK `working` with remainingSz == 0).
+            if let Some(pos_mut) = self.positions.get_mut(&key) {
+                let mut completed_orders: Vec<TrackedOrder> = Vec::new();
+                for o in &mut pos_mut.pending_orders {
+                    if o.qty > 0.0
+                        && o.cum_filled_qty >= o.qty - 1e-9
+                        && o.status == OrderStatus::PartiallyFilled
+                    {
+                        o.status = OrderStatus::Filled;
+                        o.updated_ms = now_ms;
+                        completed_orders.push(o.clone());
+                    }
+                }
+                if !completed_orders.is_empty() {
+                    let pos_snapshot = {
+                        Self::recompute_pair_state(pos_mut, now_ms);
+                        pos_mut.updated_ms = now_ms;
+                        pos_mut.clone()
+                    };
+                    for ord in &completed_orders {
+                        self.risk.clear_order_pause_reasons(&ord.client_order_id);
+                        self.persist_atomic_or_halt(&pos_snapshot, Some(ord), now_ms);
+                    }
+                    if pos_snapshot.state != PairState::ReconcileRequired {
+                        self.risk.clear_pair_reconcile_pause(&pos_snapshot.pair_id);
                     }
                 }
             }
