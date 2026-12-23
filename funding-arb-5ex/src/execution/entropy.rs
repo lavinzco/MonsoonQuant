@@ -50,6 +50,22 @@ struct HlOrderAction {
     grouping: String,
 }
 
+#[derive(Serialize)]
+struct HlCancelWire {
+    a: u32,
+    o: u64,
+}
+
+/// Typed cancel action preserving exact Hyperliquid L1 msgpack key order (`type` before `cancels`).
+/// Using `serde_json::json!` sorts keys alphabetically (`cancels` before `type`), which produces a
+/// wrong `connectionId` and makes Hyperliquid recover a random nonexistent address.
+#[derive(Serialize)]
+struct HlCancelAction {
+    #[serde(rename = "type")]
+    action_type: String,
+    cancels: Vec<HlCancelWire>,
+}
+
 impl EntropyExecutor {
     #[allow(dead_code)]
     pub fn new(
@@ -491,10 +507,10 @@ impl VenueExecutor for EntropyExecutor {
             .with_context(|| format!("invalid HL numeric oid for cancel: {}", req.exchange_order_id))?;
 
         let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-        let action = json!({
-            "type": "cancel",
-            "cancels": [{ "a": asset_id, "o": oid }]
-        });
+        let action = HlCancelAction {
+            action_type: "cancel".into(),
+            cancels: vec![HlCancelWire { a: asset_id, o: oid }],
+        };
         let is_mainnet = !self.rest_url.contains("testnet");
         let (r, s, v) = self.sign_l1_action(&action, now_ms, is_mainnet)?;
         let payload = json!({
@@ -718,5 +734,31 @@ mod tests {
         let unknown = json!({ "status": "unknownOid" });
         let ack_unk = EntropyExecutor::parse_order_status(&q, &unknown, 1002);
         assert_eq!(ack_unk.status, OrderStatus::Unknown);
+    }
+
+    #[test]
+    fn test_entropy_cancel_action_msgpack_key_order_matches_hl_spec() {
+        let action = HlCancelAction {
+            action_type: "cancel".into(),
+            cancels: vec![HlCancelWire { a: 110005, o: 999888 }],
+        };
+        let encoded = rmp_serde::to_vec_named(&action).unwrap();
+        let pos_type = encoded
+            .windows(4)
+            .position(|w| w == b"type")
+            .expect("missing 'type' key");
+        let pos_cancels = encoded
+            .windows(7)
+            .position(|w| w == b"cancels")
+            .expect("missing 'cancels' key");
+        assert!(
+            pos_type < pos_cancels,
+            "Hyperliquid L1 msgpack requires 'type' before 'cancels'"
+        );
+        // Verify typed struct hashes differently from alphabetically sorted serde_json::Value
+        let wrong_json = json!({ "type": "cancel", "cancels": [{ "a": 110005u32, "o": 999888u64 }] });
+        let cid_typed = EntropyExecutor::compute_connection_id(&action, 1700000000000, None).unwrap();
+        let cid_json = EntropyExecutor::compute_connection_id(&wrong_json, 1700000000000, None).unwrap();
+        assert_ne!(cid_typed, cid_json);
     }
 }

@@ -1877,9 +1877,23 @@ impl Arb5Engine {
             Side::Sell => book.best_bid().map(|b| b.0).unwrap_or(book.mid) * (1.0 - slip),
         };
         let px = quantize_price(raw_px, tick, side);
-        let q = quantize_floor(qty, step);
+        let mut q = quantize_floor(qty, step);
         if q <= 0.0 {
-            return LegCloseOutcome::Incomplete("qty_below_step_size".into());
+            if step > 0.0 && qty > 1e-9 {
+                // Sub-step residual dust (0 < qty < step): submit 1 minimum step with reduce_only=true
+                // so the venue matching engine clips it to the exact remaining position instead of looping forever.
+                warn!(
+                    pair_id = %pos.pair_id,
+                    venue = %venue,
+                    symbol = %pos.symbol,
+                    residual_qty = qty,
+                    step_size = step,
+                    "close_leg_ioc: residual qty below step_size; submitting 1-step reduce_only close"
+                );
+                q = step;
+            } else {
+                return LegCloseOutcome::Incomplete("qty_below_step_size".into());
+            }
         }
 
         let cid = Self::new_client_order_id(&pos.pair_id, "cls");
@@ -1965,8 +1979,11 @@ impl Arb5Engine {
         }
         self.persist_atomic_or_halt(pos, Some(&tracked), now_ms);
 
+        let target_close = qty.min(q);
         match ack.status {
-            OrderStatus::Filled if ack.filled_qty >= q - 1e-9 => LegCloseOutcome::FullyClosed,
+            OrderStatus::Filled if ack.filled_qty >= target_close - 1e-9 => {
+                LegCloseOutcome::FullyClosed
+            }
             OrderStatus::Unknown | OrderStatus::Submitted => {
                 self.risk
                     .add_pause_reason(PauseReason::PendingOrderUnconfirmed(cid));

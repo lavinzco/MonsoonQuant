@@ -1650,3 +1650,78 @@ async fn test_r4_05_stale_book_blocks_hedge_and_fresh_book_recovers_single_hedge
     assert!((pos.long_qty - 1.0).abs() < 1e-6);
     assert!((pos.short_qty - 1.0).abs() < 1e-6);
 }
+
+#[tokio::test]
+async fn test_sub_step_residual_dust_closes_via_one_step_reduce_only() {
+    let cfg = test_cfg();
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Submitted, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 0.0));
+    // Simulate exchange clipping a 1.0-step reduce_only close order down to exact 0.1 residual fill
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::Filled, 0.1, 185.0));
+
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "dust.db", "dust.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    let pos = crate::types::PairPosition {
+        pair_id: "dust-pair-1".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 1.0, // step_size=1.0 while residual long_qty=0.1 (< step_size)
+        short_tick_size: 0.01,
+        short_step_size: 1.0,
+        state: PairState::Closing,
+        target_notional_usd: 185.0,
+        long_qty: 0.1,
+        short_qty: 0.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 10_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: Some(now_ms - 1_000),
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(pos.pair_id.clone(), pos);
+
+    // Zero funding spread so engine closes the dust without opening a fresh pair afterwards
+    let st = base_sol_state(now_ms, 0.0, 0.0);
+    engine.on_tick(&st, now_ms).await.unwrap();
+    // Second tick resolves the Submitted reduce_only close order via query_order (filled 0.1)
+    let st2 = base_sol_state(now_ms + 1_000, 0.0, 0.0);
+    engine.on_tick(&st2, now_ms + 1_000).await.unwrap();
+
+    let placed = bulk_mock.placed_orders.lock().unwrap();
+    assert_eq!(placed.len(), 1, "sub-step residual must submit 1-step reduce_only close");
+    assert!(placed[0].reduce_only, "close order must be reduce_only");
+    assert!((placed[0].qty - 1.0).abs() < 1e-9, "close order qty must be 1 step (1.0)");
+    assert_eq!(placed[0].side, Side::Sell);
+
+    // Pair must cleanly transition to Flat (removed from active positions) instead of looping forever
+    assert!(
+        engine.positions.is_empty()
+            || engine
+                .positions
+                .values()
+                .all(|p| p.state == PairState::Flat),
+        "pair should be confirmed Flat after 0.1 residual filled"
+    );
+}

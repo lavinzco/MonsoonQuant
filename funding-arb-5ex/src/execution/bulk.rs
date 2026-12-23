@@ -6,16 +6,18 @@ use crate::types::{
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use bulk_keychain::{
-    Cancel, Hash, Keypair, Order, OrderItem, SignatureDomain, Signer, TimeInForce,
+    Action, Cancel, Hash, Keypair, Order, OrderItem, Pubkey, SignatureDomain, Signer, TimeInForce,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::sync::Mutex;
+use tracing::warn;
 
 /// Live BULK Exchange executor using official `bulk-keychain` Ed25519 signing.
 pub struct BulkExecutor {
     rest_url: String,
     account_pubkey: String,
+    account_pubkey_key: Pubkey,
     signer: Mutex<Signer>,
     http: Client,
 }
@@ -38,6 +40,8 @@ impl BulkExecutor {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or(derived_pubkey);
+        let account_pubkey_key = Pubkey::from_base58(&resolved_pubkey)
+            .map_err(|e| anyhow!("invalid BULK_ACCOUNT_PUBKEY base58: {e:?}"))?;
         let domain = if rest_url.contains("testnet") {
             SignatureDomain::Testnet
         } else {
@@ -50,6 +54,7 @@ impl BulkExecutor {
         Ok(Self {
             rest_url: rest_url.trim_end_matches('/').to_string(),
             account_pubkey: resolved_pubkey,
+            account_pubkey_key,
             signer: Mutex::new(signer),
             http,
         })
@@ -348,46 +353,25 @@ impl BulkExecutor {
             .lock()
             .map_err(|_| anyhow!("bulk signer lock poisoned"))?;
         let nonce = bulk_keychain::nonce::current_timestamp_nanos();
+        // Use `sign_action(..., &self.account_pubkey_key)` so both single-key EOA and delegated
+        // API signer keys (`BULK_ACCOUNT_PUBKEY`) sign for the master account.
+        let action = Action::Order { orders: vec![item] };
         let signed = signer
-            .sign(item, Some(nonce))
+            .sign_action(&action, nonce, &self.account_pubkey_key)
             .map_err(|e| anyhow!("bulk sign order failed: {e:?}"))?;
         Ok(serde_json::to_value(signed)?)
     }
-}
 
-#[async_trait]
-impl VenueExecutor for BulkExecutor {
-    fn venue(&self) -> Venue {
-        Venue::Bulk
-    }
-
-    async fn place_order(&self, req: &OrderRequest) -> Result<OrderAck> {
-        let payload = self.build_signed_order_payload(req)?;
-        let url = format!("{}/api/v1/order", self.rest_url);
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let resp = match self.http.post(&url).json(&payload).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok(OrderAck {
-                    client_order_id: req.client_order_id.clone(),
-                    exchange_order_id: String::new(),
-                    venue: Venue::Bulk,
-                    symbol: req.symbol.clone(),
-                    side: req.side,
-                    status: OrderStatus::Unknown,
-                    filled_qty: 0.0,
-                    avg_fill_px: 0.0,
-                    fee_usd: 0.0,
-                    reason: Some(format!("transport_error: {e}")),
-                    ts_ms: now_ms,
-                });
-            }
-        };
-        let status_code = resp.status();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
-
-        if !status_code.is_success() {
-            return Ok(OrderAck {
+    /// Parses BULK `POST /api/v1/order` response, always preserving rejection/error reason.
+    pub fn parse_place_order_response(
+        req: &OrderRequest,
+        http_ok: bool,
+        http_code: u16,
+        body: &Value,
+        now_ms: i64,
+    ) -> OrderAck {
+        if !http_ok {
+            return OrderAck {
                 client_order_id: req.client_order_id.clone(),
                 exchange_order_id: String::new(),
                 venue: Venue::Bulk,
@@ -397,9 +381,9 @@ impl VenueExecutor for BulkExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
-                reason: Some(format!("http {}: {}", status_code.as_u16(), body)),
+                reason: Some(format!("http {http_code}: {body}")),
                 ts_ms: now_ms,
-            });
+            };
         }
 
         let oid = body
@@ -421,7 +405,7 @@ impl VenueExecutor for BulkExecutor {
                     .pointer("/response/data/statuses/0/error")
                     .is_some()
             {
-                return Ok(OrderAck {
+                return OrderAck {
                     client_order_id: req.client_order_id.clone(),
                     exchange_order_id: String::new(),
                     venue: Venue::Bulk,
@@ -433,9 +417,9 @@ impl VenueExecutor for BulkExecutor {
                     fee_usd: 0.0,
                     reason: Some(format!("bulk_order_rejected: {body}")),
                     ts_ms: now_ms,
-                });
+                };
             }
-            return Ok(OrderAck {
+            return OrderAck {
                 client_order_id: req.client_order_id.clone(),
                 exchange_order_id: String::new(),
                 venue: Venue::Bulk,
@@ -447,7 +431,7 @@ impl VenueExecutor for BulkExecutor {
                 fee_usd: 0.0,
                 reason: Some(format!("missing_oid: {body}")),
                 ts_ms: now_ms,
-            });
+            };
         }
 
         let status_obj = body
@@ -456,7 +440,7 @@ impl VenueExecutor for BulkExecutor {
         let (status_tag, status_inner) = status_obj
             .and_then(|m| m.iter().next())
             .map(|(k, v)| (k.to_ascii_lowercase(), v))
-            .unwrap_or_else(|| (String::new(), &body));
+            .unwrap_or_else(|| (String::new(), body));
 
         let filled_qty = value_to_f64(
             status_inner
@@ -504,7 +488,26 @@ impl VenueExecutor for BulkExecutor {
             }
         };
 
-        Ok(OrderAck {
+        let reason = if matches!(
+            status,
+            OrderStatus::Rejected | OrderStatus::Unknown | OrderStatus::Cancelled
+        ) {
+            let detail = status_inner
+                .get("reason")
+                .or_else(|| status_inner.get("message"))
+                .or_else(|| body.get("message"))
+                .and_then(Value::as_str);
+            Some(match (status_tag.is_empty(), detail) {
+                (false, Some(d)) => format!("{status_tag}: {d}"),
+                (false, None) => format!("{status_tag}: {status_inner}"),
+                (true, Some(d)) => d.to_string(),
+                (true, None) => format!("{body}"),
+            })
+        } else {
+            None
+        };
+
+        OrderAck {
             client_order_id: req.client_order_id.clone(),
             exchange_order_id: oid,
             venue: Venue::Bulk,
@@ -514,9 +517,64 @@ impl VenueExecutor for BulkExecutor {
             filled_qty,
             avg_fill_px: avg_px,
             fee_usd,
-            reason: None,
+            reason,
             ts_ms: now_ms,
-        })
+        }
+    }
+}
+
+#[async_trait]
+impl VenueExecutor for BulkExecutor {
+    fn venue(&self) -> Venue {
+        Venue::Bulk
+    }
+
+    async fn place_order(&self, req: &OrderRequest) -> Result<OrderAck> {
+        let payload = self.build_signed_order_payload(req)?;
+        let url = format!("{}/api/v1/order", self.rest_url);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let resp = match self.http.post(&url).json(&payload).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(OrderAck {
+                    client_order_id: req.client_order_id.clone(),
+                    exchange_order_id: String::new(),
+                    venue: Venue::Bulk,
+                    symbol: req.symbol.clone(),
+                    side: req.side,
+                    status: OrderStatus::Unknown,
+                    filled_qty: 0.0,
+                    avg_fill_px: 0.0,
+                    fee_usd: 0.0,
+                    reason: Some(format!("transport_error: {e}")),
+                    ts_ms: now_ms,
+                });
+            }
+        };
+        let status_code = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let ack = Self::parse_place_order_response(
+            req,
+            status_code.is_success(),
+            status_code.as_u16(),
+            &body,
+            now_ms,
+        );
+        if ack.status == OrderStatus::Rejected || ack.status == OrderStatus::Unknown {
+            warn!(
+                venue = "bulk",
+                symbol = %req.symbol,
+                raw_symbol = %req.raw_symbol,
+                side = ?req.side,
+                order_type = ?req.order_type,
+                qty = req.qty,
+                price = req.price,
+                status = ?ack.status,
+                reason = ack.reason.as_deref().unwrap_or(""),
+                "BULK order not accepted"
+            );
+        }
+        Ok(ack)
     }
 
     async fn cancel_order(&self, req: &CancelRequest) -> Result<CancelAck> {
@@ -529,8 +587,9 @@ impl VenueExecutor for BulkExecutor {
                 .lock()
                 .map_err(|_| anyhow!("bulk signer lock poisoned"))?;
             let nonce = bulk_keychain::nonce::current_timestamp_nanos();
+            let action = Action::Order { orders: vec![item] };
             let signed = signer
-                .sign(item, Some(nonce))
+                .sign_action(&action, nonce, &self.account_pubkey_key)
                 .map_err(|e| anyhow!("bulk sign cancel failed: {e:?}"))?;
             serde_json::to_value(signed)?
         };
@@ -544,8 +603,24 @@ impl VenueExecutor for BulkExecutor {
             .context("POST bulk cancel")?;
         let sc = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
-        let err_field = body.get("error").and_then(|v| v.as_str());
-        let ok = sc.is_success() && err_field.is_none();
+        let top_ok = sc.is_success()
+            && body.get("error").is_none()
+            && body
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s == "ok")
+                .unwrap_or(true);
+        let status_tag = body
+            .pointer("/response/data/statuses/0")
+            .and_then(Value::as_object)
+            .and_then(|m| m.keys().next())
+            .map(|k| k.to_ascii_lowercase());
+        let ok = top_ok
+            && match status_tag.as_deref() {
+                Some("cancelled" | "canceled") => true,
+                Some(_) => false,
+                None => true,
+            };
         Ok(CancelAck {
             confirmed_cancelled: ok,
             terminal_status: if ok {
@@ -736,5 +811,43 @@ mod tests {
         assert!((ack2.filled_qty - 0.05).abs() < 1e-12);
         assert!((ack2.avg_fill_px - 94950.5).abs() < 1e-9);
         assert!((ack2.fee_usd - 0.12).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_bulk_place_order_rejection_preserves_reason() {
+        let req = OrderRequest {
+            client_order_id: "c_rej".into(),
+            venue: Venue::Bulk,
+            symbol: "MON".into(),
+            raw_symbol: "MON-USD".into(),
+            market_id: "MON-USD".into(),
+            side: Side::Sell,
+            order_type: OrderType::Ioc,
+            price: 1.0,
+            qty: 500.0,
+            reduce_only: false,
+            tick_size: 0.0001,
+            step_size: 0.1,
+        };
+        let body = json!({
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": {
+                    "statuses": [{
+                        "rejectedRiskLimit": {
+                            "oid": "oid_rej_1",
+                            "reason": "insufficient margin"
+                        }
+                    }]
+                }
+            }
+        });
+        let ack = BulkExecutor::parse_place_order_response(&req, true, 200, &body, 3000);
+        assert_eq!(ack.status, OrderStatus::Rejected);
+        assert_eq!(ack.exchange_order_id, "oid_rej_1");
+        let reason = ack.reason.expect("rejection reason must never be empty");
+        assert!(reason.contains("rejectedrisklimit"));
+        assert!(reason.contains("insufficient margin"));
     }
 }
