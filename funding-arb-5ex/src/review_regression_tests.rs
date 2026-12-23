@@ -1725,3 +1725,54 @@ async fn test_sub_step_residual_dust_closes_via_one_step_reduce_only() {
         "pair should be confirmed Flat after 0.1 residual filled"
     );
 }
+
+#[tokio::test]
+async fn test_ghost_submitted_cid_order_self_heals_via_empty_live_snapshot() {
+    let cfg = test_cfg();
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Submitted, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 0.0));
+    // Simulate Lighter sendTx accepted as `cid:...` but never indexed in active/inactive orders
+    *bulk_mock.oid_override.lock().unwrap() = Some("cid:999001:0xdeadbeef".into());
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::Unknown, 0.0, 0.0));
+    *bulk_mock.cancel_confirmed.lock().unwrap() = false;
+
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "ghost.db", "ghost.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    // t=0: Open Maker on BULK -> Submitted with `cid:...` -> enters ReconcileRequired
+    let st0 = base_sol_state(now_ms, -0.00002, 0.00022);
+    engine.on_tick(&st0, now_ms).await.unwrap();
+    assert_eq!(engine.positions.len(), 1);
+    assert_eq!(
+        engine.positions.values().next().unwrap().state,
+        PairState::ReconcileRequired
+    );
+
+    // t=5s (< 15s grace): still stays ReconcileRequired (does not prematurely clear)
+    let st5 = base_sol_state(now_ms + 5_000, 0.0, 0.0);
+    engine.on_tick(&st5, now_ms + 5_000).await.unwrap();
+    assert_eq!(
+        engine.positions.values().next().unwrap().state,
+        PairState::ReconcileRequired
+    );
+
+    // t=16s (>= 15s grace): live snapshot confirms 0 open orders & 0 position -> self-heals to Flat & unpauses!
+    let st16 = base_sol_state(now_ms + 16_000, 0.0, 0.0);
+    engine.on_tick(&st16, now_ms + 16_000).await.unwrap();
+    assert!(
+        engine.positions.values().all(|p| p.state == PairState::Flat),
+        "ghost Submitted cid order should self-heal to Flat once live snapshot confirms 0 open orders & 0 position"
+    );
+    assert!(
+        engine.risk.new_opens_allowed(),
+        "new opens must resume automatically after ghost order self-heals"
+    );
+}

@@ -1546,6 +1546,56 @@ impl Arb5Engine {
                             state,
                         )
                         .await?;
+                    } else if ack.status == OrderStatus::Unknown
+                        && ord.status == OrderStatus::Submitted
+                        && ord.cum_filled_qty < 1e-12
+                        && (ord.exchange_order_id.is_empty()
+                            || ord.exchange_order_id.starts_with("cid:"))
+                        && now_ms.saturating_sub(ord.placed_ms) >= 15_000
+                    {
+                        // Self-heal unindexed ghost `Submitted` orders (e.g. Lighter ALO tx dropped by
+                        // sequencer before getting an `order_index`): ONLY clear after a live venue
+                        // account snapshot confirms 0 open orders AND 0 position for this symbol.
+                        let local_leg_qty = if ord.venue == initial_pos.long_venue {
+                            initial_pos.long_qty
+                        } else {
+                            initial_pos.short_qty
+                        };
+                        if local_leg_qty.abs() < 1e-9 {
+                            if let Ok(snap) = self.router.query_account_snapshot(ord.venue).await {
+                                let venue_pos =
+                                    snap.positions.get(&ord.symbol).copied().unwrap_or(0.0);
+                                if snap.open_order_ids.is_empty() && venue_pos.abs() < 1e-9 {
+                                    warn!(
+                                        pair_id = %initial_pos.pair_id,
+                                        venue = %ord.venue,
+                                        symbol = %ord.symbol,
+                                        cid = %ord.client_order_id,
+                                        oid = %ord.exchange_order_id,
+                                        age_ms = now_ms.saturating_sub(ord.placed_ms),
+                                        "ghost Submitted order confirmed absent by live account snapshot (0 open orders, 0 position); resolving as Cancelled"
+                                    );
+                                    self.on_order_update(
+                                        OrderUpdateEvent {
+                                            client_order_id: ord.client_order_id.clone(),
+                                            exchange_order_id: ord.exchange_order_id.clone(),
+                                            venue: ord.venue,
+                                            symbol: ord.symbol.clone(),
+                                            status: OrderStatus::Cancelled,
+                                            cum_filled_qty: 0.0,
+                                            avg_fill_px: 0.0,
+                                            cum_fee_usd: 0.0,
+                                            ts_ms: now_ms,
+                                            reason: Some(
+                                                "confirmed_absent_by_live_account_snapshot".into(),
+                                            ),
+                                        },
+                                        state,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
                     }
                 }
             }

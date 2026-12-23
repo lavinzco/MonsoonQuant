@@ -398,6 +398,20 @@ impl ExecutionRouter {
         ex.query_order(req).await
     }
 
+    pub async fn query_account_snapshot(&self, venue: Venue) -> Result<VenueSnapshot> {
+        if !self.live {
+            return Ok(VenueSnapshot {
+                venue: Some(venue),
+                ..Default::default()
+            });
+        }
+        let ex = self
+            .executors
+            .get(&venue)
+            .ok_or_else(|| anyhow::anyhow!("no live executor for {venue}"))?;
+        ex.query_account_snapshot().await
+    }
+
     pub async fn query_all_snapshots(&self) -> HashMap<Venue, Result<VenueSnapshot>> {
         let mut out = HashMap::new();
         if !self.live {
