@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -45,6 +46,7 @@ func (r *Arb5VenueRunner) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		started := time.Now()
 		var err error
 		switch r.Venue {
 		case protocol.VenueBulk:
@@ -61,10 +63,14 @@ func (r *Arb5VenueRunner) Run(ctx context.Context) {
 			slog.Warn("unknown arb5 venue", "venue", r.Venue)
 			return
 		}
-		r.publishStatus(false, fmt.Sprintf("disconnected: %v", err))
+		// Planned shutdown or hot-reload cancellation must not emit a spurious feed_down event.
 		if ctx.Err() != nil {
 			return
 		}
+		if time.Since(started) > 15*time.Second {
+			backoff = time.Second
+		}
+		r.publishStatus(false, fmt.Sprintf("disconnected: %v", err))
 		slog.Warn("arb5 venue feed disconnected; reconnecting", "venue", r.Venue, "err", err, "backoff", backoff)
 		select {
 		case <-ctx.Done():
@@ -227,7 +233,9 @@ func (r *Arb5VenueRunner) runBulkWS(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	go func() { <-ctx.Done(); _ = conn.Close() }()
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+	go func() { <-connCtx.Done(); _ = conn.Close() }()
 
 	nlevels := r.BookLevels
 	if nlevels < 10 {
@@ -281,23 +289,70 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	go func() { <-ctx.Done(); _ = conn.Close() }()
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+	go func() { <-connCtx.Done(); _ = conn.Close() }()
+
+	var writeMu sync.Mutex
+	writeJSON := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return conn.WriteJSON(v)
+	}
+
+	const lighterReadTimeout = 45 * time.Second
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(lighterReadTimeout))
+		return nil
+	})
 
 	byID := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
 	books := make(map[string]*orderbook.LocalBook, len(r.Specs))
 	for _, s := range r.Specs {
 		byID[s.MarketID] = s
 		books[s.MarketID] = orderbook.NewLocalBook(s.Symbol)
-		_ = conn.WriteJSON(map[string]any{"type": "subscribe", "channel": "order_book/" + s.MarketID})
-		_ = conn.WriteJSON(map[string]any{"type": "subscribe", "channel": "market_stats/" + s.MarketID})
+		if err := writeJSON(map[string]any{"type": "subscribe", "channel": "order_book/" + s.MarketID}); err != nil {
+			return fmt.Errorf("lighter subscribe order_book/%s: %w", s.MarketID, err)
+		}
+		if err := writeJSON(map[string]any{"type": "subscribe", "channel": "market_stats/" + s.MarketID}); err != nil {
+			return fmt.Errorf("lighter subscribe market_stats/%s: %w", s.MarketID, err)
+		}
 	}
 	r.publishStatus(true, "ws_connected")
 
+	// Lighter WS closes idle clients after ~2-3m without outbound frames; send app-level ping every 10s.
+	pingErrCh := make(chan error, 1)
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-ticker.C:
+				if err := writeJSON(map[string]any{"type": "ping"}); err != nil {
+					select {
+					case pingErrCh <- fmt.Errorf("lighter app_ping: %w", err):
+					default:
+					}
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
+
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(lighterReadTimeout))
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
-			return err
+			select {
+			case pErr := <-pingErrCh:
+				return pErr
+			default:
+				return err
+			}
 		}
 		var env map[string]any
 		if json.Unmarshal(msg, &env) != nil {
@@ -305,7 +360,12 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 		}
 		typ := arb5FirstString(env, "type")
 		if typ == "ping" {
-			_ = conn.WriteJSON(map[string]any{"type": "pong"})
+			if err := writeJSON(map[string]any{"type": "pong"}); err != nil {
+				return fmt.Errorf("lighter pong: %w", err)
+			}
+			continue
+		}
+		if typ == "pong" {
 			continue
 		}
 		channel := arb5FirstString(env, "channel")
@@ -358,16 +418,26 @@ func (r *Arb5VenueRunner) runEntropyHLWS(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	go func() { <-ctx.Done(); _ = conn.Close() }()
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+	go func() { <-connCtx.Done(); _ = conn.Close() }()
+
+	var writeMu sync.Mutex
+	writeJSON := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return conn.WriteJSON(v)
+	}
 
 	byRaw := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
 	for _, s := range r.Specs {
 		byRaw[s.RawSymbol] = s
-		_ = conn.WriteJSON(map[string]any{
+		_ = writeJSON(map[string]any{
 			"method":       "subscribe",
 			"subscription": map[string]any{"type": "l2Book", "coin": s.RawSymbol},
 		})
-		_ = conn.WriteJSON(map[string]any{
+		_ = writeJSON(map[string]any{
 			"method":       "subscribe",
 			"subscription": map[string]any{"type": "activeAssetCtx", "coin": s.RawSymbol},
 		})
@@ -379,10 +449,13 @@ func (r *Arb5VenueRunner) runEntropyHLWS(ctx context.Context) error {
 	go func() {
 		for {
 			select {
-			case <-ctx.Done():
+			case <-connCtx.Done():
 				return
 			case <-pingTicker.C:
-				_ = conn.WriteJSON(map[string]any{"method": "ping"})
+				if err := writeJSON(map[string]any{"method": "ping"}); err != nil {
+					_ = conn.Close()
+					return
+				}
 			}
 		}
 	}()
@@ -435,7 +508,9 @@ func (r *Arb5VenueRunner) runArcusWS(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	go func() { <-ctx.Done(); _ = conn.Close() }()
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+	go func() { <-connCtx.Done(); _ = conn.Close() }()
 
 	byRaw := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
 	for _, s := range r.Specs {
@@ -542,7 +617,9 @@ func (r *Arb5VenueRunner) runRisexWS(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	go func() { <-ctx.Done(); _ = conn.Close() }()
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+	go func() { <-connCtx.Done(); _ = conn.Close() }()
 
 	byID := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
 	books := make(map[string]*orderbook.LocalBook, len(r.Specs))

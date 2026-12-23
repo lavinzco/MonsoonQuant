@@ -640,3 +640,29 @@ func arb5FirstFloat(m map[string]any, keys ...string) float64 {
 	}
 	return 0
 }
+
+// Arb5SpecsEqual returns true when two market-spec slices represent the same venue universe
+// (order-independent) so periodic re-discovery can avoid unnecessary WS disconnects.
+func Arb5SpecsEqual(a, b []protocol.Arb5MarketSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	keyOf := func(s protocol.Arb5MarketSpec) string {
+		return fmt.Sprintf("%s|%s|%s|%s|%.12g|%.12g|%.12g|%.12g|%.6g|%t",
+			s.Venue, s.Symbol, s.RawSymbol, s.MarketID,
+			s.TickSize, s.StepSize, s.MinQty, s.MinNotional,
+			s.FundingIntervalH, s.GrowthMode)
+	}
+	counts := make(map[string]int, len(a))
+	for _, s := range a {
+		counts[keyOf(s)]++
+	}
+	for _, s := range b {
+		k := keyOf(s)
+		if counts[k] == 0 {
+			return false
+		}
+		counts[k]--
+	}
+	return true
+}

@@ -179,3 +179,24 @@ func TestParseBulkWSMessage(t *testing.T) {
 		t.Fatalf("expected ping to parse, got ok=%v %+v", ok, pingParsed)
 	}
 }
+
+func TestArb5SpecsEqual(t *testing.T) {
+	a := []protocol.Arb5MarketSpec{
+		{Venue: protocol.VenueLighter, Symbol: "BTC", RawSymbol: "BTC", MarketID: "1", TickSize: 0.1, StepSize: 0.001, FundingIntervalH: 1},
+		{Venue: protocol.VenueLighter, Symbol: "ETH", RawSymbol: "ETH", MarketID: "2", TickSize: 0.01, StepSize: 0.01, FundingIntervalH: 1},
+	}
+	bReordered := []protocol.Arb5MarketSpec{a[1], a[0]}
+	if !Arb5SpecsEqual(a, bReordered) {
+		t.Fatalf("expected reordered identical specs to be equal")
+	}
+	cChanged := []protocol.Arb5MarketSpec{
+		a[0],
+		{Venue: protocol.VenueLighter, Symbol: "ETH", RawSymbol: "ETH", MarketID: "2", TickSize: 0.05, StepSize: 0.01, FundingIntervalH: 1},
+	}
+	if Arb5SpecsEqual(a, cChanged) {
+		t.Fatalf("expected changed tick size to differ")
+	}
+	if Arb5SpecsEqual(a, a[:1]) {
+		t.Fatalf("expected different length slices to differ")
+	}
+}
