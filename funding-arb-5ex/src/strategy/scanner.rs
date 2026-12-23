@@ -280,6 +280,9 @@ mod tests {
 
     fn sample_cfg() -> Arb5Config {
         let mut cfg = Arb5Config::load(Path::new("../config/arb5_funding.toml")).unwrap();
+        for v in cfg.venues.values_mut() {
+            v.enabled = true;
+        }
         cfg.strategy.min_persistence_ticks = 1;
         cfg.strategy.rwa_rth_only = false;
         cfg

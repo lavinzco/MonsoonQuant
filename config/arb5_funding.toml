@@ -23,7 +23,7 @@ taker_fee_bps_rwa = 1.5
 funding_interval_h = 1.0
 
 [venues.arcus]
-enabled = true
+enabled = false
 rest_url = "https://api.arcus.xyz"
 ws_url = "wss://api.arcus.xyz/v1/ws"
 maker_fee_bps_crypto = 1.5
@@ -55,7 +55,7 @@ taker_fee_bps_rwa = 0.9
 funding_interval_h = 1.0
 
 [venues.risex]
-enabled = true
+enabled = false
 rest_url = "https://api.rise.trade"
 ws_url = "wss://ws.rise.trade/ws"
 chain_id = 4153
