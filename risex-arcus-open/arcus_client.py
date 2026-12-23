@@ -22,6 +22,7 @@ from common import (
     OrderExecutionResult,
     compute_slippage_bps,
     dec_str,
+    mono_ns,
     now_ns,
     scale_exact,
 )
@@ -34,6 +35,24 @@ GOOD_TIL_AHEAD_US = 40 * 86_400 * 1_000_000
 SIDE_MAP = {"BUY": 0, "SELL": 1}
 TIF_MAP = {"GTT": 0, "FOK": 1, "IOC": 2, "ALO": 3}
 VALID_ARCUS_ENVS = ("mainnet", "testnet")
+
+
+def _to_ns(ts_raw: Any) -> int:
+    if ts_raw is None:
+        return 0
+    try:
+        v = int(ts_raw)
+    except (TypeError, ValueError):
+        return 0
+    if v <= 0:
+        return 0
+    if v < 10**11:
+        return v * 1_000_000_000
+    if v < 10**14:
+        return v * 1_000_000
+    if v < 10**17:
+        return v * 1_000
+    return v
 
 
 def resolve_arcus_urls(env: str) -> tuple[str, str]:
@@ -232,6 +251,10 @@ class _OrderWaiter:
     order_id: str = ""
     expected_filled_qty: Decimal | None = None
     fills: list[dict[str, Any]] | None = None
+    first_fill_ts_ns: int = 0
+    first_fill_ts_estimated: bool = True
+    ack_ts_ns: int = 0
+    terminal_ts_ns: int = 0
 
     def __post_init__(self) -> None:
         if self.fills is None:
@@ -247,9 +270,9 @@ class _OrderWaiter:
 class ArcusClient:
     """
     Single-connection async Arcus WS client for:
-    - Public l2Orderbook BBO streaming for target symbols
+    - Public l2Orderbook BBO + L2 depth streaming with disconnect/invalidation tracking
     - Private orders / userFills / positions / account streaming (when credentials provided)
-    - Signed WS `post` placeOrder (IOC / ALO) & cancelOrder with exact RTT & fill tracking
+    - Signed WS `post` placeOrder (IOC / ALO) & cancelOrder with exact stage timings & fill tracking
     """
 
     def __init__(
@@ -259,6 +282,8 @@ class ArcusClient:
         on_book: Callable[[BookTop], None] | None = None,
         ws_url: str | None = None,
         fill_grace_s: float = 0.25,
+        on_book_invalidated: Callable[[str, str | None, str], None] | None = None,
+        on_private_event: Callable[[str, str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.specs = specs
         self.display_to_sym = {s.display_name: sym for sym, s in specs.items()}
@@ -271,9 +296,13 @@ class ArcusClient:
                 raise ValueError("ARCUS_API_KEY does not match ARCUS_API_SECRET public key")
         self.ws_url = ws_url or (creds.ws_url if creds else "wss://api.arcus.xyz/v1/ws")
         self.on_book = on_book
+        self.on_book_invalidated = on_book_invalidated
+        self.on_private_event = on_private_event
         self.fill_grace_s = fill_grace_s
 
         self.books: dict[str, BookTop] = {}
+        self._book_versions: dict[str, int] = {}
+        self._waiting_snapshot: set[str] = set(specs.keys())
         self.positions: dict[int, Decimal] = {}
         self.account_equity: Decimal | None = None
         self.free_collateral: Decimal | None = None
@@ -288,6 +317,24 @@ class ArcusClient:
         self._cid_to_waiter: dict[str, _OrderWaiter] = {}
         self._seen_trade_ids: set[str] = set()
         self._send_lock = asyncio.Lock()
+
+    def is_book_healthy(self, symbol: str) -> bool:
+        if not self.connected.is_set() or symbol in self._waiting_snapshot:
+            return False
+        bk = self.books.get(symbol)
+        return bk is not None and bk.valid
+
+    def _invalidate_all(self, reason: str) -> None:
+        self.books.clear()
+        self._waiting_snapshot = set(self.specs.keys())
+        if self.on_book_invalidated is not None:
+            self.on_book_invalidated("arcus", None, reason)
+
+    def _invalidate_symbol(self, sym: str, reason: str) -> None:
+        self.books.pop(sym, None)
+        self._waiting_snapshot.add(sym)
+        if self.on_book_invalidated is not None:
+            self.on_book_invalidated("arcus", sym, reason)
 
     async def start(self) -> None:
         self._stop = False
@@ -317,6 +364,7 @@ class ArcusClient:
     async def _run_loop(self) -> None:
         backoff = 0.5
         while not self._stop:
+            self._waiting_snapshot = set(self.specs.keys())
             try:
                 async with websockets.connect(
                     self.ws_url,
@@ -370,14 +418,21 @@ class ArcusClient:
             except Exception as exc:
                 self.connected.clear()
                 self._ws = None
+                self._invalidate_all("ws_disconnected")
                 if self._stop:
                     break
                 log.warning("Arcus WS disconnected: %s; reconnecting in %.1fs", exc, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 10.0)
 
-    def _handle_msg(self, msg: dict[str, Any]) -> None:
-        recv_ns = now_ns()
+    def _handle_msg(
+        self,
+        msg: dict[str, Any],
+        recv_ns: int | None = None,
+        recv_mono_ns: int | None = None,
+    ) -> None:
+        recv_wall = now_ns() if recv_ns is None else recv_ns
+        recv_mono = mono_ns() if recv_mono_ns is None else recv_mono_ns
         ch = msg.get("channel")
 
         # 1. RPC ack (no channel, integer id)
@@ -388,11 +443,13 @@ class ArcusClient:
                 return
             w = self._req_to_waiter.pop(req_id, None)
             if w is not None:
+                w.ack_ts_ns = recv_wall
                 w.ack_rtt_ms = (time.monotonic() - w.sent_monotonic) * 1000.0
                 w.ack_status = int(msg.get("status") or 0)
                 w.ack_raw = msg
                 w.ack_event.set()
                 if w.ack_status not in (200, 202):
+                    w.terminal_ts_ns = recv_wall
                     w.terminal_status = f"HTTP_{w.ack_status}"
                     w.rejection_reason = str(msg.get("error") or msg.get("message") or msg)
                     w.done_event.set()
@@ -409,11 +466,14 @@ class ArcusClient:
             bids = contents.get("bids") or []
             asks = contents.get("asks") or []
             if not bids or not asks:
+                self._invalidate_symbol(sym, "empty_side")
                 return
-            bid_p, bid_q = float(bids[0][0]), float(bids[0][1])
-            ask_p, ask_q = float(asks[0][0]), float(asks[0][1])
-            ts_raw = contents.get("timestamp")
-            exch_ts_ns = int(ts_raw) * 1_000 if ts_raw is not None and int(ts_raw) < 10**16 else int(ts_raw or 0)
+            bids_l2 = tuple((float(b[0]), float(b[1])) for b in bids[:10])
+            asks_l2 = tuple((float(a[0]), float(a[1])) for a in asks[:10])
+            bid_p, bid_q = bids_l2[0]
+            ask_p, ask_q = asks_l2[0]
+            exch_ts_ns = _to_ns(contents.get("timestamp"))
+            ver = self._book_versions.get(sym, 0) + 1
             bt = BookTop(
                 venue="arcus",
                 symbol=sym,
@@ -421,13 +481,21 @@ class ArcusClient:
                 bid_sz=bid_q,
                 ask=ask_p,
                 ask_sz=ask_q,
-                local_ts_ns=recv_ns,
+                local_ts_ns=recv_wall,
                 exch_ts_ns=exch_ts_ns,
+                mono_ts_ns=recv_mono,
+                version=ver,
+                bids=bids_l2,
+                asks=asks_l2,
             )
             if bt.valid:
+                self._waiting_snapshot.discard(sym)
+                self._book_versions[sym] = ver
                 self.books[sym] = bt
                 if self.on_book is not None:
                     self.on_book(bt)
+            else:
+                self._invalidate_symbol(sym, "invalid_or_crossed_book")
             return
 
         # 3. Private positions
@@ -462,7 +530,6 @@ class ArcusClient:
 
         # 5. Private userFills (attribute snapshot fills too if a live waiter matches clientId!)
         if ch == "userFills" and mtype in ("subscribed", "channel_data"):
-            is_snap = mtype == "subscribed" or bool(contents.get("isSnapshot"))
             fills = contents.get("fills") if isinstance(contents, dict) else contents
             if not isinstance(fills, list):
                 fills = [contents] if isinstance(contents, dict) and "tradeId" in contents else []
@@ -475,18 +542,36 @@ class ArcusClient:
                 if tid:
                     self._seen_trade_ids.add(tid)
                 cid = str(f.get("clientId") or "")
+                if self.on_private_event is not None:
+                    self.on_private_event("arcus", "fill", {
+                        "trade_id": tid,
+                        "order_id": str(f.get("orderId") or ""),
+                        "client_id": cid,
+                        "size": str(f.get("size") or "0"),
+                        "price": str(f.get("price") or "0"),
+                        "fee": str(f.get("fee") or "0"),
+                        "remaining_size": str(f.get("remainingSize") or ""),
+                        "recv_ts_ns": recv_wall,
+                    })
                 w = self._cid_to_waiter.get(cid)
                 if w is None:
                     continue
-                # Live waiter exists -> attribute even if recovered via re-subscribe snapshot
-                if is_snap or True:
-                    w.fills.append(f)
-                    if not w.order_id and f.get("orderId"):
-                        w.order_id = str(f["orderId"])
-                    rem = Decimal(str(f.get("remainingSize") or "0"))
-                    if rem == 0 or w.summed_filled_qty() >= w.requested_qty:
-                        w.terminal_status = "FILLED"
-                        w.done_event.set()
+                w.fills.append(f)
+                if w.first_fill_ts_ns == 0 and Decimal(str(f.get("size") or "0")) > 0:
+                    f_ts = _to_ns(f.get("timestamp") or f.get("createdAt"))
+                    if f_ts > 0:
+                        w.first_fill_ts_ns = f_ts
+                        w.first_fill_ts_estimated = False
+                    else:
+                        w.first_fill_ts_ns = recv_wall
+                        w.first_fill_ts_estimated = True
+                if not w.order_id and f.get("orderId"):
+                    w.order_id = str(f["orderId"])
+                rem = Decimal(str(f.get("remainingSize") or "0"))
+                if rem == 0 or w.summed_filled_qty() >= w.requested_qty:
+                    w.terminal_ts_ns = w.terminal_ts_ns or recv_wall
+                    w.terminal_status = "FILLED"
+                    w.done_event.set()
             return
 
         # 6. Private orders (attribute snapshot recentClosedOrders too if a live waiter matches!)
@@ -505,6 +590,23 @@ class ArcusClient:
                 if not isinstance(rec, dict):
                     continue
                 cid = str(rec.get("clientId") or "")
+                st = str(rec.get("status") or "").upper()
+                reason = str(
+                    rec.get("rejectionReason")
+                    or rec.get("cancelReason")
+                    or rec.get("reason")
+                    or ""
+                )
+                if self.on_private_event is not None:
+                    self.on_private_event("arcus", "order", {
+                        "order_id": str(rec.get("orderId") or ""),
+                        "client_id": cid,
+                        "status": st,
+                        "cancel_reason": reason,
+                        "original_size": str(rec.get("originalSize") or ""),
+                        "remaining_size": str(rec.get("remainingSize") or ""),
+                        "recv_ts_ns": recv_wall,
+                    })
                 w = self._cid_to_waiter.get(cid)
                 if w is None:
                     continue
@@ -517,10 +619,11 @@ class ArcusClient:
                         w.expected_filled_qty = max(Decimal("0"), orig - rem)
                     except Exception:
                         pass
-                st = str(rec.get("status") or "").upper()
                 if st in ("FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "CLOSED"):
+                    w.terminal_ts_ns = w.terminal_ts_ns or recv_wall
                     w.terminal_status = st
-                    w.rejection_reason = str(rec.get("rejectionReason") or "")
+                    if reason:
+                        w.rejection_reason = reason
                     w.done_event.set()
 
     async def place_order(
@@ -536,6 +639,9 @@ class ArcusClient:
     ) -> OrderExecutionResult:
         if self.creds is None or self.signer is None:
             raise RuntimeError("ArcusClient has no credentials configured")
+        t_enter = time.monotonic()
+        timings: dict[str, float] = {}
+        timeline_ns: dict[str, int] = {"place_enter_ns": now_ns()}
         spec = self.specs[symbol]
         side_u = side.upper()
         tif_u = tif.upper()
@@ -545,6 +651,8 @@ class ArcusClient:
             raise ValueError("Arcus mainnet expiry requires a full month plus clock margin")
         good_til_us = (ts_ns // 1_000) + GOOD_TIL_AHEAD_US
 
+        timeline_ns["sign_start_ns"] = now_ns()
+        t_sign0 = time.monotonic()
         sign_payload = self.signer.build_place_payload(
             market_id=spec.market_id,
             price=price,
@@ -559,6 +667,8 @@ class ArcusClient:
             timestamp_ns=ts_ns,
         )
         _, sig = self.signer.sign_scheme1(sign_payload)
+        timeline_ns["sign_done_ns"] = now_ns()
+        timings["sign_ms"] = round((time.monotonic() - t_sign0) * 1000.0, 3)
 
         body: dict[str, Any] = {
             "address": self.creds.address,
@@ -579,10 +689,11 @@ class ArcusClient:
         pre_pos = self.positions.get(spec.market_id, Decimal("0"))
         self._req_id += 1
         req_id = self._req_id
+        send_start = time.monotonic()
         waiter = _OrderWaiter(
             client_id=cid,
             requested_qty=quantity,
-            sent_monotonic=time.monotonic(),
+            sent_monotonic=send_start,
             ack_event=asyncio.Event(),
             done_event=asyncio.Event(),
         )
@@ -601,10 +712,20 @@ class ArcusClient:
             },
         }
         try:
+            timeline_ns["ws_send_start_ns"] = now_ns()
+            t_send0 = time.monotonic()
             await self._send_json(envelope)
+            timeline_ns["ws_send_done_ns"] = now_ns()
+            timings["send_ms"] = round((time.monotonic() - t_send0) * 1000.0, 3)
+
             if tif_u == "ALO":
                 await asyncio.wait_for(waiter.ack_event.wait(), timeout=timeout_s)
+                if waiter.ack_ts_ns:
+                    timeline_ns["ws_ack_ns"] = waiter.ack_ts_ns
+                timeline_ns["done_ns"] = now_ns()
                 status = "ACKED" if waiter.ack_status in (200, 202) else "REJECTED"
+                timings["ack_rtt_ms"] = round(waiter.ack_rtt_ms, 2)
+                timings["total_ms"] = round((time.monotonic() - t_enter) * 1000.0, 2)
                 return OrderExecutionResult(
                     venue="arcus",
                     symbol=symbol,
@@ -622,6 +743,11 @@ class ArcusClient:
                     expected_ref_price=expected_ref_price,
                     error=waiter.rejection_reason,
                     raw=waiter.ack_raw or {},
+                    exchange_status=waiter.terminal_status or status,
+                    cancel_reason=waiter.rejection_reason,
+                    terminal_basis="alo_ack",
+                    timings_ms=timings,
+                    timeline_ns=timeline_ns,
                 )
 
             timed_out = False
@@ -640,7 +766,17 @@ class ArcusClient:
                         break
                     await asyncio.sleep(0.02)
 
-            fill_rtt_ms = (time.monotonic() - waiter.sent_monotonic) * 1000.0
+            now_mono = time.monotonic()
+            if waiter.ack_ts_ns:
+                timeline_ns["ws_ack_ns"] = waiter.ack_ts_ns
+            if waiter.terminal_ts_ns:
+                timeline_ns["ws_terminal_ns"] = waiter.terminal_ts_ns
+            timeline_ns["done_ns"] = now_ns()
+            fill_rtt_ms = (now_mono - waiter.sent_monotonic) * 1000.0
+            timings["ack_rtt_ms"] = round(waiter.ack_rtt_ms, 2)
+            timings["terminal_ms"] = round(fill_rtt_ms, 2)
+            timings["total_ms"] = round((now_mono - t_enter) * 1000.0, 2)
+
             filled_qty = Decimal("0")
             notional = Decimal("0")
             fee_usd = Decimal("0")
@@ -654,22 +790,33 @@ class ArcusClient:
 
             # Cross-check against positions channel delta if timed out or fill sum disagrees with order record
             signed_dir = Decimal("1") if side_u == "BUY" else Decimal("-1")
-            pos_delta = (self.positions.get(spec.market_id, pre_pos) - pre_pos) * signed_dir
+            pos_delta_known: Decimal | None = (
+                (self.positions.get(spec.market_id, pre_pos) - pre_pos) * signed_dir
+                if self.positions_synced.is_set()
+                else None
+            )
             mismatch = (
                 waiter.expected_filled_qty is not None and filled_qty != waiter.expected_filled_qty
-            ) or (pos_delta > filled_qty and self.positions_synced.is_set())
+            ) or (pos_delta_known is not None and pos_delta_known > filled_qty)
 
             if waiter.ack_status not in (0, 200, 202) or waiter.terminal_status == "REJECTED":
                 status = "REJECTED"
-            elif timed_out or mismatch:
-                # Never silently claim UNFILLED when terminal state timed out or fills disagree with order/position!
+                terminal_basis = f"ws_reject({waiter.terminal_status or waiter.ack_status})"
+            elif timed_out:
                 status = "UNKNOWN"
+                terminal_basis = "ws_terminal_timeout"
+            elif mismatch:
+                status = "UNKNOWN"
+                terminal_basis = "ws_fill_or_pos_mismatch"
             elif filled_qty >= quantity:
                 status = "FILLED"
+                terminal_basis = "ws_fills+orders"
             elif filled_qty > 0:
                 status = "PARTIAL"
+                terminal_basis = "ws_fills+orders"
             else:
                 status = "UNFILLED"
+                terminal_basis = f"ws_orders_terminal({waiter.terminal_status or 'UNFILLED'})"
 
             slip = compute_slippage_bps(side_u, expected_ref_price, float(avg_px)) if filled_qty > 0 else 0.0
             return OrderExecutionResult(
@@ -690,6 +837,14 @@ class ArcusClient:
                 slippage_bps=slip,
                 error=waiter.rejection_reason or ("timeout_or_fill_mismatch" if status == "UNKNOWN" else ""),
                 raw=waiter.ack_raw or {},
+                exchange_status=waiter.terminal_status or status,
+                cancel_reason=waiter.rejection_reason,
+                pos_delta=pos_delta_known,
+                terminal_basis=terminal_basis,
+                first_fill_ts_ns=waiter.first_fill_ts_ns,
+                first_fill_ts_estimated=waiter.first_fill_ts_estimated,
+                timings_ms=timings,
+                timeline_ns=timeline_ns,
             )
         finally:
             self._req_to_waiter.pop(req_id, None)
