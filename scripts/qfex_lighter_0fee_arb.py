@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """0->1 验证脚本：QFEX (0-Fee 白名单 ALO 挂单) + Lighter (0-Fee 300ms Taker 立即对冲)。
 
-遵循 MonsoonQuant HFT Playbook 80/20 极简探索协议：
+遵循 MonsoonQuant HFT Playbook 与 2026-12-23 P0 执行层整改规范：
 - 严格硬编码校验 QFEX 21 标的 0-Fee 白名单（防误踩 5/2 bps 收费标的）。
-- 因果 60s 半衰期 EWMA 基差消除两所静态溢价。
-- Lighter 0ms 公开 WS 快锚防毒撤单盾（吃满 QFEX 500ms Taker Speed Bump 物理优势）。
-- QFEX 成交后立即向 Lighter 0-Fee 账户发 IOC 激进限价对冲（带 15bp 硬滑点上限与残仓对齐）。
-- 支持 `--mode shadow`（纯公开行情 + 强制 450ms 对冲延迟模拟）与 `--mode live`（强制主网双开关）。
-- 内置重启不重置的 1h ($5) / 24h ($10) 持久化硬止损，以及行情断流即撤单熔断。
+- 同一账户、同一标的串行更新仓位/差额/在途单（不同标的并发），使用 Decimal 步长计算。
+- 发单前持久化客户订单号与有符号在途数量；部分成交转入已成交仓位，仅在确认撤单/拒单后释放余量。
+- 严格区分 UNSENT / PENDING_CONFIRM / PARTIALLY_FILLED / FILLED / CANCELED / REJECTED / UNKNOWN；
+  禁止对 auth_poll_failed 或超时写入虚假成交；存在 UNKNOWN 订单时冻结该标的新增风险并优先查证原单。
+- 独立追踪真实未对冲净敞口与预计净敞口，定时风控独立触发，不依赖下一笔成交；
+  每笔 QFEX 成交（含低于最小量的尾仓）均在最小量判断前落盘留痕。
+- 独立核算两所真实损益（现金流/已实现/盯市/费用/资金费）与动态基差模型分数；
+  硬止损使用可核验账户真实损益，保留既有额度、锁定状态与历史检查点。
 
 用法示例:
   # 1. 纸面验证（纯公开行情，无需任何 API Key）
@@ -24,6 +27,7 @@ import argparse
 import asyncio
 import collections
 import dataclasses
+import enum
 import hashlib
 import hmac
 import json
@@ -37,7 +41,7 @@ import sys
 import time
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 try:
     import aiohttp
@@ -53,6 +57,8 @@ except ImportError:
 # =============================================================================
 # 1. 硬性白名单与常量
 # =============================================================================
+
+STRATEGY_VERSION = "0.2.0-p0"
 
 QFEX_ZERO_FEE_WHITELIST = frozenset({
     "USA500", "US500",
@@ -71,29 +77,49 @@ LIGHTER_BASE_URL = "https://mainnet.zklighter.elliot.ai"
 LIGHTER_DETAILS_URL = f"{LIGHTER_BASE_URL}/api/v1/orderBookDetails"
 LIGHTER_WS_URL = "wss://mainnet.zklighter.elliot.ai/stream"
 
-# 跨所别名映射（QFEX base -> Lighter symbol candidates）
 LIGHTER_SYMBOL_ALIASES: Dict[str, Tuple[str, ...]] = {
     "USA500": ("US500", "USA500", "SPX"),
     "US500": ("US500", "USA500", "SPX"),
     "US100": ("US100", "NDX"),
 }
 
+D0 = Decimal("0")
+EPS_DEC = Decimal("1e-12")
+
 
 # =============================================================================
-# 2. 数据结构与工具函数
+# 2. 工具函数与基础数据结构
 # =============================================================================
 
 def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def to_dec(val: Any) -> Decimal:
+    if isinstance(val, Decimal):
+        return val
+    return Decimal(str(val))
+
+
+def quantize_dec(value: Decimal, step: Decimal, rounding: str = ROUND_DOWN) -> Decimal:
+    if step <= D0:
+        return value
+    steps = (value / step).to_integral_value(rounding=rounding)
+    res = steps * step
+    return res.normalize() if res != D0 else D0
+
+
+def quantize_step(value: float, step: float, rounding: str = ROUND_DOWN) -> float:
+    if step <= 0:
+        return value
+    return float(quantize_dec(to_dec(value), to_dec(step), rounding=rounding))
+
+
 def canonical_base(symbol: str) -> str:
     s = symbol.strip().upper()
-    for suffix in ("-USD-PERP", "-USD", "-PERP", "USD"):
+    for suffix in ("-USD-PERP", "-USD", "-PERP"):
         if s.endswith(suffix) and len(s) > len(suffix):
-            # 保留以 USD 结尾之外的真实 ticker；对 -USD / -PERP 精确去后缀
-            if suffix != "USD":
-                return s[: -len(suffix)]
+            return s[: -len(suffix)]
     return s
 
 
@@ -114,15 +140,6 @@ def assert_qfex_whitelist(symbols: List[str]) -> List[str]:
     if not normalized:
         raise ValueError("No symbols provided")
     return normalized
-
-
-def quantize_step(value: float, step: float, rounding: str = ROUND_DOWN) -> float:
-    if step <= 0:
-        return value
-    d_val = Decimal(str(value))
-    d_step = Decimal(str(step))
-    steps = (d_val / d_step).to_integral_value(rounding=rounding)
-    return float((steps * d_step).normalize())
 
 
 def parse_book_levels(raw: Any) -> List[Tuple[float, float]]:
@@ -153,6 +170,26 @@ def parse_book_levels(raw: Any) -> List[Tuple[float, float]]:
     return out
 
 
+def normalize_epoch_ms(raw: Any) -> Optional[int]:
+    if raw is None or isinstance(raw, bool) or raw == "":
+        return None
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if v <= 0:
+        return None
+    if v >= 1e17:
+        return int(v / 1e6)
+    if v >= 1e14:
+        return int(v / 1e3)
+    if v >= 1e11:
+        return int(v)
+    if v >= 1e9:
+        return int(v * 1e3)
+    return None
+
+
 @dataclasses.dataclass
 class QfexInstrument:
     symbol: str
@@ -161,6 +198,14 @@ class QfexInstrument:
     lot_size: float
     min_qty: float
     supports_alo: bool
+
+    @property
+    def lot_size_dec(self) -> Decimal:
+        return to_dec(self.lot_size)
+
+    @property
+    def min_qty_dec(self) -> Decimal:
+        return to_dec(self.min_qty)
 
 
 @dataclasses.dataclass
@@ -174,6 +219,14 @@ class LighterMarket:
     @property
     def lot_size(self) -> float:
         return 10.0 ** (-self.size_decimals)
+
+    @property
+    def lot_size_dec(self) -> Decimal:
+        return Decimal(10) ** (-self.size_decimals)
+
+    @property
+    def min_qty_dec(self) -> Decimal:
+        return max(to_dec(self.min_base_amount), self.lot_size_dec)
 
     @property
     def tick_size(self) -> float:
@@ -215,7 +268,13 @@ class LighterOrderBook:
         self.asks.clear()
         self.ts_mono = 0.0
 
-    def apply_update(self, bids: List[Tuple[float, float]], asks: List[Tuple[float, float]], is_snapshot: bool, ts_mono: float) -> None:
+    def apply_update(
+        self,
+        bids: List[Tuple[float, float]],
+        asks: List[Tuple[float, float]],
+        is_snapshot: bool,
+        ts_mono: float,
+    ) -> None:
         if is_snapshot:
             self.bids.clear()
             self.asks.clear()
@@ -280,9 +339,133 @@ class LighterOrderBook:
             if rem_usd <= 1e-9:
                 break
         if filled_qty <= 0.0 or rem_usd > target_usd * 0.25:
-            # 前 5 档深度不足目标下单额 75% 时拒绝作为有效对冲盘口
             return None
         return filled_usd / filled_qty
+
+
+class HedgeOrderState(str, enum.Enum):
+    UNSENT = "UNSENT"
+    PENDING_CONFIRM = "PENDING_CONFIRM"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    FILLED = "FILLED"
+    CANCELED = "CANCELED"
+    REJECTED = "REJECTED"
+    UNKNOWN = "UNKNOWN"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in (HedgeOrderState.FILLED, HedgeOrderState.CANCELED, HedgeOrderState.REJECTED)
+
+    @property
+    def is_active_inflight(self) -> bool:
+        return self in (
+            HedgeOrderState.UNSENT,
+            HedgeOrderState.PENDING_CONFIRM,
+            HedgeOrderState.PARTIALLY_FILLED,
+        )
+
+
+@dataclasses.dataclass
+class InFlightHedgeOrder:
+    """持久化与内存共享的 Lighter 对冲在途单状态。买入为正，卖出为负。"""
+    client_order_index: int
+    symbol: str
+    market_id: int
+    side: str  # "BUY" | "SELL"
+    signed_requested_qty: Decimal
+    signed_filled_qty: Decimal = D0
+    status: HedgeOrderState = HedgeOrderState.UNSENT
+    ref_px: float = 0.0
+    limit_px: float = 0.0
+    decision_l_px: float = 0.0
+    trigger_q_px: float = 0.0
+    decision_edge_bps: float = 0.0
+    decision_basis_bps: float = 0.0
+    is_unwinding: bool = False
+    send_ts_ms: int = 0
+    exchange_fill_ts_ms: Optional[int] = None
+    local_confirm_ts_ms: Optional[int] = None
+    avg_fill_px: float = 0.0
+    retry_count: int = 0
+    cumulative_chase_bps: float = 0.0
+    last_info: str = ""
+    trigger_event_id: str = ""
+
+    @property
+    def sign(self) -> int:
+        return 1 if self.side == "BUY" else -1
+
+    @property
+    def signed_remaining_qty(self) -> Decimal:
+        if not self.status.is_active_inflight:
+            return D0
+        rem = self.signed_requested_qty - self.signed_filled_qty
+        if self.sign > 0:
+            return max(D0, rem)
+        return min(D0, rem)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "client_order_index": self.client_order_index,
+            "symbol": self.symbol,
+            "market_id": self.market_id,
+            "side": self.side,
+            "signed_requested_qty": str(self.signed_requested_qty),
+            "signed_filled_qty": str(self.signed_filled_qty),
+            "status": self.status.value,
+            "ref_px": self.ref_px,
+            "limit_px": self.limit_px,
+            "decision_l_px": self.decision_l_px,
+            "trigger_q_px": self.trigger_q_px,
+            "decision_edge_bps": self.decision_edge_bps,
+            "decision_basis_bps": self.decision_basis_bps,
+            "is_unwinding": self.is_unwinding,
+            "send_ts_ms": self.send_ts_ms,
+            "exchange_fill_ts_ms": self.exchange_fill_ts_ms,
+            "local_confirm_ts_ms": self.local_confirm_ts_ms,
+            "avg_fill_px": self.avg_fill_px,
+            "retry_count": self.retry_count,
+            "cumulative_chase_bps": self.cumulative_chase_bps,
+            "last_info": self.last_info,
+            "trigger_event_id": self.trigger_event_id,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "InFlightHedgeOrder":
+        return cls(
+            client_order_index=int(d["client_order_index"]),
+            symbol=str(d["symbol"]),
+            market_id=int(d["market_id"]),
+            side=str(d["side"]),
+            signed_requested_qty=to_dec(d["signed_requested_qty"]),
+            signed_filled_qty=to_dec(d.get("signed_filled_qty", "0")),
+            status=HedgeOrderState(str(d.get("status", "UNKNOWN"))),
+            ref_px=float(d.get("ref_px", 0.0)),
+            limit_px=float(d.get("limit_px", 0.0)),
+            decision_l_px=float(d.get("decision_l_px", 0.0)),
+            trigger_q_px=float(d.get("trigger_q_px", 0.0)),
+            decision_edge_bps=float(d.get("decision_edge_bps", 0.0)),
+            decision_basis_bps=float(d.get("decision_basis_bps", 0.0)),
+            is_unwinding=bool(d.get("is_unwinding", False)),
+            send_ts_ms=int(d.get("send_ts_ms", 0)),
+            exchange_fill_ts_ms=d.get("exchange_fill_ts_ms"),
+            local_confirm_ts_ms=d.get("local_confirm_ts_ms"),
+            avg_fill_px=float(d.get("avg_fill_px", 0.0)),
+            retry_count=int(d.get("retry_count", 0)),
+            cumulative_chase_bps=float(d.get("cumulative_chase_bps", 0.0)),
+            last_info=str(d.get("last_info", "")),
+            trigger_event_id=str(d.get("trigger_event_id", "")),
+        )
+
+
+@dataclasses.dataclass
+class HedgeExecResult:
+    status: HedgeOrderState
+    filled_qty: Decimal
+    avg_px: float
+    info: str
+    exchange_fill_ts_ms: Optional[int] = None
+    fill_id: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -296,12 +479,14 @@ class RestingOrder:
     decision_edge_bps: float
     decision_basis_bps: float
     placed_mono: float
+    placed_ts_ms: int = 0
     order_id: Optional[str] = None
     acked: bool = False
-    filled_qty: float = 0.0
-    exec_filled_qty: float = 0.0
+    filled_qty: Decimal = D0
+    exec_filled_qty: Decimal = D0
     pending_cancel: bool = False
     cancel_sent_mono: float = 0.0
+    cancel_req_ts_ms: Optional[int] = None
 
 
 @dataclasses.dataclass
@@ -327,19 +512,23 @@ class StrategyConfig:
     book_max_age_secs: float = 1.5
     feed_stale_cancel_secs: float = 2.5
     max_book_spread_bps: float = 15.0
-    price_ratio_tol: float = 0.02  # 0.98 < q_mid / l_mid < 1.02
+    price_ratio_tol: float = 0.02
     hedge_slippage_cap_bps: float = 15.0
+    max_retry_chase_bps: float = 15.0
+    max_hedge_retries: int = 1
     shadow_hedge_delay_secs: float = 0.45
     unhedged_halt_usd: float = 10.0
+    exposure_alert_usd: float = 10.0
+    exposure_alert_secs: float = 30.0
     stop_loss_1h_usd: float = 5.0
     stop_loss_24h_usd: float = 10.0
-    duration_secs: float = 0.0  # 0 = run until Ctrl+C
+    duration_secs: float = 0.0
     out_dir: Path = Path("audit/qfex_lighter_0fee_arb")
     seed: int = 42
 
 
 # =============================================================================
-# 3. 重启不重置的持久化硬止损器
+# 3. 持久化组件：硬止损 + 执行/去重/在途状态 + 分所损益账本 + 敞口追踪
 # =============================================================================
 
 class PersistentStopLoss:
@@ -369,7 +558,6 @@ class PersistentStopLoss:
                 if now - float(ts) <= 86400.0
             ]
         except Exception as exc:
-            # 检查点损坏按红线强制锁死，避免静默清空止损状态
             self.locked = True
             self.lock_reason = f"corrupted_stop_loss_state: {exc}"
 
@@ -411,8 +599,179 @@ class PersistentStopLoss:
         return self.locked, self.lock_reason
 
 
+class PersistentExecState:
+    """持久化两所成交去重集合、在途对冲订单与已确认仓位，防止崩溃重启后重复下单。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.seen_qfex_trade_ids: Deque[str] = collections.deque(maxlen=4096)
+        self.seen_qfex_set: Set[str] = set()
+        self.seen_lighter_fill_ids: Deque[str] = collections.deque(maxlen=4096)
+        self.seen_lighter_set: Set[str] = set()
+        self.in_flight_hedges: Dict[str, Dict[str, Any]] = {}
+        self.positions: Dict[str, Dict[str, str]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            for tid in data.get("seen_qfex_trade_ids", []):
+                s = str(tid)
+                self.seen_qfex_trade_ids.append(s)
+                self.seen_qfex_set.add(s)
+            for fid in data.get("seen_lighter_fill_ids", []):
+                s = str(fid)
+                self.seen_lighter_fill_ids.append(s)
+                self.seen_lighter_set.add(s)
+            raw_hedges = data.get("in_flight_hedges", {})
+            if isinstance(raw_hedges, dict):
+                self.in_flight_hedges = raw_hedges
+            raw_pos = data.get("positions", {})
+            if isinstance(raw_pos, dict):
+                self.positions = raw_pos
+        except Exception as exc:
+            logging.error("Failed to load exec state %s: %s", self.path, exc)
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        payload = {
+            "version": STRATEGY_VERSION,
+            "updated_at": time.time(),
+            "seen_qfex_trade_ids": list(self.seen_qfex_trade_ids),
+            "seen_lighter_fill_ids": list(self.seen_lighter_fill_ids),
+            "in_flight_hedges": self.in_flight_hedges,
+            "positions": self.positions,
+        }
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def mark_qfex_trade_seen(self, tid: str) -> bool:
+        if tid in self.seen_qfex_set:
+            return False
+        if len(self.seen_qfex_trade_ids) == self.seen_qfex_trade_ids.maxlen:
+            old = self.seen_qfex_trade_ids.popleft()
+            self.seen_qfex_set.discard(old)
+        self.seen_qfex_trade_ids.append(tid)
+        self.seen_qfex_set.add(tid)
+        self.save()
+        return True
+
+    def mark_lighter_fill_seen(self, fid: str) -> bool:
+        if fid in self.seen_lighter_set:
+            return False
+        if len(self.seen_lighter_fill_ids) == self.seen_lighter_fill_ids.maxlen:
+            old = self.seen_lighter_fill_ids.popleft()
+            self.seen_lighter_set.discard(old)
+        self.seen_lighter_fill_ids.append(fid)
+        self.seen_lighter_set.add(fid)
+        self.save()
+        return True
+
+    def upsert_hedge(self, order: InFlightHedgeOrder) -> None:
+        key = str(order.client_order_index)
+        if order.status.is_terminal:
+            self.in_flight_hedges.pop(key, None)
+        else:
+            self.in_flight_hedges[key] = order.to_dict()
+        self.save()
+
+    def update_position(self, symbol: str, q_qty: Decimal, l_qty: Decimal) -> None:
+        self.positions[symbol] = {"q_qty": str(q_qty), "l_qty": str(l_qty)}
+        self.save()
+
+
+@dataclasses.dataclass
+class VenuePositionLedger:
+    """单交易所单标的独立账本（现金流、期初/期末仓位、已实现损益、盯市、费用、资金费、划转）。"""
+    start_qty: Decimal = D0
+    start_mark_px: Optional[float] = None
+    qty: Decimal = D0
+    avg_cost: float = 0.0
+    cashflow_usd: float = 0.0  # 卖出为正、买入为负
+    realized_pnl_usd: float = 0.0
+    fees_usd: float = 0.0
+    funding_usd: float = 0.0
+    transfers_usd: float = 0.0
+    complete: bool = True
+
+    def record_fill(self, side: str, qty: Decimal, px: float, fee_usd: float = 0.0) -> None:
+        if qty <= D0 or px <= 0.0:
+            return
+        signed = qty if side == "BUY" else -qty
+        q_f = float(qty)
+        # 卖出收入为正，买入支出为负
+        self.cashflow_usd += (-q_f * px) if side == "BUY" else (q_f * px)
+        self.fees_usd += fee_usd
+
+        prev = self.qty
+        new_qty = prev + signed
+        if prev == D0 or (prev > D0 and signed > D0) or (prev < D0 and signed < D0):
+            # 同向开仓/加仓：更新加权均价
+            tot_abs = float(abs(prev) + abs(signed))
+            self.avg_cost = (
+                (float(abs(prev)) * self.avg_cost + q_f * px) / tot_abs if tot_abs > 0 else px
+            )
+        else:
+            # 反向减仓或反手：结算已实现损益
+            closed = min(abs(prev), abs(signed))
+            closed_f = float(closed)
+            if prev > D0:
+                self.realized_pnl_usd += closed_f * (px - self.avg_cost)
+            else:
+                self.realized_pnl_usd += closed_f * (self.avg_cost - px)
+            if new_qty == D0:
+                self.avg_cost = 0.0
+            elif (prev > D0 and new_qty < D0) or (prev < D0 and new_qty > D0):
+                self.avg_cost = px
+        self.qty = new_qty
+
+    def unrealized_mtm_usd(self, mark_px: Optional[float]) -> Optional[float]:
+        if self.qty == D0:
+            return 0.0
+        if mark_px is None or mark_px <= 0.0:
+            return None
+        if self.qty > D0:
+            return float(self.qty) * (mark_px - self.avg_cost)
+        return float(-self.qty) * (self.avg_cost - mark_px)
+
+    def total_pnl_usd(self, mark_px: Optional[float]) -> Optional[float]:
+        mtm = self.unrealized_mtm_usd(mark_px)
+        if mtm is None:
+            return None
+        return self.realized_pnl_usd + mtm - self.fees_usd + self.funding_usd
+
+    def snapshot(self, mark_px: Optional[float]) -> Dict[str, Any]:
+        mtm = self.unrealized_mtm_usd(mark_px)
+        tot = self.total_pnl_usd(mark_px)
+        return {
+            "start_qty": str(self.start_qty),
+            "end_qty": str(self.qty),
+            "avg_cost": round(self.avg_cost, 6),
+            "cashflow_usd": round(self.cashflow_usd, 6),
+            "realized_pnl_usd": round(self.realized_pnl_usd, 6),
+            "unrealized_mtm_usd": round(mtm, 6) if mtm is not None else None,
+            "fees_usd": round(self.fees_usd, 6),
+            "funding_usd": round(self.funding_usd, 6),
+            "transfers_usd": round(self.transfers_usd, 6),
+            "total_pnl_usd": round(tot, 6) if tot is not None else None,
+            "complete": self.complete and (tot is not None),
+        }
+
+
+@dataclasses.dataclass
+class ExposureSpell:
+    direction: str  # "LONG" | "SHORT"
+    start_ts_ms: int
+    max_usd: float
+    max_qty: Decimal
+    alerted: bool = False
+
+
 # =============================================================================
-# 4. 单标的策略状态（极简 80/20 状态机）
+# 4. 单标的策略状态（极简 80/20 + P0 串行对冲与敞口追踪）
 # =============================================================================
 
 class SymbolState:
@@ -420,6 +779,9 @@ class SymbolState:
         self.qfex = qfex
         self.lighter = lighter
         self.cfg = cfg
+
+        # 单标的串行状态锁（绝不跨网络等待持有；不同标的并发执行）
+        self.state_lock = asyncio.Lock()
 
         self.q_book = QfexBbo()
         self.l_book = LighterOrderBook()
@@ -432,11 +794,22 @@ class SymbolState:
         # Lighter 250ms 急跳滑窗: (ts_mono, mid)
         self.l_mid_window: Deque[Tuple[float, float]] = collections.deque()
 
-        # 双腿持仓与成本追踪
-        self.q_qty: float = 0.0
-        self.l_qty: float = 0.0
+        # 已确认双腿持仓（Decimal，买入为正、卖出为负）
+        self.q_qty: Decimal = D0
+        self.l_qty: Decimal = D0
         self.inv_open_mono: Optional[float] = None
-        self.avg_entry_basis_bps: float = 0.0
+
+        # 有效在途对冲单（key = client_order_index）
+        self.active_hedges: Dict[int, InFlightHedgeOrder] = {}
+
+        # 独立分所损益账本
+        self.qfex_ledger = VenuePositionLedger()
+        self.lighter_ledger = VenuePositionLedger()
+
+        # 持续净敞口与尾仓追踪
+        self.exposure_spell: Optional[ExposureSpell] = None
+        self.tail_since_ms: Optional[int] = None
+        self.risk_increasing_blocked: bool = False
 
         # 在途挂单（每侧最多 1 单）
         self.bid_order: Optional[RestingOrder] = None
@@ -451,18 +824,68 @@ class SymbolState:
         return self.qfex.symbol
 
     @property
-    def q_inv_usd(self) -> float:
-        px = self.q_book.mid if self.q_book.valid else (self.l_book.mid if self.l_book.valid else 0.0)
-        return abs(self.q_qty) * px
+    def mark_px(self) -> float:
+        if self.l_book.valid:
+            return self.l_book.mid
+        if self.q_book.valid:
+            return self.q_book.mid
+        return 0.0
 
     @property
-    def unhedged_delta_qty(self) -> float:
+    def q_inv_usd(self) -> float:
+        px = self.q_book.mid if self.q_book.valid else self.mark_px
+        return float(abs(self.q_qty)) * px
+
+    @property
+    def has_unknown_hedge(self) -> bool:
+        return any(o.status == HedgeOrderState.UNKNOWN for o in self.active_hedges.values())
+
+    @property
+    def current_net_qty(self) -> Decimal:
+        """当前净仓 = QFEX 已确认净仓 + Lighter 已确认净仓"""
         return self.q_qty + self.l_qty
 
     @property
+    def in_flight_signed_qty(self) -> Decimal:
+        """所有有效在途对冲订单的有符号剩余量"""
+        total = D0
+        for o in self.active_hedges.values():
+            if o.status.is_active_inflight:
+                total += o.signed_remaining_qty
+        return total
+
+    @property
+    def projected_net_qty(self) -> Decimal:
+        """预计净仓 = 当前净仓 + 所有有效在途订单的有符号剩余量"""
+        return self.current_net_qty + self.in_flight_signed_qty
+
+    @property
+    def unhedged_delta_qty(self) -> Decimal:
+        return self.current_net_qty
+
+    @property
     def unhedged_delta_usd(self) -> float:
-        px = self.l_book.mid if self.l_book.valid else (self.q_book.mid if self.q_book.valid else 0.0)
-        return abs(self.unhedged_delta_qty) * px
+        return float(abs(self.current_net_qty)) * self.mark_px
+
+    @property
+    def projected_unhedged_usd(self) -> float:
+        return float(abs(self.projected_net_qty)) * self.mark_px
+
+    def compute_new_hedge_target(self) -> Tuple[Optional[str], Decimal, Decimal]:
+        """按 2.1 规范计算新增对冲量。
+        返回 (hedge_side_or_None, hedge_qty_abs, raw_needed_signed)。
+        若存在 UNKNOWN 订单则拒绝发单返回 (None, D0, D0)。
+        """
+        if self.has_unknown_hedge:
+            return None, D0, D0
+        raw_needed = -self.projected_net_qty
+        if abs(raw_needed) <= EPS_DEC:
+            return None, D0, D0
+        side = "BUY" if raw_needed > D0 else "SELL"
+        qty_abs = quantize_dec(abs(raw_needed), self.lighter.lot_size_dec, ROUND_HALF_UP)
+        if qty_abs < self.lighter.min_qty_dec:
+            return None, D0, raw_needed
+        return side, qty_abs, raw_needed
 
     def books_ready(self, now_mono: float) -> bool:
         if not (self.q_book.valid and self.l_book.valid):
@@ -548,7 +971,7 @@ class SymbolState:
             return (price - l_ask_vwap) / price * 10000.0 - self.ewma_basis_bps
 
     def is_unwinding(self, side: str) -> bool:
-        return (side == "BUY" and self.q_qty < -1e-12) or (side == "SELL" and self.q_qty > 1e-12)
+        return (side == "BUY" and self.q_qty < -EPS_DEC) or (side == "SELL" and self.q_qty > EPS_DEC)
 
     def required_edge_bps(self, side: str, now_mono: float) -> float:
         if not self.is_unwinding(side):
@@ -563,26 +986,25 @@ class SymbolState:
     def compute_order_qty(self, side: str, price: float) -> float:
         if price <= 0.0:
             return 0.0
-        raw_qty = self.cfg.order_usd / price
+        raw_qty = to_dec(self.cfg.order_usd) / to_dec(price)
         if self.is_unwinding(side):
             raw_qty = min(raw_qty, abs(self.q_qty))
-        qty = quantize_step(raw_qty, self.qfex.lot_size, ROUND_DOWN)
-        if qty < self.qfex.min_qty:
-            # 减仓时允许抬升至 min_qty 避免碎仓锁死，前提是不超过 1.5 倍 order_usd
-            if self.is_unwinding(side) and self.qfex.min_qty * price <= self.cfg.order_usd * 1.5:
-                qty = self.qfex.min_qty
+        qty = quantize_dec(raw_qty, self.qfex.lot_size_dec, ROUND_DOWN)
+        if qty < self.qfex.min_qty_dec:
+            if self.is_unwinding(side) and float(self.qfex.min_qty_dec) * price <= self.cfg.order_usd * 1.5:
+                qty = self.qfex.min_qty_dec
             else:
                 return 0.0
-        return qty
+        return float(qty)
 
     def desired_quote(
         self, side: str, now_mono: float, total_inv_usd: float
     ) -> Optional[Tuple[float, float, float, bool]]:
         """返回 (price, qty, edge_bps, is_unwinding) 或 None。"""
-        if self.halted or not self.books_ready(now_mono):
+        if self.halted or self.has_unknown_hedge or not self.books_ready(now_mono):
             return None
         unwinding = self.is_unwinding(side)
-        if not unwinding and not self.warmup_done():
+        if not unwinding and (not self.warmup_done() or self.risk_increasing_blocked):
             return None
         if now_mono < self.cooldown_until[side]:
             return None
@@ -599,7 +1021,6 @@ class SymbolState:
             self.qfex.tick_size,
             ROUND_FLOOR if side == "BUY" else ROUND_CEILING,
         )
-        # 严格 ALO 不跨盘口
         if side == "BUY" and px >= self.q_book.best_ask:
             return None
         if side == "SELL" and px <= self.q_book.best_bid:
@@ -615,11 +1036,14 @@ class SymbolState:
         return px, qty, edge, unwinding
 
     def should_cancel_resting(self, order: RestingOrder, now_mono: float) -> Optional[str]:
-        """判断当前在途挂单是否应撤单（防毒恶化 / 价格偏离 >= 1 tick / 优势跌破 cancel_floor）。"""
         if order.pending_cancel:
             return None
         if self.halted:
             return "symbol_halted"
+        if self.has_unknown_hedge:
+            return "unknown_hedge_freeze"
+        if self.risk_increasing_blocked and not order.is_unwinding:
+            return "exposure_risk_blocked"
         if not self.books_ready(now_mono):
             return "book_not_ready"
 
@@ -627,16 +1051,13 @@ class SymbolState:
         if live_edge is None:
             return "no_hedge_depth"
 
-        # 1. 对冲盘口恶化护盾（>= 0.8 bps 立即撤）
         if order.decision_edge_bps - live_edge >= self.cfg.edge_deterioration_bps:
             return f"edge_deteriorated({order.decision_edge_bps:.2f}->{live_edge:.2f})"
 
-        # 2. 优势跌破撤单底线
         floor = self.cfg.close_cancel_floor_bps if order.is_unwinding else self.cfg.open_cancel_floor_bps
         if live_edge < floor:
             return f"below_cancel_floor({live_edge:.2f}<{floor:.2f})"
 
-        # 3. 盘口偏离 >= 1 tick 且满足最小重挂间隔
         bbo_px = self.q_book.best_bid if order.side == "BUY" else self.q_book.best_ask
         if abs(bbo_px - order.price) >= self.qfex.tick_size * 0.99:
             if (now_mono - order.placed_mono) * 1000.0 >= self.cfg.min_requote_ms:
@@ -738,12 +1159,12 @@ async def fetch_lighter_markets(session: Any, qfex_map: Dict[str, QfexInstrument
 
 
 # =============================================================================
-# 6. Lighter 私有执行客户端（仅 live 模式启用）
+# 6. Lighter 私有执行与查询客户端（仅 live 模式启用；绝不伪造成交）
 # =============================================================================
 
 class LighterLiveHedger:
     def __init__(self) -> None:
-        import lighter  # 延迟导入，保证 shadow 模式零私库强依赖
+        import lighter
 
         self.sdk = lighter
         self.base_url = os.environ.get("LIGHTER_BASE_URL", LIGHTER_BASE_URL)
@@ -755,6 +1176,7 @@ class LighterLiveHedger:
             account_index=self.account_index,
             api_private_keys={self.api_key_index: private_key},
         )
+        self.account_api = lighter.AccountApi(self.client.api_client)
         err = self.client.check_client()
         if err:
             raise RuntimeError(f"Lighter SignerClient check failed: {err}")
@@ -762,82 +1184,211 @@ class LighterLiveHedger:
     async def close(self) -> None:
         await self.client.close()
 
+    def _auth_token(self) -> Optional[str]:
+        token, auth_err = self.client.create_auth_token_with_expiry(api_key_index=self.api_key_index)
+        if auth_err or not token:
+            return None
+        return str(token)
+
+    async def query_order_status(self, market_id: int, cid: int) -> HedgeExecResult:
+        """通过 REST 查询指定 client_order_index 的真实终态或活跃状态，绝不凭猜测写成交。"""
+        token = self._auth_token()
+        if not token:
+            return HedgeExecResult(
+                status=HedgeOrderState.UNKNOWN,
+                filled_qty=D0,
+                avg_px=0.0,
+                info="auth_token_failed_on_query",
+            )
+        try:
+            hist = await self.client.order_api.account_inactive_orders(
+                authorization=token,
+                account_index=self.account_index,
+                limit=50,
+                market_id=market_id,
+                _request_timeout=2.0,
+            )
+            if getattr(hist, "code", None) == 200 and hist.orders:
+                for o in hist.orders:
+                    if o.client_order_index == cid and o.market_index == market_id:
+                        f_qty = to_dec(o.filled_base_amount or 0)
+                        f_quote = float(o.filled_quote_amount or 0.0)
+                        avg_px = (f_quote / float(f_qty)) if f_qty > D0 else 0.0
+                        st_raw = str(getattr(o, "status", "") or "").lower()
+                        ex_ts = normalize_epoch_ms(
+                            getattr(o, "timestamp", None)
+                            or getattr(o, "updated_at", None)
+                            or getattr(o, "created_at", None)
+                        )
+                        if st_raw == "filled":
+                            state = HedgeOrderState.FILLED
+                        elif st_raw.startswith("cancel"):
+                            state = HedgeOrderState.CANCELED
+                        elif st_raw.startswith("reject"):
+                            state = HedgeOrderState.REJECTED
+                        else:
+                            state = HedgeOrderState.FILLED if f_qty > D0 else HedgeOrderState.CANCELED
+                        return HedgeExecResult(
+                            status=state,
+                            filled_qty=f_qty,
+                            avg_px=avg_px,
+                            info=f"rest_inactive:{st_raw}",
+                            exchange_fill_ts_ms=ex_ts,
+                            fill_id=f"l_ord_{market_id}_{cid}_{st_raw}_{f_qty}",
+                        )
+        except Exception as exc:
+            return HedgeExecResult(
+                status=HedgeOrderState.UNKNOWN,
+                filled_qty=D0,
+                avg_px=0.0,
+                info=f"rest_query_err:{type(exc).__name__}",
+            )
+
+        try:
+            act = await self.client.order_api.account_active_orders(
+                authorization=token,
+                account_index=self.account_index,
+                market_id=market_id,
+                _request_timeout=2.0,
+            )
+            if getattr(act, "code", None) == 200 and act.orders:
+                for o in act.orders:
+                    if o.client_order_index == cid and o.market_index == market_id:
+                        f_qty = to_dec(o.filled_base_amount or 0)
+                        f_quote = float(o.filled_quote_amount or 0.0)
+                        avg_px = (f_quote / float(f_qty)) if f_qty > D0 else 0.0
+                        state = HedgeOrderState.PARTIALLY_FILLED if f_qty > D0 else HedgeOrderState.PENDING_CONFIRM
+                        return HedgeExecResult(
+                            status=state,
+                            filled_qty=f_qty,
+                            avg_px=avg_px,
+                            info="rest_active",
+                        )
+        except Exception as exc:
+            return HedgeExecResult(
+                status=HedgeOrderState.UNKNOWN,
+                filled_qty=D0,
+                avg_px=0.0,
+                info=f"rest_active_err:{type(exc).__name__}",
+            )
+
+        return HedgeExecResult(
+            status=HedgeOrderState.UNKNOWN,
+            filled_qty=D0,
+            avg_px=0.0,
+            info="order_not_found_yet",
+        )
+
+    async def fetch_positions(self) -> Optional[Dict[int, Decimal]]:
+        try:
+            r = await self.account_api.account(
+                by="index", value=str(self.account_index), _request_timeout=3.0
+            )
+            if getattr(r, "code", None) != 200 or not r.accounts:
+                return None
+            out: Dict[int, Decimal] = {}
+            for p in r.accounts[0].positions:
+                amt = to_dec(p.position or 0)
+                sign = 1 if int(getattr(p, "sign", 1)) >= 0 else -1
+                out[int(p.market_id)] = amt * sign
+            return out
+        except Exception as exc:
+            logging.warning("Lighter fetch_positions failed: %s", exc)
+            return None
+
     async def send_ioc_hedge(
         self,
         market: LighterMarket,
-        side: str,  # "BUY" | "SELL"
-        qty: float,
-        ref_px: float,
-        slippage_cap_bps: float,
-    ) -> Tuple[bool, float, float, str]:
-        """发送 IOC 激进限价对冲单，返回 (ok, filled_qty, avg_px, info)。"""
+        cid: int,
+        side: str,
+        qty: Decimal,
+        limit_px: float,
+    ) -> HedgeExecResult:
+        """发送 IOC 激进限价对冲单，绝不在鉴权失败或超时时伪造成交。"""
         s = self.client
         is_ask = side == "SELL"
-        slip_mult = (1.0 - slippage_cap_bps / 10000.0) if is_ask else (1.0 + slippage_cap_bps / 10000.0)
-        limit_px = ref_px * slip_mult
-
         size_int = int(
-            (Decimal(str(qty)) * (Decimal(10) ** market.size_decimals)).to_integral_value(
-                rounding=ROUND_HALF_UP
-            )
+            (qty * (Decimal(10) ** market.size_decimals)).to_integral_value(rounding=ROUND_HALF_UP)
         )
         px_int = int(
-            (Decimal(str(limit_px)) * (Decimal(10) ** market.price_decimals)).to_integral_value(
+            (to_dec(limit_px) * (Decimal(10) ** market.price_decimals)).to_integral_value(
                 rounding=ROUND_FLOOR if is_ask else ROUND_CEILING
             )
         )
         if size_int <= 0 or px_int <= 0:
-            return False, 0.0, 0.0, f"invalid_scaled_order(size={size_int},px={px_int})"
+            return HedgeExecResult(
+                status=HedgeOrderState.REJECTED,
+                filled_qty=D0,
+                avg_px=0.0,
+                info=f"invalid_scaled_order(size={size_int},px={px_int})",
+            )
 
-        cid = secrets.randbelow(2**46 - 1) + 1
-        _, resp, err = await asyncio.wait_for(
-            s.create_order(
-                market_index=market.market_id,
-                client_order_index=cid,
-                base_amount=size_int,
-                price=px_int,
-                is_ask=is_ask,
-                order_type=s.ORDER_TYPE_LIMIT,
-                time_in_force=s.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
-                reduce_only=False,
-                order_expiry=0,
-                api_key_index=self.api_key_index,
-            ),
-            timeout=3.0,
-        )
+        try:
+            _, resp, err = await asyncio.wait_for(
+                s.create_order(
+                    market_index=market.market_id,
+                    client_order_index=cid,
+                    base_amount=size_int,
+                    price=px_int,
+                    is_ask=is_ask,
+                    order_type=s.ORDER_TYPE_LIMIT,
+                    time_in_force=s.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
+                    reduce_only=False,
+                    order_expiry=0,
+                    api_key_index=self.api_key_index,
+                ),
+                timeout=3.0,
+            )
+        except Exception as exc:
+            # 提交阶段超时/断线 -> 结果未知，严禁视作拒单重发
+            return HedgeExecResult(
+                status=HedgeOrderState.UNKNOWN,
+                filled_qty=D0,
+                avg_px=0.0,
+                info=f"submit_exception:{type(exc).__name__}",
+            )
+
         if err or not resp or getattr(resp, "code", None) != 200:
-            return False, 0.0, 0.0, f"submit_err={err} code={getattr(resp, 'code', None)}"
+            code = getattr(resp, "code", None)
+            # 明确的同步 HTTP/业务拒单码
+            if code is not None and 400 <= int(code) < 500:
+                return HedgeExecResult(
+                    status=HedgeOrderState.REJECTED,
+                    filled_qty=D0,
+                    avg_px=0.0,
+                    info=f"submit_rejected:code={code}",
+                )
+            return HedgeExecResult(
+                status=HedgeOrderState.UNKNOWN,
+                filled_qty=D0,
+                avg_px=0.0,
+                info=f"submit_unconfirmed:code={code}",
+            )
 
-        # 轮询 inactive orders 获取真实成交均价与成交量（最长 3s，覆盖 300ms 固定延迟）
-        token, auth_err = s.create_auth_token_with_expiry(api_key_index=self.api_key_index)
-        if auth_err or not token:
-            return True, qty, ref_px, "ack_ok_but_auth_poll_failed"
-
+        # 轮询 REST 历史订单获取真实终态（覆盖 300ms 延迟）；若鉴权失败或超时一律标 UNKNOWN
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             await asyncio.sleep(0.15)
-            try:
-                hist = await s.order_api.account_inactive_orders(
-                    authorization=token,
-                    account_index=self.account_index,
-                    limit=20,
-                    market_id=market.market_id,
-                    _request_timeout=2.0,
+            res = await self.query_order_status(market.market_id, cid)
+            if res.status.is_terminal:
+                return res
+            if res.info == "auth_token_failed_on_query":
+                return HedgeExecResult(
+                    status=HedgeOrderState.UNKNOWN,
+                    filled_qty=D0,
+                    avg_px=0.0,
+                    info="ack_ok_but_auth_poll_failed",
                 )
-                if getattr(hist, "code", None) == 200 and hist.orders:
-                    for o in hist.orders:
-                        if o.client_order_index == cid and o.market_index == market.market_id:
-                            f_qty = float(o.filled_base_amount or 0.0)
-                            f_quote = float(o.filled_quote_amount or 0.0)
-                            avg_px = (f_quote / f_qty) if f_qty > 0 else ref_px
-                            return f_qty > 0, f_qty, avg_px, f"status={o.status}"
-            except Exception:
-                continue
-        return False, 0.0, 0.0, "hedge_poll_timeout_3s"
+        return HedgeExecResult(
+            status=HedgeOrderState.UNKNOWN,
+            filled_qty=D0,
+            avg_px=0.0,
+            info="hedge_poll_timeout_3s",
+        )
 
 
 # =============================================================================
-# 7. 主引擎（Shadow / Live 双模）
+# 7. 主引擎（Shadow / Live 双模 + P0 串行对冲、敞口、真实损益与止损）
 # =============================================================================
 
 class QfexLighterArbEngine:
@@ -859,28 +1410,64 @@ class QfexLighterArbEngine:
         )
         self.stop_loss.assert_unlocked()
 
+        self.exec_state = PersistentExecState(self.cfg.out_dir / f"exec_state_{cfg.mode}.json")
+        self._restore_persisted_state()
+
         self.qfex_trade_ws: Any = None
         self.qfex_authenticated = False
         self.sub_order_responses = False
         self.sub_balances = False
         self.sub_positions = False
-        self.seen_trade_ids: set[str] = set()
-        self._seen_trade_order: Deque[str] = collections.deque()
-        self.lighter_hedger: Optional[LighterLiveHedger] = None
+        self.lighter_hedger: Optional[Any] = None
         self.qfex_mds_connected = False
         self.lighter_ws_connected = False
 
-        # 统计指标
+        # 统计与损益追踪
         self.fill_count = 0
+        self.qfex_fill_count = 0
         self.realized_spreads_bps: List[float] = []
-        self.hedge_latencies_ms: List[float] = []
+        self.send_to_exchange_ms: List[int] = []
+        self.exchange_to_confirm_ms: List[int] = []
+        self.total_confirm_ms: List[int] = []
         self.slippages_bps: List[float] = []
-        self.cum_pnl_usd = 0.0
-        self.peak_pnl_usd = 0.0
-        self.max_dd_usd = 0.0
+        self.last_account_pnl_usd: float = 0.0
+        self.cum_model_pnl_usd: float = 0.0
+        self.peak_account_pnl_usd: float = 0.0
+        self.max_dd_usd: float = 0.0
         self.shield_cancels = 0
         self.order_seq = 0
-        self._hedge_tasks: set[asyncio.Task[Any]] = set()
+        self._hedge_tasks: Set[asyncio.Task[Any]] = set()
+
+    def _restore_persisted_state(self) -> None:
+        """重启恢复：加载持久化仓位与未完结在途对冲单。存在未完结在途单时冻结该标的新增风险等待核对。"""
+        for sym, pos in self.exec_state.positions.items():
+            st = self.states.get(sym)
+            if st is None:
+                continue
+            st.q_qty = to_dec(pos.get("q_qty", "0"))
+            st.l_qty = to_dec(pos.get("l_qty", "0"))
+            st.qfex_ledger.start_qty = st.q_qty
+            st.qfex_ledger.qty = st.q_qty
+            st.lighter_ledger.start_qty = st.l_qty
+            st.lighter_ledger.qty = st.l_qty
+
+        for raw in self.exec_state.in_flight_hedges.values():
+            try:
+                order = InFlightHedgeOrder.from_dict(raw)
+            except Exception:
+                continue
+            st = self.states.get(order.symbol)
+            if st is None or order.status.is_terminal:
+                continue
+            # 崩溃前已发出但未确认终态的单子，重启后一律先置为 UNKNOWN，禁止重复发单
+            order.status = HedgeOrderState.UNKNOWN
+            order.last_info = "recovered_after_restart_needs_reconcile"
+            st.active_hedges[order.client_order_index] = order
+            st.risk_increasing_blocked = True
+            logging.warning(
+                "Recovered unresolved hedge cid=%s on %s; freezing new risk until reconciled",
+                order.client_order_index, order.symbol,
+            )
 
     def qfex_trade_ready(self) -> bool:
         if self.cfg.mode != "live":
@@ -892,16 +1479,6 @@ class QfexLighterArbEngine:
             and self.sub_positions
         )
 
-    def _mark_trade_id_seen(self, tid: str) -> bool:
-        if tid in self.seen_trade_ids:
-            return False
-        self.seen_trade_ids.add(tid)
-        self._seen_trade_order.append(tid)
-        while len(self._seen_trade_order) > 4096:
-            old = self._seen_trade_order.popleft()
-            self.seen_trade_ids.discard(old)
-        return True
-
     def total_inv_usd(self) -> float:
         return sum(st.q_inv_usd for st in self.states.values())
 
@@ -910,12 +1487,161 @@ class QfexLighterArbEngine:
         base = canonical_base(sym).lower()
         return f"qf_{base}_{now_ms()}_{self.order_seq}"
 
+    def _next_lighter_cid(self) -> int:
+        return secrets.randbelow(2**46 - 1) + 1
+
     def _append_ledger(self, record: Dict[str, Any]) -> None:
+        record.setdefault("strategy_version", STRATEGY_VERSION)
         line = json.dumps(record, ensure_ascii=False)
         with self.ledger_path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+
+    def _book_telemetry(self, st: SymbolState) -> Dict[str, Any]:
+        now_m = time.monotonic()
+        return {
+            "q_bid": st.q_book.best_bid,
+            "q_ask": st.q_book.best_ask,
+            "q_book_age_ms": round((now_m - st.q_book.ts_mono) * 1000.0, 1) if st.q_book.ts_mono > 0 else None,
+            "l_bid": st.l_book.best_bid,
+            "l_ask": st.l_book.best_ask,
+            "l_book_age_ms": round((now_m - st.l_book.ts_mono) * 1000.0, 1) if st.l_book.ts_mono > 0 else None,
+        }
+
+    # -------------------------------------------------------------------------
+    # 独立账户损益核算与止损（2.4）
+    # -------------------------------------------------------------------------
+
+    def compute_account_pnl(self) -> Tuple[Optional[float], bool]:
+        """汇总所有标的的两所真实损益（已实现 + 盯市 - 费用 + 资金费），绝不混入动态基差分数。"""
+        total = 0.0
+        reliable = True
+        for st in self.states.values():
+            if st.has_unknown_hedge:
+                reliable = False
+            q_mark = st.q_book.mid if st.q_book.valid else None
+            l_mark = st.l_book.mid if st.l_book.valid else None
+            qp = st.qfex_ledger.total_pnl_usd(q_mark)
+            lp = st.lighter_ledger.total_pnl_usd(l_mark)
+            if qp is None or lp is None:
+                reliable = False
+                continue
+            total += qp + lp
+        return (total if reliable else None), reliable
+
+    async def _update_account_stop_loss(self) -> None:
+        acct_pnl, reliable = self.compute_account_pnl()
+        if not reliable or acct_pnl is None:
+            for st in self.states.values():
+                if st.has_unknown_hedge or (st.current_net_qty != D0 and st.mark_px <= 0.0):
+                    st.risk_increasing_blocked = True
+            return
+
+        delta = acct_pnl - self.last_account_pnl_usd
+        self.last_account_pnl_usd = acct_pnl
+        self.peak_account_pnl_usd = max(self.peak_account_pnl_usd, acct_pnl)
+        self.max_dd_usd = max(self.max_dd_usd, self.peak_account_pnl_usd - acct_pnl)
+
+        if abs(delta) > 1e-9:
+            locked, reason = self.stop_loss.record_pnl(delta)
+            if locked:
+                logging.critical("HARD STOP-LOSS TRIPPED (account PnL): %s", reason)
+                self._append_ledger({
+                    "record_type": "stop_loss_tripped",
+                    "ts_ms": now_ms(),
+                    "mode": self.cfg.mode,
+                    "reason": reason,
+                    "account_pnl_usd": round(acct_pnl, 6),
+                })
+                await self.cancel_all_qfex(reason)
+                self.stop_event.set()
+
+    # -------------------------------------------------------------------------
+    # 持续净敞口与尾仓风控（2.3）
+    # -------------------------------------------------------------------------
+
+    async def evaluate_exposure(self, st: SymbolState, reason_trigger: str) -> None:
+        """在成交/撤单/拒单/超时/断流/定时检查时重算净敞口，超限独立触发告警与风险阻断。"""
+        ts = now_ms()
+        net_qty = st.current_net_qty
+        net_usd = st.unhedged_delta_usd
+        proj_usd = st.projected_unhedged_usd
+        abs_net = abs(net_qty)
+
+        # 尾仓计时
+        if abs_net > EPS_DEC and abs_net < st.lighter.min_qty_dec:
+            if st.tail_since_ms is None:
+                st.tail_since_ms = ts
+        else:
+            st.tail_since_ms = None
+
+        threshold_usd = self.cfg.exposure_alert_usd
+        if net_usd >= threshold_usd:
+            direction = "LONG" if net_qty > D0 else "SHORT"
+            if st.exposure_spell is None or st.exposure_spell.direction != direction:
+                st.exposure_spell = ExposureSpell(
+                    direction=direction,
+                    start_ts_ms=ts,
+                    max_usd=net_usd,
+                    max_qty=abs_net,
+                    alerted=False,
+                )
+            else:
+                st.exposure_spell.max_usd = max(st.exposure_spell.max_usd, net_usd)
+                st.exposure_spell.max_qty = max(st.exposure_spell.max_qty, abs_net)
+
+            dur_ms = ts - st.exposure_spell.start_ts_ms
+            uncovered_breach = proj_usd >= threshold_usd or st.has_unknown_hedge
+            duration_breach = dur_ms >= int(self.cfg.exposure_alert_secs * 1000)
+            if uncovered_breach or duration_breach:
+                st.risk_increasing_blocked = True
+                # 撤销同向增加风险的挂单
+                if st.bid_order is not None and not st.bid_order.is_unwinding:
+                    await self.cancel_qfex_order(st, "BUY", f"exposure_block:{reason_trigger}")
+                if st.ask_order is not None and not st.ask_order.is_unwinding:
+                    await self.cancel_qfex_order(st, "SELL", f"exposure_block:{reason_trigger}")
+
+                if not st.exposure_spell.alerted:
+                    st.exposure_spell.alerted = True
+                    logging.warning(
+                        "[EXPOSURE ALERT] %s dir=%s net_qty=%s net_usd=$%.2f proj_usd=$%.2f dur=%dms trigger=%s",
+                        st.symbol, direction, net_qty, net_usd, proj_usd, dur_ms, reason_trigger,
+                    )
+                    self._append_ledger({
+                        "record_type": "exposure_alert",
+                        "ts_ms": ts,
+                        "mode": self.cfg.mode,
+                        "symbol": st.symbol,
+                        "direction": direction,
+                        "net_qty": str(net_qty),
+                        "net_usd": round(net_usd, 4),
+                        "in_flight_qty": str(st.in_flight_signed_qty),
+                        "projected_net_usd": round(proj_usd, 4),
+                        "start_ts_ms": st.exposure_spell.start_ts_ms,
+                        "duration_ms": dur_ms,
+                        "max_usd": round(st.exposure_spell.max_usd, 4),
+                        "trigger": reason_trigger,
+                        "has_unknown_hedge": st.has_unknown_hedge,
+                    })
+        else:
+            if st.exposure_spell is not None:
+                dur_ms = ts - st.exposure_spell.start_ts_ms
+                self._append_ledger({
+                    "record_type": "exposure_closed",
+                    "ts_ms": ts,
+                    "mode": self.cfg.mode,
+                    "symbol": st.symbol,
+                    "direction": st.exposure_spell.direction,
+                    "start_ts_ms": st.exposure_spell.start_ts_ms,
+                    "duration_ms": dur_ms,
+                    "max_usd": round(st.exposure_spell.max_usd, 4),
+                    "max_qty": str(st.exposure_spell.max_qty),
+                    "end_reason": reason_trigger,
+                })
+                st.exposure_spell = None
+            if not st.has_unknown_hedge and not st.halted:
+                st.risk_increasing_blocked = False
 
     # -------------------------------------------------------------------------
     # QFEX 下单 / 撤单抽象（Shadow 与 Live 统一出口）
@@ -935,6 +1661,7 @@ class QfexLighterArbEngine:
             decision_edge_bps=edge_bps,
             decision_basis_bps=st.ewma_basis_bps or 0.0,
             placed_mono=time.monotonic(),
+            placed_ts_ms=now_ms(),
         )
         if side == "BUY":
             st.bid_order = order
@@ -968,6 +1695,7 @@ class QfexLighterArbEngine:
             return
         order.pending_cancel = True
         order.cancel_sent_mono = time.monotonic()
+        order.cancel_req_ts_ms = now_ms()
         if "jump" in reason or "deteriorated" in reason:
             self.shield_cancels += 1
 
@@ -986,7 +1714,6 @@ class QfexLighterArbEngine:
             except Exception as exc:
                 logging.warning("cancel_order send failed for %s: %s", order.client_order_id, exc)
         else:
-            # Shadow 模式 0ms 撤单直接清除模拟挂单
             if side == "BUY":
                 st.bid_order = None
             else:
@@ -1006,139 +1733,440 @@ class QfexLighterArbEngine:
             st.ask_order = None
 
     # -------------------------------------------------------------------------
-    # 成交触发 Lighter 立即对冲
+    # P0 串行对冲状态机（2.1 & 2.2）
     # -------------------------------------------------------------------------
 
-    def _spawn_hedge(self, st: SymbolState, order: RestingOrder, fill_qty: float, fill_px: float) -> None:
-        task = asyncio.create_task(self._execute_hedge(st, order, fill_qty, fill_px))
+    def _spawn_hedge(
+        self,
+        st: SymbolState,
+        order: RestingOrder,
+        fill_qty: Decimal,
+        fill_px: float,
+        trade_id: Optional[str] = None,
+    ) -> None:
+        task = asyncio.create_task(
+            self.on_qfex_fill_and_maybe_hedge(st, order, fill_qty, fill_px, trade_id=trade_id)
+        )
         self._hedge_tasks.add(task)
         task.add_done_callback(self._hedge_tasks.discard)
 
-    async def _execute_hedge(
-        self, st: SymbolState, order: RestingOrder, fill_qty: float, fill_px: float
-    ) -> None:
-        # 1. 更新 QFEX 持仓
-        signed_q = fill_qty if order.side == "BUY" else -fill_qty
-        prev_q = st.q_qty
-        st.q_qty += signed_q
-        if abs(prev_q) <= 1e-12 and abs(st.q_qty) > 1e-12:
-            st.inv_open_mono = time.monotonic()
-        elif abs(st.q_qty) <= 1e-12:
-            st.inv_open_mono = None
+    async def on_qfex_fill_and_maybe_hedge(
+        self,
+        st: SymbolState,
+        order: RestingOrder,
+        fill_qty: Decimal,
+        fill_px: float,
+        trade_id: Optional[str] = None,
+    ) -> Optional[InFlightHedgeOrder]:
+        """同一标的单入口：串行记账 QFEX 成交 -> 落盘留痕 -> 计算扣减在途后的新增对冲量 -> 持久化在途单 -> 锁外发单。"""
+        hedge_order: Optional[InFlightHedgeOrder] = None
+        fill_ts_ms = now_ms()
+        event_id = trade_id or f"qfill_{order.client_order_id}_{fill_ts_ms}"
 
-        # 2. 计算含精度残仓对齐后的 Lighter 目标对冲量（目标 l_qty == -q_qty）
-        target_delta = -(st.q_qty + st.l_qty)
-        hedge_side = "BUY" if target_delta > 0 else "SELL"
-        raw_hedge_qty = abs(target_delta)
-        hedge_qty = quantize_step(raw_hedge_qty, st.lighter.lot_size, ROUND_HALF_UP)
+        async with st.state_lock:
+            pre_q = st.q_qty
+            pre_l = st.l_qty
+            signed_q = fill_qty if order.side == "BUY" else -fill_qty
+            st.q_qty += signed_q
+            st.qfex_ledger.record_fill(order.side, fill_qty, fill_px, fee_usd=0.0)
+            self.qfex_fill_count += 1
 
-        send_ts_ms = now_ms()
-        decision_l_px = (
-            st.l_book.vwap_for_usd(hedge_side, fill_qty * fill_px)
-            or (st.l_book.best_ask if hedge_side == "BUY" else st.l_book.best_bid)
-        )
+            if abs(pre_q) <= EPS_DEC and abs(st.q_qty) > EPS_DEC:
+                st.inv_open_mono = time.monotonic()
+            elif abs(st.q_qty) <= EPS_DEC:
+                st.inv_open_mono = None
 
-        if hedge_qty < max(st.lighter.min_base_amount, st.lighter.lot_size):
-            # 碎仓未达 Lighter 最小下单量，留待下次合并抹平
-            logging.info("Residual below Lighter min_qty for %s: delta=%.6f", st.symbol, target_delta)
-            return
+            self.exec_state.update_position(st.symbol, st.q_qty, st.l_qty)
 
+            hedge_side, hedge_qty, raw_needed = st.compute_new_hedge_target()
+            in_flight_before = st.in_flight_signed_qty
+            projected_before = st.projected_net_qty
+
+            # 每笔 QFEX 成交在最小数量判断前必须落盘留痕（2.3）
+            tail_wait_ms = (fill_ts_ms - st.tail_since_ms) if st.tail_since_ms is not None else 0
+            q_rec: Dict[str, Any] = {
+                "record_type": "qfex_fill",
+                "ts_ms": fill_ts_ms,
+                "mode": self.cfg.mode,
+                "symbol": st.symbol,
+                "event_id": event_id,
+                "qfex_client_order_id": order.client_order_id,
+                "qfex_order_id": order.order_id,
+                "qfex_trade_id": trade_id,
+                "order_placed_ts_ms": order.placed_ts_ms,
+                "cancel_req_ts_ms": order.cancel_req_ts_ms,
+                "side": order.side,
+                "is_unwinding": order.is_unwinding,
+                "qfex_fill_px": fill_px,
+                "qfex_fill_qty": str(fill_qty),
+                "pre_q_qty": str(pre_q),
+                "post_q_qty": str(st.q_qty),
+                "l_qty": str(pre_l),
+                "in_flight_rem_qty": str(in_flight_before),
+                "projected_net_qty": str(projected_before),
+                "ewma_basis_bps": round(order.decision_basis_bps, 4),
+                "pre_edge_bps": round(order.decision_edge_bps, 4),
+                "tail_wait_ms": tail_wait_ms,
+                "remaining_unhedged_usd": round(st.unhedged_delta_usd, 4),
+                **self._book_telemetry(st),
+            }
+
+            if st.has_unknown_hedge:
+                q_rec["hedge_action"] = "blocked_unknown_hedge"
+                self._append_ledger(q_rec)
+            elif hedge_side is None or hedge_qty <= D0:
+                q_rec["hedge_action"] = "below_min_qty_or_covered"
+                q_rec["raw_needed_qty"] = str(raw_needed)
+                self._append_ledger(q_rec)
+            else:
+                cid = self._next_lighter_cid()
+                ref_px = st.l_book.best_ask if hedge_side == "BUY" else st.l_book.best_bid
+                if ref_px <= 0.0:
+                    ref_px = fill_px
+                decision_l_px = (
+                    st.l_book.vwap_for_usd(hedge_side, float(hedge_qty) * fill_px) or ref_px
+                )
+                slip_mult = (
+                    (1.0 + self.cfg.hedge_slippage_cap_bps / 10000.0)
+                    if hedge_side == "BUY"
+                    else (1.0 - self.cfg.hedge_slippage_cap_bps / 10000.0)
+                )
+                limit_px = ref_px * slip_mult
+                signed_req = hedge_qty if hedge_side == "BUY" else -hedge_qty
+
+                hedge_order = InFlightHedgeOrder(
+                    client_order_index=cid,
+                    symbol=st.symbol,
+                    market_id=st.lighter.market_id,
+                    side=hedge_side,
+                    signed_requested_qty=signed_req,
+                    signed_filled_qty=D0,
+                    status=HedgeOrderState.UNSENT,
+                    ref_px=ref_px,
+                    limit_px=limit_px,
+                    decision_l_px=decision_l_px,
+                    trigger_q_px=fill_px,
+                    decision_edge_bps=order.decision_edge_bps,
+                    decision_basis_bps=order.decision_basis_bps,
+                    is_unwinding=order.is_unwinding,
+                    send_ts_ms=now_ms(),
+                    trigger_event_id=event_id,
+                )
+                # 发单前先登记并持久化客户订单号与有符号在途数量
+                st.active_hedges[cid] = hedge_order
+                self.exec_state.upsert_hedge(hedge_order)
+
+                q_rec["hedge_action"] = "dispatched"
+                q_rec["lighter_cid"] = cid
+                q_rec["hedge_side"] = hedge_side
+                q_rec["hedge_qty"] = str(hedge_qty)
+                self._append_ledger(q_rec)
+
+        await self.evaluate_exposure(st, "qfex_fill")
+
+        if hedge_order is not None:
+            await self._dispatch_hedge_order(st, hedge_order)
+        return hedge_order
+
+    async def _dispatch_hedge_order(self, st: SymbolState, hedge: InFlightHedgeOrder) -> None:
+        """在锁外发送 Lighter 对冲单，收到回执后再通过单一串行入口更新状态。"""
+        async with st.state_lock:
+            if hedge.status == HedgeOrderState.UNSENT:
+                hedge.status = HedgeOrderState.PENDING_CONFIRM
+                hedge.send_ts_ms = now_ms()
+                self.exec_state.upsert_hedge(hedge)
+
+        qty_abs = abs(hedge.signed_requested_qty)
         if self.cfg.mode == "shadow":
-            # 强制等待 450ms（Lighter 300ms 账户延迟 + 150ms 回报/网络）再去读当时最新盘口
             await asyncio.sleep(self.cfg.shadow_hedge_delay_secs)
-            fill_ts_ms = now_ms()
+            ex_ts = now_ms()
             hedge_px = (
-                st.l_book.vwap_for_usd(hedge_side, hedge_qty * fill_px)
-                or (st.l_book.best_ask if hedge_side == "BUY" else st.l_book.best_bid)
+                st.l_book.vwap_for_usd(hedge.side, float(qty_abs) * hedge.trigger_q_px)
+                or (st.l_book.best_ask if hedge.side == "BUY" else st.l_book.best_bid)
+                or hedge.decision_l_px
+                or hedge.trigger_q_px
             )
-            if hedge_px <= 0.0:
-                hedge_px = decision_l_px or fill_px
-            filled_hedge_qty = hedge_qty
-            ok = True
-            info = "shadow_450ms_vwap"
+            res = HedgeExecResult(
+                status=HedgeOrderState.FILLED,
+                filled_qty=qty_abs,
+                avg_px=hedge_px,
+                info="shadow_450ms_vwap",
+                exchange_fill_ts_ms=ex_ts,
+                fill_id=f"shadow_{hedge.client_order_index}",
+            )
         else:
             assert self.lighter_hedger is not None
-            ref_px = st.l_book.best_ask if hedge_side == "BUY" else st.l_book.best_bid
-            if ref_px <= 0.0:
-                ref_px = fill_px
-            ok, filled_hedge_qty, hedge_px, info = await self.lighter_hedger.send_ioc_hedge(
-                st.lighter, hedge_side, hedge_qty, ref_px, self.cfg.hedge_slippage_cap_bps
+            res = await self.lighter_hedger.send_ioc_hedge(
+                st.lighter, hedge.client_order_index, hedge.side, qty_abs, hedge.limit_px
             )
-            if not ok and st.unhedged_delta_usd > self.cfg.unhedged_halt_usd:
-                # 首次失败则重试一次对冲
-                logging.warning("Lighter hedge retry for %s (%s)", st.symbol, info)
-                ref_px2 = st.l_book.best_ask if hedge_side == "BUY" else st.l_book.best_bid
-                ok, filled_hedge_qty, hedge_px, info = await self.lighter_hedger.send_ioc_hedge(
-                    st.lighter, hedge_side, hedge_qty, ref_px2 or ref_px, self.cfg.hedge_slippage_cap_bps
-                )
-            fill_ts_ms = now_ms()
 
-        if ok and filled_hedge_qty > 0:
-            st.l_qty += filled_hedge_qty if hedge_side == "BUY" else -filled_hedge_qty
-        elif st.unhedged_delta_usd > self.cfg.unhedged_halt_usd:
-            st.halted = True
-            st.halt_reason = f"unhedged_delta_exceeded(${st.unhedged_delta_usd:.2f}, {info})"
-            logging.error("HALTING %s: %s", st.symbol, st.halt_reason)
-            await self.cancel_qfex_order(st, "BUY", st.halt_reason)
-            await self.cancel_qfex_order(st, "SELL", st.halt_reason)
-
-        # 3. 核算单腿去基差实现收益与滑点
-        basis = order.decision_basis_bps
-        if order.side == "BUY":
-            # QFEX 买、Lighter 卖
-            realized_spread_bps = (hedge_px - fill_px) / fill_px * 10000.0 + basis
-            slip_bps = ((decision_l_px - hedge_px) / decision_l_px * 10000.0) if decision_l_px > 0 else 0.0
-        else:
-            # QFEX 卖、Lighter 买
-            realized_spread_bps = (fill_px - hedge_px) / fill_px * 10000.0 - basis
-            slip_bps = ((hedge_px - decision_l_px) / decision_l_px * 10000.0) if decision_l_px > 0 else 0.0
-
-        notional_usd = fill_qty * fill_px
-        leg_pnl_usd = notional_usd * (realized_spread_bps / 10000.0)
-        latency_ms = fill_ts_ms - send_ts_ms
-
-        self.fill_count += 1
-        self.realized_spreads_bps.append(realized_spread_bps)
-        self.hedge_latencies_ms.append(latency_ms)
-        self.slippages_bps.append(slip_bps)
-        self.cum_pnl_usd += leg_pnl_usd
-        self.peak_pnl_usd = max(self.peak_pnl_usd, self.cum_pnl_usd)
-        self.max_dd_usd = max(self.max_dd_usd, self.peak_pnl_usd - self.cum_pnl_usd)
-
-        rec = {
-            "ts_ms": fill_ts_ms,
-            "mode": self.cfg.mode,
-            "symbol": st.symbol,
-            "side": order.side,
-            "is_unwinding": order.is_unwinding,
-            "ewma_basis_bps": round(basis, 4),
-            "pre_edge_bps": round(order.decision_edge_bps, 4),
-            "qfex_fill_px": fill_px,
-            "qfex_fill_qty": fill_qty,
-            "lighter_hedge_send_ts": send_ts_ms,
-            "lighter_hedge_fill_ts": fill_ts_ms,
-            "hedge_latency_ms": latency_ms,
-            "lighter_hedge_px": round(hedge_px, 6),
-            "lighter_hedge_qty": filled_hedge_qty,
-            "realized_spread_bps": round(realized_spread_bps, 4),
-            "slippage_vs_decision_bps": round(slip_bps, 4),
-            "unhedged_delta_usd": round(st.unhedged_delta_usd, 4),
-            "realized_pnl_usd": round(leg_pnl_usd, 6),
-            "hedge_info": info,
-        }
-        self._append_ledger(rec)
-        logging.info(
-            "[FILL #%d] %s %s unwind=%s q_px=%.4f l_px=%.4f spread=%.2fbp slip=%.2fbp lat=%dms pnl=$%.4f",
-            self.fill_count, st.symbol, order.side, order.is_unwinding,
-            fill_px, hedge_px, realized_spread_bps, slip_bps, latency_ms, leg_pnl_usd,
+        await self.apply_lighter_hedge_update(
+            st,
+            cid=hedge.client_order_index,
+            status=res.status,
+            filled_qty=res.filled_qty,
+            avg_px=res.avg_px,
+            info=res.info,
+            exchange_fill_ts_ms=res.exchange_fill_ts_ms,
+            fill_id=res.fill_id,
+            is_cumulative=True,
         )
 
-        # 4. 持久化硬止损检查
-        locked, reason = self.stop_loss.record_pnl(leg_pnl_usd)
-        if locked:
-            logging.critical("HARD STOP-LOSS TRIPPED: %s", reason)
-            await self.cancel_all_qfex(reason)
-            self.stop_event.set()
+    async def apply_lighter_hedge_update(
+        self,
+        st: SymbolState,
+        cid: int,
+        status: HedgeOrderState,
+        filled_qty: Decimal,
+        avg_px: float,
+        info: str = "",
+        exchange_fill_ts_ms: Optional[int] = None,
+        fill_id: Optional[str] = None,
+        is_cumulative: bool = True,
+    ) -> None:
+        """统一去重入口（Lighter 私有流与 REST 轮询共用）：部分成交转仓位、终态释放余量、UNKNOWN 冻结查证。"""
+        confirm_ts_ms = now_ms()
+        retry_order: Optional[InFlightHedgeOrder] = None
+
+        async with st.state_lock:
+            hedge = st.active_hedges.get(cid)
+            if hedge is None:
+                return
+
+            if fill_id and not self.exec_state.mark_lighter_fill_seen(fill_id):
+                return
+
+            pre_l = st.l_qty
+            prev_filled_abs = abs(hedge.signed_filled_qty)
+            if is_cumulative:
+                new_filled_abs = max(prev_filled_abs, min(abs(hedge.signed_requested_qty), max(D0, filled_qty)))
+            else:
+                new_filled_abs = min(abs(hedge.signed_requested_qty), prev_filled_abs + max(D0, filled_qty))
+            delta_abs = new_filled_abs - prev_filled_abs
+
+            if delta_abs > EPS_DEC and avg_px > 0.0:
+                signed_delta = delta_abs if hedge.side == "BUY" else -delta_abs
+                hedge.signed_filled_qty += signed_delta
+                hedge.avg_fill_px = avg_px
+                st.l_qty += signed_delta
+                st.lighter_ledger.record_fill(hedge.side, delta_abs, avg_px, fee_usd=0.0)
+                self.exec_state.update_position(st.symbol, st.q_qty, st.l_qty)
+
+            hedge.status = status
+            hedge.last_info = info
+            if exchange_fill_ts_ms is not None:
+                hedge.exchange_fill_ts_ms = exchange_fill_ts_ms
+            hedge.local_confirm_ts_ms = confirm_ts_ms
+
+            if status == HedgeOrderState.UNKNOWN:
+                st.risk_increasing_blocked = True
+                self.exec_state.upsert_hedge(hedge)
+                self._append_ledger({
+                    "record_type": "hedge_unknown",
+                    "ts_ms": confirm_ts_ms,
+                    "mode": self.cfg.mode,
+                    "symbol": st.symbol,
+                    "lighter_cid": cid,
+                    "side": hedge.side,
+                    "requested_qty": str(abs(hedge.signed_requested_qty)),
+                    "filled_qty": str(abs(hedge.signed_filled_qty)),
+                    "info": info,
+                    "q_qty": str(st.q_qty),
+                    "l_qty": str(st.l_qty),
+                })
+                logging.error(
+                    "[HEDGE UNKNOWN] %s cid=%s info=%s -> freezing new risk; will reconcile before any retry",
+                    st.symbol, cid, info,
+                )
+            else:
+                self.exec_state.upsert_hedge(hedge)
+                if status.is_terminal:
+                    st.active_hedges.pop(cid, None)
+
+                if delta_abs > EPS_DEC and avg_px > 0.0:
+                    # 拆分三个独立时间点（2.2）
+                    s2e = (
+                        (hedge.exchange_fill_ts_ms - hedge.send_ts_ms)
+                        if hedge.exchange_fill_ts_ms is not None
+                        else None
+                    )
+                    e2c = (
+                        (confirm_ts_ms - hedge.exchange_fill_ts_ms)
+                        if hedge.exchange_fill_ts_ms is not None
+                        else None
+                    )
+                    tot_ms = confirm_ts_ms - hedge.send_ts_ms
+                    if s2e is not None:
+                        self.send_to_exchange_ms.append(s2e)
+                    if e2c is not None:
+                        self.exchange_to_confirm_ms.append(e2c)
+                    self.total_confirm_ms.append(tot_ms)
+
+                    # 模型分数（含动态基差）与真实账户损益分列（2.4）
+                    basis = hedge.decision_basis_bps
+                    q_px = hedge.trigger_q_px or avg_px
+                    if hedge.side == "SELL":  # QFEX BUY, Lighter SELL
+                        model_spread_bps = (avg_px - q_px) / q_px * 10000.0 + basis
+                        raw_spread_bps = (avg_px - q_px) / q_px * 10000.0
+                        slip_bps = (
+                            (hedge.decision_l_px - avg_px) / hedge.decision_l_px * 10000.0
+                            if hedge.decision_l_px > 0
+                            else 0.0
+                        )
+                    else:  # QFEX SELL, Lighter BUY
+                        model_spread_bps = (q_px - avg_px) / q_px * 10000.0 - basis
+                        raw_spread_bps = (q_px - avg_px) / q_px * 10000.0
+                        slip_bps = (
+                            (avg_px - hedge.decision_l_px) / hedge.decision_l_px * 10000.0
+                            if hedge.decision_l_px > 0
+                            else 0.0
+                        )
+
+                    notional = float(delta_abs) * q_px
+                    model_pnl_usd = notional * (model_spread_bps / 10000.0)
+                    self.fill_count += 1
+                    self.realized_spreads_bps.append(model_spread_bps)
+                    self.slippages_bps.append(slip_bps)
+                    self.cum_model_pnl_usd += model_pnl_usd
+
+                    acct_pnl, reliable = self.compute_account_pnl()
+                    self._append_ledger({
+                        "record_type": "hedge_fill",
+                        "ts_ms": confirm_ts_ms,
+                        "mode": self.cfg.mode,
+                        "symbol": st.symbol,
+                        "event_id": hedge.trigger_event_id,
+                        "lighter_cid": cid,
+                        "side": "BUY" if hedge.side == "SELL" else "SELL",
+                        "hedge_side": hedge.side,
+                        "is_unwinding": hedge.is_unwinding,
+                        "ewma_basis_bps": round(basis, 4),
+                        "pre_edge_bps": round(hedge.decision_edge_bps, 4),
+                        "qfex_fill_px": q_px,
+                        "lighter_hedge_send_ts": hedge.send_ts_ms,
+                        "lighter_exchange_fill_ts": hedge.exchange_fill_ts_ms,
+                        "lighter_hedge_fill_ts": confirm_ts_ms,
+                        "send_to_exchange_ms": s2e,
+                        "exchange_to_confirm_ms": e2c,
+                        "hedge_latency_ms": tot_ms,
+                        "lighter_hedge_px": round(avg_px, 6),
+                        "lighter_hedge_qty": float(delta_abs),
+                        "realized_spread_bps": round(model_spread_bps, 4),
+                        "raw_spread_bps": round(raw_spread_bps, 4),
+                        "slippage_vs_decision_bps": round(slip_bps, 4),
+                        "model_score_usd": round(model_pnl_usd, 6),
+                        "account_pnl_usd": round(acct_pnl, 6) if acct_pnl is not None else None,
+                        "account_pnl_reliable": reliable,
+                        "pre_l_qty": str(pre_l),
+                        "post_l_qty": str(st.l_qty),
+                        "q_qty": str(st.q_qty),
+                        "in_flight_rem_qty": str(st.in_flight_signed_qty),
+                        "unhedged_delta_usd": round(st.unhedged_delta_usd, 4),
+                        "retry_count": hedge.retry_count,
+                        "hedge_info": info,
+                        "qfex_venue_ledger": st.qfex_ledger.snapshot(st.q_book.mid if st.q_book.valid else None),
+                        "lighter_venue_ledger": st.lighter_ledger.snapshot(st.l_book.mid if st.l_book.valid else None),
+                    })
+                    logging.info(
+                        "[HEDGE #%d] %s %s qty=%s l_px=%.4f model=%.2fbp raw=%.2fbp slip=%.2fbp tot=%dms net_usd=$%.2f",
+                        self.fill_count, st.symbol, hedge.side, delta_abs, avg_px,
+                        model_spread_bps, raw_spread_bps, slip_bps, tot_ms, st.unhedged_delta_usd,
+                    )
+
+                # 仅在确认 CANCELED / REJECTED（绝非 UNKNOWN）且未超重试次数与累计追价上限时，重新计算净差额补单
+                if status in (HedgeOrderState.CANCELED, HedgeOrderState.REJECTED):
+                    new_side, new_qty, _ = st.compute_new_hedge_target()
+                    if (
+                        new_side is not None
+                        and new_qty > D0
+                        and hedge.retry_count < self.cfg.max_hedge_retries
+                    ):
+                        ref_px2 = st.l_book.best_ask if new_side == "BUY" else st.l_book.best_bid
+                        if ref_px2 <= 0.0:
+                            ref_px2 = hedge.ref_px
+                        chase_bps = (
+                            ((ref_px2 - hedge.decision_l_px) / hedge.decision_l_px * 10000.0)
+                            if (new_side == "BUY" and hedge.decision_l_px > 0)
+                            else (
+                                ((hedge.decision_l_px - ref_px2) / hedge.decision_l_px * 10000.0)
+                                if (new_side == "SELL" and hedge.decision_l_px > 0)
+                                else 0.0
+                            )
+                        )
+                        if chase_bps <= self.cfg.max_retry_chase_bps:
+                            rem_cap = max(1.0, self.cfg.max_retry_chase_bps - max(0.0, chase_bps))
+                            slip_mult = (
+                                (1.0 + rem_cap / 10000.0)
+                                if new_side == "BUY"
+                                else (1.0 - rem_cap / 10000.0)
+                            )
+                            new_cid = self._next_lighter_cid()
+                            retry_order = InFlightHedgeOrder(
+                                client_order_index=new_cid,
+                                symbol=st.symbol,
+                                market_id=st.lighter.market_id,
+                                side=new_side,
+                                signed_requested_qty=new_qty if new_side == "BUY" else -new_qty,
+                                status=HedgeOrderState.UNSENT,
+                                ref_px=ref_px2,
+                                limit_px=ref_px2 * slip_mult,
+                                decision_l_px=hedge.decision_l_px,
+                                trigger_q_px=hedge.trigger_q_px,
+                                decision_edge_bps=hedge.decision_edge_bps,
+                                decision_basis_bps=hedge.decision_basis_bps,
+                                is_unwinding=hedge.is_unwinding,
+                                send_ts_ms=now_ms(),
+                                retry_count=hedge.retry_count + 1,
+                                cumulative_chase_bps=max(0.0, chase_bps),
+                                trigger_event_id=hedge.trigger_event_id,
+                            )
+                            st.active_hedges[new_cid] = retry_order
+                            self.exec_state.upsert_hedge(retry_order)
+                            self._append_ledger({
+                                "record_type": "hedge_retry_dispatched",
+                                "ts_ms": now_ms(),
+                                "symbol": st.symbol,
+                                "prev_cid": cid,
+                                "new_cid": new_cid,
+                                "side": new_side,
+                                "qty": str(new_qty),
+                                "chase_bps": round(chase_bps, 3),
+                                "retry_reason": f"confirmed_{status.value.lower()}",
+                            })
+                        else:
+                            logging.warning(
+                                "[RETRY BLOCKED] %s chase_bps=%.2f > cap=%.2f",
+                                st.symbol, chase_bps, self.cfg.max_retry_chase_bps,
+                            )
+
+        await self.evaluate_exposure(st, f"hedge_{status.value.lower()}")
+        await self._update_account_stop_loss()
+
+        if retry_order is not None:
+            await self._dispatch_hedge_order(st, retry_order)
+
+    async def reconcile_unknown_hedges(self) -> None:
+        """定时查证所有 UNKNOWN 在途对冲单（重启恢复 / 鉴权失败 / 超时）。"""
+        if self.cfg.mode != "live" or self.lighter_hedger is None:
+            return
+        for st in self.states.values():
+            unknowns = [
+                o for o in list(st.active_hedges.values()) if o.status == HedgeOrderState.UNKNOWN
+            ]
+            for h in unknowns:
+                res = await self.lighter_hedger.query_order_status(h.market_id, h.client_order_index)
+                if res.status != HedgeOrderState.UNKNOWN:
+                    await self.apply_lighter_hedge_update(
+                        st,
+                        cid=h.client_order_index,
+                        status=res.status,
+                        filled_qty=res.filled_qty,
+                        avg_px=res.avg_px,
+                        info=f"reconciled:{res.info}",
+                        exchange_fill_ts_ms=res.exchange_fill_ts_ms,
+                        fill_id=res.fill_id,
+                        is_cumulative=True,
+                    )
 
     # -------------------------------------------------------------------------
     # 核心事件处理：Lighter WS 快锚 / QFEX MDS / QFEX Trade WS
@@ -1151,7 +2179,6 @@ class QfexLighterArbEngine:
         if cancel_ask and st.ask_order is not None:
             await self.cancel_qfex_order(st, "SELL", "lighter_jump_up")
 
-        # 对冲盘口恶化护盾
         for side, order in (("BUY", st.bid_order), ("SELL", st.ask_order)):
             if order is not None:
                 reason = st.should_cancel_resting(order, now_mono)
@@ -1184,7 +2211,6 @@ class QfexLighterArbEngine:
         if self.cfg.mode != "shadow" or trade_px <= 0.0 or trade_qty <= 0.0:
             return
 
-        # 买单被动成交条件：成交价 <= 挂单价（或主动卖单打中 bid）
         if st.bid_order is not None and not st.bid_order.pending_cancel:
             order = st.bid_order
             crossed = trade_px < order.price
@@ -1195,10 +2221,14 @@ class QfexLighterArbEngine:
                 fill_prob = 1.0 if crossed else (order_usd / (order_usd + 0.5 * l1_usd) if (order_usd + l1_usd) > 0 else 0.5)
                 if self.rng.random() <= fill_prob:
                     st.bid_order = None
-                    fill_qty = min(order.qty, max(st.qfex.min_qty, trade_qty))
-                    self._spawn_hedge(st, order, fill_qty, order.price)
+                    fill_qty = quantize_dec(
+                        min(to_dec(order.qty), max(st.qfex.min_qty_dec, to_dec(trade_qty))),
+                        st.qfex.lot_size_dec,
+                        ROUND_DOWN,
+                    )
+                    if fill_qty > D0:
+                        self._spawn_hedge(st, order, fill_qty, order.price)
 
-        # 卖单被动成交条件：成交价 >= 挂单价（或主动买单打中 ask）
         if st.ask_order is not None and not st.ask_order.pending_cancel:
             order = st.ask_order
             crossed = trade_px > order.price
@@ -1209,8 +2239,13 @@ class QfexLighterArbEngine:
                 fill_prob = 1.0 if crossed else (order_usd / (order_usd + 0.5 * l1_usd) if (order_usd + l1_usd) > 0 else 0.5)
                 if self.rng.random() <= fill_prob:
                     st.ask_order = None
-                    fill_qty = min(order.qty, max(st.qfex.min_qty, trade_qty))
-                    self._spawn_hedge(st, order, fill_qty, order.price)
+                    fill_qty = quantize_dec(
+                        min(to_dec(order.qty), max(st.qfex.min_qty_dec, to_dec(trade_qty))),
+                        st.qfex.lot_size_dec,
+                        ROUND_DOWN,
+                    )
+                    if fill_qty > D0:
+                        self._spawn_hedge(st, order, fill_qty, order.price)
 
     # -------------------------------------------------------------------------
     # WS 协程：Lighter Public / QFEX MDS / QFEX Private Trade / 1s 定时循环
@@ -1287,7 +2322,6 @@ class QfexLighterArbEngine:
                             continue
                         now_mono = time.monotonic()
 
-                        # level2 更新
                         bids = parse_book_levels(payload.get("bids") or payload.get("bid"))
                         asks = parse_book_levels(payload.get("asks") or payload.get("ask"))
                         if bids and asks:
@@ -1298,7 +2332,6 @@ class QfexLighterArbEngine:
                                 await self.evaluate_quotes(st, now_mono)
                             continue
 
-                        # trade 更新（供 shadow 模式撮合）
                         mtype = str(msg.get("type") or msg.get("channel") or "").lower()
                         if "trade" in mtype or "price" in payload:
                             trades = payload.get("trades") if isinstance(payload.get("trades"), list) else [payload]
@@ -1356,7 +2389,6 @@ class QfexLighterArbEngine:
                         "type": "cancel_on_disconnect",
                         "params": {"cancel_on_disconnect": True},
                     }))
-                    # 与 qfex-rwa-mm/src/execution/qfex_trade_ws.rs 保持一致的实测私有频道名
                     await ws.send(json.dumps({
                         "type": "subscribe",
                         "params": {"channels": ["order_responses", "balances", "positions"]},
@@ -1425,9 +2457,6 @@ class QfexLighterArbEngine:
     def _apply_order_response(
         self, ord_obj: Dict[str, Any], from_snapshot: bool
     ) -> Optional[Tuple[str, str]]:
-        """解析单条 QFEX order_response / user_orders_response 订单记录。
-        返回可选 (symbol, order_id) 表示 PendingCancel 期间迟到 ACK 需按 order_id 重发撤单。
-        """
         sym = str(ord_obj.get("symbol") or "")
         cid = str(ord_obj.get("client_order_id") or ord_obj.get("clientOrderId") or "")
         oid = str(ord_obj.get("order_id") or ord_obj.get("orderId") or "")
@@ -1452,45 +2481,43 @@ class QfexLighterArbEngine:
         qty_raw = ord_obj.get("quantity")
         rem_raw = ord_obj.get("quantity_remaining", ord_obj.get("quantityRemaining"))
         fill_px = float(ord_obj.get("price") or order.price)
+        order_qty_dec = to_dec(order.qty)
 
-        # 对齐 qfex_trade_ws.rs: 东京主网 live FILLED + trade_id 的 quantity 是单笔成交量，
-        # 且 quantity_remaining > 0 表示部分成交（订单仍在盘口，不可清除本地挂单）。
         is_live_exec = (not from_snapshot) and status == "FILLED" and trade_id is not None
         if is_live_exec:
             assert trade_id is not None
-            if not self._mark_trade_id_seen(trade_id):
+            if not self.exec_state.mark_qfex_trade_seen(trade_id):
                 return retry_cancel
-            exec_qty = float(qty_raw or 0.0)
-            if exec_qty > 1e-12:
+            exec_qty = to_dec(qty_raw or 0)
+            if exec_qty > EPS_DEC:
                 order.exec_filled_qty += exec_qty
-                new_cum = max(order.filled_qty, min(order.qty, order.exec_filled_qty))
+                new_cum = max(order.filled_qty, min(order_qty_dec, order.exec_filled_qty))
                 delta_fill = new_cum - order.filled_qty
-                if delta_fill > 1e-12:
+                if delta_fill > EPS_DEC:
                     order.filled_qty = new_cum
-                    self._spawn_hedge(st, order, delta_fill, fill_px)
+                    self._spawn_hedge(st, order, delta_fill, fill_px, trade_id=trade_id)
         else:
-            total_qty = float(qty_raw) if qty_raw is not None else order.qty
-            cum_filled: Optional[float] = None
+            total_qty = to_dec(qty_raw) if qty_raw is not None else order_qty_dec
+            cum_filled: Optional[Decimal] = None
             if rem_raw is not None:
-                rem = float(rem_raw)
-                if 0.0 <= rem <= total_qty + 1e-12:
-                    cum_filled = max(0.0, total_qty - rem)
+                rem = to_dec(rem_raw)
+                if D0 <= rem <= total_qty + EPS_DEC:
+                    cum_filled = max(D0, total_qty - rem)
             elif status == "FILLED":
-                cum_filled = order.qty
+                cum_filled = order_qty_dec
             if cum_filled is not None:
                 delta_fill = cum_filled - order.filled_qty
-                if delta_fill > 1e-12:
+                if delta_fill > EPS_DEC:
                     order.filled_qty = cum_filled
-                    self._spawn_hedge(st, order, delta_fill, fill_px)
+                    self._spawn_hedge(st, order, delta_fill, fill_px, trade_id=trade_id)
 
-        is_partial_live = status == "FILLED" and rem_raw is not None and float(rem_raw) > 1e-12
+        is_partial_live = status == "FILLED" and rem_raw is not None and to_dec(rem_raw) > EPS_DEC
         if status in ("CANCELLED", "CANCELED", "REJECTED", "EXPIRED") or (status == "FILLED" and not is_partial_live):
             self._clear_resting_order(st, order)
 
         return retry_cancel
 
     def _handle_qfex_trade_msg(self, msg: Dict[str, Any]) -> Optional[Tuple[str, str]]:
-        # 1. 错误回报：清理被拒的 add_order / 识别订阅或保护指令失败
         if "err" in msg or "error" in msg:
             err = msg.get("err") or msg.get("error")
             logging.warning("QFEX Trade WS error: %s", err)
@@ -1510,7 +2537,6 @@ class QfexLighterArbEngine:
                         self._clear_resting_order(st, order)
             return None
 
-        # 2. 鉴权与订阅确认（live 模式报价门控）
         if isinstance(msg.get("authenticated"), bool):
             self.qfex_authenticated = bool(msg["authenticated"])
             logging.info("QFEX Trade WS authenticated=%s", self.qfex_authenticated)
@@ -1524,18 +2550,13 @@ class QfexLighterArbEngine:
                 self.sub_balances = True
             elif ch == "positions":
                 self.sub_positions = True
-            logging.info(
-                "QFEX Trade WS subscribed=%s (ready=%s)",
-                ch, self.qfex_trade_ready(),
-            )
+            logging.info("QFEX Trade WS subscribed=%s (ready=%s)", ch, self.qfex_trade_ready())
             return None
 
-        # 3. 单笔订单回报
         ord_obj = msg.get("order_response")
         if isinstance(ord_obj, dict):
             return self._apply_order_response(ord_obj, from_snapshot=False)
 
-        # 4. get_user_orders 定时查单快照（补齐漏掉的成交并清理终态挂单）
         snap_raw = (
             msg.get("all_orders_response")
             or msg.get("user_orders_response")
@@ -1552,19 +2573,17 @@ class QfexLighterArbEngine:
                         retry_cancel = rc
             return retry_cancel
 
-        # 5. 仓位回报（同步初始仓位并告警异常偏移）
         pos = msg.get("position_response")
         if isinstance(pos, dict):
             sym = str(pos.get("symbol") or "")
             st = self.states.get(sym)
             if st is not None and pos.get("position") is not None:
-                ex_qty = float(pos["position"])
-                if self.fill_count == 0 and abs(st.q_qty) <= 1e-12 and abs(ex_qty) > 1e-12:
-                    st.q_qty = ex_qty
-                    logging.warning("Seeded initial QFEX position %s qty=%s from exchange", sym, ex_qty)
-                elif abs(ex_qty - st.q_qty) > st.qfex.lot_size * 0.5:
+                ex_qty = to_dec(pos["position"])
+                if abs(ex_qty - st.q_qty) > st.qfex.lot_size_dec * Decimal("0.5"):
+                    st.risk_increasing_blocked = True
+                    st.qfex_ledger.complete = False
                     logging.warning(
-                        "QFEX position drift on %s: exchange=%.6f local=%.6f",
+                        "QFEX position drift on %s: exchange=%s local=%s (blocking new risk; never overwriting blindly)",
                         sym, ex_qty, st.q_qty,
                     )
             return None
@@ -1575,6 +2594,7 @@ class QfexLighterArbEngine:
         start_mono = time.monotonic()
         last_status_log = start_mono
         last_order_poll = start_mono
+        last_unknown_reconcile = start_mono
         while not self.stop_event.is_set():
             await asyncio.sleep(1.0)
             now_mono = time.monotonic()
@@ -1584,7 +2604,6 @@ class QfexLighterArbEngine:
                 self.stop_event.set()
                 break
 
-            # Live 模式独立 15s 定时查单兜底（不依赖 WS 是否有新推送到达）
             if (
                 self.cfg.mode == "live"
                 and self.qfex_trade_ready()
@@ -1601,8 +2620,14 @@ class QfexLighterArbEngine:
                     except Exception as exc:
                         logging.warning("get_user_orders poll failed for %s: %s", sym, exc)
 
+            if self.cfg.mode == "live" and now_mono - last_unknown_reconcile >= 3.0:
+                last_unknown_reconcile = now_mono
+                await self.reconcile_unknown_hedges()
+
             for st in self.states.values():
-                # 断流/陈旧盘口熔断撤单
+                # 定时独立重算净敞口，不依赖下一笔成交触发（2.3）
+                await self.evaluate_exposure(st, "timer_1s")
+
                 q_age = now_mono - st.q_book.ts_mono if st.q_book.ts_mono > 0 else 999.0
                 l_age = now_mono - st.l_book.ts_mono if st.l_book.ts_mono > 0 else 999.0
                 if q_age > self.cfg.feed_stale_cancel_secs or l_age > self.cfg.feed_stale_cancel_secs:
@@ -1615,6 +2640,8 @@ class QfexLighterArbEngine:
                 st.update_basis_1s(now_mono)
                 await self.evaluate_quotes(st, now_mono)
 
+            await self._update_account_stop_loss()
+
             if now_mono - last_status_log >= 30.0:
                 last_status_log = now_mono
                 mean_sp = (
@@ -1623,17 +2650,22 @@ class QfexLighterArbEngine:
                     else 0.0
                 )
                 ready = sum(1 for st in self.states.values() if st.warmup_done())
+                acct_pnl, reliable = self.compute_account_pnl()
                 logging.info(
-                    "[STATUS] elapsed=%.0fs warmed=%d/%d fills=%d mean_spread=%.2fbp pnl=$%.3f mdd=$%.3f shield_cancels=%d inv=$%.1f",
-                    now_mono - start_mono, ready, len(self.states), self.fill_count,
-                    mean_sp, self.cum_pnl_usd, self.max_dd_usd, self.shield_cancels, self.total_inv_usd(),
+                    "[STATUS] elapsed=%.0fs warmed=%d/%d q_fills=%d hedges=%d model=%.2fbp acct_pnl=%s(rel=%s) mdd=$%.3f shield=%d inv=$%.1f",
+                    now_mono - start_mono, ready, len(self.states), self.qfex_fill_count, self.fill_count,
+                    mean_sp, f"${acct_pnl:+.3f}" if acct_pnl is not None else "N/A", reliable,
+                    self.max_dd_usd, self.shield_cancels, self.total_inv_usd(),
                 )
 
     def render_summary(self) -> str:
         n = self.fill_count
         mean_sp = sum(self.realized_spreads_bps) / n if n else 0.0
-        mean_lat = sum(self.hedge_latencies_ms) / n if n else 0.0
+        mean_s2e = sum(self.send_to_exchange_ms) / len(self.send_to_exchange_ms) if self.send_to_exchange_ms else 0.0
+        mean_e2c = sum(self.exchange_to_confirm_ms) / len(self.exchange_to_confirm_ms) if self.exchange_to_confirm_ms else 0.0
+        mean_tot = sum(self.total_confirm_ms) / len(self.total_confirm_ms) if self.total_confirm_ms else 0.0
         mean_slip = sum(self.slippages_bps) / n if n else 0.0
+        acct_pnl, reliable = self.compute_account_pnl()
         verdict = (
             "INSUFFICIENT_SAMPLES (<50 fills)"
             if n < 50
@@ -1641,15 +2673,16 @@ class QfexLighterArbEngine:
         )
         return (
             "\n" + "=" * 72 + "\n"
-            f"QFEX-Lighter 0-Fee Arb Session Summary (mode={self.cfg.mode})\n"
+            f"QFEX-Lighter 0-Fee Arb Session Summary (mode={self.cfg.mode}, ver={STRATEGY_VERSION})\n"
             + "=" * 72 + "\n"
             f"Symbols          : {', '.join(self.states.keys())}\n"
-            f"Total Fills      : {n}\n"
-            f"Mean Spread (leg): {mean_sp:+.3f} bps (round-trip ~ {2 * mean_sp:+.3f} bps)\n"
+            f"QFEX Fills       : {self.qfex_fill_count} | Hedge Fills: {n}\n"
+            f"Model Spread(leg): {mean_sp:+.3f} bps (round-trip ~ {2 * mean_sp:+.3f} bps)\n"
             f"Mean Slippage    : {mean_slip:+.3f} bps\n"
-            f"Mean Hedge Lat   : {mean_lat:.1f} ms\n"
+            f"Hedge Latency    : send->ex={mean_s2e:.1f}ms | ex->confirm={mean_e2c:.1f}ms | total={mean_tot:.1f}ms\n"
             f"Shield Cancels   : {self.shield_cancels}\n"
-            f"Cumulative PnL   : ${self.cum_pnl_usd:+.4f} (Max DD: ${self.max_dd_usd:.4f})\n"
+            f"Account PnL      : {f'${acct_pnl:+.4f}' if acct_pnl is not None else 'UNRELIABLE'} (reliable={reliable}, Max DD: ${self.max_dd_usd:.4f})\n"
+            f"Model Score PnL  : ${self.cum_model_pnl_usd:+.4f}\n"
             f"Ledger Path      : {self.ledger_path}\n"
             f"Verdict          : {verdict}\n"
             + "=" * 72
@@ -1658,6 +2691,7 @@ class QfexLighterArbEngine:
     async def run(self) -> None:
         if self.cfg.mode == "live":
             self.lighter_hedger = LighterLiveHedger()
+            await self.reconcile_unknown_hedges()
 
         tasks = [
             asyncio.create_task(self._run_lighter_ws(), name="lighter_ws"),
@@ -1751,9 +2785,10 @@ async def async_main(args: argparse.Namespace) -> int:
         for sym in qfex_map
     }
     logging.info(
-        "Initialized %d whitelisted pairs (mode=%s): %s",
+        "Initialized %d whitelisted pairs (mode=%s, ver=%s): %s",
         len(states),
         cfg.mode,
+        STRATEGY_VERSION,
         {k: v.lighter.market_id for k, v in states.items()},
     )
 
