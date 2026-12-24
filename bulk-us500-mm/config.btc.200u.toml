@@ -24,9 +24,9 @@ levels_per_side = 1
 # 200u 实验：单档 $55（刚好覆盖 BULK $50 最小名义额）
 level_notional_usd = 55.0
 level_step_bps = 0.50
-# 对应 30m 实测唯一双腿全正 Markout 档位（bn_d1.00_ec2: MK10s=+1.02, MK30s=+1.78, MK60s=+1.27 bps）
-base_edge_offset_bps = 1.00
-price_hysteresis_bps = 0.15
+# 0->1 实盘拿样本：BULK BTC-USD 盘口常驻 0.002 bps，退 0.05 bps (~24 ticks) 才能排进可成交区
+base_edge_offset_bps = 0.05
+price_hysteresis_bps = 0.10
 size_hysteresis_ratio = 0.15
 allow_alo_slide = false
 allow_improve_bbo_in_normal = false
@@ -85,21 +85,22 @@ ref_basis_deadband_bps = 0.20
 ref_basis_retreat_trigger_bps = 0.50
 ref_basis_retreat_bps = 0.80
 ref_basis_dev_halt_bps = 8.0
-# Binance 0ms 事件驱动快撤门控：200ms 跳 0.8 bps 立即撤非减仓侧，1s 跳 1.2 bps 撤单
+# Binance 0ms 事件驱动快撤门控：200ms 跳 1.0 bps 立即撤非减仓侧，1s 跳 1.5 bps 撤单
 lighter_fast_window_ms = 200
-lighter_fast_cancel_bps = 0.80
+lighter_fast_cancel_bps = 1.00
 lighter_slow_window_ms = 1000
-lighter_slow_retreat_bps = 0.50
-lighter_slow_retreat_edge_bps = 0.80
-lighter_slow_cancel_bps = 1.20
-lighter_one_sided_cooldown_ms = 800
+lighter_slow_retreat_bps = 0.80
+lighter_slow_retreat_edge_bps = 0.40
+lighter_slow_cancel_bps = 1.50
+lighter_one_sided_cooldown_ms = 600
 event_naked_expose_bps = 0.25
+# 关闭 OBI 与 local_vol 误杀（实盘 68 分钟 OBI 撤单 908 次导致 0 成交），仅保留 Binance 领先源作主信号
 obi_levels = 5
-obi_retreat_trigger = 0.75
-obi_max_retreat_bps = 0.40
-obi_pause_trigger = 0.92
-local_vol_widen_start_bps = 1.50
-local_vol_widen_max_bps = 1.00
+obi_retreat_trigger = 1.01
+obi_max_retreat_bps = 0.0
+obi_pause_trigger = 1.01
+local_vol_widen_start_bps = 10.0
+local_vol_widen_max_bps = 0.0
 trade_sweep_window_ms = 2000
 trade_sweep_pause_notional_usd = 20000.0
 twap_window_secs = 60
