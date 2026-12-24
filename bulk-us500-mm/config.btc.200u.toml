@@ -18,8 +18,8 @@ hl_ws_url = "wss://api.hyperliquid.xyz/ws"
 hl_ref_coin = "BTC"
 
 [quote]
-# BTC-USD 盘口中位点差 ~0.5-0.8 bps，允许在 >= 0.05 bps 时挂单，通过 base_edge_offset_bps=1.0 控制真实退边
-min_spread_bps = 0.05
+# BULK BTC-USD 实盘盘口常驻 1 tick (~0.002 bps)，min_spread_bps 设为 0.0 不门控，完全由 base_edge_offset_bps=1.0 控制退边
+min_spread_bps = 0.0
 levels_per_side = 1
 # 200u 实验：单档 $55（刚好覆盖 BULK $50 最小名义额）
 level_notional_usd = 55.0
@@ -34,18 +34,18 @@ allow_improve_bbo_in_normal = false
 ref_basis_skew_weight = 0.85
 # BTC 为 7x24 加密市场，关闭美股盘前/开盘/尾盘时段门控
 open_hour_defense_enabled = false
-open_hour_min_spread_bps = 0.05
+open_hour_min_spread_bps = 0.0
 open_hour_extra_edge_bps = 0.0
 open_close_reduce_only = false
 reduce_lead_minutes = 0
 premarket_defense_enabled = false
-premarket_min_spread_bps = 0.05
+premarket_min_spread_bps = 0.0
 premarket_extra_edge_bps = 0.0
 spread_exit_ratio = 0.50
 same_px_keep_min_size_ratio = 0.40
 enable_dust_netting = true
 allow_reduce_1tick_improve = true
-reduce_improve_min_spread_bps = 0.30
+reduce_improve_min_spread_bps = 0.005
 
 [inventory]
 # 200u 实验：硬上限 $165（3 笔单档），软上限 $110（2 笔单档后暂停加仓）
