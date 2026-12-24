@@ -1863,3 +1863,153 @@ async fn test_fully_filled_partially_filled_hedge_self_heals_to_paired_active() 
     assert!(updated.pending_orders.is_empty());
     assert!(updated.unhedged_since_ms.is_none());
 }
+
+#[tokio::test]
+async fn test_fp_dust_clamps_to_flat_disabled_venue_disconnect_ignored_and_paper_funding_accrues() {
+    let mut cfg = test_cfg();
+    // Disable Arcus to verify disconnect alerts for disabled venues are ignored
+    if let Some(v) = cfg.venues.get_mut("arcus") {
+        v.enabled = false;
+    }
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64; // inside hour bucket 472222
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "opt4.db", "opt4.jsonl").unwrap();
+    let router = ExecutionRouter::new_paper(cfg.clone());
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    // 1. Disabled venue disconnect must NOT record FEED_DISCONNECT risk event
+    engine
+        .on_venue_disconnect(Some(Venue::Arcus), "venue_feed_down", now_ms)
+        .await;
+    assert!(
+        engine.ledger.risk_event_types().is_empty(),
+        "disabled venue disconnect must be ignored"
+    );
+
+    // 2. Pair with 1e-8 IEEE-754 floating-point dust clamps to 0.0 -> Flat immediately
+    let dust_pos = crate::types::PairPosition {
+        pair_id: "dust-fp-1".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.01,
+        short_tick_size: 0.01,
+        short_step_size: 0.01,
+        state: PairState::Closing,
+        target_notional_usd: 370.0,
+        long_qty: 1e-8,
+        short_qty: 0.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 10_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: Some(now_ms - 1_000),
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(dust_pos.pair_key(), dust_pos);
+
+    // 3. Active pair in Paper mode accrues simulated hourly funding when crossing UTC hour boundary
+    let active_pos = crate::types::PairPosition {
+        pair_id: "paper-fund-1".into(),
+        symbol: "BTC".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "BTC-USD".into(),
+        short_raw_symbol: "BTC-PERP".into(),
+        long_market_id: "BTC-USD".into(),
+        short_market_id: "1".into(),
+        long_tick_size: 0.1,
+        long_step_size: 0.001,
+        short_tick_size: 0.1,
+        short_step_size: 0.001,
+        state: PairState::PairedActive,
+        target_notional_usd: 1000.0,
+        long_qty: 0.01,
+        short_qty: 0.01,
+        long_entry_px: 100_000.0,
+        short_entry_px: 100_000.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: None,
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(active_pos.pair_key(), active_pos);
+
+    let mut st = base_sol_state(now_ms, 0.0, 0.0);
+    for (venue, rate) in [("bulk", -0.0001), ("risex", 0.0002)] {
+        st.apply_event(crate::marketdata::WireEvent::Book {
+            venue: venue.into(),
+            symbol: "BTC".into(),
+            raw_symbol: "BTC-USD".into(),
+            market_id: "1".into(),
+            bids: vec![[99_999.0, 1.0]],
+            asks: vec![[100_001.0, 1.0]],
+            mid: 100_000.0,
+            spread_bps: 0.2,
+            recv_ms: now_ms,
+            seq: 10,
+        });
+        st.apply_event(crate::marketdata::WireEvent::Funding {
+            venue: venue.into(),
+            symbol: "BTC".into(),
+            raw_symbol: "BTC-USD".into(),
+            market_id: "1".into(),
+            category: "crypto".into(),
+            rate_1h_dec: rate,
+            mark_px: 100_000.0,
+            index_px: 100_000.0,
+            funding_interval_h: 1.0,
+            next_funding_ms: 0,
+            tick_size: 0.1,
+            step_size: 0.001,
+            min_qty: 0.001,
+            min_notional: 10.0,
+            growth_mode: false,
+            recv_ms: now_ms,
+            seq: 11,
+        });
+    }
+
+    // First tick initializes hour bucket and clamps 1e-8 SOL dust to Flat
+    engine.on_tick(&st, now_ms).await.unwrap();
+    assert_eq!(
+        engine.positions["SOL:bulk:risex"].state,
+        PairState::Flat,
+        "1e-8 floating-point dust must clamp to 0.0 and transition to Flat"
+    );
+    assert!((engine.positions["BTC:bulk:risex"].accrued_funding_usd - 0.0).abs() < 1e-12);
+
+    // Next tick crosses into the next UTC hour (+3600s): 0.01 BTC * 100k * (0.0002 - (-0.0001)) = +$0.30!
+    let next_hour_ms = now_ms + 3_600_000;
+    for b in st.books.values_mut() {
+        b.recv_ms = next_hour_ms;
+    }
+    for f in st.fundings.values_mut() {
+        f.recv_ms = next_hour_ms;
+    }
+    engine.on_tick(&st, next_hour_ms).await.unwrap();
+    assert!(
+        (engine.positions["BTC:bulk:risex"].accrued_funding_usd - 0.30).abs() < 1e-9,
+        "expected +$0.30 simulated hourly funding, got {}",
+        engine.positions["BTC:bulk:risex"].accrued_funding_usd
+    );
+}

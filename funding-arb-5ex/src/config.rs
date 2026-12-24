@@ -60,6 +60,12 @@ fn default_true() -> bool {
 fn default_one() -> f64 {
     1.0
 }
+fn default_fast_exit_apr_pct() -> f64 {
+    -20.0
+}
+fn default_fast_exit_confirm_ticks() -> u32 {
+    60
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyConfig {
@@ -77,6 +83,11 @@ pub struct StrategyConfig {
     /// Exit hysteresis: close if current net carry drops below exit_min_apr_pct for exit_confirm_ticks
     pub exit_min_apr_pct: f64,
     pub exit_confirm_ticks: u32,
+    /// Faster exit threshold when carry flips strongly negative (default -20% APR for 60 ticks).
+    #[serde(default = "default_fast_exit_apr_pct")]
+    pub fast_exit_apr_pct: f64,
+    #[serde(default = "default_fast_exit_confirm_ticks")]
+    pub fast_exit_confirm_ticks: u32,
     /// Optional portfolio rotation threshold (currently disabled unless `enable_rotation = true`; P2-2).
     #[serde(default)]
     pub enable_rotation: bool,

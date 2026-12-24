@@ -36,6 +36,8 @@ pub struct Arb5Engine {
     /// Rate-limited periodic account snapshot re-check timestamp & interval (Round 4 static check).
     last_snapshot_reconcile_ms: i64,
     pub snapshot_reconcile_interval_ms: i64,
+    /// Last UTC hour bucket (`now_ms / 3_600_000`) settled for simulated hourly funding in Paper mode.
+    last_paper_funding_hour: Option<i64>,
 }
 
 impl Arb5Engine {
@@ -58,6 +60,7 @@ impl Arb5Engine {
             pair_cooldown_until_ms: HashMap::new(),
             last_snapshot_reconcile_ms: 0,
             snapshot_reconcile_interval_ms: 15_000,
+            last_paper_funding_hour: None,
         }
     }
 
@@ -74,8 +77,21 @@ impl Arb5Engine {
         !ord.exchange_order_id.is_empty() && ord.exchange_order_id == upd.exchange_order_id
     }
 
+    /// Clamps pure IEEE-754 floating-point dust (e.g. 1e-8 after subtraction) to 0.0
+    /// without touching genuine sub-step residual positions (e.g. 0.1 with step=1.0).
+    fn clamp_fp_dust(qty: f64, step: f64) -> f64 {
+        let eps = (step.abs() * 1e-4).max(1e-7);
+        if qty.abs() <= eps {
+            0.0
+        } else {
+            qty
+        }
+    }
+
     /// Unified state machine transition rule (R2-03, R3-02, R4-02).
     fn recompute_pair_state(pos: &mut PairPosition, now_ms: i64) {
+        pos.long_qty = Self::clamp_fp_dust(pos.long_qty, pos.long_step_size);
+        pos.short_qty = Self::clamp_fp_dust(pos.short_qty, pos.short_step_size);
         // Normalize any fully-filled order that an exchange (e.g. BULK `working`/`partiallyFilled`)
         // reported as PartiallyFilled with cum_filled_qty == qty so it never blocks PairedActive.
         for o in &mut pos.pending_orders {
@@ -763,6 +779,11 @@ impl Arb5Engine {
     }
 
     pub async fn on_venue_disconnect(&mut self, venue: Option<Venue>, reason: &str, now_ms: i64) {
+        if let Some(v) = venue {
+            if !self.cfg.is_venue_enabled(v) || (self.router.is_live() && !self.router.has_venue(v)) {
+                return;
+            }
+        }
         warn!(?venue, reason, "feed-disconnect circuit breaker triggered");
         let _ = self.ledger.record_risk_event(
             now_ms,
@@ -809,9 +830,74 @@ impl Arb5Engine {
         }
     }
 
+    /// Accrues simulated hourly funding settlements in Paper mode whenever a UTC hour boundary crosses.
+    fn accrue_paper_hourly_funding(&mut self, state: &MarketState, now_ms: i64) {
+        if self.router.is_live() {
+            return;
+        }
+        let cur_hour = now_ms / 3_600_000;
+        let Some(prev_hour) = self.last_paper_funding_hour else {
+            self.last_paper_funding_hour = Some(cur_hour);
+            return;
+        };
+        if cur_hour <= prev_hour {
+            return;
+        }
+        self.last_paper_funding_hour = Some(cur_hour);
+
+        let active_pairs: Vec<PairPosition> = self
+            .positions
+            .values()
+            .filter(|p| p.state == PairState::PairedActive && p.long_qty > 1e-9 && p.short_qty > 1e-9)
+            .cloned()
+            .collect();
+
+        for pos in active_pairs {
+            if let Some(lf) = state.fundings.get(&(pos.long_venue, pos.symbol.clone())) {
+                let px = state
+                    .books
+                    .get(&(pos.long_venue, pos.symbol.clone()))
+                    .map(|b| b.mid)
+                    .filter(|p| *p > 0.0)
+                    .unwrap_or(lf.mark_px);
+                if px > 0.0 {
+                    let amt = -pos.long_qty * px * lf.rate_1h_dec;
+                    let _ = self.apply_funding_settlement(FundingSettlement {
+                        settlement_id: format!("paper-{}-{}-{}", pos.pair_id, pos.long_venue, cur_hour),
+                        pair_id: pos.pair_id.clone(),
+                        venue: pos.long_venue,
+                        symbol: pos.symbol.clone(),
+                        amount_usd: amt,
+                        ts_ms: now_ms,
+                    });
+                }
+            }
+            if let Some(sf) = state.fundings.get(&(pos.short_venue, pos.symbol.clone())) {
+                let px = state
+                    .books
+                    .get(&(pos.short_venue, pos.symbol.clone()))
+                    .map(|b| b.mid)
+                    .filter(|p| *p > 0.0)
+                    .unwrap_or(sf.mark_px);
+                if px > 0.0 {
+                    let amt = pos.short_qty * px * sf.rate_1h_dec;
+                    let _ = self.apply_funding_settlement(FundingSettlement {
+                        settlement_id: format!("paper-{}-{}-{}", pos.pair_id, pos.short_venue, cur_hour),
+                        pair_id: pos.pair_id.clone(),
+                        venue: pos.short_venue,
+                        symbol: pos.symbol.clone(),
+                        amount_usd: amt,
+                        ts_ms: now_ms,
+                    });
+                }
+            }
+        }
+    }
+
     /// Main periodic strategy evaluation tick.
     pub async fn on_tick(&mut self, state: &MarketState, now_ms: i64) -> Result<()> {
         self.router.on_market_tick(state);
+        self.accrue_paper_hourly_funding(state, now_ms);
 
         let now_secs = now_ms / 1000;
 
@@ -1811,7 +1897,22 @@ impl Arb5Engine {
                             state.fundings.get(&(pos.short_venue, pos.symbol.clone())),
                         ) {
                             let cur_apr_pct = (sf.rate_1h_dec - lf.rate_1h_dec) * 8760.0 * 100.0;
-                            if cur_apr_pct < self.cfg.strategy.exit_min_apr_pct {
+                            if cur_apr_pct < self.cfg.strategy.fast_exit_apr_pct {
+                                pos.low_carry_ticks += 1;
+                                let fast_ticks = self
+                                    .cfg
+                                    .strategy
+                                    .fast_exit_confirm_ticks
+                                    .min(self.cfg.strategy.exit_confirm_ticks);
+                                if pos.low_carry_ticks >= fast_ticks {
+                                    info!(
+                                        pair_id = %pos.pair_id,
+                                        cur_apr_pct = format!("{cur_apr_pct:.1}%"),
+                                        "carry flipped strongly adverse; fast-closing pair"
+                                    );
+                                    should_close = true;
+                                }
+                            } else if cur_apr_pct < self.cfg.strategy.exit_min_apr_pct {
                                 pos.low_carry_ticks += 1;
                                 if pos.low_carry_ticks >= self.cfg.strategy.exit_confirm_ticks {
                                     info!(
@@ -2148,11 +2249,11 @@ impl Arb5Engine {
         if venue == pos.long_venue && side == Side::Sell {
             let pnl = (avg_fill_px - pos.long_entry_px) * filled_qty;
             self.realized_pnl_usd += pnl;
-            pos.long_qty = (pos.long_qty - filled_qty).max(0.0);
+            pos.long_qty = Self::clamp_fp_dust((pos.long_qty - filled_qty).max(0.0), pos.long_step_size);
         } else if venue == pos.short_venue && side == Side::Buy {
             let pnl = (pos.short_entry_px - avg_fill_px) * filled_qty;
             self.realized_pnl_usd += pnl;
-            pos.short_qty = (pos.short_qty - filled_qty).max(0.0);
+            pos.short_qty = Self::clamp_fp_dust((pos.short_qty - filled_qty).max(0.0), pos.short_step_size);
         }
     }
 

@@ -91,11 +91,14 @@ min_bottleneck_top5_usd = 5000.0
 max_rt_cost_bps = 25.0
 # Hard asset-identity / FX / Quanto collision guard: |mid_A / mid_B - 1| <= max_mid_dev_bps
 max_mid_dev_bps = 100.0
-# Minimum consecutive scanner ticks an opportunity must persist before opening
-min_persistence_ticks = 3
-# Exit hysteresis: close if current net carry drops below exit_min_apr_pct for exit_confirm_ticks
+# Minimum consecutive scanner ticks an opportunity must persist before opening (30s)
+min_persistence_ticks = 30
+# Exit hysteresis: close if current net carry drops below exit_min_apr_pct for exit_confirm_ticks (5 min)
 exit_min_apr_pct = 5.0
-exit_confirm_ticks = 6
+exit_confirm_ticks = 300
+# Fast exit when carry flips strongly adverse (< -20% APR for 60s)
+fast_exit_apr_pct = -20.0
+fast_exit_confirm_ticks = 60
 # Rotation (explicitly disabled until multi-pair cost-aware rotation is enabled; P2-2)
 enable_rotation = false
 rotation_min_gain_apr_pct = 15.0

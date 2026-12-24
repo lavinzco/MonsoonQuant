@@ -166,6 +166,10 @@ pub struct ExecutionRouter {
 }
 
 impl ExecutionRouter {
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
     pub fn new_paper(cfg: Arb5Config) -> Self {
         Self {
             live: false,
