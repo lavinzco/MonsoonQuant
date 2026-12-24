@@ -1,0 +1,36 @@
+{
+  "symbol": "BTCUSD",
+  "collateral_coin_type": "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+  "aftermath_api_base": "https://aftermath.finance",
+  "sui_rpc_url": "https://fullnode.mainnet.sui.io:443",
+  "binance_ws_url": "wss://fstream.binance.com/ws/btcusdt@bookTicker",
+  "binance_rest_ticker_url": "https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=BTCUSDT",
+  "quote": {
+    "delta0_bps": 1.50,
+    "hysteresis_bps": 0.50,
+    "level_notional_usd": 50.0,
+    "min_spread_bps": 0.50,
+    "post_only_order_type": 3,
+    "leverage": 3.0,
+    "requote_interval_ms": 1200,
+    "vol_gate_1s_bps": 5.0
+  },
+  "inventory": {
+    "hard_cap_usd": 160.0,
+    "soft_cap_usd": 110.0,
+    "gamma_bps_at_full": 2.50
+  },
+  "risk": {
+    "hourly_loss_limit_usd": 4.0,
+    "daily_loss_limit_usd": 8.0,
+    "basis_ema_secs": 60.0,
+    "basis_warmup_secs": 15.0,
+    "basis_dev_halt_bps": 15.0,
+    "binance_stale_ms": 2500,
+    "aftermath_stale_ms": 5000
+  },
+  "telemetry": {
+    "ledger_path": "logs/aftermath_btc_200u.jsonl",
+    "hard_stop_file": "logs/aftermath_hard_stop.json"
+  }
+}

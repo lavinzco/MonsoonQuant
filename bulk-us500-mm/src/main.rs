@@ -20,6 +20,7 @@ use execution::{
 };
 use futures_util::{SinkExt, StreamExt};
 use marketdata::{
+    binance_ref::spawn_binance_ref_task,
     hl_ref::{spawn_hl_ref_task, HlBboSample},
     lighter_ref::{
         spawn_lighter_ref_task, LighterMomentumGuard, LighterMomentumState, RefBasisGuardTracker,
@@ -859,6 +860,10 @@ async fn main() -> Result<()> {
     );
 
     let mut ref_rx = match ref_feed {
+        RefFeedSource::Binance => Some(spawn_binance_ref_task(
+            cfg.exchange.binance_ws_url.clone(),
+            cfg.exchange.binance_ref_symbol.clone(),
+        )),
         RefFeedSource::Lighter => Some(spawn_lighter_ref_task(
             cfg.exchange.lighter_rest_details_url.clone(),
             cfg.exchange.lighter_ws_url.clone(),
@@ -894,7 +899,7 @@ async fn main() -> Result<()> {
         Duration::from_millis(cfg.risk.lighter_one_sided_cooldown_ms),
     );
     let mut momentum_state = LighterMomentumState::default();
-    let lighter_toxicity_cancel = ref_feed == RefFeedSource::Lighter;
+    let lighter_toxicity_cancel = matches!(ref_feed, RefFeedSource::Lighter | RefFeedSource::Binance);
     let mut guard = RiskGuard::new(cfg.risk.clone(), cfg.inventory.clone());
     let mut ledger = DualLedger::new(
         &cfg.telemetry.ledger_dir,
@@ -2920,6 +2925,8 @@ mod tests {
             rest_base_url: "http://127.0.0.1:9".into(),
             ws_url: "ws://127.0.0.1:9".into(),
             ref_feed_source: Some(RefFeedSource::None),
+            binance_ws_url: "ws://127.0.0.1:9".into(),
+            binance_ref_symbol: "btcusdt".into(),
             lighter_rest_details_url: "http://127.0.0.1:9".into(),
             lighter_ws_url: "ws://127.0.0.1:9".into(),
             lighter_ref_symbol: "US500".into(),
