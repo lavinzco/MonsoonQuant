@@ -199,6 +199,7 @@ class LighterLiveClient:
             api_private_keys={self.api_key_index: private_key},
         )
         self.account_api = lighter.AccountApi(self.client.api_client)
+        self._order_lock = asyncio.Lock()
         err = self.client.check_client()
         if err:
             raise RuntimeError(f"Lighter SignerClient check failed: {err}")
@@ -255,24 +256,25 @@ class LighterLiveClient:
             return "REJECTED", D0, 0.0, 0.0, f"invalid_scaled(sz={size_int},px={px_int})"
 
         t0 = time.perf_counter()
-        try:
-            _, resp, err = await asyncio.wait_for(
-                s.create_order(
-                    market_index=market.market_id,
-                    client_order_index=cid,
-                    base_amount=size_int,
-                    price=px_int,
-                    is_ask=is_ask,
-                    order_type=s.ORDER_TYPE_LIMIT,
-                    time_in_force=s.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
-                    reduce_only=reduce_only,
-                    order_expiry=0,
-                    api_key_index=self.api_key_index,
-                ),
-                timeout=3.0,
-            )
-        except Exception as exc:
-            return "UNKNOWN", D0, 0.0, (time.perf_counter() - t0) * 1000.0, f"submit_exc:{type(exc).__name__}"
+        async with self._order_lock:
+            try:
+                _, resp, err = await asyncio.wait_for(
+                    s.create_order(
+                        market_index=market.market_id,
+                        client_order_index=cid,
+                        base_amount=size_int,
+                        price=px_int,
+                        is_ask=is_ask,
+                        order_type=s.ORDER_TYPE_LIMIT,
+                        time_in_force=s.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
+                        reduce_only=reduce_only,
+                        order_expiry=0,
+                        api_key_index=self.api_key_index,
+                    ),
+                    timeout=3.0,
+                )
+            except Exception as exc:
+                return "UNKNOWN", D0, 0.0, (time.perf_counter() - t0) * 1000.0, f"submit_exc:{type(exc).__name__}"
 
         submit_rtt_ms = (time.perf_counter() - t0) * 1000.0
         code = getattr(resp, "code", None) if resp else None
@@ -281,37 +283,36 @@ class LighterLiveClient:
                 return "REJECTED", D0, 0.0, submit_rtt_ms, f"code={code},err={err}"
             return "UNKNOWN", D0, 0.0, submit_rtt_ms, f"unconfirmed:code={code},err={err}"
 
-        # Poll inactive orders (covers Lighter Standard 300ms taker execution delay)
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.18)
+        # Wait 350ms for Lighter Standard 300ms taker execution buffer, then poll gently (max 5 polls)
+        await asyncio.sleep(0.35)
+        for _ in range(5):
             token = self._auth_token()
-            if not token:
-                continue
-            try:
-                hist = await self.client.order_api.account_inactive_orders(
-                    authorization=token,
-                    account_index=self.account_index,
-                    limit=30,
-                    market_id=market.market_id,
-                    _request_timeout=2.0,
-                )
-                if getattr(hist, "code", None) == 200 and hist.orders:
-                    for o in hist.orders:
-                        if o.client_order_index == cid and o.market_index == market.market_id:
-                            f_qty = to_dec(o.filled_base_amount or 0)
-                            f_quote = float(o.filled_quote_amount or 0.0)
-                            avg_px = (f_quote / float(f_qty)) if f_qty > D0 else 0.0
-                            st_raw = str(getattr(o, "status", "") or "").lower()
-                            if f_qty > D0:
-                                return "FILLED", f_qty, avg_px, submit_rtt_ms, f"inactive:{st_raw}"
-                            if st_raw.startswith("reject"):
-                                return "REJECTED", D0, 0.0, submit_rtt_ms, f"inactive:{st_raw}"
-                            return "CANCELED", D0, 0.0, submit_rtt_ms, f"inactive:{st_raw}"
-            except Exception:
-                continue
+            if token:
+                try:
+                    hist = await self.client.order_api.account_inactive_orders(
+                        authorization=token,
+                        account_index=self.account_index,
+                        limit=30,
+                        market_id=market.market_id,
+                        _request_timeout=2.0,
+                    )
+                    if getattr(hist, "code", None) == 200 and hist.orders:
+                        for o in hist.orders:
+                            if o.client_order_index == cid and o.market_index == market.market_id:
+                                f_qty = to_dec(o.filled_base_amount or 0)
+                                f_quote = float(o.filled_quote_amount or 0.0)
+                                avg_px = (f_quote / float(f_qty)) if f_qty > D0 else 0.0
+                                st_raw = str(getattr(o, "status", "") or "").lower()
+                                if f_qty > D0:
+                                    return "FILLED", f_qty, avg_px, submit_rtt_ms, f"inactive:{st_raw}"
+                                if st_raw.startswith("reject"):
+                                    return "REJECTED", D0, 0.0, submit_rtt_ms, f"inactive:{st_raw}"
+                                return "CANCELED", D0, 0.0, submit_rtt_ms, f"inactive:{st_raw}"
+                except Exception:
+                    pass
+            await asyncio.sleep(0.40)
 
-        return "UNKNOWN", D0, 0.0, submit_rtt_ms, "poll_timeout_3s"
+        return "UNKNOWN", D0, 0.0, submit_rtt_ms, "poll_timeout"
 
 
 async def fetch_lighter_markets(
@@ -495,7 +496,27 @@ class BinanceLighterLeadLag:
                     if self.realized_pnl_usd <= -self.args.daily_loss_limit:
                         self._trigger_hard_stop("daily_loss_limit")
                 else:
-                    logging.warning("EXIT %s %s not filled: status=%s (%s)", st.market.symbol, reason, status, detail)
+                    # Reconcile ground-truth position via AccountApi so poll_timeout never loops forever
+                    positions = await self.live_client.fetch_positions()
+                    if positions is not None:
+                        live_pos = positions.get(st.market.market_id, D0)
+                        if abs(live_pos) < st.market.lot_size_dec:
+                            logging.info(
+                                "EXIT %s (%s) confirmed flat via AccountApi after status=%s",
+                                st.market.symbol, reason, status,
+                            )
+                            st.active_pos = None
+                            self._log_jsonl({
+                                "ev": "exit_reconciled_flat", "ts_ms": now_ms(),
+                                "symbol": st.market.symbol, "reason": reason, "detail": detail,
+                            })
+                        else:
+                            st.active_pos = ActivePos(pos.side, abs(live_pos), pos.entry_px, pos.opened_mono)
+                            logging.warning("EXIT %s %s still open (qty=%s): status=%s (%s)", st.market.symbol, reason, live_pos, status, detail)
+                            await asyncio.sleep(1.5)
+                    else:
+                        logging.warning("EXIT %s %s not filled: status=%s (%s)", st.market.symbol, reason, status, detail)
+                        await asyncio.sleep(1.5)
             else:
                 exit_px = bid if exit_side == "SELL" else ask
                 sign = 1.0 if pos.side == "BUY" else -1.0
@@ -748,7 +769,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--basis-ema-secs", type=float, default=60.0)
     p.add_argument("--warmup-secs", type=float, default=15.0)
     p.add_argument("--cooldown-ms", type=float, default=3000.0)
-    p.add_argument("--exit-hold-secs", type=float, default=10.0)
+    p.add_argument("--exit-hold-secs", type=float, default=5.0)
     p.add_argument("--take-profit-bps", type=float, default=8.0)
     p.add_argument("--stop-loss-bps", type=float, default=12.0)
     p.add_argument("--daily-loss-limit", type=float, default=8.0)
