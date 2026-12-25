@@ -181,76 +181,111 @@ func ParseOndoStats(root map[string]any, venueToCanonical map[string]string, rec
 	}, true
 }
 
+func extractOndoPerpsMarkets(raw any) []any {
+	switch v := raw.(type) {
+	case []any:
+		return v
+	case map[string]any:
+		// Actual Ondo Perps /v1/markets shape: {"success":true,"result":{"perps":{"tradingPairs":[...]}}}
+		if res, ok := v["result"].(map[string]any); ok {
+			if perps, ok := res["perps"].(map[string]any); ok {
+				if pairs, ok := perps["tradingPairs"].([]any); ok {
+					return pairs
+				}
+				if mkts, ok := perps["markets"].([]any); ok {
+					return mkts
+				}
+			}
+			if pairs, ok := res["tradingPairs"].([]any); ok {
+				return pairs
+			}
+		}
+		for _, k := range []string{"markets", "result", "data"} {
+			if arr, ok := v[k].([]any); ok {
+				return arr
+			}
+		}
+	}
+	return nil
+}
+
 func discoverOndoMarkets(
 	ctx context.Context,
 	client *http.Client,
 	restURL string,
 	symbols []string,
 	symbolMap map[string]string,
-) map[string]string {
+) (map[string]string, []string) {
 	url := strings.TrimRight(restURL, "/") + "/v1/markets"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	req.Header.Set("accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return nil, nil
 	}
 	var raw any
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return nil
+		return nil, nil
 	}
-	var rows []any
-	switch v := raw.(type) {
-	case []any:
-		rows = v
-	case map[string]any:
-		for _, k := range []string{"markets", "result", "data"} {
-			if arr, ok := v[k].([]any); ok {
-				rows = arr
-				break
-			}
-		}
-	}
-	// Map base -> actual Ondo market symbol
-	available := make(map[string]string, len(rows))
+	rows := extractOndoPerpsMarkets(raw)
+	// Map exact market & base -> actual active Ondo perp market symbol (preserving exact case)
+	available := make(map[string]string, len(rows)*2)
 	for _, item := range rows {
 		m, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		vs := strings.ToUpper(firstString(m, "market", "symbol", "name"))
+		if disabled, okD := parseBool(m["disabled"]); okD && disabled {
+			continue
+		}
+		vs := firstString(m, "market", "symbol", "name")
 		if vs == "" {
 			continue
 		}
-		available[vs] = vs
-		base := strings.Split(strings.Split(vs, "-")[0], "/")[0]
-		base = strings.TrimSuffix(base, "ON")
+		vsUpper := strings.ToUpper(vs)
+		available[vsUpper] = vs
+		base := ""
+		if pairObj, okP := m["pair"].(map[string]any); okP {
+			base = strings.ToUpper(firstString(pairObj, "base"))
+		}
+		if base == "" {
+			base = strings.Split(strings.Split(vsUpper, "-")[0], "/")[0]
+		}
+		baseClean := strings.TrimSuffix(base, "ON")
 		if base != "" {
 			if _, exists := available[base]; !exists {
 				available[base] = vs
 			}
 		}
+		if baseClean != "" {
+			if _, exists := available[baseClean]; !exists {
+				available[baseClean] = vs
+			}
+		}
 	}
 	out := make(map[string]string, len(symbols))
+	rawMarkets := make([]string, 0, len(symbols))
 	for _, sym := range symbols {
 		mapped := strings.ToUpper(resolveVenueSymbol(sym, symbolMap, defaultOndoVenueSymbol))
 		if exact, ok := available[mapped]; ok {
-			out[exact] = sym
+			out[strings.ToUpper(exact)] = sym
+			rawMarkets = append(rawMarkets, exact)
 			continue
 		}
 		base := strings.ToUpper(strings.Split(strings.TrimSpace(sym), "-")[0])
 		if found, ok := available[base]; ok {
-			out[found] = sym
+			out[strings.ToUpper(found)] = sym
+			rawMarkets = append(rawMarkets, found)
 		}
 	}
-	return out
+	return out, rawMarkets
 }
 
 func fetchOndoRestStats(
@@ -278,19 +313,7 @@ func fetchOndoRestStats(
 		return nil
 	}
 
-	var rows []any
-	switch v := raw.(type) {
-	case []any:
-		rows = v
-	case map[string]any:
-		if arr, ok := v["markets"].([]any); ok {
-			rows = arr
-		} else if arr, ok := v["result"].([]any); ok {
-			rows = arr
-		} else if arr, ok := v["data"].([]any); ok {
-			rows = arr
-		}
-	}
+	rows := extractOndoPerpsMarkets(raw)
 
 	recv := nowMs()
 	var out []*protocol.MarketStatsEvent
@@ -356,13 +379,10 @@ func RunOndoFeed(
 	}
 
 	// Dynamically resolve actual Ondo Perps market names from REST /v1/markets when available.
-	if discovered := discoverOndoMarkets(ctx, httpClient, opts.RestURL, opts.Symbols, opts.SymbolMap); len(discovered) > 0 {
+	if discovered, rawMkts := discoverOndoMarkets(ctx, httpClient, opts.RestURL, opts.Symbols, opts.SymbolMap); len(discovered) > 0 {
 		venueToCanonical = discovered
-		markets = markets[:0]
-		for vs := range venueToCanonical {
-			markets = append(markets, vs)
-		}
-		slog.Info("Ondo Perps discovered active markets from REST", "markets", venueToCanonical)
+		markets = rawMkts
+		slog.Info("Ondo Perps discovered active markets from REST", "markets", rawMkts)
 	}
 
 	for {
