@@ -38,6 +38,13 @@ type subscriber struct {
 	ch   chan []byte
 }
 
+// TapeOptions controls optional NDJSON/gzip tape recording, UTC daily rotation, and auto-pruning.
+type TapeOptions struct {
+	Path          string
+	RotateDaily   bool
+	RetentionDays int
+}
+
 // UDSPublisher broadcasts NDJSON market data frames to all connected Unix Domain Socket clients,
 // with non-blocking drop-oldest backpressure per subscriber and optional gzipped tape recording.
 type UDSPublisher struct {
@@ -59,13 +66,21 @@ type UDSPublisher struct {
 	qfexBooks    map[string][]byte            // backward-compat alias for legacy tests
 	lighterBooks map[string][]byte            // backward-compat alias for legacy tests
 
-	tapeMu   sync.Mutex
-	tapeFile *os.File
-	tapeGz   *gzip.Writer
-	tapeBuf  *bufio.Writer
+	tapeMu            sync.Mutex
+	tapeBasePath      string
+	tapeRotateDaily   bool
+	tapeRetentionDays int
+	tapeCurrentDay    string
+	tapeFile          *os.File
+	tapeGz            *gzip.Writer
+	tapeBuf           *bufio.Writer
 }
 
 func NewUDSPublisher(socketPath, tapePath string) (*UDSPublisher, error) {
+	return NewUDSPublisherWithOptions(socketPath, TapeOptions{Path: tapePath})
+}
+
+func NewUDSPublisherWithOptions(socketPath string, tapeOpts TapeOptions) (*UDSPublisher, error) {
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir socket dir: %w", err)
 	}
@@ -82,37 +97,121 @@ func NewUDSPublisher(socketPath, tapePath string) (*UDSPublisher, error) {
 	}
 
 	p := &UDSPublisher{
-		socketPath:   socketPath,
-		listener:     ln,
-		subs:         make(map[uint64]*subscriber),
-		venueStatus:  make(map[string][]byte, 8),
-		venueBooks:   make(map[string]map[string][]byte, 8),
-		venueStats:   make(map[string]map[string][]byte, 8),
-		venueGuards:  make(map[string]map[string][]byte, 8),
-		qfexBooks:    make(map[string][]byte, 8),
-		lighterBooks: make(map[string][]byte, 8),
+		socketPath:        socketPath,
+		listener:          ln,
+		subs:              make(map[uint64]*subscriber),
+		venueStatus:       make(map[string][]byte, 8),
+		venueBooks:        make(map[string]map[string][]byte, 8),
+		venueStats:        make(map[string]map[string][]byte, 8),
+		venueGuards:       make(map[string]map[string][]byte, 8),
+		qfexBooks:         make(map[string][]byte, 8),
+		lighterBooks:      make(map[string][]byte, 8),
+		tapeBasePath:      strings.TrimSpace(tapeOpts.Path),
+		tapeRotateDaily:   tapeOpts.RotateDaily,
+		tapeRetentionDays: tapeOpts.RetentionDays,
 	}
 
-	if strings.TrimSpace(tapePath) != "" {
-		if err := os.MkdirAll(filepath.Dir(tapePath), 0o755); err != nil {
+	if p.tapeBasePath != "" {
+		if err := p.openTapeLocked(time.Now().UTC()); err != nil {
 			_ = ln.Close()
-			return nil, fmt.Errorf("mkdir tape dir: %w", err)
-		}
-		f, err := os.OpenFile(tapePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-		if err != nil {
-			_ = ln.Close()
-			return nil, fmt.Errorf("open tape %s: %w", tapePath, err)
-		}
-		p.tapeFile = f
-		if strings.HasSuffix(strings.ToLower(tapePath), ".gz") {
-			p.tapeGz = gzip.NewWriter(f)
-			p.tapeBuf = bufio.NewWriterSize(p.tapeGz, 64*1024)
-		} else {
-			p.tapeBuf = bufio.NewWriterSize(f, 64*1024)
+			return nil, err
 		}
 	}
 
 	return p, nil
+}
+
+func splitTapeTemplate(basePath string) (dir, stem, ext string) {
+	dir = filepath.Dir(basePath)
+	base := filepath.Base(basePath)
+	lower := strings.ToLower(base)
+	switch {
+	case strings.HasSuffix(lower, ".jsonl.gz"):
+		return dir, base[:len(base)-len(".jsonl.gz")], ".jsonl.gz"
+	case strings.HasSuffix(lower, ".ndjson.gz"):
+		return dir, base[:len(base)-len(".ndjson.gz")], ".ndjson.gz"
+	case strings.HasSuffix(lower, ".gz"):
+		return dir, base[:len(base)-len(".gz")], ".gz"
+	case strings.HasSuffix(lower, ".jsonl"):
+		return dir, base[:len(base)-len(".jsonl")], ".jsonl.gz"
+	default:
+		return dir, base, ".jsonl.gz"
+	}
+}
+
+func (p *UDSPublisher) closeTapeLocked() {
+	if p.tapeBuf != nil {
+		_ = p.tapeBuf.Flush()
+		p.tapeBuf = nil
+	}
+	if p.tapeGz != nil {
+		_ = p.tapeGz.Close()
+		p.tapeGz = nil
+	}
+	if p.tapeFile != nil {
+		_ = p.tapeFile.Close()
+		p.tapeFile = nil
+	}
+}
+
+func (p *UDSPublisher) openTapeLocked(nowUTC time.Time) error {
+	p.closeTapeLocked()
+	target := p.tapeBasePath
+	day := nowUTC.Format("2006-01-02")
+	if p.tapeRotateDaily {
+		dir, stem, ext := splitTapeTemplate(p.tapeBasePath)
+		target = filepath.Join(dir, fmt.Sprintf("%s_%s%s", stem, day, ext))
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return fmt.Errorf("mkdir tape dir: %w", err)
+	}
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("open tape %s: %w", target, err)
+	}
+	p.tapeFile = f
+	p.tapeCurrentDay = day
+	if strings.HasSuffix(strings.ToLower(target), ".gz") {
+		p.tapeGz = gzip.NewWriter(f)
+		p.tapeBuf = bufio.NewWriterSize(p.tapeGz, 64*1024)
+	} else {
+		p.tapeBuf = bufio.NewWriterSize(f, 64*1024)
+	}
+	if p.tapeRotateDaily && p.tapeRetentionDays > 0 {
+		p.pruneOldTapesLocked(nowUTC)
+	}
+	slog.Info("tape recording opened", "path", target, "rotate_daily", p.tapeRotateDaily, "retention_days", p.tapeRetentionDays)
+	return nil
+}
+
+func (p *UDSPublisher) pruneOldTapesLocked(nowUTC time.Time) {
+	dir, stem, ext := splitTapeTemplate(p.tapeBasePath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix := stem + "_"
+	cutoff := nowUTC.Truncate(24 * time.Hour).AddDate(0, 0, -p.tapeRetentionDays)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ext) {
+			continue
+		}
+		datePart := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ext)
+		fileDay, err := time.Parse("2006-01-02", datePart)
+		if err != nil {
+			continue
+		}
+		if fileDay.Before(cutoff) {
+			full := filepath.Join(dir, name)
+			if err := os.Remove(full); err == nil {
+				slog.Info("pruned expired tape file", "path", full, "retention_days", p.tapeRetentionDays)
+			}
+		}
+	}
 }
 
 func (p *UDSPublisher) ensureCacheMapsLocked() {
@@ -220,9 +319,19 @@ func (p *UDSPublisher) Publish(event any) error {
 	}
 	frame := append(raw, '\n')
 	p.published.Add(1)
-	if p.tapeBuf != nil {
+	if p.tapeBasePath != "" {
 		p.tapeMu.Lock()
-		_, _ = p.tapeBuf.Write(frame)
+		if p.tapeRotateDaily {
+			nowUTC := time.Now().UTC()
+			if day := nowUTC.Format("2006-01-02"); day != p.tapeCurrentDay {
+				if err := p.openTapeLocked(nowUTC); err != nil {
+					slog.Warn("daily tape rotation failed", "err", err)
+				}
+			}
+		}
+		if p.tapeBuf != nil {
+			_, _ = p.tapeBuf.Write(frame)
+		}
 		p.tapeMu.Unlock()
 	}
 
@@ -385,15 +494,7 @@ func (p *UDSPublisher) Close() error {
 	p.mu.Unlock()
 
 	p.tapeMu.Lock()
-	if p.tapeBuf != nil {
-		_ = p.tapeBuf.Flush()
-	}
-	if p.tapeGz != nil {
-		_ = p.tapeGz.Close()
-	}
-	if p.tapeFile != nil {
-		_ = p.tapeFile.Close()
-	}
+	p.closeTapeLocked()
 	p.tapeMu.Unlock()
 
 	if err := os.Remove(p.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {

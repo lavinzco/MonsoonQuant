@@ -72,7 +72,8 @@ func parseBulkLevels(raw any) []orderbook.Level {
 	return out
 }
 
-// ParseBulkBookFrame parses BULK l2Snapshot / l2Delta frames (supporting type/channel/topic and levels=[bids,asks]).
+// ParseBulkBookFrame parses BULK l2Snapshot / l2Delta frames (supporting data.book, data, top-level,
+// l2Delta with updateType=="snapshot", and levels=[bids,asks]).
 func ParseBulkBookFrame(root map[string]any) (BulkBookFrame, bool) {
 	msgType := firstString(root, "type", "channel")
 	topic := firstString(root, "topic")
@@ -91,8 +92,28 @@ func ParseBulkBookFrame(root map[string]any) (BulkBookFrame, bool) {
 	if d, ok := root["data"].(map[string]any); ok {
 		data = d
 	}
+	book := data
+	if b, ok := data["book"].(map[string]any); ok {
+		book = b
+	}
 
-	sym := firstString(data, "symbol")
+	if !isSnap {
+		ut := firstString(book, "updateType")
+		if ut == "" {
+			ut = firstString(data, "updateType")
+		}
+		if ut == "" {
+			ut = firstString(root, "updateType")
+		}
+		if strings.EqualFold(ut, "snapshot") {
+			isSnap = true
+		}
+	}
+
+	sym := firstString(book, "symbol")
+	if sym == "" {
+		sym = firstString(data, "symbol")
+	}
 	if sym == "" {
 		sym = firstString(root, "symbol")
 	}
@@ -105,13 +126,16 @@ func ParseBulkBookFrame(root map[string]any) (BulkBookFrame, bool) {
 		return BulkBookFrame{}, false
 	}
 
-	rawTs, _ := firstUint64(data, "timestamp", "ts", "time")
+	rawTs, _ := firstUint64(book, "timestamp", "ts", "time")
+	if rawTs == 0 {
+		rawTs, _ = firstUint64(data, "timestamp", "ts", "time")
+	}
 	if rawTs == 0 {
 		rawTs, _ = firstUint64(root, "timestamp", "ts", "time")
 	}
 
 	var bids, asks []orderbook.Level
-	if levels, ok := data["levels"].([]any); ok {
+	if levels, ok := book["levels"].([]any); ok {
 		if len(levels) > 0 {
 			bids = parseBulkLevels(levels[0])
 		}
@@ -119,13 +143,13 @@ func ParseBulkBookFrame(root map[string]any) (BulkBookFrame, bool) {
 			asks = parseBulkLevels(levels[1])
 		}
 	} else {
-		bids = parseBulkLevels(data["bids"])
+		bids = parseBulkLevels(book["bids"])
 		if len(bids) == 0 {
-			bids = parseBulkLevels(data["b"])
+			bids = parseBulkLevels(book["b"])
 		}
-		asks = parseBulkLevels(data["asks"])
+		asks = parseBulkLevels(book["asks"])
 		if len(asks) == 0 {
-			asks = parseBulkLevels(data["a"])
+			asks = parseBulkLevels(book["a"])
 		}
 	}
 
@@ -150,7 +174,14 @@ func ParseBulkTicker(root map[string]any, venueToCanonical map[string]string, re
 	if d, ok := root["data"].(map[string]any); ok {
 		data = d
 	}
-	vs := strings.ToUpper(firstString(data, "symbol"))
+	ticker := data
+	if t, ok := data["ticker"].(map[string]any); ok {
+		ticker = t
+	}
+	vs := strings.ToUpper(firstString(ticker, "symbol"))
+	if vs == "" {
+		vs = strings.ToUpper(firstString(data, "symbol"))
+	}
 	if vs == "" {
 		vs = strings.ToUpper(firstString(root, "symbol"))
 	}
@@ -164,20 +195,20 @@ func ParseBulkTicker(root map[string]any, venueToCanonical map[string]string, re
 		return nil, false
 	}
 
-	markPx, okMark := firstFloat(data, "markPrice", "mark_price")
-	oraclePx, okOracle := firstFloat(data, "oraclePrice", "oracle_price", "indexPrice", "index_price")
-	fundingRate, okFund := firstFloat(data, "fundingRate", "funding_rate")
-	oi, okOI := firstFloat(data, "openInterest", "open_interest")
+	markPx, okMark := firstFloat(ticker, "markPrice", "mark_price")
+	oraclePx, okOracle := firstFloat(ticker, "oraclePrice", "oracle_price", "indexPrice", "index_price")
+	fundingRate, okFund := firstFloat(ticker, "fundingRate", "funding_rate")
+	oi, okOI := firstFloat(ticker, "openInterest", "open_interest")
 	if !okMark && !okOracle && !okFund && !okOI {
 		return nil, false
 	}
 
 	var exTsPtr *uint64
-	if rawTs, okTs := firstUint64(data, "timestamp", "ts", "time"); okTs && rawTs > 0 {
+	if rawTs, okTs := firstUint64(ticker, "timestamp", "ts", "time"); okTs && rawTs > 0 {
 		exTsPtr = uint64Ptr(normalizeTsMs(rawTs))
 	}
 	var nextFundPtr *uint64
-	if nft, okNft := firstUint64(data, "nextFundingTime", "next_funding_time"); okNft && nft > 0 {
+	if nft, okNft := firstUint64(ticker, "nextFundingTime", "next_funding_time"); okNft && nft > 0 {
 		nextFundPtr = uint64Ptr(normalizeTsMs(nft))
 	}
 

@@ -181,6 +181,78 @@ func ParseOndoStats(root map[string]any, venueToCanonical map[string]string, rec
 	}, true
 }
 
+func discoverOndoMarkets(
+	ctx context.Context,
+	client *http.Client,
+	restURL string,
+	symbols []string,
+	symbolMap map[string]string,
+) map[string]string {
+	url := strings.TrimRight(restURL, "/") + "/v1/markets"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var raw any
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil
+	}
+	var rows []any
+	switch v := raw.(type) {
+	case []any:
+		rows = v
+	case map[string]any:
+		for _, k := range []string{"markets", "result", "data"} {
+			if arr, ok := v[k].([]any); ok {
+				rows = arr
+				break
+			}
+		}
+	}
+	// Map base -> actual Ondo market symbol
+	available := make(map[string]string, len(rows))
+	for _, item := range rows {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		vs := strings.ToUpper(firstString(m, "market", "symbol", "name"))
+		if vs == "" {
+			continue
+		}
+		available[vs] = vs
+		base := strings.Split(strings.Split(vs, "-")[0], "/")[0]
+		base = strings.TrimSuffix(base, "ON")
+		if base != "" {
+			if _, exists := available[base]; !exists {
+				available[base] = vs
+			}
+		}
+	}
+	out := make(map[string]string, len(symbols))
+	for _, sym := range symbols {
+		mapped := strings.ToUpper(resolveVenueSymbol(sym, symbolMap, defaultOndoVenueSymbol))
+		if exact, ok := available[mapped]; ok {
+			out[exact] = sym
+			continue
+		}
+		base := strings.ToUpper(strings.Split(strings.TrimSpace(sym), "-")[0])
+		if found, ok := available[base]; ok {
+			out[found] = sym
+		}
+	}
+	return out
+}
+
 func fetchOndoRestStats(
 	ctx context.Context,
 	client *http.Client,
@@ -281,6 +353,16 @@ func RunOndoFeed(
 		vs := strings.ToUpper(resolveVenueSymbol(sym, opts.SymbolMap, defaultOndoVenueSymbol))
 		venueToCanonical[vs] = sym
 		markets = append(markets, vs)
+	}
+
+	// Dynamically resolve actual Ondo Perps market names from REST /v1/markets when available.
+	if discovered := discoverOndoMarkets(ctx, httpClient, opts.RestURL, opts.Symbols, opts.SymbolMap); len(discovered) > 0 {
+		venueToCanonical = discovered
+		markets = markets[:0]
+		for vs := range venueToCanonical {
+			markets = append(markets, vs)
+		}
+		slog.Info("Ondo Perps discovered active markets from REST", "markets", venueToCanonical)
 	}
 
 	for {
@@ -461,6 +543,7 @@ func serveOndoConn(
 
 		vs, isSnap, bids, asks, seqPtr, exTsPtr, ok := ParseOndoDepthBook(root)
 		if !ok {
+			slog.Debug("Ondo Perps unhandled WS frame", "raw", string(data))
 			continue
 		}
 		canon, exists := venueToCanonical[vs]

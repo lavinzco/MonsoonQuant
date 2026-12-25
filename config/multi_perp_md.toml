@@ -5,7 +5,9 @@
 [marketdata]
 uds_path = "/tmp/monsoon_multi_md.sock"
 publish_depth_levels = 10
-tape_output_path = ""
+tape_output_path = "data/md/multi_md.jsonl.gz"
+tape_rotate_daily = true
+tape_retention_days = 2
 
 [venues.lighter]
 enabled = true

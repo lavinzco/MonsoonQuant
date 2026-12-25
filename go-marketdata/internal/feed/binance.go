@@ -216,18 +216,29 @@ func RunBinanceFeed(
 	backoff := 500 * time.Millisecond
 
 	venueToCanonical := make(map[string]string, len(opts.Symbols))
-	streams := make([]string, 0, len(opts.Symbols)*2)
+	depthStreams := make([]string, 0, len(opts.Symbols))
+	markStreams := make([]string, 0, len(opts.Symbols))
 	for _, sym := range opts.Symbols {
 		vs := strings.ToUpper(resolveVenueSymbol(sym, opts.SymbolMap, defaultBinanceVenueSymbol))
 		venueToCanonical[vs] = sym
 		lower := strings.ToLower(vs)
-		streams = append(streams, lower+"@depth@100ms", lower+"@markPrice@1s")
+		depthStreams = append(depthStreams, lower+"@depth@100ms")
+		markStreams = append(markStreams, lower+"@markPrice@1s")
 	}
 
 	baseWS := strings.TrimRight(opts.WSURL, "/")
-	if !strings.Contains(baseWS, "streams=") {
-		baseWS = baseWS + "?streams=" + strings.Join(streams, "/")
+	depthWS := baseWS
+	if !strings.Contains(depthWS, "streams=") {
+		depthWS = depthWS + "?streams=" + strings.Join(depthStreams, "/")
 	}
+	// Binance Futures routes @markPrice streams through /market/stream.
+	markWS := strings.Replace(baseWS, "/stream", "/market/stream", 1)
+	if !strings.Contains(markWS, "streams=") {
+		markWS = markWS + "?streams=" + strings.Join(markStreams, "/")
+	}
+
+	// Launch dedicated companion loop for @markPrice@1s (funding + mark + index price).
+	go runBinanceMarkPriceLoop(ctx, httpClient, dialer, markWS, opts.RestURL, venueToCanonical, pub)
 
 	for {
 		if ctx.Err() != nil {
@@ -244,8 +255,8 @@ func RunBinanceFeed(
 			Reason:    "connecting",
 		})
 
-		slog.Info("connecting Binance Futures WS", "streams", len(streams))
-		conn, _, err := dialer.DialContext(ctx, baseWS, nil)
+		slog.Info("connecting Binance Futures depth WS", "streams", len(depthStreams))
+		conn, _, err := dialer.DialContext(ctx, depthWS, nil)
 		if err != nil {
 			slog.Warn("Binance WS dial failed", "err", err, "backoff", backoff)
 			select {
@@ -514,5 +525,106 @@ func serveBinanceConn(
 				_ = pub.Publish(ev)
 			}
 		}
+	}
+}
+
+func runBinanceMarkPriceLoop(
+	ctx context.Context,
+	httpClient *http.Client,
+	dialer websocket.Dialer,
+	markWS string,
+	restURL string,
+	venueToCanonical map[string]string,
+	pub publisher.Publisher,
+) {
+	backoff := 500 * time.Millisecond
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		intervals := fetchBinanceFundingIntervals(ctx, httpClient, restURL)
+		slog.Info("connecting Binance Futures markPrice WS", "url", markWS)
+		conn, _, err := dialer.DialContext(ctx, markWS, nil)
+		if err != nil {
+			slog.Warn("Binance markPrice WS dial failed", "err", err, "backoff", backoff)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, 15*time.Second)
+			continue
+		}
+		backoff = 500 * time.Millisecond
+		_ = conn.SetReadDeadline(time.Now().Add(binanceIdleTimeout))
+		conn.SetPongHandler(func(string) error {
+			_ = conn.SetReadDeadline(time.Now().Add(binanceIdleTimeout))
+			return nil
+		})
+
+		connCtx, cancel := context.WithCancel(ctx)
+		go func() {
+			t := time.NewTicker(binancePingInterval)
+			defer t.Stop()
+			rot := time.NewTimer(defaultRotateDuration)
+			defer rot.Stop()
+			for {
+				select {
+				case <-connCtx.Done():
+					return
+				case <-rot.C:
+					_ = conn.Close()
+					return
+				case <-t.C:
+					_ = conn.WriteControl(websocket.PingMessage, []byte("bn-mp"), time.Now().Add(5*time.Second))
+				}
+			}
+		}()
+
+		for {
+			msgType, data, err := conn.ReadMessage()
+			if err != nil {
+				break
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(binanceIdleTimeout))
+			if msgType != websocket.TextMessage {
+				continue
+			}
+			recv := nowMs()
+			var root map[string]any
+			if err := json.Unmarshal(data, &root); err != nil {
+				continue
+			}
+			payload := root
+			if inner, ok := root["data"].(map[string]any); ok {
+				payload = inner
+			}
+			if evType, _ := payload["e"].(string); evType != "markPriceUpdate" {
+				continue
+			}
+			vs := strings.ToUpper(firstString(payload, "s"))
+			canon, ok := venueToCanonical[vs]
+			if !ok {
+				continue
+			}
+			iv := intervals[vs]
+			if iv == 0 {
+				iv = binanceDefaultFundingSecs
+			}
+			if ev, ok := ParseBinanceMarkPrice(canon, vs, payload, iv, recv, pub.NextSeq()); ok {
+				_ = pub.Publish(ev)
+			}
+		}
+		cancel()
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 15*time.Second)
 	}
 }

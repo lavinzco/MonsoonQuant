@@ -149,7 +149,7 @@ func ParseRisexMarketStats(canon, venueSym string, marketID uint64, obj map[stri
 	if !okMark && okOracle {
 		markPx, okMark = oraclePx, true
 	}
-	fundRate, okFund := firstFloat(obj, "funding_rate", "fundingRate", "expected_funding_rate", "next_funding_rate")
+	fundRate, okFund := firstFloat(obj, "funding_rate", "fundingRate", "expected_funding_rate", "expectedFundingRate", "current_funding_rate", "last_funding_rate", "next_funding_rate", "rate")
 	oi, okOI := firstFloat(obj, "open_interest", "openInterest")
 	if !okMark && !okOracle && !okFund && !okOI {
 		return nil, false
@@ -272,16 +272,20 @@ func RunRisexFeed(
 		}
 
 		backoff = 500 * time.Millisecond
-		if err := conn.WriteJSON(map[string]any{
-			"method": "subscribe",
-			"params": map[string]any{
-				"channel":    "orderbook",
-				"market_ids": marketIDs,
-			},
-		}); err != nil {
-			slog.Warn("RISEx WS subscribe failed", "err", err)
-			_ = conn.Close()
-			continue
+		for _, ch := range []string{"orderbook", "expected_funding_rate", "oracle_prices"} {
+			if err := conn.WriteJSON(map[string]any{
+				"method": "subscribe",
+				"params": map[string]any{
+					"channel":    ch,
+					"market_ids": marketIDs,
+				},
+			}); err != nil {
+				slog.Warn("RISEx WS subscribe failed", "channel", ch, "err", err)
+				if ch == "orderbook" {
+					_ = conn.Close()
+					goto reconnect
+				}
+			}
 		}
 
 		_ = pub.Publish(protocol.FeedStatusEvent{
@@ -307,6 +311,7 @@ func RunRisexFeed(
 		if ctx.Err() != nil {
 			return
 		}
+	reconnect:
 		select {
 		case <-ctx.Done():
 			return

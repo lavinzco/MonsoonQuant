@@ -294,7 +294,7 @@ func RunArcusFeed(
 		}
 		for vs := range byVenueSym {
 			subs = append(subs,
-				map[string]any{"type": "subscribe", "channel": "orderbook", "id": vs},
+				map[string]any{"type": "subscribe", "channel": "l2Orderbook", "id": vs, "nLevels": opts.DepthLevels},
 				map[string]any{"type": "subscribe", "channel": "oraclePrices", "id": vs},
 			)
 		}
@@ -432,7 +432,7 @@ func serveArcusConn(
 		contents, _ := root["contents"].(map[string]any)
 
 		switch ch {
-		case "orderbook":
+		case "l2Orderbook", "orderbook":
 			meta, ok := byVenueSym[symID]
 			if !ok || contents == nil {
 				continue
@@ -455,7 +455,8 @@ func serveArcusConn(
 			var ev *protocol.BookUpdateEvent
 			invalidBook := false
 			store.WithBook(meta.Canonical, func(b *orderbook.LocalBook) {
-				if mType == "subscribed" {
+				// l2Orderbook is a full snapshot channel on every frame.
+				if ch == "l2Orderbook" || mType == "subscribed" {
 					b.ApplySnapshot(bids, asks, nil, recv)
 				} else {
 					b.ApplyDelta(bids, asks, nil, nil, recv)

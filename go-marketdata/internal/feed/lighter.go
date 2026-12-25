@@ -220,8 +220,16 @@ func ParseLighterMarketStats(sym string, marketID uint64, stats map[string]any, 
 
 	var nextFundPtr *uint64
 	if ts, okTs := firstUint64(stats, "funding_timestamp", "next_funding_timestamp"); okTs && ts > 0 {
-		nextFundPtr = uint64Ptr(normalizeTsMs(ts))
+		tsMs := normalizeTsMs(ts)
+		// Lighter's funding_timestamp is the last settlement timestamp; advance by 1h if in the past.
+		if tsMs <= recvMs {
+			tsMs += lighterFundingIntervalSecs * 1000
+		}
+		nextFundPtr = uint64Ptr(tsMs)
 	}
+
+	// Lighter current_funding_rate / funding_rate is reported in percentage (e.g. "0.0012" = 0.0012% = 0.12 bps/h).
+	fundingDecimal := fundingRate / 100.0
 
 	mid := marketID
 	return &protocol.MarketStatsEvent{
@@ -232,9 +240,9 @@ func ParseLighterMarketStats(sym string, marketID uint64, stats map[string]any, 
 		MarkPrice:           formatPositiveDecimalOpt(markPx, okMark),
 		OraclePrice:         formatPositiveDecimalOpt(oraclePx, okOracle),
 		IndexPrice:          formatPositiveDecimalOpt(indexPx, okIndex),
-		FundingRate:         formatDecimalOpt(fundingRate, okFund),
+		FundingRate:         formatDecimalOpt(fundingDecimal, okFund),
 		FundingIntervalSecs: lighterFundingIntervalSecs,
-		FundingHourlyBps:    computeHourlyFundingBps(fundingRate, okFund, lighterFundingIntervalSecs),
+		FundingHourlyBps:    computeHourlyFundingBps(fundingDecimal, okFund, lighterFundingIntervalSecs),
 		NextFundingMs:       nextFundPtr,
 		OpenInterest:        formatPositiveDecimalOpt(oi, okOI),
 		RecvMs:              recvMs,

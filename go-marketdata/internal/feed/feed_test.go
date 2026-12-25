@@ -72,7 +72,7 @@ func TestParseLighterMarketStats(t *testing.T) {
 	stats := map[string]any{
 		"mark_price":           "90123.5",
 		"index_price":          "90120.0",
-		"current_funding_rate": "0.0001",
+		"current_funding_rate": "0.0012",
 		"open_interest":        "1234.5",
 		"funding_timestamp":    float64(1797051600),
 	}
@@ -83,8 +83,9 @@ func TestParseLighterMarketStats(t *testing.T) {
 	if ev.Venue != "lighter" || ev.MarkPrice != "90123.5" || ev.OraclePrice != "90120" {
 		t.Fatalf("unexpected stats event: %+v", ev)
 	}
-	if ev.FundingHourlyBps == nil || *ev.FundingHourlyBps != "1.000000" {
-		t.Fatalf("expected 1.000000 hourly bps, got %v", ev.FundingHourlyBps)
+	// Lighter reports funding rate in percent: 0.0012% = 0.120000 bps/h
+	if ev.FundingHourlyBps == nil || *ev.FundingHourlyBps != "0.120000" {
+		t.Fatalf("expected 0.120000 hourly bps, got %v", ev.FundingHourlyBps)
 	}
 }
 
@@ -131,9 +132,11 @@ func TestParseBulkBookAndTicker(t *testing.T) {
 	_ = json.Unmarshal([]byte(`{
 		"type": "l2Snapshot",
 		"data": {
-			"symbol": "BTC-USD",
-			"timestamp": 1797050000123456789,
-			"levels": [[{"px": "90000", "sz": "1.2"}], [{"px": "90005", "sz": "0.8"}]]
+			"book": {
+				"symbol": "BTC-USD",
+				"timestamp": 1797050000123456789,
+				"levels": [[{"px": "90000", "sz": "1.2"}], [{"px": "90005", "sz": "0.8"}]]
+			}
 		}
 	}`), &snapRoot)
 	frame, ok := ParseBulkBookFrame(snapRoot)

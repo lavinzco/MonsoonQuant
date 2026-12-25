@@ -54,7 +54,11 @@ func main() {
 		tapePath = strings.TrimSpace(*tapeOverride)
 	}
 
-	pub, err := publisher.NewUDSPublisher(udsPath, tapePath)
+	pub, err := publisher.NewUDSPublisherWithOptions(udsPath, publisher.TapeOptions{
+		Path:          tapePath,
+		RotateDaily:   cfg.MarketData.TapeRotateDaily,
+		RetentionDays: cfg.MarketData.TapeRetentionDays,
+	})
 	if err != nil {
 		slog.Error("failed to start UDS publisher", "uds", udsPath, "err", err)
 		os.Exit(1)

@@ -35,6 +35,8 @@ type MarketDataConfig struct {
 	LighterRestDetailsURL string `toml:"lighter_rest_details_url"`
 	LighterWSURL          string `toml:"lighter_ws_url"`
 	TapeOutputPath        string `toml:"tape_output_path"`
+	TapeRotateDaily       bool   `toml:"tape_rotate_daily"`
+	TapeRetentionDays     int    `toml:"tape_retention_days"`
 }
 
 type LiveMarketConfig struct {
