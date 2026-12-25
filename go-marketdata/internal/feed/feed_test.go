@@ -189,36 +189,53 @@ func TestParseArcusOracleAndRisexStats(t *testing.T) {
 func TestParseOndoDepthAndStats(t *testing.T) {
 	var depthRoot map[string]any
 	_ = json.Unmarshal([]byte(`{
+		"type": "update",
 		"channel": "depthBooksPerps",
-		"type": "snapshot",
-		"data": {
+		"sequence": 569966,
+		"timestamp": "2026-12-25T04:33:25.266073833Z",
+		"data": [{
 			"market": "AAPL-USD.P",
-			"sequence": 77,
-			"bids": [["225.10", "10"], ["225.05", "20"]],
-			"asks": [["225.20", "15"]]
-		}
+			"time": "2026-12-25T04:33:25.037445676Z",
+			"bids": [["345.19", "1.44"], ["345.14", "2.89"]],
+			"asks": [["345.27", "1.44"]]
+		}]
 	}`), &depthRoot)
-	vs, isSnap, bids, asks, seq, _, ok := ParseOndoDepthBook(depthRoot)
-	if !ok || !isSnap || vs != "AAPL-USD.P" || len(bids) != 2 || len(asks) != 1 || seq == nil || *seq != 77 {
-		t.Fatalf("unexpected ondo depth parse: ok=%v snap=%v vs=%s bids=%d asks=%d", ok, isSnap, vs, len(bids), len(asks))
+	items := ParseOndoDepthBooks(depthRoot)
+	if len(items) != 1 || !items[0].IsSnapshot || items[0].VenueSymbol != "AAPL-USD.P" || len(items[0].Bids) != 2 || len(items[0].Asks) != 1 || items[0].Seq == nil || *items[0].Seq != 569966 {
+		t.Fatalf("unexpected ondo depth parse: %+v", items)
+	}
+
+	var markRoot map[string]any
+	_ = json.Unmarshal([]byte(`{
+		"type": "update",
+		"channel": "markPricesPerps",
+		"sequence": 129217,
+		"data": [{
+			"market": "AAPL-USD.P",
+			"markPrice": "345.27",
+			"oraclePrice": "345.303775",
+			"lastUpdatedTime": "2026-12-25T04:33:24.465444862Z"
+		}]
+	}`), &markRoot)
+	var seq uint64
+	markEvs := ParseOndoStatsList(markRoot, map[string]string{"AAPL-USD.P": "AAPL-USD"}, 1000, func() uint64 { seq++; return seq })
+	if len(markEvs) != 1 || markEvs[0].Venue != "ondo" || markEvs[0].Symbol != "AAPL-USD" || markEvs[0].MarkPrice != "345.27" || markEvs[0].OraclePrice != "345.303775" {
+		t.Fatalf("unexpected ondo mark stats: %+v", markEvs)
 	}
 
 	var fundRoot map[string]any
 	_ = json.Unmarshal([]byte(`{
+		"type": "update",
 		"channel": "fundingRatesPerps",
-		"data": {
+		"sequence": 2240,
+		"data": [{
 			"market": "AAPL-USD.P",
-			"markPrice": "225.15",
-			"oraclePrice": "225.14",
-			"fundingRate": "0.00015",
-			"fundingIntervalSeconds": 3600
-		}
+			"rate": "0.0000063",
+			"intervalEnds": "2026-12-25T05:00:00Z"
+		}]
 	}`), &fundRoot)
-	ev, okS := ParseOndoStats(fundRoot, map[string]string{"AAPL-USD.P": "AAPL-USD"}, 1000, 99)
-	if !okS || ev.Venue != "ondo" || ev.Symbol != "AAPL-USD" || ev.MarkPrice != "225.15" || ev.OraclePrice != "225.14" {
-		t.Fatalf("unexpected ondo stats: ok=%v ev=%+v", okS, ev)
-	}
-	if ev.FundingHourlyBps == nil || *ev.FundingHourlyBps != "1.500000" {
-		t.Fatalf("expected 1.500000 hourly bps, got %v", ev.FundingHourlyBps)
+	fundEvs := ParseOndoStatsList(fundRoot, map[string]string{"AAPL-USD.P": "AAPL-USD"}, 1000, func() uint64 { seq++; return seq })
+	if len(fundEvs) != 1 || fundEvs[0].FundingHourlyBps == nil || *fundEvs[0].FundingHourlyBps != "0.063000" || fundEvs[0].NextFundingMs == nil {
+		t.Fatalf("unexpected ondo funding stats: %+v", fundEvs)
 	}
 }

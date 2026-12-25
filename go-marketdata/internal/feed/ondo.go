@@ -74,111 +74,179 @@ func parseOndoLevels(raw any) []orderbook.Level {
 	return out
 }
 
-// ParseOndoDepthBook parses an Ondo Perps depthBooksPerps frame.
-func ParseOndoDepthBook(root map[string]any) (venueSym string, isSnap bool, bids, asks []orderbook.Level, seq *int64, exTsMs *uint64, ok bool) {
-	ch := firstString(root, "channel")
-	if ch != "depthBooksPerps" {
-		return "", false, nil, nil, nil, nil, false
+func parseRFC3339Ms(s string) (uint64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
 	}
-	data := root
-	if d, exists := root["data"].(map[string]any); exists {
-		data = d
-	} else if r, exists := root["result"].(map[string]any); exists {
-		data = r
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return uint64(t.UnixMilli()), true
 	}
-
-	venueSym = strings.ToUpper(firstString(data, "market", "symbol"))
-	if venueSym == "" {
-		venueSym = strings.ToUpper(firstString(root, "market", "symbol"))
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return uint64(t.UnixMilli()), true
 	}
-	if venueSym == "" {
-		return "", false, nil, nil, nil, nil, false
-	}
-
-	mType := strings.ToLower(firstString(root, "type", "action", "event"))
-	dataType := strings.ToLower(firstString(data, "type", "action", "event"))
-	isSnap = mType == "snapshot" || mType == "subscribed" || dataType == "snapshot" || mType == ""
-
-	bids = parseOndoLevels(data["bids"])
-	asks = parseOndoLevels(data["asks"])
-	if len(bids) == 0 && len(asks) == 0 {
-		if _, hasB := data["bids"]; !hasB {
-			if _, hasA := data["asks"]; !hasA {
-				return "", false, nil, nil, nil, nil, false
-			}
-		}
-	}
-
-	seq = parseInt64Ptr(data["sequence"])
-	if seq == nil {
-		seq = parseInt64Ptr(data["seq"])
-	}
-	if ts, okTs := firstUint64(data, "timestamp", "time", "ts"); okTs && ts > 0 {
-		exTsMs = uint64Ptr(normalizeTsMs(ts))
-	}
-	return venueSym, isSnap, bids, asks, seq, exTsMs, true
+	return 0, false
 }
 
-// ParseOndoStats parses Ondo Perps markPricesPerps or fundingRatesPerps payloads into MarketStatsEvent.
-func ParseOndoStats(root map[string]any, venueToCanonical map[string]string, recvMs, seq uint64) (*protocol.MarketStatsEvent, bool) {
+func extractOndoDataItems(root map[string]any) []map[string]any {
+	if arr, ok := root["data"].([]any); ok {
+		out := make([]map[string]any, 0, len(arr))
+		for _, item := range arr {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	if d, ok := root["data"].(map[string]any); ok {
+		return []map[string]any{d}
+	}
+	if r, ok := root["result"].(map[string]any); ok {
+		return []map[string]any{r}
+	}
+	return []map[string]any{root}
+}
+
+// OndoDepthItem represents one parsed Ondo Perps depthBooksPerps entry.
+type OndoDepthItem struct {
+	VenueSymbol string
+	IsSnapshot  bool
+	Bids        []orderbook.Level
+	Asks        []orderbook.Level
+	Seq         *int64
+	ExTsMs      *uint64
+}
+
+// ParseOndoDepthBooks parses an Ondo Perps depthBooksPerps frame (supports both data:[...] array and data:{...} object).
+func ParseOndoDepthBooks(root map[string]any) []OndoDepthItem {
+	ch := firstString(root, "channel")
+	if ch != "depthBooksPerps" {
+		return nil
+	}
+	mType := strings.ToLower(firstString(root, "type", "action", "event"))
+	if mType == "subscribed" {
+		return nil
+	}
+	topSeq := parseInt64Ptr(root["sequence"])
+	if topSeq == nil {
+		topSeq = parseInt64Ptr(root["seq"])
+	}
+
+	items := extractOndoDataItems(root)
+	out := make([]OndoDepthItem, 0, len(items))
+	for _, data := range items {
+		venueSym := strings.ToUpper(firstString(data, "market", "symbol"))
+		if venueSym == "" {
+			venueSym = strings.ToUpper(firstString(root, "market", "symbol"))
+		}
+		if venueSym == "" {
+			continue
+		}
+		bids := parseOndoLevels(data["bids"])
+		asks := parseOndoLevels(data["asks"])
+		if len(bids) == 0 && len(asks) == 0 {
+			if _, hasB := data["bids"]; !hasB {
+				if _, hasA := data["asks"]; !hasA {
+					continue
+				}
+			}
+		}
+		seq := parseInt64Ptr(data["sequence"])
+		if seq == nil {
+			seq = parseInt64Ptr(data["seq"])
+		}
+		if seq == nil {
+			seq = topSeq
+		}
+		var exTsMs *uint64
+		if ts, okTs := firstUint64(data, "timestamp", "time", "ts"); okTs && ts > 0 {
+			exTsMs = uint64Ptr(normalizeTsMs(ts))
+		} else if tsMs, okISO := parseRFC3339Ms(firstString(data, "time", "timestamp")); okISO {
+			exTsMs = uint64Ptr(tsMs)
+		} else if tsMs, okISO := parseRFC3339Ms(firstString(root, "timestamp")); okISO {
+			exTsMs = uint64Ptr(tsMs)
+		}
+		// Ondo Perps depthBooksPerps pushes full orderbook snapshots on every update.
+		out = append(out, OndoDepthItem{
+			VenueSymbol: venueSym,
+			IsSnapshot:  true,
+			Bids:        bids,
+			Asks:        asks,
+			Seq:         seq,
+			ExTsMs:      exTsMs,
+		})
+	}
+	return out
+}
+
+// ParseOndoStatsList parses Ondo Perps markPricesPerps or fundingRatesPerps payloads (array or object) into MarketStatsEvents.
+func ParseOndoStatsList(root map[string]any, venueToCanonical map[string]string, recvMs uint64, nextSeq func() uint64) []*protocol.MarketStatsEvent {
 	ch := firstString(root, "channel")
 	if ch != "markPricesPerps" && ch != "fundingRatesPerps" {
-		return nil, false
+		return nil
 	}
-	data := root
-	if d, exists := root["data"].(map[string]any); exists {
-		data = d
-	} else if r, exists := root["result"].(map[string]any); exists {
-		data = r
+	if strings.EqualFold(firstString(root, "type"), "subscribed") {
+		return nil
 	}
 
-	vs := strings.ToUpper(firstString(data, "market", "symbol"))
-	if vs == "" {
-		vs = strings.ToUpper(firstString(root, "market", "symbol"))
-	}
-	canon, ok := venueToCanonical[vs]
-	if !ok {
-		return nil, false
-	}
+	items := extractOndoDataItems(root)
+	out := make([]*protocol.MarketStatsEvent, 0, len(items))
+	for _, data := range items {
+		vs := strings.ToUpper(firstString(data, "market", "symbol"))
+		if vs == "" {
+			vs = strings.ToUpper(firstString(root, "market", "symbol"))
+		}
+		canon, ok := venueToCanonical[vs]
+		if !ok {
+			continue
+		}
 
-	markPx, okMark := firstFloat(data, "markPrice", "mark_price", "price")
-	oraclePx, okOracle := firstFloat(data, "oraclePrice", "oracle_price", "indexPrice", "index_price")
-	fundRate, okFund := firstFloat(data, "fundingRate", "funding_rate", "rate")
-	oi, okOI := firstFloat(data, "openInterest", "open_interest")
-	if !okMark && !okOracle && !okFund && !okOI {
-		return nil, false
-	}
+		markPx, okMark := firstFloat(data, "markPrice", "mark_price", "price")
+		oraclePx, okOracle := firstFloat(data, "oraclePrice", "oracle_price", "indexPrice", "index_price")
+		fundRate, okFund := firstFloat(data, "fundingRate", "funding_rate", "rate")
+		oi, okOI := firstFloat(data, "openInterest", "open_interest")
+		if !okMark && !okOracle && !okFund && !okOI {
+			continue
+		}
 
-	intervalSecs := uint64(ondoFundingIntervalSecs)
-	if iv, okIv := firstUint64(data, "fundingIntervalSeconds", "funding_interval_secs", "intervalSeconds"); okIv && iv > 0 {
-		intervalSecs = iv
-	}
-	var nextFund *uint64
-	if nft, okNft := firstUint64(data, "nextFundingTime", "next_funding_time", "nextFundingTimestamp"); okNft && nft > 0 {
-		nextFund = uint64Ptr(normalizeTsMs(nft))
-	}
-	var exTsPtr *uint64
-	if ts, okTs := firstUint64(data, "timestamp", "time", "ts"); okTs && ts > 0 {
-		exTsPtr = uint64Ptr(normalizeTsMs(ts))
-	}
+		intervalSecs := uint64(ondoFundingIntervalSecs)
+		if iv, okIv := firstUint64(data, "fundingIntervalSeconds", "funding_interval_secs", "intervalSeconds"); okIv && iv > 0 {
+			intervalSecs = iv
+		}
+		var nextFund *uint64
+		if nft, okNft := firstUint64(data, "nextFundingTime", "next_funding_time", "nextFundingTimestamp"); okNft && nft > 0 {
+			nextFund = uint64Ptr(normalizeTsMs(nft))
+		} else if endMs, okISO := parseRFC3339Ms(firstString(data, "intervalEnds", "nextFundingTime")); okISO {
+			nextFund = uint64Ptr(endMs)
+		}
+		var exTsPtr *uint64
+		if ts, okTs := firstUint64(data, "timestamp", "time", "ts"); okTs && ts > 0 {
+			exTsPtr = uint64Ptr(normalizeTsMs(ts))
+		} else if tsMs, okISO := parseRFC3339Ms(firstString(data, "lastUpdatedTime", "time", "timestamp")); okISO {
+			exTsPtr = uint64Ptr(tsMs)
+		} else if tsMs, okISO := parseRFC3339Ms(firstString(root, "timestamp")); okISO {
+			exTsPtr = uint64Ptr(tsMs)
+		}
 
-	return &protocol.MarketStatsEvent{
-		Type:                "market_stats",
-		Venue:               "ondo",
-		Symbol:              canon,
-		VenueSymbol:         vs,
-		MarkPrice:           formatPositiveDecimalOpt(markPx, okMark),
-		OraclePrice:         formatPositiveDecimalOpt(oraclePx, okOracle),
-		IndexPrice:          formatPositiveDecimalOpt(oraclePx, okOracle),
-		FundingRate:         formatDecimalOpt(fundRate, okFund),
-		FundingIntervalSecs: intervalSecs,
-		FundingHourlyBps:    computeHourlyFundingBps(fundRate, okFund, intervalSecs),
-		NextFundingMs:       nextFund,
-		OpenInterest:        formatPositiveDecimalOpt(oi, okOI),
-		ExchangeTsMs:        exTsPtr,
-		RecvMs:              recvMs,
-		Seq:                 seq,
-	}, true
+		out = append(out, &protocol.MarketStatsEvent{
+			Type:                "market_stats",
+			Venue:               "ondo",
+			Symbol:              canon,
+			VenueSymbol:         vs,
+			MarkPrice:           formatPositiveDecimalOpt(markPx, okMark),
+			OraclePrice:         formatPositiveDecimalOpt(oraclePx, okOracle),
+			IndexPrice:          formatPositiveDecimalOpt(oraclePx, okOracle),
+			FundingRate:         formatDecimalOpt(fundRate, okFund),
+			FundingIntervalSecs: intervalSecs,
+			FundingHourlyBps:    computeHourlyFundingBps(fundRate, okFund, intervalSecs),
+			NextFundingMs:       nextFund,
+			OpenInterest:        formatPositiveDecimalOpt(oi, okOI),
+			ExchangeTsMs:        exTsPtr,
+			RecvMs:              recvMs,
+			Seq:                 nextSeq(),
+		})
+	}
+	return out
 }
 
 func extractOndoPerpsMarkets(raw any) []any {
@@ -556,47 +624,53 @@ func serveOndoConn(
 			continue
 		}
 
-		if statsEv, ok := ParseOndoStats(root, venueToCanonical, recv, pub.NextSeq()); ok {
-			_ = pub.Publish(statsEv)
-			continue
-		}
-
-		vs, isSnap, bids, asks, seqPtr, exTsPtr, ok := ParseOndoDepthBook(root)
-		if !ok {
-			slog.Debug("Ondo Perps unhandled WS frame", "raw", string(data))
-			continue
-		}
-		canon, exists := venueToCanonical[vs]
-		if !exists {
-			continue
-		}
-
-		var ev *protocol.BookUpdateEvent
-		invalidBook := false
-		store.WithBook(canon, func(b *orderbook.LocalBook) {
-			if isSnap {
-				b.ApplySnapshot(bids, asks, nil, recv)
-			} else if !b.ApplyDelta(bids, asks, nil, nil, recv) {
-				return
+		if statsList := ParseOndoStatsList(root, venueToCanonical, recv, pub.NextSeq); len(statsList) > 0 {
+			for _, statsEv := range statsList {
+				_ = pub.Publish(statsEv)
 			}
-			if built, ok := buildBookUpdateEvent("ondo", canon, vs, nil, b, opts.DepthLevels, seqPtr, exTsPtr, nil, recv, pub); ok {
-				ev = built
-			} else {
-				invalidBook = true
-			}
-		})
+			continue
+		}
 
-		if invalidBook {
-			_ = pub.Publish(protocol.FeedStatusEvent{
-				Type:      "feed_status",
-				Venue:     "ondo",
-				Connected: true,
-				WsRecvMs:  recv,
-				Symbol:    canon,
-				Reason:    "book_invalid",
+		depthItems := ParseOndoDepthBooks(root)
+		if len(depthItems) == 0 {
+			if !strings.EqualFold(mType, "subscribed") {
+				slog.Debug("Ondo Perps unhandled WS frame", "raw", string(data))
+			}
+			continue
+		}
+		for _, item := range depthItems {
+			canon, exists := venueToCanonical[item.VenueSymbol]
+			if !exists {
+				continue
+			}
+
+			var ev *protocol.BookUpdateEvent
+			invalidBook := false
+			store.WithBook(canon, func(b *orderbook.LocalBook) {
+				if item.IsSnapshot {
+					b.ApplySnapshot(item.Bids, item.Asks, nil, recv)
+				} else if !b.ApplyDelta(item.Bids, item.Asks, nil, nil, recv) {
+					return
+				}
+				if built, ok := buildBookUpdateEvent("ondo", canon, item.VenueSymbol, nil, b, opts.DepthLevels, item.Seq, item.ExTsMs, nil, recv, pub); ok {
+					ev = built
+				} else {
+					invalidBook = true
+				}
 			})
-		} else if ev != nil {
-			_ = pub.Publish(ev)
+
+			if invalidBook {
+				_ = pub.Publish(protocol.FeedStatusEvent{
+					Type:      "feed_status",
+					Venue:     "ondo",
+					Connected: true,
+					WsRecvMs:  recv,
+					Symbol:    canon,
+					Reason:    "book_invalid",
+				})
+			} else if ev != nil {
+				_ = pub.Publish(ev)
+			}
 		}
 	}
 }
