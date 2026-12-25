@@ -1,23 +1,17 @@
-//! Class-A Clean Lead-Lag (binance_usdm -> BULK) 200u 0->1 IOC Probe & 3-Stage Exit Engine.
+//! Class-A Clean Lead-Lag (binance_usdm -> BULK) Multi-Symbol 200u IOC Probe & 3-Stage Exit Engine.
 //!
-//! Architecture:
-//! - Leader: Binance Futures `bookTicker` WS (reusing `spawn_binance_ref_task`)
-//! - Follower: BULK Production L2 WS (`LocalOrderBook`)
-//! - Signal: 60s EMA basis alignment + 200ms Binance jump >= `jump_bps` + executable edge >= `min_edge_bps`
-//! - Entry: Strict **IOC limit order** at `follower_bbo +/- entry_slip_bps` (never Market order)
-//! - Exit (3-stage state machine):
-//!     Stage 1 (0..exit_maker_secs): Reduce-Only ALO (Post-Only) at BULK BBO (0 Maker fee + captures MTM)
-//!     Stage 2 (exit_maker_secs..force_exit_secs): Reduce-Only ALO 1-tick inside BBO (if spread >= 2 ticks)
-//!     Stage 3 (>= force_exit_secs OR unrealized <= -stop_loss_bps): Cancel ALO + Reduce-Only IOC flat exit
-//! - Safety:
-//!     - Default DRY-RUN; live mainnet requires BOTH `BULK_LIVE_MAINNET=true` AND `BULK_CONFIRM_LIVE=YES`
-//!     - Persistent hard-stop file (`logs/leadlag_hard_stop.json`) on daily loss limit
-//!     - Graceful `sign_cancel_all` on Ctrl+C / SIGTERM
+//! Key fixes from 2026-12-25 live SOL-USD diagnostic:
+//! 1. Multi-symbol in one process (`--symbols SOL-USD,ETH-USD,BTC-USD,NEAR-USD,HYPE-USD,ZEC-USD`)
+//!    sharing one combined Binance Futures WS stream and one BULK WS connection.
+//! 2. HTTP/2 Keep-Alive heartbeat every 20s so idle TCP/TLS never drops (fixes 1,100ms cold-start RTT).
+//! 3. Clean decimal rounding for `lim_px` / `sz` (eliminates `61.407000000000004` float dust) and logs
+//!    `raw_resp` into JSONL on every IOC trigger.
+//! 4. Configurable `--entry-slip-bps` (default 2.0 bps) and global `--max-open-positions` cap (default 2)
+//!    for 200u account safety.
 
 use anyhow::{Context, Result};
 use bulk_us500_mm::config::Credentials;
 use bulk_us500_mm::execution::signer::BulkSigner;
-use bulk_us500_mm::marketdata::binance_ref::spawn_binance_ref_task;
 use bulk_us500_mm::marketdata::orderbook::LocalOrderBook;
 use bulk_us500_mm::protocol::types::{
     is_l2_delta_snapshot_frame, BookPayload, FullAccountData, FullAccountEnvelope, MarketRules,
@@ -27,42 +21,45 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::signal;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio::sync::mpsc;
+use tokio_tungstenite::{
+    client_async_tls, connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+};
 
 #[derive(Parser, Debug)]
-#[command(about = "Class-A Clean Lead-Lag (binance_usdm -> BULK) 200u IOC Probe & Auto-Unwind")]
+#[command(about = "Multi-Symbol Class-A Clean Lead-Lag (binance_usdm -> BULK) 200u IOC Engine")]
 struct Cli {
-    /// BULK symbol (e.g., SOL-USD, ETH-USD, BTC-USD)
-    #[arg(long, default_value = "SOL-USD")]
-    symbol: String,
-    /// Binance Futures symbol (default: auto-derived from --symbol, e.g. SOL-USD -> solusdt)
-    #[arg(long)]
-    binance_symbol: Option<String>,
+    /// Comma-separated BULK symbols (e.g., SOL-USD,ETH-USD,BTC-USD,NEAR-USD,HYPE-USD,ZEC-USD)
+    #[arg(long, default_value = "SOL-USD,ETH-USD,BTC-USD,NEAR-USD,HYPE-USD,ZEC-USD")]
+    symbols: String,
     #[arg(long, default_value = "https://mainnet-api1.bulk.trade/api/v1")]
     rest_base: String,
     #[arg(long, default_value = "wss://mainnet-ws1.bulk.trade")]
     ws_url: String,
-    #[arg(long, default_value = "wss://fstream.binance.com/ws")]
-    binance_ws_url: String,
     /// Single-shot IOC order notional in USD (must be >= BULK minNotional ~$50)
     #[arg(long, default_value_t = 55.0)]
     order_usd: f64,
+    /// Max concurrent open positions across all symbols (2 * $55 = $110 for 200u account)
+    #[arg(long, default_value_t = 2)]
+    max_open_positions: usize,
     /// Minimum 200ms Binance jump (bps) to trigger
     #[arg(long, default_value_t = 5.0)]
     jump_bps: f64,
-    /// Minimum gross edge vs BULK BBO (bps) to fire IOC (should exceed Taker fee)
+    /// Minimum gross edge vs BULK BBO (bps) to fire IOC
     #[arg(long, default_value_t = 6.0)]
     min_edge_bps: f64,
     /// IOC limit price slip tolerance above ask / below bid (bps)
-    #[arg(long, default_value_t = 0.5)]
+    #[arg(long, default_value_t = 2.0)]
     entry_slip_bps: f64,
     /// Slow basis EMA half-life (secs)
     #[arg(long, default_value_t = 60.0)]
@@ -70,7 +67,7 @@ struct Cli {
     /// Warmup seconds before firing
     #[arg(long, default_value_t = 15)]
     warmup_secs: u64,
-    /// Cooldown between triggers (ms)
+    /// Per-symbol cooldown between triggers (ms)
     #[arg(long, default_value_t = 3000)]
     cooldown_ms: u64,
     /// Stage 1 Reduce-Only ALO Maker exit window (secs)
@@ -88,12 +85,19 @@ struct Cli {
     /// Run duration in seconds (0 = until Ctrl+C)
     #[arg(long, default_value_t = 0)]
     duration_secs: u64,
-    /// Optional JSONL ledger path (default: logs/leadlag_<symbol>.jsonl)
-    #[arg(long)]
-    log_path: Option<PathBuf>,
+    /// JSONL ledger path
+    #[arg(long, default_value = "logs/leadlag_multi.jsonl")]
+    log_path: PathBuf,
     /// Hard-stop lock file path
     #[arg(long, default_value = "logs/leadlag_hard_stop.json")]
     hard_stop_file: PathBuf,
+}
+
+#[derive(Debug)]
+struct BnTick {
+    bulk_sym: String,
+    mid_px: f64,
+    recv_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +123,38 @@ struct PendingMtm {
 }
 
 const MTM_SECS: [u64; 4] = [1, 5, 10, 30];
+
+struct SymState {
+    symbol: String,
+    rules: MarketRules,
+    book: LocalOrderBook,
+    bn_hist: VecDeque<(Instant, f64)>,
+    ema_basis: Option<f64>,
+    last_basis_at: Option<Instant>,
+    last_bn_sample: Option<(f64, Instant)>,
+    last_bulk_update: Instant,
+    last_fire: Instant,
+    active_pos: Option<ActivePos>,
+    pending_mtm: VecDeque<PendingMtm>,
+}
+
+impl SymState {
+    fn new(symbol: String, rules: MarketRules) -> Self {
+        Self {
+            symbol,
+            rules,
+            book: LocalOrderBook::new(),
+            bn_hist: VecDeque::with_capacity(512),
+            ema_basis: None,
+            last_basis_at: None,
+            last_bn_sample: None,
+            last_bulk_update: Instant::now() - Duration::from_secs(60),
+            last_fire: Instant::now() - Duration::from_secs(60),
+            active_pos: None,
+            pending_mtm: VecDeque::with_capacity(128),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Stats {
@@ -148,18 +184,24 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Clean decimal rounding aligned to `tick` without IEEE-754 trailing dust (e.g. `61.407000000000004`)
 fn round_px(px: f64, tick: f64, up: bool) -> f64 {
     let ticks = if up {
         (px / tick).ceil()
     } else {
         (px / tick).floor()
-    };
-    (ticks.max(1.0)) * tick
+    }
+    .max(1.0);
+    let decimals = (-tick.log10()).ceil().clamp(0.0, 8.0) as i32;
+    let factor = 10_f64.powi(decimals);
+    ((ticks * tick) * factor).round() / factor
 }
 
 fn round_sz(sz: f64, step: f64) -> f64 {
     let lots = (sz / step).floor().max(1.0);
-    lots * step
+    let decimals = (-step.log10()).ceil().clamp(0.0, 8.0) as i32;
+    let factor = 10_f64.powi(decimals);
+    ((lots * step) * factor).round() / factor
 }
 
 fn append_jsonl(path: &Path, val: &Value) {
@@ -183,7 +225,110 @@ fn write_hard_stop(path: &Path, reason: &str, pnl: f64) {
     let _ = fs::write(path, serde_json::to_string_pretty(&body).unwrap_or_default());
 }
 
-async fn fetch_rules(http: &Client, rest_base: &str, symbol: &str) -> Result<MarketRules> {
+async fn connect_ws_maybe_proxy(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    if let Ok(proxy) = env::var("WS_PROXY") {
+        let proxy = proxy
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        if !proxy.is_empty() {
+            let without = url
+                .trim_start_matches("wss://")
+                .trim_start_matches("ws://");
+            let hp = without.split('/').next().unwrap_or("");
+            let target = if hp.contains(':') {
+                hp.to_string()
+            } else {
+                format!("{hp}:443")
+            };
+            let mut stream = TcpStream::connect(proxy).await?;
+            let req = format!(
+                "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await?;
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await?;
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            if !resp.starts_with("HTTP/1.1 200") && !resp.starts_with("HTTP/1.0 200") {
+                anyhow::bail!("proxy CONNECT failed: {}", resp.lines().next().unwrap_or(""));
+            }
+            let (ws, _) = client_async_tls(url, stream).await?;
+            return Ok(ws);
+        }
+    }
+    let (ws, _) = connect_async(url).await?;
+    Ok(ws)
+}
+
+fn spawn_multi_binance_task(
+    sym_map: HashMap<String, String>, // UPPERCASE BN -> BULK_SYM (e.g. SOLUSDT -> SOL-USD)
+) -> mpsc::Receiver<BnTick> {
+    let (tx, rx) = mpsc::channel::<BnTick>(16384);
+    let streams: Vec<String> = sym_map
+        .keys()
+        .map(|s| format!("{}@bookTicker", s.to_ascii_lowercase()))
+        .collect();
+    let url = format!(
+        "wss://fstream.binance.com/stream?streams={}",
+        streams.join("/")
+    );
+
+    tokio::spawn(async move {
+        loop {
+            match connect_ws_maybe_proxy(&url).await {
+                Ok(ws) => {
+                    tracing::info!(streams = streams.len(), "connected Binance multi-symbol bookTicker WS");
+                    let (mut write, mut read) = ws.split();
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(15), read.next()).await {
+                            Ok(Some(Ok(Message::Text(txt)))) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                    let data = v.get("data").unwrap_or(&v);
+                                    if let Some(raw_s) = data.get("s").and_then(Value::as_str) {
+                                        if let Some(bulk_sym) = sym_map.get(raw_s) {
+                                            let b = data.get("b").and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| x.as_f64()));
+                                            let a = data.get("a").and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| x.as_f64()));
+                                            if let (Some(b), Some(a)) = (b, a) {
+                                                if b > 0.0 && a >= b {
+                                                    let _ = tx.try_send(BnTick {
+                                                        bulk_sym: bulk_sym.clone(),
+                                                        mid_px: 0.5 * (b + a),
+                                                        recv_at: Instant::now(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Some(Ok(Message::Ping(p)))) => {
+                                if write.send(Message::Pong(p)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+                                tracing::warn!("Binance multi WS disconnected/timeout; reconnecting");
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Binance multi WS connect failed; retrying in 2s");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    rx
+}
+
+async fn fetch_all_rules(
+    http: &Client,
+    rest_base: &str,
+    symbols: &[String],
+) -> Result<HashMap<String, MarketRules>> {
     let url = format!("{}/exchangeInfo", rest_base.trim_end_matches('/'));
     let raw: Value = http.get(&url).send().await?.json().await?;
     let list = raw
@@ -191,29 +336,41 @@ async fn fetch_rules(http: &Client, rest_base: &str, symbol: &str) -> Result<Mar
         .or_else(|| raw.get("markets").and_then(Value::as_array))
         .or_else(|| raw.get("symbols").and_then(Value::as_array))
         .context("unexpected /exchangeInfo structure")?;
-    let entry = list
-        .iter()
-        .find(|m| m.get("symbol").and_then(Value::as_str) == Some(symbol))
-        .with_context(|| format!("symbol {symbol} not found in /exchangeInfo"))?;
-    let tick_size = entry
-        .get("tickSize")
-        .and_then(Value::as_f64)
-        .context("missing tickSize")?;
-    let step_size = entry
-        .get("lotSize")
-        .or_else(|| entry.get("stepSize"))
-        .or_else(|| entry.get("sizeIncrement"))
-        .and_then(Value::as_f64)
-        .context("missing lotSize/stepSize/sizeIncrement")?;
-    let min_notional = entry
-        .get("minNotional")
-        .and_then(Value::as_f64)
-        .unwrap_or(50.0);
-    Ok(MarketRules {
-        tick_size,
-        step_size,
-        min_notional,
-    })
+
+    let mut out = HashMap::new();
+    for sym in symbols {
+        if let Some(entry) = list
+            .iter()
+            .find(|m| m.get("symbol").and_then(Value::as_str) == Some(sym.as_str()))
+        {
+            let tick_size = entry
+                .get("tickSize")
+                .and_then(Value::as_f64)
+                .context("missing tickSize")?;
+            let step_size = entry
+                .get("lotSize")
+                .or_else(|| entry.get("stepSize"))
+                .or_else(|| entry.get("sizeIncrement"))
+                .and_then(Value::as_f64)
+                .context("missing lotSize/stepSize/sizeIncrement")?;
+            let min_notional = entry
+                .get("minNotional")
+                .and_then(Value::as_f64)
+                .unwrap_or(50.0);
+            out.insert(
+                sym.clone(),
+                MarketRules {
+                    tick_size,
+                    step_size,
+                    min_notional,
+                },
+            );
+        } else {
+            tracing::warn!(symbol = %sym, "symbol not found in BULK /exchangeInfo; skipping");
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "no valid BULK symbols found");
+    Ok(out)
 }
 
 async fn fetch_full_account(
@@ -283,16 +440,13 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let bn_sym = cli
-        .binance_symbol
-        .clone()
-        .unwrap_or_else(|| derive_binance_symbol(&cli.symbol));
-    let log_path = cli.log_path.clone().unwrap_or_else(|| {
-        PathBuf::from(format!(
-            "logs/leadlag_{}.jsonl",
-            cli.symbol.to_ascii_lowercase().replace('-', "_")
-        ))
-    });
+    let req_symbols: Vec<String> = cli
+        .symbols
+        .split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    anyhow::ensure!(!req_symbols.is_empty(), "--symbols must not be empty");
 
     if cli.hard_stop_file.exists() {
         anyhow::bail!(
@@ -314,77 +468,83 @@ async fn main() -> Result<()> {
             "Live mode requires BULK_ACCOUNT_PUBKEY and BULK_SIGNER_SECRET_KEY env vars",
         )?;
         tracing::warn!(
-            symbol = %cli.symbol,
-            bn_sym = %bn_sym,
+            symbols = ?req_symbols,
             order_usd = cli.order_usd,
-            "LIVE MAINNET ENABLED (dual-switch verified)"
+            entry_slip_bps = cli.entry_slip_bps,
+            max_open_positions = cli.max_open_positions,
+            "LIVE MAINNET MULTI-SYMBOL ENABLED"
         );
         Some(Arc::new(BulkSigner::new(&creds)?))
     } else {
         tracing::info!(
-            symbol = %cli.symbol,
-            bn_sym = %bn_sym,
+            symbols = ?req_symbols,
             order_usd = cli.order_usd,
+            entry_slip_bps = cli.entry_slip_bps,
             "DRY-RUN / SHADOW MODE (set BULK_LIVE_MAINNET=true and BULK_CONFIRM_LIVE=YES for live)"
         );
         None
     };
 
+    // Keep HTTP/2 + TCP warm to prevent 1,100ms cold TLS handshakes on sparse triggers
     let http = Client::builder()
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_secs(300))
+        .tcp_keepalive(Duration::from_secs(15))
         .tcp_nodelay(true)
         .timeout(Duration::from_secs(5))
         .build()?;
 
-    let rules = fetch_rules(&http, &cli.rest_base, &cli.symbol).await?;
-    tracing::info!(
-        symbol = %cli.symbol,
-        tick = rules.tick_size,
-        step = rules.step_size,
-        min_notional = rules.min_notional,
-        "loaded BULK market rules"
-    );
+    let rules_map = fetch_all_rules(&http, &cli.rest_base, &req_symbols).await?;
+    let active_symbols: Vec<String> = req_symbols
+        .into_iter()
+        .filter(|s| rules_map.contains_key(s))
+        .collect();
+
+    let mut states: HashMap<String, SymState> = HashMap::new();
+    let mut bn_to_bulk: HashMap<String, String> = HashMap::new();
+    for sym in &active_symbols {
+        let r = rules_map[sym];
+        tracing::info!(
+            symbol = %sym,
+            tick = r.tick_size,
+            step = r.step_size,
+            min_notional = r.min_notional,
+            "loaded BULK market rules"
+        );
+        bn_to_bulk.insert(derive_binance_symbol(sym).to_ascii_uppercase(), sym.clone());
+        states.insert(sym.clone(), SymState::new(sym.clone(), r));
+    }
 
     let start_equity = if let Some(s) = &signer {
         let acct = fetch_full_account(&http, &cli.rest_base, s.account_pubkey()).await?;
-        let (pos, _) = find_position(&acct, &cli.symbol);
-        if pos.abs() > rules.step_size {
-            anyhow::bail!(
-                "Refusing to start with non-zero existing {} position ({}). Flatten first.",
-                cli.symbol,
-                pos
-            );
+        for sym in &active_symbols {
+            let (pos, _) = find_position(&acct, sym);
+            if pos.abs() > states[sym].rules.step_size {
+                anyhow::bail!(
+                    "Refusing to start with non-zero existing {} position ({}). Flatten first.",
+                    sym,
+                    pos
+                );
+            }
         }
-        tracing::info!(
-            equity_usd = acct.margin.total_margin,
-            "verified clean starting account"
-        );
+        tracing::info!(equity_usd = acct.margin.total_margin, "verified clean starting account");
         acct.margin.total_margin
     } else {
         200.0
     };
 
-    let mut bn_rx = spawn_binance_ref_task(cli.binance_ws_url.clone(), bn_sym.clone());
-    let mut book = LocalOrderBook::new();
-    let mut bn_hist: VecDeque<(Instant, f64)> = VecDeque::with_capacity(512);
-    let mut ema_basis: Option<f64> = None;
-    let mut last_basis_at: Option<Instant> = None;
-    let mut last_bn_sample: Option<(f64, Instant)> = None;
-    let mut last_bulk_update = Instant::now();
-    let mut last_fire = Instant::now() - Duration::from_secs(60);
-    let mut active_pos: Option<ActivePos> = None;
-    let mut pending_mtm: VecDeque<PendingMtm> = VecDeque::with_capacity(256);
+    let mut bn_rx = spawn_multi_binance_task(bn_to_bulk);
     let mut stats = Stats::default();
     let mut next_id: u64 = 1;
 
     let started_at = Instant::now();
     let mut status_tick = tokio::time::interval(Duration::from_secs(60));
     let mut unwind_tick = tokio::time::interval(Duration::from_millis(250));
+    let mut keepalive_tick = tokio::time::interval(Duration::from_secs(20));
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
     'outer: loop {
-        tracing::info!(ws_url = %cli.ws_url, symbol = %cli.symbol, "connecting BULK L2 WS...");
+        tracing::info!(ws_url = %cli.ws_url, symbols = ?active_symbols, "connecting BULK multi-symbol L2 WS...");
         let (mut ws, _) = match connect_async(&cli.ws_url).await {
             Ok(v) => v,
             Err(e) => {
@@ -393,22 +553,24 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
-        let sub = json!({
-            "method": "subscribe",
-            "subscription": [
-                { "type": "l2Snapshot", "symbol": cli.symbol },
-                { "type": "l2Delta", "symbol": cli.symbol }
-            ]
-        });
+        let mut subs = Vec::with_capacity(active_symbols.len() * 2);
+        for sym in &active_symbols {
+            subs.push(json!({ "type": "l2Snapshot", "symbol": sym }));
+            subs.push(json!({ "type": "l2Delta", "symbol": sym }));
+        }
+        let sub = json!({ "method": "subscribe", "subscription": subs });
         if let Err(e) = ws.send(Message::Text(sub.to_string())).await {
             tracing::warn!(error = %e, "BULK subscribe failed");
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
-        book.clear();
+        for st in states.values_mut() {
+            st.book.clear();
+        }
 
         loop {
-            if cli.duration_secs > 0 && started_at.elapsed() >= Duration::from_secs(cli.duration_secs)
+            if cli.duration_secs > 0
+                && started_at.elapsed() >= Duration::from_secs(cli.duration_secs)
             {
                 tracing::info!("duration reached; exiting cleanly");
                 break 'outer;
@@ -419,15 +581,24 @@ async fn main() -> Result<()> {
                     tracing::warn!("shutdown signal received");
                     break 'outer;
                 }
+                // Keep HTTP/2 + TLS pool hot every 20s to prevent 1,100ms cold-connection spikes
+                _ = keepalive_tick.tick() => {
+                    let ping_url = format!("{}/exchangeInfo", cli.rest_base.trim_end_matches('/'));
+                    let _ = http.head(&ping_url).send().await;
+                }
                 _ = status_tick.tick() => {
                     let hit_rate = if stats.triggers > 0 {
                         100.0 * stats.ioc_hits as f64 / stats.triggers as f64
                     } else { 0.0 };
                     let avg_rtt = if stats.rtt_cnt > 0 { stats.rtt_sum_ms / stats.rtt_cnt as f64 } else { 0.0 };
                     let m = |i: usize| if stats.mtm_cnt[i] > 0 { stats.mtm_sum[i] / stats.mtm_cnt[i] as f64 } else { 0.0 };
+                    let open_pos = states.values().filter(|s| s.active_pos.is_some()).count();
+                    let ready_syms = states.values().filter(|s| s.ema_basis.is_some() && s.book.top_of_book().is_some()).count();
                     tracing::info!(
-                        symbol = %cli.symbol,
                         mode = if is_live { "LIVE" } else { "DRY_RUN" },
+                        ready_syms,
+                        total_syms = active_symbols.len(),
+                        open_pos,
                         triggers = stats.triggers,
                         hits = stats.ioc_hits,
                         hit_rate_pct = format!("{hit_rate:.1}"),
@@ -437,13 +608,19 @@ async fn main() -> Result<()> {
                         mtm_10s_bps = format!("{:+.2}", m(2)),
                         mtm_30s_bps = format!("{:+.2}", m(3)),
                         realized_pnl_usd = format!("{:+.4}", stats.realized_pnl_usd),
-                        basis_bps = format!("{:+.2}", ema_basis.unwrap_or(0.0) * 1e4),
-                        in_pos = active_pos.is_some(),
-                        "Lead-Lag 60s Summary"
+                        "Multi-Symbol Lead-Lag 60s Summary"
                     );
                 }
                 _ = unwind_tick.tick() => {
-                    if let (Some(pos), Some(tob)) = (active_pos.as_mut(), book.top_of_book()) {
+                    let syms_with_pos: Vec<String> = states
+                        .iter()
+                        .filter_map(|(k, v)| v.active_pos.as_ref().map(|_| k.clone()))
+                        .collect();
+                    for sym in syms_with_pos {
+                        let st = states.get_mut(&sym).unwrap();
+                        let (Some(pos), Some(tob)) = (st.active_pos.as_mut(), st.book.top_of_book()) else {
+                            continue;
+                        };
                         let held_s = pos.opened_at.elapsed().as_secs();
                         let sign = if pos.is_long { 1.0 } else { -1.0 };
                         let upnl_bps = sign * (tob.mid_px - pos.entry_px) / pos.entry_px * 1e4;
@@ -451,24 +628,23 @@ async fn main() -> Result<()> {
 
                         if is_live {
                             if let Some(s) = &signer {
-                                // Periodic REST sync to detect if our Reduce-Only ALO already filled
                                 if pos.last_reconcile.elapsed() >= Duration::from_secs(1) {
                                     pos.last_reconcile = Instant::now();
                                     if let Ok(acct) = fetch_full_account(&http, &cli.rest_base, s.account_pubkey()).await {
-                                        let (net_sz, _) = find_position(&acct, &cli.symbol);
-                                        if net_sz.abs() < rules.step_size * 0.5 {
+                                        let (net_sz, _) = find_position(&acct, &sym);
+                                        if net_sz.abs() < st.rules.step_size * 0.5 {
                                             let eq_pnl = acct.margin.total_margin - start_equity;
                                             stats.realized_pnl_usd = eq_pnl;
                                             tracing::info!(
-                                                held_s,
+                                                symbol = %sym, held_s,
                                                 equity_pnl_usd = format!("{eq_pnl:+.4}"),
                                                 "Reduce-Only ALO exit confirmed flat!"
                                             );
-                                            append_jsonl(&log_path, &json!({
-                                                "ev": "exit_flat", "ts_ms": now_ms(), "held_s": held_s,
-                                                "mode": "maker_alo", "equity_pnl_usd": eq_pnl
+                                            append_jsonl(&cli.log_path, &json!({
+                                                "ev": "exit_flat", "symbol": sym, "ts_ms": now_ms(),
+                                                "held_s": held_s, "mode": "maker_alo", "equity_pnl_usd": eq_pnl
                                             }));
-                                            active_pos = None;
+                                            st.active_pos = None;
                                             if eq_pnl <= -cli.daily_loss_limit {
                                                 write_hard_stop(&cli.hard_stop_file, "daily_loss_limit", eq_pnl);
                                                 tracing::error!(eq_pnl, "HARD STOP triggered");
@@ -480,40 +656,38 @@ async fn main() -> Result<()> {
                                     }
                                 }
 
-                                // Stage 3: Timeout or stop-loss -> cancel ALO & fire Reduce-Only IOC
                                 if held_s >= cli.force_exit_secs || upnl_bps <= -cli.stop_loss_bps {
-                                    if let Ok(cxa) = s.sign_cancel_all(&cli.symbol) {
+                                    if let Ok(cxa) = s.sign_cancel_all(&sym) {
                                         let _ = post_signed_order(&http, &cli.rest_base, &cxa).await;
                                     }
                                     let ioc_px = if exit_is_buy {
-                                        round_px(tob.ask_px * 1.0005, rules.tick_size, true)
+                                        round_px(tob.ask_px * 1.0005, st.rules.tick_size, true)
                                     } else {
-                                        round_px(tob.bid_px * 0.9995, rules.tick_size, false)
+                                        round_px(tob.bid_px * 0.9995, st.rules.tick_size, false)
                                     };
-                                    let sz = round_sz(pos.size, rules.step_size);
-                                    if let Ok(p) = s.sign_ioc_order(&cli.symbol, exit_is_buy, ioc_px, sz, true) {
+                                    let sz = round_sz(pos.size, st.rules.step_size);
+                                    if let Ok(p) = s.sign_ioc_order(&sym, exit_is_buy, ioc_px, sz, true) {
                                         let res = post_signed_order(&http, &cli.rest_base, &p).await;
-                                        tracing::warn!(held_s, upnl_bps = format!("{upnl_bps:+.2}"), ?res, "Stage 3 Reduce-Only IOC forced exit sent");
-                                        append_jsonl(&log_path, &json!({
-                                            "ev": "force_exit_ioc", "ts_ms": now_ms(), "held_s": held_s,
-                                            "upnl_bps": upnl_bps, "ioc_px": ioc_px, "sz": sz
+                                        tracing::warn!(symbol = %sym, held_s, upnl_bps = format!("{upnl_bps:+.2}"), ?res, "Stage 3 Reduce-Only IOC forced exit sent");
+                                        append_jsonl(&cli.log_path, &json!({
+                                            "ev": "force_exit_ioc", "symbol": sym, "ts_ms": now_ms(),
+                                            "held_s": held_s, "upnl_bps": upnl_bps, "ioc_px": ioc_px, "sz": sz
                                         }));
                                     }
-                                    active_pos = None;
+                                    st.active_pos = None;
                                     continue;
                                 }
 
-                                // Stage 1 / Stage 2: Maintain Reduce-Only ALO at BBO (or 1-tick inside)
-                                let target_px = if held_s >= cli.exit_maker_secs && (tob.ask_px - tob.bid_px) >= rules.tick_size * 2.0 {
+                                let target_px = if held_s >= cli.exit_maker_secs && (tob.ask_px - tob.bid_px) >= st.rules.tick_size * 2.0 {
                                     if exit_is_buy {
-                                        round_px(tob.bid_px + rules.tick_size, rules.tick_size, false)
+                                        round_px(tob.bid_px + st.rules.tick_size, st.rules.tick_size, false)
                                     } else {
-                                        round_px(tob.ask_px - rules.tick_size, rules.tick_size, true)
+                                        round_px(tob.ask_px - st.rules.tick_size, st.rules.tick_size, true)
                                     }
                                 } else if exit_is_buy {
-                                    round_px(tob.bid_px, rules.tick_size, false)
+                                    round_px(tob.bid_px, st.rules.tick_size, false)
                                 } else {
-                                    round_px(tob.ask_px, rules.tick_size, true)
+                                    round_px(tob.ask_px, st.rules.tick_size, true)
                                 };
 
                                 let need_quote = pos.alo_px.map_or(true, |cur| {
@@ -524,10 +698,10 @@ async fn main() -> Result<()> {
                                     let q = DesiredQuote {
                                         is_buy: exit_is_buy,
                                         price: target_px,
-                                        size: round_sz(pos.size, rules.step_size),
+                                        size: round_sz(pos.size, st.rules.step_size),
                                         reduce_only: true,
                                     };
-                                    if let Ok(payload) = s.sign_batch_cancel_and_quote(&cli.symbol, &cancel_oids, &[q], false) {
+                                    if let Ok(payload) = s.sign_batch_cancel_and_quote(&sym, &cancel_oids, &[q], false) {
                                         if let Ok((resp, _)) = post_signed_order(&http, &cli.rest_base, &payload).await {
                                             pos.alo_oid = extract_first_oid(&resp);
                                             pos.alo_px = Some(target_px);
@@ -536,40 +710,39 @@ async fn main() -> Result<()> {
                                 }
                             }
                         } else if held_s >= cli.exit_maker_secs || upnl_bps <= -cli.stop_loss_bps {
-                            // DRY-RUN simulated unwind completion
                             let pnl_usd = sign * (tob.mid_px - pos.entry_px) * pos.size;
                             stats.realized_pnl_usd += pnl_usd;
-                            active_pos = None;
+                            st.active_pos = None;
                         }
                     }
                 }
-                Ok(()) = bn_rx.changed() => {
-                    let sample = *bn_rx.borrow_and_update();
-                    let Some(sample) = sample else { continue };
-                    let now = sample.recv_at;
-                    last_bn_sample = Some((sample.mid_px, now));
-                    bn_hist.push_back((now, sample.mid_px));
-                    while bn_hist.len() > 1 && now.saturating_duration_since(bn_hist[0].0) > Duration::from_millis(200) {
-                        bn_hist.pop_front();
+                Some(tick) = bn_rx.recv() => {
+                    let open_positions = states.values().filter(|s| s.active_pos.is_some()).count();
+                    let Some(st) = states.get_mut(&tick.bulk_sym) else { continue };
+                    let now = tick.recv_at;
+                    st.last_bn_sample = Some((tick.mid_px, now));
+                    st.bn_hist.push_back((now, tick.mid_px));
+                    while st.bn_hist.len() > 1 && now.saturating_duration_since(st.bn_hist[0].0) > Duration::from_millis(200) {
+                        st.bn_hist.pop_front();
                     }
-                    let jump_bps = if let Some(&(_, old_px)) = bn_hist.front() {
-                        (sample.mid_px - old_px) / old_px * 1e4
+                    let jump_bps = if let Some(&(_, old_px)) = st.bn_hist.front() {
+                        (tick.mid_px - old_px) / old_px * 1e4
                     } else {
                         0.0
                     };
 
-                    // Evaluate Class-A Clean Lead-Lag trigger (0ms event-driven on Binance tick!)
-                    if active_pos.is_some()
+                    if st.active_pos.is_some()
+                        || open_positions >= cli.max_open_positions
                         || started_at.elapsed() < Duration::from_secs(cli.warmup_secs)
-                        || last_fire.elapsed() < Duration::from_millis(cli.cooldown_ms)
-                        || last_bulk_update.elapsed() > Duration::from_millis(500)
+                        || st.last_fire.elapsed() < Duration::from_millis(cli.cooldown_ms)
+                        || st.last_bulk_update.elapsed() > Duration::from_millis(500)
                     {
                         continue;
                     }
-                    let (Some(tob), Some(b)) = (book.top_of_book(), ema_basis) else {
+                    let (Some(tob), Some(b)) = (st.book.top_of_book(), st.ema_basis) else {
                         continue;
                     };
-                    let implied = sample.mid_px * (1.0 + b);
+                    let implied = tick.mid_px * (1.0 + b);
                     let buy_edge = (implied - tob.ask_px) / tob.ask_px * 1e4;
                     let sell_edge = (tob.bid_px - implied) / tob.bid_px * 1e4;
 
@@ -588,71 +761,75 @@ async fn main() -> Result<()> {
                     };
 
                     if let Some((is_buy, edge_bps, bbo_px)) = fire_side {
-                        last_fire = now;
+                        st.last_fire = now;
                         stats.triggers += 1;
                         let trig_id = next_id;
                         next_id += 1;
 
                         let lim_px = if is_buy {
-                            round_px(bbo_px * (1.0 + cli.entry_slip_bps * 1e-4), rules.tick_size, true)
+                            round_px(bbo_px * (1.0 + cli.entry_slip_bps * 1e-4), st.rules.tick_size, true)
                         } else {
-                            round_px(bbo_px * (1.0 - cli.entry_slip_bps * 1e-4), rules.tick_size, false)
+                            round_px(bbo_px * (1.0 - cli.entry_slip_bps * 1e-4), st.rules.tick_size, false)
                         };
-                        let sz = round_sz(cli.order_usd / lim_px, rules.step_size);
+                        let sz = round_sz(cli.order_usd / lim_px, st.rules.step_size);
 
-                        let (hit, rtt_ms, fill_px, fill_sz) = if let Some(s) = &signer {
-                            match s.sign_ioc_order(&cli.symbol, is_buy, lim_px, sz, false) {
+                        let (hit, rtt_ms, fill_px, fill_sz, raw_resp_str) = if let Some(s) = &signer {
+                            match s.sign_ioc_order(&st.symbol, is_buy, lim_px, sz, false) {
                                 Ok(payload) => match post_signed_order(&http, &cli.rest_base, &payload).await {
                                     Ok((resp, rtt)) => {
                                         stats.rtt_sum_ms += rtt;
                                         stats.rtt_cnt += 1;
-                                        // Reconcile position immediately to confirm IOC hit vs miss
                                         let mut got_hit = false;
                                         let mut got_px = lim_px;
                                         let mut got_sz = 0.0;
                                         if let Ok(acct) = fetch_full_account(&http, &cli.rest_base, s.account_pubkey()).await {
-                                            let (net_sz, ep) = find_position(&acct, &cli.symbol);
-                                            if net_sz.abs() >= rules.step_size * 0.5 {
+                                            let (net_sz, ep) = find_position(&acct, &st.symbol);
+                                            if net_sz.abs() >= st.rules.step_size * 0.5 {
                                                 got_hit = true;
                                                 got_sz = net_sz.abs();
                                                 if ep > 0.0 { got_px = ep; }
                                             }
                                         }
+                                        let rstr: String = resp.to_string().chars().take(240).collect();
                                         tracing::info!(
-                                            trig_id, side = if is_buy { "BUY" } else { "SELL" },
+                                            trig_id, symbol = %st.symbol,
+                                            side = if is_buy { "BUY" } else { "SELL" },
                                             jump_bps = format!("{jump_bps:+.2}"),
                                             edge_bps = format!("{edge_bps:+.2}"),
                                             lim_px, rtt_ms = format!("{rtt:.1}"),
                                             hit = got_hit, fill_px = got_px, fill_sz = got_sz,
-                                            raw_resp = %resp.to_string().chars().take(180).collect::<String>(),
+                                            raw_resp = %rstr,
                                             "LIVE IOC fired"
                                         );
-                                        (got_hit, rtt, got_px, got_sz)
+                                        (got_hit, rtt, got_px, got_sz, rstr)
                                     }
                                     Err(e) => {
-                                        tracing::warn!(error = %e, "LIVE IOC POST failed");
-                                        (false, 0.0, lim_px, 0.0)
+                                        let es = format!("POST_ERR: {e}");
+                                        tracing::warn!(symbol = %st.symbol, error = %e, "LIVE IOC POST failed");
+                                        (false, 0.0, lim_px, 0.0, es)
                                     }
                                 },
                                 Err(e) => {
-                                    tracing::warn!(error = %e, "LIVE IOC sign failed");
-                                    (false, 0.0, lim_px, 0.0)
+                                    let es = format!("SIGN_ERR: {e}");
+                                    tracing::warn!(symbol = %st.symbol, error = %e, "LIVE IOC sign failed");
+                                    (false, 0.0, lim_px, 0.0, es)
                                 }
                             }
                         } else {
                             tracing::info!(
-                                trig_id, side = if is_buy { "BUY" } else { "SELL" },
+                                trig_id, symbol = %st.symbol,
+                                side = if is_buy { "BUY" } else { "SELL" },
                                 jump_bps = format!("{jump_bps:+.2}"),
                                 edge_bps = format!("{edge_bps:+.2}"),
                                 bbo_px, lim_px, sz,
                                 "DRY-RUN IOC trigger"
                             );
-                            (true, 0.0, bbo_px, sz)
+                            (true, 0.0, bbo_px, sz, "DRY_RUN".to_string())
                         };
 
                         if hit {
                             stats.ioc_hits += 1;
-                            active_pos = Some(ActivePos {
+                            st.active_pos = Some(ActivePos {
                                 is_long: is_buy,
                                 size: fill_sz,
                                 entry_px: fill_px,
@@ -665,7 +842,7 @@ async fn main() -> Result<()> {
                             stats.ioc_misses += 1;
                         }
 
-                        pending_mtm.push_back(PendingMtm {
+                        st.pending_mtm.push_back(PendingMtm {
                             id: trig_id,
                             ts: Instant::now(),
                             is_buy,
@@ -675,12 +852,12 @@ async fn main() -> Result<()> {
                             vals: [0.0; 4],
                         });
 
-                        append_jsonl(&log_path, &json!({
+                        append_jsonl(&cli.log_path, &json!({
                             "ev": "ioc_trigger",
                             "id": trig_id,
                             "ts_ms": now_ms(),
                             "mode": if is_live { "LIVE" } else { "DRY_RUN" },
-                            "symbol": cli.symbol,
+                            "symbol": st.symbol,
                             "side": if is_buy { "BUY" } else { "SELL" },
                             "jump_bps": jump_bps,
                             "edge_bps": edge_bps,
@@ -690,6 +867,7 @@ async fn main() -> Result<()> {
                             "fill_px": fill_px,
                             "fill_sz": fill_sz,
                             "rtt_ms": rtt_ms,
+                            "raw_resp": raw_resp_str,
                         }));
                     }
                 }
@@ -700,62 +878,67 @@ async fn main() -> Result<()> {
                                 let t = v.get("type").and_then(Value::as_str).unwrap_or("");
                                 if t == "l2Snapshot" || t == "l2Delta" {
                                     if let Some(book_val) = v.pointer("/data/book").or_else(|| v.get("data")) {
-                                        if let Ok(payload) = serde_json::from_value::<BookPayload>(book_val.clone()) {
-                                            let now = Instant::now();
-                                            if t == "l2Snapshot"
-                                                || is_l2_delta_snapshot_frame(&v, v.get("data"), book_val)
-                                            {
-                                                book.apply_snapshot(&payload, now);
-                                            } else {
-                                                book.apply_delta(&payload, now);
-                                            }
-                                            last_bulk_update = now;
-                                            if let Some(tob) = book.top_of_book() {
-                                                // Update slow basis EMA
-                                                if let Some((bn_px, bn_at)) = last_bn_sample {
-                                                    if bn_at.elapsed() <= Duration::from_millis(500) && bn_px > 0.0 {
-                                                        let raw_b = (tob.mid_px - bn_px) / bn_px;
-                                                        ema_basis = Some(match ema_basis {
-                                                            None => raw_b,
-                                                            Some(prev) => {
-                                                                let dt = last_basis_at
-                                                                    .map(|t0| now.saturating_duration_since(t0).as_secs_f64())
-                                                                    .unwrap_or(0.0);
-                                                                let alpha = 1.0 - (-dt * 2.0_f64.ln() / cli.basis_ema_secs).exp();
-                                                                prev + alpha * (raw_b - prev)
-                                                            }
-                                                        });
-                                                        last_basis_at = Some(now);
+                                        let sym_opt = book_val
+                                            .get("symbol")
+                                            .and_then(Value::as_str)
+                                            .or_else(|| v.get("topic").and_then(Value::as_str).and_then(|tp| tp.split('.').nth(1)));
+                                        if let Some(sym) = sym_opt {
+                                            if let Some(st) = states.get_mut(sym) {
+                                                if let Ok(payload) = serde_json::from_value::<BookPayload>(book_val.clone()) {
+                                                    let now = Instant::now();
+                                                    if t == "l2Snapshot" || is_l2_delta_snapshot_frame(&v, v.get("data"), book_val) {
+                                                        st.book.apply_snapshot(&payload, now);
+                                                    } else {
+                                                        st.book.apply_delta(&payload, now);
                                                     }
-                                                }
-                                                // Settle MTM (+1s/+5s/+10s/+30s)
-                                                for pm in pending_mtm.iter_mut() {
-                                                    let age = pm.ts.elapsed().as_secs();
-                                                    let sign = if pm.is_buy { 1.0 } else { -1.0 };
-                                                    let mtm_bps = sign * (tob.mid_px - pm.ref_px) / pm.ref_px * 1e4;
-                                                    for i in 0..4 {
-                                                        if !pm.done[i] && age >= MTM_SECS[i] {
-                                                            pm.done[i] = true;
-                                                            pm.vals[i] = mtm_bps;
-                                                            if pm.hit {
-                                                                stats.mtm_sum[i] += mtm_bps;
-                                                                stats.mtm_cnt[i] += 1;
+                                                    st.last_bulk_update = now;
+                                                    if let Some(tob) = st.book.top_of_book() {
+                                                        if let Some((bn_px, bn_at)) = st.last_bn_sample {
+                                                            if bn_at.elapsed() <= Duration::from_millis(500) && bn_px > 0.0 {
+                                                                let raw_b = (tob.mid_px - bn_px) / bn_px;
+                                                                st.ema_basis = Some(match st.ema_basis {
+                                                                    None => raw_b,
+                                                                    Some(prev) => {
+                                                                        let dt = st.last_basis_at
+                                                                            .map(|t0| now.saturating_duration_since(t0).as_secs_f64())
+                                                                            .unwrap_or(0.0);
+                                                                        let alpha = 1.0 - (-dt * 2.0_f64.ln() / cli.basis_ema_secs).exp();
+                                                                        prev + alpha * (raw_b - prev)
+                                                                    }
+                                                                });
+                                                                st.last_basis_at = Some(now);
                                                             }
                                                         }
-                                                    }
-                                                }
-                                                while pending_mtm.front().is_some_and(|p| p.done[3]) {
-                                                    if let Some(done) = pending_mtm.pop_front() {
-                                                        append_jsonl(&log_path, &json!({
-                                                            "ev": "mtm_settled",
-                                                            "id": done.id,
-                                                            "ts_ms": now_ms(),
-                                                            "hit": done.hit,
-                                                            "mtm_1s": done.vals[0],
-                                                            "mtm_5s": done.vals[1],
-                                                            "mtm_10s": done.vals[2],
-                                                            "mtm_30s": done.vals[3],
-                                                        }));
+                                                        for pm in st.pending_mtm.iter_mut() {
+                                                            let age = pm.ts.elapsed().as_secs();
+                                                            let sign = if pm.is_buy { 1.0 } else { -1.0 };
+                                                            let mtm_bps = sign * (tob.mid_px - pm.ref_px) / pm.ref_px * 1e4;
+                                                            for i in 0..4 {
+                                                                if !pm.done[i] && age >= MTM_SECS[i] {
+                                                                    pm.done[i] = true;
+                                                                    pm.vals[i] = mtm_bps;
+                                                                    if pm.hit {
+                                                                        stats.mtm_sum[i] += mtm_bps;
+                                                                        stats.mtm_cnt[i] += 1;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        while st.pending_mtm.front().is_some_and(|p| p.done[3]) {
+                                                            if let Some(done) = st.pending_mtm.pop_front() {
+                                                                append_jsonl(&cli.log_path, &json!({
+                                                                    "ev": "mtm_settled",
+                                                                    "symbol": st.symbol,
+                                                                    "id": done.id,
+                                                                    "ts_ms": now_ms(),
+                                                                    "hit": done.hit,
+                                                                    "mtm_1s": done.vals[0],
+                                                                    "mtm_5s": done.vals[1],
+                                                                    "mtm_10s": done.vals[2],
+                                                                    "mtm_30s": done.vals[3],
+                                                                }));
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -779,11 +962,12 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
-    // Graceful shutdown: cancel any open ALO exit order
     if let Some(s) = &signer {
-        tracing::warn!("sending graceful REST cancel_all on shutdown...");
-        if let Ok(cxa) = s.sign_cancel_all(&cli.symbol) {
-            let _ = post_signed_order(&http, &cli.rest_base, &cxa).await;
+        tracing::warn!("sending graceful REST cancel_all across all active symbols...");
+        for sym in &active_symbols {
+            if let Ok(cxa) = s.sign_cancel_all(sym) {
+                let _ = post_signed_order(&http, &cli.rest_base, &cxa).await;
+            }
         }
     }
     Ok(())
