@@ -32,16 +32,20 @@ type midSample struct {
 }
 
 // LocalBook maintains a self-healing L2 order book for a single symbol,
-// optional nonce continuity tracking (for Lighter), and causal mid-price history.
+// optional nonce/timestamp/update-ID continuity tracking, and causal mid-price history.
 type LocalBook struct {
-	Symbol      string
-	bids        map[int64]float64
-	asks        map[int64]float64
-	Initialized bool
-	HasNonce    bool
-	LastNonce   int64
-	LastRecvMs  uint64
-	midHistory  []midSample
+	Symbol            string
+	bids              map[int64]float64
+	asks              map[int64]float64
+	Initialized       bool
+	HasNonce          bool
+	LastNonce         int64
+	LastExTsNs        uint64
+	HasDeltaSinceSnap bool
+	LastUpdateID      int64
+	HasSyncedDelta    bool
+	LastRecvMs        uint64
+	midHistory        []midSample
 }
 
 func NewLocalBook(symbol string) *LocalBook {
@@ -79,6 +83,10 @@ func (b *LocalBook) Reset() {
 	b.Initialized = false
 	b.HasNonce = false
 	b.LastNonce = 0
+	b.LastExTsNs = 0
+	b.HasDeltaSinceSnap = false
+	b.LastUpdateID = 0
+	b.HasSyncedDelta = false
 	b.LastRecvMs = 0
 	b.midHistory = b.midHistory[:0]
 }
@@ -152,6 +160,152 @@ func (b *LocalBook) ApplyDelta(bids, asks []Level, beginNonce, nextNonce *int64,
 	b.LastRecvMs = recvMs
 	b.recordMid(recvMs)
 	return true
+}
+
+// ApplyBulkSnapshot applies BULK's 5 Hz l2Snapshot with timestamp-based ghost-level self-healing.
+// BULK reuses the last-change nanosecond timestamp on snapshots (snap_ex_ns == last_delta_ex_ns),
+// so any snapshot with exTsNs >= LastExTsNs after a delta MUST overwrite the local book.
+func (b *LocalBook) ApplyBulkSnapshot(exTsNs uint64, bids, asks []Level, recvMs uint64) bool {
+	shouldApply := !b.Initialized ||
+		exTsNs > b.LastExTsNs ||
+		(b.HasDeltaSinceSnap && exTsNs >= b.LastExTsNs)
+	if !shouldApply {
+		return false
+	}
+	clear(b.bids)
+	clear(b.asks)
+	for _, lv := range bids {
+		if lv.Price > 0 && lv.Size > 0 && !math.IsNaN(lv.Price) && !math.IsNaN(lv.Size) {
+			b.bids[ToPxKey(lv.Price)] = lv.Size
+		}
+	}
+	for _, lv := range asks {
+		if lv.Price > 0 && lv.Size > 0 && !math.IsNaN(lv.Price) && !math.IsNaN(lv.Size) {
+			b.asks[ToPxKey(lv.Price)] = lv.Size
+		}
+	}
+	b.LastExTsNs = exTsNs
+	b.HasDeltaSinceSnap = false
+	b.LastRecvMs = recvMs
+	b.Initialized = true
+	b.recordMid(recvMs)
+	return true
+}
+
+// ApplyBulkDelta applies an incremental BULK l2Delta frame when initialized and exTsNs >= LastExTsNs.
+func (b *LocalBook) ApplyBulkDelta(exTsNs uint64, bids, asks []Level, recvMs uint64) bool {
+	if !b.Initialized || exTsNs < b.LastExTsNs {
+		return false
+	}
+	for _, lv := range bids {
+		if lv.Price <= 0 || math.IsNaN(lv.Price) || math.IsNaN(lv.Size) {
+			continue
+		}
+		k := ToPxKey(lv.Price)
+		if lv.Size <= 0 {
+			delete(b.bids, k)
+		} else {
+			b.bids[k] = lv.Size
+		}
+	}
+	for _, lv := range asks {
+		if lv.Price <= 0 || math.IsNaN(lv.Price) || math.IsNaN(lv.Size) {
+			continue
+		}
+		k := ToPxKey(lv.Price)
+		if lv.Size <= 0 {
+			delete(b.asks, k)
+		} else {
+			b.asks[k] = lv.Size
+		}
+	}
+	if exTsNs > b.LastExTsNs {
+		b.LastExTsNs = exTsNs
+	}
+	b.HasDeltaSinceSnap = true
+	b.LastRecvMs = recvMs
+	b.recordMid(recvMs)
+	return true
+}
+
+// ApplyBinanceSnapshot initializes a Binance Futures L2 book from REST /fapi/v1/depth.
+func (b *LocalBook) ApplyBinanceSnapshot(lastUpdateID int64, bids, asks []Level, recvMs uint64) bool {
+	clear(b.bids)
+	clear(b.asks)
+	for _, lv := range bids {
+		if lv.Price > 0 && lv.Size > 0 && !math.IsNaN(lv.Price) && !math.IsNaN(lv.Size) {
+			b.bids[ToPxKey(lv.Price)] = lv.Size
+		}
+	}
+	for _, lv := range asks {
+		if lv.Price > 0 && lv.Size > 0 && !math.IsNaN(lv.Price) && !math.IsNaN(lv.Size) {
+			b.asks[ToPxKey(lv.Price)] = lv.Size
+		}
+	}
+	b.LastUpdateID = lastUpdateID
+	b.HasSyncedDelta = false
+	b.LastRecvMs = recvMs
+	b.Initialized = true
+	b.recordMid(recvMs)
+	return true
+}
+
+// ApplyBinanceDelta applies a Binance Futures depthUpdate event (U=firstU, u=finalU, pu=prevU).
+// Returns (applied, gap). On gap==true, the book is reset so the caller fetches a fresh REST snapshot.
+func (b *LocalBook) ApplyBinanceDelta(firstU, finalU, prevU int64, bids, asks []Level, recvMs uint64) (applied bool, gap bool) {
+	if !b.Initialized {
+		return false, false
+	}
+	if finalU < b.LastUpdateID {
+		return false, false
+	}
+	if !b.HasSyncedDelta {
+		// First bridged event after snapshot: U <= lastUpdateId && u >= lastUpdateId (Futures)
+		// or U <= lastUpdateId+1 && u >= lastUpdateId+1 (Spot/Futures overlap).
+		if finalU <= b.LastUpdateID {
+			return false, false
+		}
+		if firstU > b.LastUpdateID+1 {
+			b.Reset()
+			return false, true
+		}
+		b.HasSyncedDelta = true
+	} else {
+		if prevU > 0 && prevU != b.LastUpdateID {
+			b.Reset()
+			return false, true
+		}
+		if prevU == 0 && firstU > b.LastUpdateID+1 {
+			b.Reset()
+			return false, true
+		}
+	}
+	for _, lv := range bids {
+		if lv.Price <= 0 || math.IsNaN(lv.Price) || math.IsNaN(lv.Size) {
+			continue
+		}
+		k := ToPxKey(lv.Price)
+		if lv.Size <= 0 {
+			delete(b.bids, k)
+		} else {
+			b.bids[k] = lv.Size
+		}
+	}
+	for _, lv := range asks {
+		if lv.Price <= 0 || math.IsNaN(lv.Price) || math.IsNaN(lv.Size) {
+			continue
+		}
+		k := ToPxKey(lv.Price)
+		if lv.Size <= 0 {
+			delete(b.asks, k)
+		} else {
+			b.asks[k] = lv.Size
+		}
+	}
+	b.LastUpdateID = finalU
+	b.LastRecvMs = recvMs
+	b.recordMid(recvMs)
+	return true, false
 }
 
 // BestBid returns the highest bid (price, size) and true if available.

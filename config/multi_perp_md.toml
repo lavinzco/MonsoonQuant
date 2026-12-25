@@ -1,0 +1,55 @@
+# Multi-venue Perpetuals Market Data Gateway Config
+# Publishes unified L2 multi-level depth (book_update) + funding/mark/oracle (market_stats)
+# + trading-session guards (venue_guard) + connection health (feed_status) over UDS.
+
+[marketdata]
+uds_path = "/tmp/monsoon_multi_md.sock"
+publish_depth_levels = 10
+tape_output_path = ""
+
+[venues.lighter]
+enabled = true
+ws_url = "wss://mainnet.zklighter.elliot.ai/stream"
+rest_url = "https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails"
+depth_levels = 10
+symbols = ["BTC-USD", "ETH-USD", "SOL-USD", "NVDA-USD", "AAPL-USD", "TSLA-USD"]
+
+[venues.binance]
+enabled = true
+ws_url = "wss://fstream.binance.com/stream"
+rest_url = "https://fapi.binance.com"
+depth_levels = 10
+symbols = ["BTC-USD", "ETH-USD", "SOL-USD"]
+
+[venues.bulk]
+enabled = true
+ws_url = "wss://mainnet-ws1.bulk.trade"
+depth_levels = 10
+symbols = ["BTC-USD", "ETH-USD", "SOL-USD", "US500-USD"]
+
+[venues.arcus]
+enabled = true
+ws_url = "wss://api.arcus.xyz/v1/ws"
+rest_url = "https://api.arcus.xyz"
+depth_levels = 10
+stats_poll_secs = 15
+symbols = ["NVDA-USD", "AAPL-USD", "TSLA-USD", "META-USD", "MSFT-USD", "MSTR-USD"]
+
+[venues.risex]
+enabled = true
+ws_url = "wss://ws.rise.trade/ws"
+rest_url = "https://api.rise.trade"
+depth_levels = 10
+stats_poll_secs = 15
+symbols = ["NVDA-USD", "AAPL-USD", "TSLA-USD", "META-USD", "MSFT-USD", "MSTR-USD"]
+
+[venues.ondo]
+enabled = true
+ws_url = "wss://api.ondoperps.xyz/ws"
+rest_url = "https://api.ondoperps.xyz"
+depth_levels = 10
+stats_poll_secs = 15
+symbols = ["NVDA-USD", "AAPL-USD", "TSLA-USD", "QQQ-USD"]
+# Optional explicit symbol overrides if Ondo uses a different market code:
+# [venues.ondo.symbol_map]
+# "NVDA-USD" = "NVDA-USD.P"

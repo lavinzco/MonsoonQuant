@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	defaultSubscriberBuf = 2048
+	defaultSubscriberBuf = 4096
 	writeDeadline        = 2 * time.Second
 )
 
@@ -52,8 +53,11 @@ type UDSPublisher struct {
 
 	cacheMu      sync.RWMutex
 	venueStatus  map[string][]byte
-	qfexBooks    map[string][]byte
-	lighterBooks map[string][]byte
+	venueBooks   map[string]map[string][]byte // venue -> cacheKey(symbol or symbol#legacy) -> frame
+	venueStats   map[string]map[string][]byte // venue -> symbol -> frame
+	venueGuards  map[string]map[string][]byte // venue -> symbol -> frame
+	qfexBooks    map[string][]byte            // backward-compat alias for legacy tests
+	lighterBooks map[string][]byte            // backward-compat alias for legacy tests
 
 	tapeMu   sync.Mutex
 	tapeFile *os.File
@@ -81,7 +85,10 @@ func NewUDSPublisher(socketPath, tapePath string) (*UDSPublisher, error) {
 		socketPath:   socketPath,
 		listener:     ln,
 		subs:         make(map[uint64]*subscriber),
-		venueStatus:  make(map[string][]byte, 2),
+		venueStatus:  make(map[string][]byte, 8),
+		venueBooks:   make(map[string]map[string][]byte, 8),
+		venueStats:   make(map[string]map[string][]byte, 8),
+		venueGuards:  make(map[string]map[string][]byte, 8),
 		qfexBooks:    make(map[string][]byte, 8),
 		lighterBooks: make(map[string][]byte, 8),
 	}
@@ -106,6 +113,27 @@ func NewUDSPublisher(socketPath, tapePath string) (*UDSPublisher, error) {
 	}
 
 	return p, nil
+}
+
+func (p *UDSPublisher) ensureCacheMapsLocked() {
+	if p.venueStatus == nil {
+		p.venueStatus = make(map[string][]byte, 8)
+	}
+	if p.venueBooks == nil {
+		p.venueBooks = make(map[string]map[string][]byte, 8)
+	}
+	if p.venueStats == nil {
+		p.venueStats = make(map[string]map[string][]byte, 8)
+	}
+	if p.venueGuards == nil {
+		p.venueGuards = make(map[string]map[string][]byte, 8)
+	}
+	if p.qfexBooks == nil {
+		p.qfexBooks = make(map[string][]byte, 8)
+	}
+	if p.lighterBooks == nil {
+		p.lighterBooks = make(map[string][]byte, 8)
+	}
 }
 
 func (p *UDSPublisher) SocketPath() string { return p.socketPath }
@@ -222,9 +250,19 @@ func (p *UDSPublisher) Publish(event any) error {
 	return nil
 }
 
+func putNested(m map[string]map[string][]byte, venue, key string, frame []byte) {
+	inner, ok := m[venue]
+	if !ok {
+		inner = make(map[string][]byte, 8)
+		m[venue] = inner
+	}
+	inner[key] = frame
+}
+
 func (p *UDSPublisher) updateCache(event any, frame []byte) {
 	p.cacheMu.Lock()
 	defer p.cacheMu.Unlock()
+	p.ensureCacheMapsLocked()
 
 	switch ev := event.(type) {
 	case protocol.QfexBboEvent:
@@ -239,19 +277,38 @@ func (p *UDSPublisher) updateCache(event any, frame []byte) {
 		if ev != nil {
 			p.lighterBooks[ev.Symbol] = frame
 		}
+	case protocol.BookUpdateEvent:
+		putNested(p.venueBooks, ev.Venue, ev.Symbol, frame)
+	case *protocol.BookUpdateEvent:
+		if ev != nil {
+			putNested(p.venueBooks, ev.Venue, ev.Symbol, frame)
+		}
+	case protocol.MarketStatsEvent:
+		putNested(p.venueStats, ev.Venue, ev.Symbol, frame)
+	case *protocol.MarketStatsEvent:
+		if ev != nil {
+			putNested(p.venueStats, ev.Venue, ev.Symbol, frame)
+		}
+	case protocol.VenueGuardEvent:
+		putNested(p.venueGuards, ev.Venue, ev.Symbol, frame)
+	case *protocol.VenueGuardEvent:
+		if ev != nil {
+			putNested(p.venueGuards, ev.Venue, ev.Symbol, frame)
+		}
 	case protocol.FeedStatusEvent:
-		p.updateStatusCache(ev, frame)
+		p.updateStatusCacheLocked(ev, frame)
 	case *protocol.FeedStatusEvent:
 		if ev != nil {
-			p.updateStatusCache(*ev, frame)
+			p.updateStatusCacheLocked(*ev, frame)
 		}
 	}
 }
 
-func (p *UDSPublisher) updateStatusCache(ev protocol.FeedStatusEvent, frame []byte) {
+func (p *UDSPublisher) updateStatusCacheLocked(ev protocol.FeedStatusEvent, frame []byte) {
 	if ev.Symbol == "" {
 		p.venueStatus[ev.Venue] = frame
 		if !ev.Connected {
+			delete(p.venueBooks, ev.Venue)
 			switch ev.Venue {
 			case "qfex_mds":
 				clear(p.qfexBooks)
@@ -261,6 +318,9 @@ func (p *UDSPublisher) updateStatusCache(ev protocol.FeedStatusEvent, frame []by
 		}
 		return
 	}
+	if inner, ok := p.venueBooks[ev.Venue]; ok {
+		delete(inner, ev.Symbol)
+	}
 	switch ev.Venue {
 	case "qfex_mds":
 		delete(p.qfexBooks, ev.Symbol)
@@ -269,18 +329,43 @@ func (p *UDSPublisher) updateStatusCache(ev protocol.FeedStatusEvent, frame []by
 	}
 }
 
-// SnapshotFrames returns the ordered cached frames (venue statuses followed by valid BBOs)
+// SnapshotFrames returns ordered cached frames (venue statuses, guards, stats, then books)
 // to bootstrap late-joining or reconnecting subscribers.
 func (p *UDSPublisher) SnapshotFrames() [][]byte {
 	p.cacheMu.RLock()
 	defer p.cacheMu.RUnlock()
 
-	out := make([][]byte, 0, len(p.venueStatus)+len(p.qfexBooks)+len(p.lighterBooks))
-	for _, venue := range []string{"qfex_mds", "lighter"} {
-		if f, ok := p.venueStatus[venue]; ok {
-			out = append(out, f)
+	venues := make([]string, 0, len(p.venueStatus))
+	for v := range p.venueStatus {
+		venues = append(venues, v)
+	}
+	sort.Strings(venues)
+
+	var out [][]byte
+	for _, v := range venues {
+		out = append(out, p.venueStatus[v])
+	}
+	appendNestedSorted := func(m map[string]map[string][]byte) {
+		vs := make([]string, 0, len(m))
+		for v := range m {
+			vs = append(vs, v)
+		}
+		sort.Strings(vs)
+		for _, v := range vs {
+			syms := make([]string, 0, len(m[v]))
+			for s := range m[v] {
+				syms = append(syms, s)
+			}
+			sort.Strings(syms)
+			for _, s := range syms {
+				out = append(out, m[v][s])
+			}
 		}
 	}
+	appendNestedSorted(p.venueGuards)
+	appendNestedSorted(p.venueStats)
+	appendNestedSorted(p.venueBooks)
+
 	for _, f := range p.qfexBooks {
 		out = append(out, f)
 	}

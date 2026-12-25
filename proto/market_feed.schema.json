@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://fhft.local/proto/market_feed.schema.json",
-  "title": "fHFT QFEX Market Data IPC Wire Protocol (NDJSON over Unix Domain Socket)",
-  "description": "Line-delimited JSON messages published by go-marketdata and consumed by qfex-rwa-mm (Rust) and optional tape recorders.",
+  "title": "MonsoonQuant Multi-Venue Market Data IPC Wire Protocol (NDJSON over Unix Domain Socket)",
+  "description": "Line-delimited JSON messages published by go-marketdata and consumed by Rust/Python strategies and tape recorders.",
   "oneOf": [
     {
       "type": "object",
@@ -19,21 +19,11 @@
         "spread_bps": { "type": "string" },
         "bids": {
           "type": "array",
-          "items": {
-            "type": "array",
-            "minItems": 2,
-            "maxItems": 2,
-            "items": { "type": "string" }
-          }
+          "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } }
         },
         "asks": {
           "type": "array",
-          "items": {
-            "type": "array",
-            "minItems": 2,
-            "maxItems": 2,
-            "items": { "type": "string" }
-          }
+          "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } }
         },
         "depth_levels": { "type": "integer", "minimum": 1 },
         "recv_ms": { "type": "integer", "minimum": 0 },
@@ -54,6 +44,15 @@
         "best_ask_qty": { "type": "string" },
         "mid": { "type": "string" },
         "spread_bps": { "type": "string" },
+        "bids": {
+          "type": "array",
+          "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } }
+        },
+        "asks": {
+          "type": "array",
+          "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } }
+        },
+        "depth_levels": { "type": "integer", "minimum": 0 },
         "ret_50ms_bps": { "type": ["string", "null"] },
         "ret_150ms_bps": { "type": ["string", "null"] },
         "ret_500ms_bps": { "type": ["string", "null"] },
@@ -65,11 +64,92 @@
     },
     {
       "type": "object",
+      "title": "BookUpdateEvent",
+      "required": ["type", "venue", "symbol", "best_bid", "best_bid_qty", "best_ask", "best_ask_qty", "mid", "spread_bps", "depth_levels", "recv_ms", "seq"],
+      "properties": {
+        "type": { "const": "book_update" },
+        "venue": { "type": "string" },
+        "symbol": { "type": "string" },
+        "venue_symbol": { "type": "string" },
+        "market_id": { "type": ["integer", "null"], "minimum": 0 },
+        "best_bid": { "type": "string" },
+        "best_bid_qty": { "type": "string" },
+        "best_ask": { "type": "string" },
+        "best_ask_qty": { "type": "string" },
+        "mid": { "type": "string" },
+        "spread_bps": { "type": "string" },
+        "bids": {
+          "type": "array",
+          "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } }
+        },
+        "asks": {
+          "type": "array",
+          "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } }
+        },
+        "depth_levels": { "type": "integer", "minimum": 1 },
+        "ret_50ms_bps": { "type": ["string", "null"] },
+        "ret_150ms_bps": { "type": ["string", "null"] },
+        "ret_500ms_bps": { "type": ["string", "null"] },
+        "sequence": { "type": ["integer", "null"] },
+        "exchange_ts_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "delivery_lag_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "recv_ms": { "type": "integer", "minimum": 0 },
+        "seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "title": "MarketStatsEvent",
+      "required": ["type", "venue", "symbol", "recv_ms", "seq"],
+      "properties": {
+        "type": { "const": "market_stats" },
+        "venue": { "type": "string" },
+        "symbol": { "type": "string" },
+        "venue_symbol": { "type": "string" },
+        "market_id": { "type": ["integer", "null"], "minimum": 0 },
+        "mark_price": { "type": "string" },
+        "oracle_price": { "type": "string" },
+        "index_price": { "type": "string" },
+        "funding_rate": { "type": "string" },
+        "funding_interval_secs": { "type": "integer", "minimum": 0 },
+        "funding_hourly_bps": { "type": ["string", "null"] },
+        "next_funding_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "open_interest": { "type": "string" },
+        "exchange_ts_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "recv_ms": { "type": "integer", "minimum": 0 },
+        "seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "title": "VenueGuardEvent",
+      "required": ["type", "venue", "symbol", "status_online", "is_halted", "is_outside_rth", "upper_expansion", "lower_expansion", "reason", "recv_ms", "seq"],
+      "properties": {
+        "type": { "const": "venue_guard" },
+        "venue": { "type": "string" },
+        "symbol": { "type": "string" },
+        "venue_symbol": { "type": "string" },
+        "market_id": { "type": ["integer", "null"], "minimum": 0 },
+        "status_online": { "type": "boolean" },
+        "is_halted": { "type": "boolean" },
+        "is_outside_rth": { "type": "boolean" },
+        "upper_expansion": { "type": "boolean" },
+        "lower_expansion": { "type": "boolean" },
+        "upper_bound": { "type": "string" },
+        "lower_bound": { "type": "string" },
+        "mark_price": { "type": "string" },
+        "reason": { "type": "string" },
+        "recv_ms": { "type": "integer", "minimum": 0 },
+        "seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
       "title": "FeedStatusEvent",
       "required": ["type", "venue", "connected", "ws_recv_ms", "reason"],
       "properties": {
         "type": { "const": "feed_status" },
-        "venue": { "enum": ["qfex_mds", "lighter"] },
+        "venue": { "type": "string" },
         "connected": { "type": "boolean" },
         "ws_recv_ms": { "type": "integer", "minimum": 0 },
         "symbol": { "type": ["string", "null"] },

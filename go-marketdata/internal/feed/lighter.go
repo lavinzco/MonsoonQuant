@@ -25,12 +25,29 @@ const (
 	lighterUninitGraceMs       = 10_000
 	lighterSilentChannelMs     = 90_000
 	lighterResubCooldownMs     = 15_000
+	lighterFundingIntervalSecs = 3600
 )
 
-// ResolveLighterMarketIDs dynamically maps active Lighter market_id -> QFEX symbol
+// LighterOptions configures Lighter WS market data + market_stats subscriptions.
+type LighterOptions struct {
+	RestDetailsURL string
+	WSURL          string
+	Symbols        []string
+	SymbolMap      map[string]string
+	Fallbacks      map[string]uint64
+	DepthLevels    int
+	EmitLegacy     bool
+}
+
+// ResolveLighterMarketIDs dynamically maps active Lighter market_id -> canonical symbol
 // (including commodity aliases SILVER->XAG, GOLD->XAU, CL->WTI, BRENT->BRENTOIL)
 // with fallback to configured static market IDs.
 func ResolveLighterMarketIDs(raw []byte, qfexSymbols []string, fallbacks map[string]uint64) map[uint64]string {
+	return ResolveLighterMarketIDsWithMap(raw, qfexSymbols, nil, fallbacks)
+}
+
+// ResolveLighterMarketIDsWithMap supports explicit canonical -> Lighter symbol overrides.
+func ResolveLighterMarketIDsWithMap(raw []byte, symbols []string, symbolMap map[string]string, fallbacks map[string]uint64) map[uint64]string {
 	var parsed struct {
 		OrderBookDetails []struct {
 			Symbol   string `json:"symbol"`
@@ -73,11 +90,20 @@ func ResolveLighterMarketIDs(raw []byte, qfexSymbols []string, fallbacks map[str
 		return false
 	}
 
-	out := make(map[uint64]string, len(qfexSymbols))
-	for _, sym := range qfexSymbols {
+	out := make(map[uint64]string, len(symbols))
+	for _, sym := range symbols {
+		mapped := strings.ToUpper(resolveVenueSymbol(sym, symbolMap, nil))
 		upper := strings.ToUpper(strings.TrimSpace(sym))
 		stripped := strings.TrimSuffix(upper, "-USD")
+		stripped = strings.TrimSuffix(stripped, "-PERP")
 		alias := aliases[stripped]
+
+		if mapped != "" && mapped != upper {
+			if mid, ok := active[mapped]; ok {
+				out[mid] = sym
+				continue
+			}
+		}
 		if mid, ok := active[upper]; ok {
 			out[mid] = sym
 			continue
@@ -92,7 +118,7 @@ func ResolveLighterMarketIDs(raw []byte, qfexSymbols []string, fallbacks map[str
 				continue
 			}
 		}
-		if isExplicitlyInactive(upper, stripped, alias) {
+		if isExplicitlyInactive(mapped, upper, stripped, alias) {
 			slog.Warn("Lighter market explicitly inactive; skipping fallback subscription", "symbol", sym)
 			continue
 		}
@@ -103,16 +129,24 @@ func ResolveLighterMarketIDs(raw []byte, qfexSymbols []string, fallbacks map[str
 	return out
 }
 
-func parseLighterChannelID(channel string) (uint64, bool) {
-	if rest, ok := strings.CutPrefix(channel, "order_book:"); ok {
-		id, err := strconv.ParseUint(rest, 10, 64)
-		return id, err == nil
+func parseLighterChannelID(channel string) (kind string, id uint64, ok bool) {
+	for _, prefix := range []struct {
+		p string
+		k string
+	}{
+		{"order_book:", "order_book"},
+		{"order_book/", "order_book"},
+		{"market_stats:", "market_stats"},
+		{"market_stats/", "market_stats"},
+	} {
+		if rest, matched := strings.CutPrefix(channel, prefix.p); matched {
+			val, err := strconv.ParseUint(rest, 10, 64)
+			if err == nil {
+				return prefix.k, val, true
+			}
+		}
 	}
-	if rest, ok := strings.CutPrefix(channel, "order_book/"); ok {
-		id, err := strconv.ParseUint(rest, 10, 64)
-		return id, err == nil
-	}
-	return 0, false
+	return "", 0, false
 }
 
 func parseLighterLevels(raw any) []orderbook.Level {
@@ -166,8 +200,49 @@ func formatOptBps(v float64, ok bool) *string {
 	return &s
 }
 
-// RunLighterFeed connects to Lighter mainnet WS, resolves market IDs dynamically, maintains
-// nonce-checked L2 orderbooks, heals silent channels, and publishes normalized lighter_book events.
+// ParseLighterMarketStats parses a Lighter market_stats payload into a normalized MarketStatsEvent.
+func ParseLighterMarketStats(sym string, marketID uint64, stats map[string]any, recvMs uint64, seq uint64) (*protocol.MarketStatsEvent, bool) {
+	if len(stats) == 0 {
+		return nil, false
+	}
+	markPx, okMark := firstFloat(stats, "mark_price")
+	indexPx, okIndex := firstFloat(stats, "index_price")
+	oraclePx, okOracle := firstFloat(stats, "oracle_price")
+	if !okOracle && okIndex {
+		oraclePx, okOracle = indexPx, true
+	}
+	fundingRate, okFund := firstFloat(stats, "current_funding_rate", "funding_rate")
+	oi, okOI := firstFloat(stats, "open_interest")
+
+	if !okMark && !okIndex && !okOracle && !okFund && !okOI {
+		return nil, false
+	}
+
+	var nextFundPtr *uint64
+	if ts, okTs := firstUint64(stats, "funding_timestamp", "next_funding_timestamp"); okTs && ts > 0 {
+		nextFundPtr = uint64Ptr(normalizeTsMs(ts))
+	}
+
+	mid := marketID
+	return &protocol.MarketStatsEvent{
+		Type:                "market_stats",
+		Venue:               "lighter",
+		Symbol:              sym,
+		MarketID:            &mid,
+		MarkPrice:           formatPositiveDecimalOpt(markPx, okMark),
+		OraclePrice:         formatPositiveDecimalOpt(oraclePx, okOracle),
+		IndexPrice:          formatPositiveDecimalOpt(indexPx, okIndex),
+		FundingRate:         formatDecimalOpt(fundingRate, okFund),
+		FundingIntervalSecs: lighterFundingIntervalSecs,
+		FundingHourlyBps:    computeHourlyFundingBps(fundingRate, okFund, lighterFundingIntervalSecs),
+		NextFundingMs:       nextFundPtr,
+		OpenInterest:        formatPositiveDecimalOpt(oi, okOI),
+		RecvMs:              recvMs,
+		Seq:                 seq,
+	}, true
+}
+
+// RunLighterFeed preserves the original signature for legacy QFEX+Lighter configs.
 func RunLighterFeed(
 	ctx context.Context,
 	restDetailsURL string,
@@ -177,8 +252,30 @@ func RunLighterFeed(
 	store *orderbook.Store,
 	pub publisher.Publisher,
 ) {
-	httpClient := &http.Client{Timeout: 8 * time.Second}
-	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	RunLighterFeedWithOptions(ctx, LighterOptions{
+		RestDetailsURL: restDetailsURL,
+		WSURL:          wsURL,
+		Symbols:        symbols,
+		Fallbacks:      fallbacks,
+		DepthLevels:    5,
+		EmitLegacy:     true,
+	}, store, pub)
+}
+
+// RunLighterFeedWithOptions connects to Lighter mainnet WS, resolves market IDs dynamically,
+// maintains nonce-checked L2 orderbooks, subscribes to market_stats (mark/index/funding),
+// heals silent channels, and publishes normalized book_update + market_stats (+ optional legacy lighter_book).
+func RunLighterFeedWithOptions(
+	ctx context.Context,
+	opts LighterOptions,
+	store *orderbook.Store,
+	pub publisher.Publisher,
+) {
+	if opts.DepthLevels <= 0 {
+		opts.DepthLevels = 10
+	}
+	httpClient := &http.Client{Timeout: defaultHTTPTimeout}
+	dialer := websocket.Dialer{HandshakeTimeout: defaultDialTimeout}
 	backoff := 500 * time.Millisecond
 
 	for {
@@ -186,9 +283,9 @@ func RunLighterFeed(
 			return
 		}
 
-		idToSymbol := fetchLighterMarketMap(ctx, httpClient, restDetailsURL, symbols, fallbacks)
+		idToSymbol := fetchLighterMarketMap(ctx, httpClient, opts.RestDetailsURL, opts.Symbols, opts.SymbolMap, opts.Fallbacks)
 		if len(idToSymbol) == 0 {
-			slog.Warn("no active Lighter markets matched", "symbols", symbols, "backoff", backoff)
+			slog.Warn("no active Lighter markets matched", "symbols", opts.Symbols, "backoff", backoff)
 			select {
 			case <-ctx.Done():
 				return
@@ -207,8 +304,8 @@ func RunLighterFeed(
 			Reason:    "connecting",
 		})
 
-		slog.Info("connecting Lighter fast-anchor WS", "url", wsURL, "markets", idToSymbol)
-		conn, _, err := dialer.DialContext(ctx, wsURL, nil)
+		slog.Info("connecting Lighter WS", "url", opts.WSURL, "markets", idToSymbol)
+		conn, _, err := dialer.DialContext(ctx, opts.WSURL, nil)
 		if err != nil {
 			slog.Warn("Lighter WS dial failed", "err", err, "backoff", backoff)
 			select {
@@ -227,7 +324,15 @@ func RunLighterFeed(
 				"type":    "subscribe",
 				"channel": fmt.Sprintf("order_book/%d", mid),
 			}); err != nil {
-				slog.Warn("Lighter WS subscribe failed", "market_id", mid, "err", err)
+				slog.Warn("Lighter WS order_book subscribe failed", "market_id", mid, "err", err)
+				subOK = false
+				break
+			}
+			if err := conn.WriteJSON(map[string]any{
+				"type":    "subscribe",
+				"channel": fmt.Sprintf("market_stats/%d", mid),
+			}); err != nil {
+				slog.Warn("Lighter WS market_stats subscribe failed", "market_id", mid, "err", err)
 				subOK = false
 				break
 			}
@@ -244,9 +349,9 @@ func RunLighterFeed(
 			WsRecvMs:  nowMs(),
 			Reason:    "connected",
 		})
-		slog.Info("Lighter fast-anchor WS subscribed", "markets", idToSymbol)
+		slog.Info("Lighter WS subscribed (order_book + market_stats)", "markets", idToSymbol)
 
-		err = serveLighterConn(ctx, conn, idToSymbol, store, pub)
+		err = serveLighterConn(ctx, conn, idToSymbol, opts, store, pub)
 		_ = conn.Close()
 		store.ResetAll()
 		_ = pub.Publish(protocol.FeedStatusEvent{
@@ -274,17 +379,18 @@ func fetchLighterMarketMap(
 	client *http.Client,
 	url string,
 	symbols []string,
+	symbolMap map[string]string,
 	fallbacks map[string]uint64,
 ) map[uint64]string {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err == nil {
-		req.Header.Set("User-Agent", "fhft-go-marketdata/0.1")
+		req.Header.Set("User-Agent", "fhft-go-marketdata/0.2")
 		if resp, err := client.Do(req); err == nil {
 			defer resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				var raw json.RawMessage
 				if err := json.NewDecoder(resp.Body).Decode(&raw); err == nil {
-					return ResolveLighterMarketIDs(raw, symbols, fallbacks)
+					return ResolveLighterMarketIDsWithMap(raw, symbols, symbolMap, fallbacks)
 				}
 			}
 		}
@@ -302,6 +408,7 @@ func serveLighterConn(
 	ctx context.Context,
 	conn *websocket.Conn,
 	idToSymbol map[uint64]string,
+	opts LighterOptions,
 	store *orderbook.Store,
 	pub publisher.Publisher,
 ) error {
@@ -425,7 +532,7 @@ func serveLighterConn(
 		}
 
 		chStr, _ := root["channel"].(string)
-		marketID, okID := parseLighterChannelID(chStr)
+		kind, marketID, okID := parseLighterChannelID(chStr)
 		if !okID {
 			continue
 		}
@@ -433,6 +540,18 @@ func serveLighterConn(
 		if !okSym {
 			continue
 		}
+
+		if kind == "market_stats" {
+			statsObj, okStats := root["market_stats"].(map[string]any)
+			if !okStats {
+				continue
+			}
+			if ev, ok := ParseLighterMarketStats(sym, marketID, statsObj, recv, pub.NextSeq()); ok {
+				_ = pub.Publish(ev)
+			}
+			continue
+		}
+
 		ob, okOb := root["order_book"].(map[string]any)
 		if !okOb {
 			continue
@@ -445,7 +564,8 @@ func serveLighterConn(
 
 		needResub := false
 		invalidBook := false
-		var ev *protocol.LighterBookEvent
+		var unifiedEv *protocol.BookUpdateEvent
+		var legacyEv *protocol.LighterBookEvent
 		store.WithBook(sym, func(b *orderbook.LocalBook) {
 			var applied bool
 			if strings.HasPrefix(mType, "subscribed") {
@@ -459,33 +579,35 @@ func serveLighterConn(
 			if !applied {
 				return
 			}
-			bb, bbSz, ba, baSz, mid, spreadBps, valid := b.TopOfBook()
-			if !valid {
+			midCopy := marketID
+			ev, ok := buildBookUpdateEvent("lighter", sym, "", &midCopy, b, opts.DepthLevels, nonce, nil, nil, recv, pub)
+			if !ok {
 				invalidBook = true
 				return
 			}
-			ret50, ok50 := b.CausalReturnBps(recv, 50)
-			ret150 := b.FastAnchorRet150Bps(recv)
-			ret500, ok500 := b.CausalReturnBps(recv, 500)
-			ret150Str := fmt.Sprintf("%.4f", ret150)
-
-			ev = &protocol.LighterBookEvent{
-				Type:        "lighter_book",
-				Symbol:      sym,
-				MarketID:    marketID,
-				BestBid:     orderbook.FormatDecimal(bb),
-				BestBidQty:  orderbook.FormatDecimal(bbSz),
-				BestAsk:     orderbook.FormatDecimal(ba),
-				BestAskQty:  orderbook.FormatDecimal(baSz),
-				Mid:         orderbook.FormatDecimal(mid),
-				SpreadBps:   fmt.Sprintf("%.4f", spreadBps),
-				Ret50msBps:  formatOptBps(ret50, ok50),
-				Ret150msBps: &ret150Str,
-				Ret500msBps: formatOptBps(ret500, ok500),
-				Nonce:       nonce,
-				RecvMs:      recv,
-				WsRecvMs:    recv,
-				Seq:         pub.NextSeq(),
+			unifiedEv = ev
+			if opts.EmitLegacy {
+				legacyEv = &protocol.LighterBookEvent{
+					Type:        "lighter_book",
+					Symbol:      sym,
+					MarketID:    marketID,
+					BestBid:     ev.BestBid,
+					BestBidQty:  ev.BestBidQty,
+					BestAsk:     ev.BestAsk,
+					BestAskQty:  ev.BestAskQty,
+					Mid:         ev.Mid,
+					SpreadBps:   ev.SpreadBps,
+					Bids:        ev.Bids,
+					Asks:        ev.Asks,
+					DepthLevels: ev.DepthLevels,
+					Ret50msBps:  ev.Ret50msBps,
+					Ret150msBps: ev.Ret150msBps,
+					Ret500msBps: ev.Ret500msBps,
+					Nonce:       nonce,
+					RecvMs:      recv,
+					WsRecvMs:    recv,
+					Seq:         pub.NextSeq(),
+				}
 			}
 		})
 
@@ -504,8 +626,13 @@ func serveLighterConn(
 				Symbol:    sym,
 				Reason:    "book_invalid",
 			})
-		} else if ev != nil {
-			_ = pub.Publish(ev)
+		} else {
+			if unifiedEv != nil {
+				_ = pub.Publish(unifiedEv)
+			}
+			if legacyEv != nil {
+				_ = pub.Publish(legacyEv)
+			}
 		}
 	}
 }

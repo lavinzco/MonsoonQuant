@@ -133,3 +133,35 @@ func TestUDSPublisherSnapshotCacheAndInvalidation(t *testing.T) {
 		t.Fatalf("expected 2 cached frames (only venue statuses) after lighter disconnect, got %d", len(frames))
 	}
 }
+
+func TestUDSPublisherMultiVenueCache(t *testing.T) {
+	p := &UDSPublisher{
+		subs: make(map[uint64]*subscriber),
+	}
+	_ = p.Publish(protocol.FeedStatusEvent{
+		Type: "feed_status", Venue: "ondo", Connected: true, WsRecvMs: 1000, Reason: "connected",
+	})
+	_ = p.Publish(&protocol.BookUpdateEvent{
+		Type: "book_update", Venue: "ondo", Symbol: "AAPL-USD", BestBid: "225.1", BestAsk: "225.2", DepthLevels: 10, RecvMs: 1001, Seq: p.NextSeq(),
+	})
+	_ = p.Publish(&protocol.MarketStatsEvent{
+		Type: "market_stats", Venue: "ondo", Symbol: "AAPL-USD", MarkPrice: "225.15", OraclePrice: "225.14", RecvMs: 1002, Seq: p.NextSeq(),
+	})
+	_ = p.Publish(&protocol.VenueGuardEvent{
+		Type: "venue_guard", Venue: "arcus", Symbol: "NVDA-USD", StatusOnline: true, IsOutsideRTH: true, Reason: "snapshot", RecvMs: 1003, Seq: p.NextSeq(),
+	})
+
+	frames := p.SnapshotFrames()
+	if len(frames) != 4 {
+		t.Fatalf("expected 4 cached frames (status + book + stats + guard), got %d", len(frames))
+	}
+
+	// Disconnect ondo clears ondo's book but retains status + stats + arcus guard.
+	_ = p.Publish(protocol.FeedStatusEvent{
+		Type: "feed_status", Venue: "ondo", Connected: false, WsRecvMs: 1010, Reason: "eof",
+	})
+	frames = p.SnapshotFrames()
+	if len(frames) != 3 {
+		t.Fatalf("expected 3 cached frames after ondo disconnect, got %d", len(frames))
+	}
+}

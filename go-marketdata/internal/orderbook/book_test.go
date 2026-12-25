@@ -112,3 +112,60 @@ func TestCrossedBookRejected(t *testing.T) {
 		t.Fatal("crossed book must not report valid TopOfBook")
 	}
 }
+
+func TestBulkGhostLevelSelfHealing(t *testing.T) {
+	b := NewLocalBook("BTC-USD")
+	if !b.ApplyBulkSnapshot(1000, []Level{{Price: 90000, Size: 1}}, []Level{{Price: 90010, Size: 1}}, 100) {
+		t.Fatal("initial bulk snapshot should apply")
+	}
+	// Delta adds a level at timestamp 1050.
+	if !b.ApplyBulkDelta(1050, []Level{{Price: 90005, Size: 2}}, nil, 110) {
+		t.Fatal("bulk delta should apply")
+	}
+	// Snapshot arrives with the SAME timestamp 1050 without the ghost level 90005.
+	// Must overwrite local book because HasDeltaSinceSnap is true.
+	if !b.ApplyBulkSnapshot(1050, []Level{{Price: 90000, Size: 1}}, []Level{{Price: 90010, Size: 1}}, 120) {
+		t.Fatal("same-timestamp bulk snapshot after delta must self-heal")
+	}
+	bb, _, _, _, _, _, ok := b.TopOfBook()
+	if !ok || bb != 90000 {
+		t.Fatalf("expected ghost level 90005 cleared and best bid 90000, got %.2f (ok=%v)", bb, ok)
+	}
+	// Another identical-timestamp snapshot with no intervening delta should be skipped.
+	if b.ApplyBulkSnapshot(1050, []Level{{Price: 90000, Size: 1}}, []Level{{Price: 90010, Size: 1}}, 130) {
+		t.Fatal("duplicate snapshot without delta should be skipped")
+	}
+}
+
+func TestBinanceDepthSyncAndGapReset(t *testing.T) {
+	b := NewLocalBook("BTC-USD")
+	b.ApplyBinanceSnapshot(100, []Level{{Price: 90000, Size: 1}}, []Level{{Price: 90010, Size: 1}}, 1000)
+
+	// Stale event before snapshot is ignored without gap.
+	applied, gap := b.ApplyBinanceDelta(95, 99, 94, nil, nil, 1005)
+	if applied || gap {
+		t.Fatalf("expected stale event ignored, got applied=%v gap=%v", applied, gap)
+	}
+
+	// Bridged event overlapping lastUpdateId+1 applies cleanly.
+	applied, gap = b.ApplyBinanceDelta(100, 102, 99, []Level{{Price: 90002, Size: 3}}, nil, 1010)
+	if !applied || gap {
+		t.Fatalf("expected bridged delta to apply, got applied=%v gap=%v", applied, gap)
+	}
+	bb, _, _, _, _, _, ok := b.TopOfBook()
+	if !ok || bb != 90002 {
+		t.Fatalf("expected best bid 90002, got %.2f", bb)
+	}
+
+	// Next event with matching pu == 102 applies cleanly.
+	applied, gap = b.ApplyBinanceDelta(103, 105, 102, nil, []Level{{Price: 90008, Size: 2}}, 1020)
+	if !applied || gap {
+		t.Fatalf("expected continuous pu=102 delta to apply, got applied=%v gap=%v", applied, gap)
+	}
+
+	// Discontinuous pu != 105 triggers gap and resets book.
+	applied, gap = b.ApplyBinanceDelta(110, 112, 109, nil, nil, 1030)
+	if applied || !gap || b.Initialized {
+		t.Fatalf("expected gap reset, got applied=%v gap=%v init=%v", applied, gap, b.Initialized)
+	}
+}
