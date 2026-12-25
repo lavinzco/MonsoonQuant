@@ -192,6 +192,7 @@ fn test_cfg() -> Arb5Config {
     cfg.strategy.min_persistence_ticks = 1;
     cfg.strategy.rwa_rth_only = false;
     cfg.strategy.exit_confirm_ticks = 2;
+    cfg.strategy.maker_exit_enabled = false;
     cfg
 }
 
@@ -2012,4 +2013,94 @@ async fn test_fp_dust_clamps_to_flat_disabled_venue_disconnect_ignored_and_paper
         "expected +$0.30 simulated hourly funding, got {}",
         engine.positions["BTC:bulk:risex"].accrued_funding_usd
     );
+}
+
+#[tokio::test]
+async fn test_normal_exit_uses_maker_taker_then_closes_opposite_leg_to_flat() {
+    let mut cfg = test_cfg();
+    cfg.strategy.maker_exit_enabled = true;
+    cfg.strategy.exit_confirm_ticks = 2;
+
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Resting, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 3.5));
+
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "mk_exit.db", "mk_exit.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    let pos = crate::types::PairPosition {
+        pair_id: "mk-exit-1".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.1,
+        short_tick_size: 0.01,
+        short_step_size: 0.1,
+        state: PairState::PairedActive,
+        target_notional_usd: 370.0,
+        long_qty: 2.0,
+        short_qty: 2.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: None,
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(pos.pair_key(), pos);
+
+    // 2 ticks of zero carry trigger normal exit -> MUST place reduce_only ALO CloseMaker on BULK (0bp maker)
+    let st1 = base_sol_state(now_ms, 0.0, 0.0);
+    engine.on_tick(&st1, now_ms).await.unwrap();
+    let st2 = base_sol_state(now_ms + 1_000, 0.0, 0.0);
+    engine.on_tick(&st2, now_ms + 1_000).await.unwrap();
+
+    {
+        let bulk_placed = bulk_mock.placed_orders.lock().unwrap();
+        assert_eq!(bulk_placed.len(), 1, "must place passive ALO CloseMaker on BULK");
+        assert_eq!(bulk_placed[0].order_type, OrderType::Alo);
+        assert!(bulk_placed[0].reduce_only);
+        assert_eq!(bulk_placed[0].side, Side::Sell);
+        assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 0, "opposite leg waits until Maker fills");
+    }
+    let p_mid = engine.positions.values().next().unwrap();
+    assert_eq!(p_mid.state, PairState::Closing);
+    assert_eq!(
+        p_mid.active_maker_order.as_ref().unwrap().role,
+        crate::types::OrderRole::CloseMaker
+    );
+
+    // Maker exit fills on BULK -> immediately closes RiseX short leg via reduce_only IOC -> Flat!
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::Filled, 2.0, 185.03));
+    let st3 = base_sol_state(now_ms + 2_000, 0.0, 0.0);
+    engine.on_tick(&st3, now_ms + 2_000).await.unwrap();
+
+    let risex_placed = risex_mock.placed_orders.lock().unwrap();
+    assert_eq!(risex_placed.len(), 1, "opposite leg must close via IOC after CloseMaker fills");
+    assert_eq!(risex_placed[0].order_type, OrderType::Ioc);
+    assert!(risex_placed[0].reduce_only);
+    assert_eq!(risex_placed[0].side, Side::Buy);
+    assert!((risex_placed[0].qty - 2.0).abs() < 1e-9);
+
+    let p_end = engine.positions.values().next().unwrap();
+    assert_eq!(p_end.state, PairState::Flat);
+    assert!(p_end.is_confirmed_flat());
 }

@@ -347,6 +347,7 @@ pub enum OrderRole {
     EntryMaker,
     EntryTaker,
     HedgeTaker,
+    CloseMaker,
     CloseLeg,
 }
 

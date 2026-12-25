@@ -99,6 +99,8 @@ exit_confirm_ticks = 300
 # Fast exit when carry flips strongly adverse (< -20% APR for 60s)
 fast_exit_apr_pct = -20.0
 fast_exit_confirm_ticks = 60
+# Use Maker-Taker passive exit on normal carry-decay closes (falls back to concurrent dual-leg IOC on timeout/emergency)
+maker_exit_enabled = true
 # Rotation (explicitly disabled until multi-pair cost-aware rotation is enabled; P2-2)
 enable_rotation = false
 rotation_min_gain_apr_pct = 15.0

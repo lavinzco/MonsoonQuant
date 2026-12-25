@@ -88,6 +88,9 @@ pub struct StrategyConfig {
     pub fast_exit_apr_pct: f64,
     #[serde(default = "default_fast_exit_confirm_ticks")]
     pub fast_exit_confirm_ticks: u32,
+    /// Use Maker-Taker passive exit on normal carry decay before falling back to concurrent IOC (default true).
+    #[serde(default = "default_true")]
+    pub maker_exit_enabled: bool,
     /// Optional portfolio rotation threshold (currently disabled unless `enable_rotation = true`; P2-2).
     #[serde(default)]
     pub enable_rotation: bool,
