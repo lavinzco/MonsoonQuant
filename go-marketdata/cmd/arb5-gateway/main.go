@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -77,6 +76,7 @@ func main() {
 		protocol.VenueLighter:   "wss://mainnet.zklighter.elliot.ai/stream",
 		protocol.VenueEntropyHL: "wss://api.hyperliquid.xyz/ws",
 		protocol.VenueRisex:     "wss://ws.rise.trade/ws",
+		protocol.VenueOndo:      "wss://api.ondoperps.xyz/ws",
 	}
 	restURLs := map[string]string{
 		protocol.VenueBulk:      ep.BulkRest,
@@ -84,6 +84,7 @@ func main() {
 		protocol.VenueLighter:   ep.LighterRest,
 		protocol.VenueEntropyHL: ep.EntropyRest,
 		protocol.VenueRisex:     ep.RisexRest,
+		protocol.VenueOndo:      ep.OndoRest,
 	}
 
 	rediscoverInterval := time.Duration(*discoverySecs) * time.Second
@@ -91,41 +92,86 @@ func main() {
 		rediscoverInterval = 30 * time.Second
 	}
 
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		disc := feed.DiscoverArb5Markets(ctx, ep, *minVenues)
-		slog.Info("arb5 overlap universe discovered",
-			"overlap_symbols", len(disc.OverlapSyms),
-			"bulk", len(disc.ByVenue[protocol.VenueBulk]),
-			"arcus", len(disc.ByVenue[protocol.VenueArcus]),
-			"lighter", len(disc.ByVenue[protocol.VenueLighter]),
-			"entropy_hl", len(disc.ByVenue[protocol.VenueEntropyHL]),
-			"risex", len(disc.ByVenue[protocol.VenueRisex]),
-		)
+	type venueHandle struct {
+		specs  []protocol.Arb5MarketSpec
+		cancel context.CancelFunc
+		done   chan struct{}
+	}
+	handles := make(map[string]*venueHandle, len(protocol.AllArb5Venues))
 
-		roundCtx, roundCancel := context.WithTimeout(ctx, rediscoverInterval)
-		var wg sync.WaitGroup
-		for _, venue := range protocol.AllArb5Venues {
-			v := venue
-			runner := &feed.Arb5VenueRunner{
-				Venue:      v,
-				RestURL:    restURLs[v],
-				WsURL:      wsURLs[v],
-				Hip3Dex:    ep.EntropyDex,
-				Specs:      disc.ByVenue[v],
-				BookLevels: *bookLevels,
-				Pub:        pub,
-			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				runner.Run(roundCtx)
-			}()
+	startVenue := func(venue string, specs []protocol.Arb5MarketSpec) {
+		vCtx, vCancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		runner := &feed.Arb5VenueRunner{
+			Venue:      venue,
+			RestURL:    restURLs[venue],
+			WsURL:      wsURLs[venue],
+			Hip3Dex:    ep.EntropyDex,
+			Specs:      specs,
+			BookLevels: *bookLevels,
+			Pub:        pub,
 		}
-		<-roundCtx.Done()
-		roundCancel()
-		wg.Wait()
+		handles[venue] = &venueHandle{specs: specs, cancel: vCancel, done: done}
+		go func() {
+			defer close(done)
+			runner.Run(vCtx)
+		}()
+	}
+
+	disc := feed.DiscoverArb5Markets(ctx, ep, *minVenues)
+	slog.Info("arb5 overlap universe discovered",
+		"overlap_symbols", len(disc.OverlapSyms),
+		"bulk", len(disc.ByVenue[protocol.VenueBulk]),
+		"arcus", len(disc.ByVenue[protocol.VenueArcus]),
+		"lighter", len(disc.ByVenue[protocol.VenueLighter]),
+		"entropy_hl", len(disc.ByVenue[protocol.VenueEntropyHL]),
+		"risex", len(disc.ByVenue[protocol.VenueRisex]),
+		"ondo", len(disc.ByVenue[protocol.VenueOndo]),
+	)
+	for _, venue := range protocol.AllArb5Venues {
+		startVenue(venue, disc.ByVenue[venue])
+	}
+
+	ticker := time.NewTicker(rediscoverInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			for _, h := range handles {
+				h.cancel()
+			}
+			for _, h := range handles {
+				<-h.done
+			}
+			return
+		case <-ticker.C:
+			nextDisc := feed.DiscoverArb5Markets(ctx, ep, *minVenues)
+			slog.Info("arb5 periodic rediscovery completed",
+				"overlap_symbols", len(nextDisc.OverlapSyms),
+				"bulk", len(nextDisc.ByVenue[protocol.VenueBulk]),
+				"arcus", len(nextDisc.ByVenue[protocol.VenueArcus]),
+				"lighter", len(nextDisc.ByVenue[protocol.VenueLighter]),
+				"entropy_hl", len(nextDisc.ByVenue[protocol.VenueEntropyHL]),
+				"risex", len(nextDisc.ByVenue[protocol.VenueRisex]),
+				"ondo", len(nextDisc.ByVenue[protocol.VenueOndo]),
+			)
+			for _, venue := range protocol.AllArb5Venues {
+				newSpecs := nextDisc.ByVenue[venue]
+				h := handles[venue]
+				// Never tear down an active venue runner on a transient empty REST discovery.
+				if len(newSpecs) == 0 && len(h.specs) > 0 {
+					slog.Warn("arb5 rediscovery returned 0 markets for active venue; keeping existing runner", "venue", venue, "active_markets", len(h.specs))
+					continue
+				}
+				if feed.Arb5SpecsEqual(h.specs, newSpecs) {
+					continue
+				}
+				slog.Info("arb5 venue market universe changed; reloading single venue", "venue", venue, "old_markets", len(h.specs), "new_markets", len(newSpecs))
+				h.cancel()
+				<-h.done
+				startVenue(venue, newSpecs)
+			}
+		}
 	}
 }

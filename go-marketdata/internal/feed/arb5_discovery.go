@@ -59,6 +59,8 @@ func NormBase(raw string) string {
 	if idx := strings.Index(s, ":"); idx >= 0 {
 		s = s[idx+1:]
 	}
+	// Strip Ondo Perps ".P" suffix (e.g. "NVDA-USD.P" -> "NVDA-USD")
+	s = strings.TrimSuffix(s, ".P")
 	// Strip perpetual suffixes
 	for _, suf := range []string{
 		"-USD-PERP", "-USDC-PERP", "-USDT-PERP",
@@ -108,6 +110,7 @@ type Arb5Endpoints struct {
 	EntropyRest string
 	EntropyDex  string
 	RisexRest   string
+	OndoRest    string
 }
 
 func DefaultArb5Endpoints() Arb5Endpoints {
@@ -118,17 +121,18 @@ func DefaultArb5Endpoints() Arb5Endpoints {
 		EntropyRest: "https://api.hyperliquid.xyz",
 		EntropyDex:  "io",
 		RisexRest:   "https://api.rise.trade",
+		OndoRest:    "https://api.ondoperps.xyz",
 	}
 }
 
-// DiscoverArb5Markets queries all 5 exchanges concurrently and computes all overlapping symbols (len(venues) >= minVenues).
+// DiscoverArb5Markets queries all supported exchanges concurrently and computes all overlapping symbols (len(venues) >= minVenues).
 func DiscoverArb5Markets(ctx context.Context, ep Arb5Endpoints, minVenues int) Arb5DiscoveryResult {
 	if minVenues < 2 {
 		minVenues = 2
 	}
 	client := &http.Client{Timeout: 12 * time.Second}
 	res := Arb5DiscoveryResult{
-		ByVenue:      make(map[string][]protocol.Arb5MarketSpec, 5),
+		ByVenue:      make(map[string][]protocol.Arb5MarketSpec, 6),
 		OverlapBySym: make(map[string][]protocol.Arb5MarketSpec),
 	}
 
@@ -137,7 +141,7 @@ func DiscoverArb5Markets(ctx context.Context, ep Arb5Endpoints, minVenues int) A
 		specs []protocol.Arb5MarketSpec
 		err   error
 	}
-	ch := make(chan fetchOut, 5)
+	ch := make(chan fetchOut, 6)
 	go func() {
 		s, err := discoverBulk(ctx, client, ep.BulkRest)
 		ch <- fetchOut{protocol.VenueBulk, s, err}
@@ -158,9 +162,13 @@ func DiscoverArb5Markets(ctx context.Context, ep Arb5Endpoints, minVenues int) A
 		s, err := discoverRisex(ctx, client, ep.RisexRest)
 		ch <- fetchOut{protocol.VenueRisex, s, err}
 	}()
+	go func() {
+		s, err := discoverOndo(ctx, client, ep.OndoRest)
+		ch <- fetchOut{protocol.VenueOndo, s, err}
+	}()
 
 	bySym := make(map[string]map[string]protocol.Arb5MarketSpec)
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 6; i++ {
 		out := <-ch
 		if out.err != nil {
 			slog.Warn("arb5 discovery failed for venue", "venue", out.venue, "err", out.err)
@@ -639,4 +647,107 @@ func arb5FirstFloat(m map[string]any, keys ...string) float64 {
 		}
 	}
 	return 0
+}
+
+// Arb5SpecsEqual returns true when two market-spec slices represent the same venue universe
+// (order-independent) so periodic re-discovery can avoid unnecessary WS disconnects.
+func Arb5SpecsEqual(a, b []protocol.Arb5MarketSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	keyOf := func(s protocol.Arb5MarketSpec) string {
+		return fmt.Sprintf("%s|%s|%s|%s|%.12g|%.12g|%.12g|%.12g|%.6g|%t",
+			s.Venue, s.Symbol, s.RawSymbol, s.MarketID,
+			s.TickSize, s.StepSize, s.MinQty, s.MinNotional,
+			s.FundingIntervalH, s.GrowthMode)
+	}
+	counts := make(map[string]int, len(a))
+	for _, s := range a {
+		counts[keyOf(s)]++
+	}
+	for _, s := range b {
+		k := keyOf(s)
+		if counts[k] == 0 {
+			return false
+		}
+		counts[k]--
+	}
+	return true
+}
+
+// ParseOndoMarketsPayload decodes Ondo Perps `GET /v1/markets` JSON (`{"success":true,"result":{"perps":{"tradingPairs":[...]}}}`).
+func ParseOndoMarketsPayload(body []byte) ([]protocol.Arb5MarketSpec, error) {
+	var env struct {
+		Success bool `json:"success"`
+		Result  struct {
+			Perps struct {
+				TradingPairs []map[string]any `json:"tradingPairs"`
+			} `json:"perps"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil, fmt.Errorf("decode ondo markets: %w", err)
+	}
+	out := make([]protocol.Arb5MarketSpec, 0, len(env.Result.Perps.TradingPairs))
+	for _, m := range env.Result.Perps.TradingPairs {
+		if disabled, ok := m["disabled"].(bool); ok && disabled {
+			continue
+		}
+		if st := strings.ToUpper(arb5FirstString(m, "tradingState")); st != "" && st != "TRADING" {
+			continue
+		}
+		rawSym := arb5FirstString(m, "market")
+		if rawSym == "" {
+			continue
+		}
+		sym := NormBase(rawSym)
+		if sym == "" {
+			continue
+		}
+		cat := ClassifyCategory(sym)
+		if tags, ok := m["tags"].([]any); ok {
+			for _, t := range tags {
+				ts := strings.ToLower(fmt.Sprint(t))
+				if ts == "stock" || ts == "etf" || ts == "equity" || ts == "commodity" || ts == "index" || ts == "fx" {
+					cat = protocol.CategoryRWA
+					break
+				}
+			}
+		}
+		out = append(out, protocol.Arb5MarketSpec{
+			Venue:            protocol.VenueOndo,
+			Symbol:           sym,
+			RawSymbol:        rawSym,
+			MarketID:         rawSym,
+			Category:         cat,
+			TickSize:         arb5FirstFloat(m, "quoteIncrement"),
+			StepSize:         arb5FirstFloat(m, "baseIncrement"),
+			MinQty:           arb5FirstFloat(m, "baseIncrement"),
+			MinNotional:      10.0,
+			FundingIntervalH: 1.0,
+		})
+	}
+	return out, nil
+}
+
+func discoverOndo(ctx context.Context, client *http.Client, baseURL string) ([]protocol.Arb5MarketSpec, error) {
+	url := strings.TrimRight(baseURL, "/") + "/v1/markets"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "fhft-arb5-gateway/1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("ondo markets status %d", resp.StatusCode)
+	}
+	return ParseOndoMarketsPayload(body)
 }

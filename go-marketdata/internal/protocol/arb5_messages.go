@@ -10,19 +10,21 @@ const (
 	VenueLighter   = "lighter"
 	VenueEntropyHL = "entropy_hl"
 	VenueRisex     = "risex"
+	VenueOndo      = "ondo"
 
 	CategoryCrypto  = "crypto"
 	CategoryRWA     = "rwa"
 	CategoryUnknown = "unknown"
 )
 
-// AllArb5Venues lists the five exchanges supported by the 5-exchange funding arbitrage gateway.
+// AllArb5Venues lists the exchanges supported by the multi-exchange funding arbitrage gateway.
 var AllArb5Venues = []string{
 	VenueBulk,
 	VenueArcus,
 	VenueLighter,
 	VenueEntropyHL,
 	VenueRisex,
+	VenueOndo,
 }
 
 // Arb5BookEvent is a normalized top-N L2 orderbook snapshot for any of the 5 venues.

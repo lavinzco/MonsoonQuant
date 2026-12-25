@@ -1,7 +1,7 @@
 use crate::config::Arb5Config;
 use crate::execution::ExecutionRouter;
 use crate::marketdata::MarketState;
-use crate::risk::{PauseReason, RiskDecision, RiskManager};
+use crate::risk::{MarginGuardLevel, PauseReason, RiskDecision, RiskManager};
 use crate::storage::LedgerStore;
 use crate::strategy::scanner::OpportunityScanner;
 use crate::types::{
@@ -36,6 +36,8 @@ pub struct Arb5Engine {
     /// Rate-limited periodic account snapshot re-check timestamp & interval (Round 4 static check).
     last_snapshot_reconcile_ms: i64,
     pub snapshot_reconcile_interval_ms: i64,
+    /// Last UTC hour bucket (`now_ms / 3_600_000`) settled for simulated hourly funding in Paper mode.
+    last_paper_funding_hour: Option<i64>,
 }
 
 impl Arb5Engine {
@@ -58,6 +60,7 @@ impl Arb5Engine {
             pair_cooldown_until_ms: HashMap::new(),
             last_snapshot_reconcile_ms: 0,
             snapshot_reconcile_interval_ms: 15_000,
+            last_paper_funding_hour: None,
         }
     }
 
@@ -74,8 +77,33 @@ impl Arb5Engine {
         !ord.exchange_order_id.is_empty() && ord.exchange_order_id == upd.exchange_order_id
     }
 
+    /// Clamps pure IEEE-754 floating-point dust (e.g. 1e-8 after subtraction) to 0.0
+    /// without touching genuine sub-step residual positions (e.g. 0.1 with step=1.0).
+    fn clamp_fp_dust(qty: f64, step: f64) -> f64 {
+        let eps = (step.abs() * 1e-4).max(1e-7);
+        if qty.abs() <= eps {
+            0.0
+        } else {
+            qty
+        }
+    }
+
     /// Unified state machine transition rule (R2-03, R3-02, R4-02).
     fn recompute_pair_state(pos: &mut PairPosition, now_ms: i64) {
+        pos.long_qty = Self::clamp_fp_dust(pos.long_qty, pos.long_step_size);
+        pos.short_qty = Self::clamp_fp_dust(pos.short_qty, pos.short_step_size);
+        // Normalize any fully-filled order that an exchange (e.g. BULK `working`/`partiallyFilled`)
+        // reported as PartiallyFilled with cum_filled_qty == qty so it never blocks PairedActive.
+        for o in &mut pos.pending_orders {
+            if o.qty > 0.0
+                && o.cum_filled_qty >= o.qty - 1e-9
+                && o.status == OrderStatus::PartiallyFilled
+            {
+                o.status = OrderStatus::Filled;
+            }
+        }
+        pos.pending_orders.retain(|o| !o.status.is_terminal());
+
         if pos
             .pending_orders
             .iter()
@@ -92,7 +120,11 @@ impl Arb5Engine {
                 pos.state = PairState::ReconcileRequired;
                 return;
             }
-            pos.state = PairState::MakerResting;
+            pos.state = if mk.role == OrderRole::CloseMaker {
+                PairState::Closing
+            } else {
+                PairState::MakerResting
+            };
             return;
         }
         if pos
@@ -205,7 +237,9 @@ impl Arb5Engine {
                     low_carry_ticks: 0,
                 });
 
-            if ord.role == OrderRole::EntryMaker && pos.active_maker_order.is_none() {
+            if matches!(ord.role, OrderRole::EntryMaker | OrderRole::CloseMaker)
+                && pos.active_maker_order.is_none()
+            {
                 pos.active_maker_order = Some(ord);
             } else {
                 pos.pending_orders.push(ord);
@@ -268,6 +302,42 @@ impl Arb5Engine {
             match res {
                 Ok(snap) => {
                     self.risk.clear_venue_account_pause_reasons(venue);
+
+                    if let Some(equity) = snap.equity_usd {
+                        let avail = snap.available_margin_usd.unwrap_or(equity);
+                        let venue_notional: f64 = self
+                            .positions
+                            .values()
+                            .filter(|p| p.state != PairState::Flat)
+                            .map(|p| {
+                                let mut n = 0.0;
+                                if p.long_venue == venue {
+                                    n += p.long_qty * p.long_entry_px;
+                                }
+                                if p.short_venue == venue {
+                                    n += p.short_qty * p.short_entry_px;
+                                }
+                                n
+                            })
+                            .sum();
+                        let level = self.risk.update_venue_margin(
+                            venue,
+                            equity,
+                            avail,
+                            venue_notional,
+                            now_ms,
+                        );
+                        if level != MarginGuardLevel::Normal {
+                            warn!(
+                                %venue,
+                                ?level,
+                                equity,
+                                avail,
+                                venue_notional,
+                                "per-venue margin guard elevated"
+                            );
+                        }
+                    }
 
                     let mut all_syms: HashSet<String> = snap.positions.keys().cloned().collect();
                     for p in self.positions.values().filter(|p| p.state != PairState::Flat) {
@@ -537,6 +607,86 @@ impl Arb5Engine {
             }
             mk.updated_ms = upd.ts_ms;
 
+            if mk.role == OrderRole::CloseMaker {
+                if delta_fill > 1e-12 {
+                    self.apply_close_fill(
+                        &mut pos, mk.venue, mk.side, delta_fill, inc_px, delta_fee,
+                    );
+                } else if delta_fee > 1e-12 {
+                    pos.realized_fees_usd += delta_fee;
+                    self.realized_pnl_usd -= delta_fee;
+                }
+
+                let opp_venue = if mk.venue == pos.long_venue {
+                    pos.short_venue
+                } else {
+                    pos.long_venue
+                };
+                let opp_side = if opp_venue == pos.long_venue {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
+                let opp_rem = if opp_venue == pos.long_venue {
+                    pos.long_qty
+                } else {
+                    pos.short_qty
+                };
+                let to_close = (mk.cum_filled_qty - mk.hedged_qty).min(opp_rem).max(0.0);
+
+                if mk.status.is_terminal() {
+                    self.risk.clear_order_pause_reasons(&mk.client_order_id);
+                    pos.active_maker_order = None;
+                } else {
+                    if !mk.exchange_order_id.is_empty()
+                        && !matches!(mk.status, OrderStatus::Submitted | OrderStatus::Unknown)
+                    {
+                        self.risk.clear_order_pause_reasons(&mk.client_order_id);
+                    }
+                    pos.active_maker_order = Some(mk.clone());
+                }
+
+                Self::recompute_pair_state(&mut pos, upd.ts_ms);
+                if pos.state != PairState::ReconcileRequired {
+                    self.risk.clear_pair_reconcile_pause(&pos.pair_id);
+                }
+                self.positions.insert(key.clone(), pos.clone());
+                self.persist_atomic_or_halt(&pos, Some(&mk), upd.ts_ms);
+
+                if to_close > 1e-9 {
+                    let opp_before = if opp_venue == pos.long_venue {
+                        pos.long_qty
+                    } else {
+                        pos.short_qty
+                    };
+                    let outcome = self
+                        .close_leg_ioc(&mut pos, opp_venue, opp_side, to_close, state, upd.ts_ms)
+                        .await;
+                    let opp_after = if opp_venue == pos.long_venue {
+                        pos.long_qty
+                    } else {
+                        pos.short_qty
+                    };
+                    mk.hedged_qty += (opp_before - opp_after).max(0.0);
+                    if !mk.status.is_terminal() && pos.active_maker_order.is_some() {
+                        pos.active_maker_order = Some(mk.clone());
+                    }
+                    if matches!(outcome, LegCloseOutcome::Ambiguous(_)) {
+                        pos.state = PairState::ReconcileRequired;
+                        self.risk
+                            .add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+                    } else {
+                        Self::recompute_pair_state(&mut pos, upd.ts_ms);
+                        if pos.state != PairState::ReconcileRequired {
+                            self.risk.clear_pair_reconcile_pause(&pos.pair_id);
+                        }
+                    }
+                    self.positions.insert(key, pos.clone());
+                    self.persist_atomic_or_halt(&pos, Some(&mk), upd.ts_ms);
+                }
+                return Ok(());
+            }
+
             if delta_fill > 1e-12 {
                 self.apply_entry_fill(
                     &mut pos, mk.venue, mk.side, delta_fill, inc_px, delta_fee, upd.ts_ms,
@@ -751,6 +901,11 @@ impl Arb5Engine {
     }
 
     pub async fn on_venue_disconnect(&mut self, venue: Option<Venue>, reason: &str, now_ms: i64) {
+        if let Some(v) = venue {
+            if !self.cfg.is_venue_enabled(v) || (self.router.is_live() && !self.router.has_venue(v)) {
+                return;
+            }
+        }
         warn!(?venue, reason, "feed-disconnect circuit breaker triggered");
         let _ = self.ledger.record_risk_event(
             now_ms,
@@ -797,9 +952,226 @@ impl Arb5Engine {
         }
     }
 
+    /// Accrues simulated hourly funding settlements in Paper mode whenever a UTC hour boundary crosses.
+    fn accrue_paper_hourly_funding(&mut self, state: &MarketState, now_ms: i64) {
+        if self.router.is_live() {
+            return;
+        }
+        let cur_hour = now_ms / 3_600_000;
+        let Some(prev_hour) = self.last_paper_funding_hour else {
+            self.last_paper_funding_hour = Some(cur_hour);
+            return;
+        };
+        if cur_hour <= prev_hour {
+            return;
+        }
+        self.last_paper_funding_hour = Some(cur_hour);
+
+        let active_pairs: Vec<PairPosition> = self
+            .positions
+            .values()
+            .filter(|p| p.state == PairState::PairedActive && p.long_qty > 1e-9 && p.short_qty > 1e-9)
+            .cloned()
+            .collect();
+
+        for pos in active_pairs {
+            if let Some(lf) = state.fundings.get(&(pos.long_venue, pos.symbol.clone())) {
+                let px = state
+                    .books
+                    .get(&(pos.long_venue, pos.symbol.clone()))
+                    .map(|b| b.mid)
+                    .filter(|p| *p > 0.0)
+                    .unwrap_or(lf.mark_px);
+                if px > 0.0 {
+                    let amt = -pos.long_qty * px * lf.rate_1h_dec;
+                    let _ = self.apply_funding_settlement(FundingSettlement {
+                        settlement_id: format!("paper-{}-{}-{}", pos.pair_id, pos.long_venue, cur_hour),
+                        pair_id: pos.pair_id.clone(),
+                        venue: pos.long_venue,
+                        symbol: pos.symbol.clone(),
+                        amount_usd: amt,
+                        ts_ms: now_ms,
+                    });
+                }
+            }
+            if let Some(sf) = state.fundings.get(&(pos.short_venue, pos.symbol.clone())) {
+                let px = state
+                    .books
+                    .get(&(pos.short_venue, pos.symbol.clone()))
+                    .map(|b| b.mid)
+                    .filter(|p| *p > 0.0)
+                    .unwrap_or(sf.mark_px);
+                if px > 0.0 {
+                    let amt = pos.short_qty * px * sf.rate_1h_dec;
+                    let _ = self.apply_funding_settlement(FundingSettlement {
+                        settlement_id: format!("paper-{}-{}-{}", pos.pair_id, pos.short_venue, cur_hour),
+                        pair_id: pos.pair_id.clone(),
+                        venue: pos.short_venue,
+                        symbol: pos.symbol.clone(),
+                        amount_usd: amt,
+                        ts_ms: now_ms,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Computes unrealized PnL (USD) of `pos` specifically on `venue` using live mark/mid price.
+    fn leg_unrealized_pnl_on_venue(pos: &PairPosition, venue: Venue, state: &MarketState) -> f64 {
+        let mut pnl = 0.0;
+        if pos.long_venue == venue && pos.long_qty > 1e-9 {
+            let mid = state
+                .books
+                .get(&(pos.long_venue, pos.symbol.clone()))
+                .map(|b| b.mid)
+                .filter(|p| *p > 0.0)
+                .unwrap_or(pos.long_entry_px);
+            pnl += (mid - pos.long_entry_px) * pos.long_qty;
+        }
+        if pos.short_venue == venue && pos.short_qty > 1e-9 {
+            let mid = state
+                .books
+                .get(&(pos.short_venue, pos.symbol.clone()))
+                .map(|b| b.mid)
+                .filter(|p| *p > 0.0)
+                .unwrap_or(pos.short_entry_px);
+            pnl += (pos.short_entry_px - mid) * pos.short_qty;
+        }
+        pnl
+    }
+
+    /// Enforces per-venue L2 (auto-deleverage worst losing pair via concurrent dual-leg IOC)
+    /// and L3 (emergency close ALL pairs on that venue via concurrent dual-leg IOC + halt).
+    async fn enforce_venue_margin_guards(
+        &mut self,
+        state: &MarketState,
+        now_ms: i64,
+    ) -> Result<()> {
+        let stressed: Vec<(Venue, MarginGuardLevel, f64, f64)> = self
+            .risk
+            .venue_margins
+            .iter()
+            .filter(|(_, vm)| {
+                matches!(
+                    vm.level,
+                    MarginGuardLevel::L2Deleverage | MarginGuardLevel::L3EmergencyCloseHalt
+                )
+            })
+            .map(|(v, vm)| (*v, vm.level, vm.equity_usd, vm.available_margin_usd))
+            .collect();
+
+        for (venue, level, equity, avail) in stressed {
+            match level {
+                MarginGuardLevel::L3EmergencyCloseHalt => {
+                    let reason = format!(
+                        "venue_margin_L3_{venue}(equity={equity:.2},avail={avail:.2})"
+                    );
+                    if !self.risk.halted {
+                        self.risk.halted = true;
+                        self.risk.halt_reason = Some(reason.clone());
+                    }
+                    error!(%venue, equity, avail, "VENUE MARGIN L3 RED — emergency concurrent close all pairs & halt");
+                    let _ = self
+                        .ledger
+                        .record_risk_event(now_ms, "VENUE_MARGIN_L3_EMERGENCY", &reason);
+
+                    let keys: Vec<String> = self
+                        .positions
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.state != PairState::Flat
+                                && (p.long_venue == venue || p.short_venue == venue)
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in keys {
+                        let Some(mut pos) = self.positions.get(&key).cloned() else {
+                            continue;
+                        };
+                        if pos.active_maker_order.is_some() {
+                            self.request_cancel_maker(&mut pos, now_ms).await;
+                        }
+                        if pos.active_maker_order.is_none() {
+                            pos.state = PairState::Closing;
+                            self.close_pair_legs(&mut pos, state, now_ms).await?;
+                        }
+                        Self::recompute_pair_state(&mut pos, now_ms);
+                        self.positions.insert(key, pos.clone());
+                        self.persist_atomic_or_halt(&pos, None, now_ms);
+                    }
+                }
+                MarginGuardLevel::L2Deleverage => {
+                    let already_closing = self.positions.values().any(|p| {
+                        p.state == PairState::Closing
+                            && (p.long_venue == venue || p.short_venue == venue)
+                    });
+                    if already_closing {
+                        continue;
+                    }
+                    // Pick the PairedActive pair with the worst unrealized PnL on `venue`
+                    // (tie-breaker: largest notional on `venue`).
+                    let worst = self
+                        .positions
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.state == PairState::PairedActive
+                                && (p.long_venue == venue || p.short_venue == venue)
+                        })
+                        .map(|(k, p)| {
+                            let pnl = Self::leg_unrealized_pnl_on_venue(p, venue, state);
+                            let notional = if p.long_venue == venue {
+                                p.long_qty * p.long_entry_px
+                            } else {
+                                p.short_qty * p.short_entry_px
+                            };
+                            (k.clone(), pnl, notional)
+                        })
+                        .min_by(|a, b| {
+                            a.1.partial_cmp(&b.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| {
+                                    b.2.partial_cmp(&a.2)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                        });
+
+                    if let Some((key, leg_pnl, _)) = worst {
+                        if let Some(mut pos) = self.positions.get(&key).cloned() {
+                            warn!(
+                                %venue,
+                                pair_id = %pos.pair_id,
+                                symbol = %pos.symbol,
+                                leg_pnl,
+                                equity,
+                                avail,
+                                "VENUE MARGIN L2 ORANGE — auto-deleveraging worst losing pair via concurrent dual-leg IOC"
+                            );
+                            let _ = self.ledger.record_risk_event(
+                                now_ms,
+                                "VENUE_MARGIN_L2_DELEVERAGE",
+                                &format!(
+                                    "venue={venue} pair={} sym={} leg_pnl={leg_pnl:.2} equity={equity:.2} avail={avail:.2}",
+                                    pos.pair_id, pos.symbol
+                                ),
+                            );
+                            pos.state = PairState::Closing;
+                            self.close_pair_legs(&mut pos, state, now_ms).await?;
+                            Self::recompute_pair_state(&mut pos, now_ms);
+                            self.positions.insert(key, pos.clone());
+                            self.persist_atomic_or_halt(&pos, None, now_ms);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Main periodic strategy evaluation tick.
     pub async fn on_tick(&mut self, state: &MarketState, now_ms: i64) -> Result<()> {
         self.router.on_market_tick(state);
+        self.accrue_paper_hourly_funding(state, now_ms);
 
         let now_secs = now_ms / 1000;
 
@@ -817,11 +1189,23 @@ impl Arb5Engine {
             self.on_venue_disconnect(None, &reason, now_ms).await;
         }
 
-        // 2. Round 4 static check: Rate-limited periodic account snapshot re-check when account-level pause is active
-        if self.risk.has_account_pause_reasons()
-            && (now_ms - self.last_snapshot_reconcile_ms >= self.snapshot_reconcile_interval_ms)
-        {
+        // 2. Periodic account snapshot refresh:
+        //    - When account-level pause is active (Round 4 static check), OR
+        //    - When venue margin guard is enabled in live mode with active positions.
+        let has_active_positions = self.positions.values().any(|p| p.state != PairState::Flat);
+        let need_pause_recheck = self.risk.has_account_pause_reasons()
+            && (now_ms - self.last_snapshot_reconcile_ms >= self.snapshot_reconcile_interval_ms);
+        let need_margin_poll = self.cfg.risk.venue_margin_guard_enabled
+            && self.router.is_live()
+            && has_active_positions
+            && (now_ms - self.last_snapshot_reconcile_ms >= self.cfg.risk.margin_poll_interval_ms);
+        if need_pause_recheck || need_margin_poll {
             self.reconcile_account_snapshots(now_ms).await;
+        }
+
+        // 2.5. Enforce per-venue L2 (auto-deleverage worst losing pair) & L3 (emergency close all + halt)
+        if self.cfg.risk.venue_margin_guard_enabled {
+            self.enforce_venue_margin_guards(state, now_ms).await?;
         }
 
         // 3. ALWAYS manage existing positions
@@ -905,7 +1289,13 @@ impl Arb5Engine {
             .max(short_fund.map(|f| f.min_notional).unwrap_or(0.0));
 
         let unhedged_budget = self.risk.remaining_unhedged_budget_usd(&self.positions, state);
-        let capped_notional = opp.recommended_notional_usd.min(unhedged_budget);
+        let margin_budget = self
+            .risk
+            .max_open_notional_for_margin(opp.long_venue, opp.short_venue);
+        let capped_notional = opp
+            .recommended_notional_usd
+            .min(unhedged_budget)
+            .min(margin_budget);
         let ref_mid = (opp.long_mid + opp.short_mid) * 0.5;
         let common_step = common_step_size(long_step, short_step);
         let qty = quantize_floor(capped_notional / ref_mid, common_step);
@@ -1446,9 +1836,13 @@ impl Arb5Engine {
                     let (delta, inc_px, delta_fee) =
                         Self::compute_incremental_fill(&mut mk, &fake_upd);
                     if delta > 1e-12 {
-                        self.apply_entry_fill(
-                            pos, mk.venue, mk.side, delta, inc_px, delta_fee, now_ms,
-                        );
+                        if mk.role == OrderRole::CloseMaker {
+                            self.apply_close_fill(pos, mk.venue, mk.side, delta, inc_px, delta_fee);
+                        } else {
+                            self.apply_entry_fill(
+                                pos, mk.venue, mk.side, delta, inc_px, delta_fee, now_ms,
+                            );
+                        }
                     } else if delta_fee > 1e-12 {
                         pos.realized_fees_usd += delta_fee;
                         self.realized_pnl_usd -= delta_fee;
@@ -1546,6 +1940,86 @@ impl Arb5Engine {
                             state,
                         )
                         .await?;
+                    } else if ack.status == OrderStatus::Unknown
+                        && ord.status == OrderStatus::Submitted
+                        && ord.cum_filled_qty < 1e-12
+                        && (ord.exchange_order_id.is_empty()
+                            || ord.exchange_order_id.starts_with("cid:"))
+                        && now_ms.saturating_sub(ord.placed_ms) >= 15_000
+                    {
+                        // Self-heal unindexed ghost `Submitted` orders (e.g. Lighter ALO tx dropped by
+                        // sequencer before getting an `order_index`): ONLY clear after a live venue
+                        // account snapshot confirms 0 open orders AND 0 position for this symbol.
+                        let local_leg_qty = if ord.venue == initial_pos.long_venue {
+                            initial_pos.long_qty
+                        } else {
+                            initial_pos.short_qty
+                        };
+                        if local_leg_qty.abs() < 1e-9 {
+                            if let Ok(snap) = self.router.query_account_snapshot(ord.venue).await {
+                                let venue_pos =
+                                    snap.positions.get(&ord.symbol).copied().unwrap_or(0.0);
+                                if snap.open_order_ids.is_empty() && venue_pos.abs() < 1e-9 {
+                                    warn!(
+                                        pair_id = %initial_pos.pair_id,
+                                        venue = %ord.venue,
+                                        symbol = %ord.symbol,
+                                        cid = %ord.client_order_id,
+                                        oid = %ord.exchange_order_id,
+                                        age_ms = now_ms.saturating_sub(ord.placed_ms),
+                                        "ghost Submitted order confirmed absent by live account snapshot (0 open orders, 0 position); resolving as Cancelled"
+                                    );
+                                    self.on_order_update(
+                                        OrderUpdateEvent {
+                                            client_order_id: ord.client_order_id.clone(),
+                                            exchange_order_id: ord.exchange_order_id.clone(),
+                                            venue: ord.venue,
+                                            symbol: ord.symbol.clone(),
+                                            status: OrderStatus::Cancelled,
+                                            cum_filled_qty: 0.0,
+                                            avg_fill_px: 0.0,
+                                            cum_fee_usd: 0.0,
+                                            ts_ms: now_ms,
+                                            reason: Some(
+                                                "confirmed_absent_by_live_account_snapshot".into(),
+                                            ),
+                                        },
+                                        state,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Self-heal any already-persisted pending order that is 100% filled (cum_filled_qty >= qty)
+            // but was recorded as PartiallyFilled (e.g. BULK `working` with remainingSz == 0).
+            if let Some(pos_mut) = self.positions.get_mut(&key) {
+                let mut completed_orders: Vec<TrackedOrder> = Vec::new();
+                for o in &mut pos_mut.pending_orders {
+                    if o.qty > 0.0
+                        && o.cum_filled_qty >= o.qty - 1e-9
+                        && o.status == OrderStatus::PartiallyFilled
+                    {
+                        o.status = OrderStatus::Filled;
+                        o.updated_ms = now_ms;
+                        completed_orders.push(o.clone());
+                    }
+                }
+                if !completed_orders.is_empty() {
+                    let pos_snapshot = {
+                        Self::recompute_pair_state(pos_mut, now_ms);
+                        pos_mut.updated_ms = now_ms;
+                        pos_mut.clone()
+                    };
+                    for ord in &completed_orders {
+                        self.risk.clear_order_pause_reasons(&ord.client_order_id);
+                        self.persist_atomic_or_halt(&pos_snapshot, Some(ord), now_ms);
+                    }
+                    if pos_snapshot.state != PairState::ReconcileRequired {
+                        self.risk.clear_pair_reconcile_pause(&pos_snapshot.pair_id);
                     }
                 }
             }
@@ -1713,13 +2187,30 @@ impl Arb5Engine {
                     }
 
                     let mut should_close = self.risk.halted;
+                    let mut fast_adverse_close = false;
                     if !should_close {
                         if let (Some(lf), Some(sf)) = (
                             state.fundings.get(&(pos.long_venue, pos.symbol.clone())),
                             state.fundings.get(&(pos.short_venue, pos.symbol.clone())),
                         ) {
                             let cur_apr_pct = (sf.rate_1h_dec - lf.rate_1h_dec) * 8760.0 * 100.0;
-                            if cur_apr_pct < self.cfg.strategy.exit_min_apr_pct {
+                            if cur_apr_pct < self.cfg.strategy.fast_exit_apr_pct {
+                                pos.low_carry_ticks += 1;
+                                let fast_ticks = self
+                                    .cfg
+                                    .strategy
+                                    .fast_exit_confirm_ticks
+                                    .min(self.cfg.strategy.exit_confirm_ticks);
+                                if pos.low_carry_ticks >= fast_ticks {
+                                    info!(
+                                        pair_id = %pos.pair_id,
+                                        cur_apr_pct = format!("{cur_apr_pct:.1}%"),
+                                        "carry flipped strongly adverse; fast-closing pair"
+                                    );
+                                    should_close = true;
+                                    fast_adverse_close = true;
+                                }
+                            } else if cur_apr_pct < self.cfg.strategy.exit_min_apr_pct {
                                 pos.low_carry_ticks += 1;
                                 if pos.low_carry_ticks >= self.cfg.strategy.exit_confirm_ticks {
                                     info!(
@@ -1737,14 +2228,23 @@ impl Arb5Engine {
 
                     if should_close {
                         pos.state = PairState::Closing;
-                        self.close_pair_legs(&mut pos, state, now_ms).await?;
+                        let try_maker_exit = !self.risk.halted
+                            && !fast_adverse_close
+                            && self.cfg.strategy.execution_mode == ExecutionMode::MakerTaker
+                            && self.cfg.strategy.maker_exit_enabled
+                            && pos.long_qty > 1e-9
+                            && pos.short_qty > 1e-9;
+                        if !try_maker_exit || !self.start_maker_exit(&mut pos, state, now_ms).await? {
+                            self.close_pair_legs(&mut pos, state, now_ms).await?;
+                        }
                     }
                 }
                 PairState::Closing => {
-                    if !pos
-                        .pending_orders
-                        .iter()
-                        .any(|o| o.reduce_only && o.status.is_open_or_ambiguous())
+                    if pos.active_maker_order.is_none()
+                        && !pos
+                            .pending_orders
+                            .iter()
+                            .any(|o| o.reduce_only && o.status.is_open_or_ambiguous())
                     {
                         self.close_pair_legs(&mut pos, state, now_ms).await?;
                     }
@@ -1759,6 +2259,200 @@ impl Arb5Engine {
         Ok(())
     }
 
+    /// Attempts to start a passive Maker-Taker exit (`reduce_only = true` ALO on the lower-fee leg).
+    /// Returns `Ok(true)` if the Maker exit order was placed/handled, or `Ok(false)` to fall back to
+    /// concurrent dual-leg IOC `close_pair_legs`.
+    async fn start_maker_exit(
+        &mut self,
+        pos: &mut PairPosition,
+        state: &MarketState,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let Some(long_book) = state.fresh_book(
+            pos.long_venue,
+            &pos.symbol,
+            now_ms,
+            self.cfg.transport.stale_book_ms,
+        ) else {
+            return Ok(false);
+        };
+        let Some(short_book) = state.fresh_book(
+            pos.short_venue,
+            &pos.symbol,
+            now_ms,
+            self.cfg.transport.stale_book_ms,
+        ) else {
+            return Ok(false);
+        };
+
+        let long_growth = state
+            .fundings
+            .get(&(pos.long_venue, pos.symbol.clone()))
+            .map(|f| f.growth_mode)
+            .unwrap_or(false);
+        let short_growth = state
+            .fundings
+            .get(&(pos.short_venue, pos.symbol.clone()))
+            .map(|f| f.growth_mode)
+            .unwrap_or(false);
+        let (long_m_fee, long_t_fee) = self.cfg.fee_bps(pos.long_venue, pos.category, long_growth);
+        let (short_m_fee, short_t_fee) =
+            self.cfg.fee_bps(pos.short_venue, pos.category, short_growth);
+
+        // Pick lower total exit fee: Maker Sell on long_venue + Taker Buy on short_venue vs vice versa
+        let exit_long_maker_cost = long_m_fee + short_t_fee;
+        let exit_short_maker_cost = short_m_fee + long_t_fee;
+        let (m_venue, m_side, m_qty_raw, m_tick, m_step, m_raw_sym, m_mid_str, m_book) =
+            if exit_long_maker_cost <= exit_short_maker_cost {
+                (
+                    pos.long_venue,
+                    Side::Sell,
+                    pos.long_qty,
+                    pos.long_tick_size,
+                    pos.long_step_size,
+                    pos.long_raw_symbol.clone(),
+                    pos.long_market_id.clone(),
+                    long_book,
+                )
+            } else {
+                (
+                    pos.short_venue,
+                    Side::Buy,
+                    pos.short_qty,
+                    pos.short_tick_size,
+                    pos.short_step_size,
+                    pos.short_raw_symbol.clone(),
+                    pos.short_market_id.clone(),
+                    short_book,
+                )
+            };
+
+        let qty = quantize_floor(m_qty_raw, m_step);
+        if qty <= 0.0 {
+            return Ok(false);
+        }
+        let raw_px = match m_side {
+            Side::Sell => m_book.best_ask().map(|a| a.0).unwrap_or(m_book.mid),
+            Side::Buy => m_book.best_bid().map(|b| b.0).unwrap_or(m_book.mid),
+        };
+        let px = quantize_price(raw_px, m_tick, m_side);
+        let cid = Self::new_client_order_id(&pos.pair_id, "cmk");
+        let req = OrderRequest {
+            client_order_id: cid.clone(),
+            venue: m_venue,
+            symbol: pos.symbol.clone(),
+            raw_symbol: m_raw_sym,
+            market_id: m_mid_str,
+            side: m_side,
+            order_type: OrderType::Alo,
+            price: px,
+            qty,
+            reduce_only: true,
+            tick_size: m_tick,
+            step_size: m_step,
+        };
+        let mut tracked = TrackedOrder {
+            client_order_id: req.client_order_id.clone(),
+            exchange_order_id: String::new(),
+            pair_id: pos.pair_id.clone(),
+            venue: m_venue,
+            symbol: req.symbol.clone(),
+            raw_symbol: req.raw_symbol.clone(),
+            market_id: req.market_id.clone(),
+            side: m_side,
+            order_type: OrderType::Alo,
+            role: OrderRole::CloseMaker,
+            price: px,
+            qty,
+            reduce_only: true,
+            tick_size: m_tick,
+            step_size: m_step,
+            status: OrderStatus::Submitted,
+            cum_filled_qty: 0.0,
+            cum_filled_notional: 0.0,
+            hedged_qty: 0.0,
+            avg_fill_px: 0.0,
+            cum_fee_usd: 0.0,
+            cancel_requested: false,
+            strategy_owned: true,
+            placed_ms: now_ms,
+            updated_ms: now_ms,
+        };
+        pos.active_maker_order = Some(tracked.clone());
+        self.persist_atomic_or_halt(pos, Some(&tracked), now_ms);
+
+        let ack = match self.router.place_order(&req, state).await {
+            Ok(a) => a,
+            Err(e) => {
+                warn!(pair_id = %pos.pair_id, venue = %m_venue, error = %e, "maker exit RPC failed; entering ReconcileRequired");
+                tracked.status = OrderStatus::Unknown;
+                tracked.updated_ms = now_ms;
+                pos.active_maker_order = Some(tracked.clone());
+                pos.state = PairState::ReconcileRequired;
+                self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(cid));
+                self.risk.add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+                self.persist_atomic_or_halt(pos, Some(&tracked), now_ms);
+                return Ok(true);
+            }
+        };
+        let _ = self.ledger.record_order(&req, &ack);
+
+        tracked.exchange_order_id = ack.exchange_order_id.clone();
+        tracked.status = ack.status;
+        tracked.cum_filled_qty = ack.filled_qty;
+        tracked.cum_filled_notional = ack.filled_qty * ack.avg_fill_px;
+        tracked.avg_fill_px = ack.avg_fill_px;
+        tracked.cum_fee_usd = ack.fee_usd;
+        tracked.updated_ms = now_ms;
+
+        if ack.status == OrderStatus::Rejected || (ack.status == OrderStatus::Cancelled && ack.filled_qty <= 1e-12) {
+            pos.active_maker_order = None;
+            self.persist_atomic_or_halt(pos, Some(&tracked), now_ms);
+            return Ok(false);
+        }
+
+        if ack.filled_qty > 1e-12 {
+            self.apply_close_fill(pos, m_venue, m_side, ack.filled_qty, ack.avg_fill_px, ack.fee_usd);
+            let opp_venue = if m_venue == pos.long_venue {
+                pos.short_venue
+            } else {
+                pos.long_venue
+            };
+            let opp_side = if opp_venue == pos.long_venue {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            let opp_rem = if opp_venue == pos.long_venue {
+                pos.long_qty
+            } else {
+                pos.short_qty
+            };
+            let to_close = ack.filled_qty.min(opp_rem);
+            if to_close > 1e-9 {
+                let opp_before = opp_rem;
+                let _ = self
+                    .close_leg_ioc(pos, opp_venue, opp_side, to_close, state, now_ms)
+                    .await;
+                let opp_after = if opp_venue == pos.long_venue {
+                    pos.long_qty
+                } else {
+                    pos.short_qty
+                };
+                tracked.hedged_qty += (opp_before - opp_after).max(0.0);
+            }
+        }
+
+        if ack.status.is_terminal() {
+            pos.active_maker_order = None;
+        } else {
+            pos.active_maker_order = Some(tracked.clone());
+        }
+        Self::recompute_pair_state(pos, now_ms);
+        self.persist_atomic_or_halt(pos, Some(&tracked), now_ms);
+        Ok(true)
+    }
+
     async fn close_pair_legs(
         &mut self,
         pos: &mut PairPosition,
@@ -1768,12 +2462,62 @@ impl Arb5Engine {
         let mut had_ambiguous = false;
         let mut had_incomplete = false;
 
-        if pos.long_qty > 1e-9 {
+        // Phase 1: Prepare & atomically persist BOTH close orders BEFORE dispatching either RPC.
+        let long_prep = if pos.long_qty > 1e-9 {
             let qty = pos.long_qty;
-            match self
-                .close_leg_ioc(pos, pos.long_venue, Side::Sell, qty, state, now_ms)
-                .await
-            {
+            match self.prepare_close_leg_ioc(pos, pos.long_venue, Side::Sell, qty, state, now_ms) {
+                Ok(p) => Some(p),
+                Err(reason) => {
+                    had_incomplete = true;
+                    warn!(pair_id = %pos.pair_id, venue = %pos.long_venue, %reason, remaining = pos.long_qty, "long leg close incomplete");
+                    let _ = self.ledger.record_risk_event(
+                        now_ms,
+                        "CLOSE_LEG_INCOMPLETE",
+                        &format!("pair={} venue={} rem={} reason={}", pos.pair_id, pos.long_venue, pos.long_qty, reason),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let short_prep = if pos.short_qty > 1e-9 {
+            let qty = pos.short_qty;
+            match self.prepare_close_leg_ioc(pos, pos.short_venue, Side::Buy, qty, state, now_ms) {
+                Ok(p) => Some(p),
+                Err(reason) => {
+                    had_incomplete = true;
+                    warn!(pair_id = %pos.pair_id, venue = %pos.short_venue, %reason, remaining = pos.short_qty, "short leg close incomplete");
+                    let _ = self.ledger.record_risk_event(
+                        now_ms,
+                        "CLOSE_LEG_INCOMPLETE",
+                        &format!("pair={} venue={} rem={} reason={}", pos.pair_id, pos.short_venue, pos.short_qty, reason),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // Phase 2: Dispatch BOTH legs CONCURRENTLY via `tokio::join!` to eliminate inter-leg drift.
+        let (long_res, short_res) = match (&long_prep, &short_prep) {
+            (Some(lp), Some(sp)) => {
+                let (lr, sr) = tokio::join!(
+                    self.router.place_order(&lp.req, state),
+                    self.router.place_order(&sp.req, state),
+                );
+                (Some(lr), Some(sr))
+            }
+            (Some(lp), None) => (Some(self.router.place_order(&lp.req, state).await), None),
+            (None, Some(sp)) => (None, Some(self.router.place_order(&sp.req, state).await)),
+            (None, None) => (None, None),
+        };
+
+        // Phase 3: Finalize outcomes for each dispatched leg.
+        if let (Some(lp), Some(lr)) = (long_prep, long_res) {
+            match self.finalize_close_leg_ioc(pos, lp, lr, now_ms) {
                 LegCloseOutcome::FullyClosed => {}
                 LegCloseOutcome::Incomplete(reason) => {
                     had_incomplete = true;
@@ -1796,12 +2540,8 @@ impl Arb5Engine {
             }
         }
 
-        if pos.short_qty > 1e-9 {
-            let qty = pos.short_qty;
-            match self
-                .close_leg_ioc(pos, pos.short_venue, Side::Buy, qty, state, now_ms)
-                .await
-            {
+        if let (Some(sp), Some(sr)) = (short_prep, short_res) {
+            match self.finalize_close_leg_ioc(pos, sp, sr, now_ms) {
                 LegCloseOutcome::FullyClosed => {}
                 LegCloseOutcome::Incomplete(reason) => {
                     had_incomplete = true;
@@ -1837,7 +2577,7 @@ impl Arb5Engine {
         Ok(())
     }
 
-    async fn close_leg_ioc(
+    fn prepare_close_leg_ioc(
         &mut self,
         pos: &mut PairPosition,
         venue: Venue,
@@ -1845,16 +2585,30 @@ impl Arb5Engine {
         qty: f64,
         state: &MarketState,
         now_ms: i64,
-    ) -> LegCloseOutcome {
-        // R4-05: Use fresh_book so reduce-only closes also refuse stale/disconnected quotes
-        let book = match state.fresh_book(
+    ) -> std::result::Result<PreparedCloseLeg, String> {
+        let close_max_age_ms = self.cfg.transport.stale_funding_ms.max(60_000);
+        let ref_px = if let Some(book) = state.fresh_book(
             venue,
             &pos.symbol,
             now_ms,
             self.cfg.transport.stale_book_ms,
         ) {
-            Some(b) => b,
-            None => return LegCloseOutcome::Incomplete("missing_or_stale_orderbook".into()),
+            match side {
+                Side::Buy => book.best_ask().map(|a| a.0).unwrap_or(book.mid),
+                Side::Sell => book.best_bid().map(|b| b.0).unwrap_or(book.mid),
+            }
+        } else if let Some(book) = state.fresh_book(venue, &pos.symbol, now_ms, close_max_age_ms) {
+            match side {
+                Side::Buy => book.best_ask().map(|a| a.0).unwrap_or(book.mid),
+                Side::Sell => book.best_bid().map(|b| b.0).unwrap_or(book.mid),
+            }
+        } else if let Some(fund) = state
+            .fresh_funding(venue, &pos.symbol, now_ms, close_max_age_ms)
+            .filter(|f| f.mark_px > 0.0)
+        {
+            fund.mark_px
+        } else {
+            return Err("missing_or_stale_orderbook".into());
         };
         let (tick, step, raw_sym, mid_str) = if venue == pos.long_venue {
             (
@@ -1873,13 +2627,25 @@ impl Arb5Engine {
         };
         let slip = self.cfg.strategy.taker_max_slippage_bps / 10_000.0;
         let raw_px = match side {
-            Side::Buy => book.best_ask().map(|a| a.0).unwrap_or(book.mid) * (1.0 + slip),
-            Side::Sell => book.best_bid().map(|b| b.0).unwrap_or(book.mid) * (1.0 - slip),
+            Side::Buy => ref_px * (1.0 + slip),
+            Side::Sell => ref_px * (1.0 - slip),
         };
         let px = quantize_price(raw_px, tick, side);
-        let q = quantize_floor(qty, step);
+        let mut q = quantize_floor(qty, step);
         if q <= 0.0 {
-            return LegCloseOutcome::Incomplete("qty_below_step_size".into());
+            if step > 0.0 && qty > 1e-9 {
+                warn!(
+                    pair_id = %pos.pair_id,
+                    venue = %venue,
+                    symbol = %pos.symbol,
+                    residual_qty = qty,
+                    step_size = step,
+                    "close_leg_ioc: residual qty below step_size; submitting 1-step reduce_only close"
+                );
+                q = step;
+            } else {
+                return Err("qty_below_step_size".into());
+            }
         }
 
         let cid = Self::new_client_order_id(&pos.pair_id, "cls");
@@ -1898,7 +2664,7 @@ impl Arb5Engine {
             step_size: step,
         };
 
-        let mut tracked = TrackedOrder {
+        let tracked = TrackedOrder {
             client_order_id: req.client_order_id.clone(),
             exchange_order_id: String::new(),
             pair_id: pos.pair_id.clone(),
@@ -1927,8 +2693,31 @@ impl Arb5Engine {
         };
         pos.pending_orders.push(tracked.clone());
         self.persist_atomic_or_halt(pos, Some(&tracked), now_ms);
+        Ok(PreparedCloseLeg {
+            req,
+            tracked,
+            orig_qty: qty,
+        })
+    }
 
-        let ack = match self.router.place_order(&req, state).await {
+    fn finalize_close_leg_ioc(
+        &mut self,
+        pos: &mut PairPosition,
+        prep: PreparedCloseLeg,
+        rpc_res: Result<crate::types::OrderAck>,
+        now_ms: i64,
+    ) -> LegCloseOutcome {
+        let PreparedCloseLeg {
+            req,
+            mut tracked,
+            orig_qty,
+        } = prep;
+        let cid = req.client_order_id.clone();
+        let venue = req.venue;
+        let side = req.side;
+        let q = req.qty;
+
+        let ack = match rpc_res {
             Ok(a) => a,
             Err(e) => {
                 tracked.status = OrderStatus::Unknown;
@@ -1965,8 +2754,11 @@ impl Arb5Engine {
         }
         self.persist_atomic_or_halt(pos, Some(&tracked), now_ms);
 
+        let target_close = orig_qty.min(q);
         match ack.status {
-            OrderStatus::Filled if ack.filled_qty >= q - 1e-9 => LegCloseOutcome::FullyClosed,
+            OrderStatus::Filled if ack.filled_qty >= target_close - 1e-9 => {
+                LegCloseOutcome::FullyClosed
+            }
             OrderStatus::Unknown | OrderStatus::Submitted => {
                 self.risk
                     .add_pause_reason(PauseReason::PendingOrderUnconfirmed(cid));
@@ -1977,6 +2769,23 @@ impl Arb5Engine {
                 ack.filled_qty
             )),
         }
+    }
+
+    async fn close_leg_ioc(
+        &mut self,
+        pos: &mut PairPosition,
+        venue: Venue,
+        side: Side,
+        qty: f64,
+        state: &MarketState,
+        now_ms: i64,
+    ) -> LegCloseOutcome {
+        let prep = match self.prepare_close_leg_ioc(pos, venue, side, qty, state, now_ms) {
+            Ok(p) => p,
+            Err(reason) => return LegCloseOutcome::Incomplete(reason),
+        };
+        let res = self.router.place_order(&prep.req, state).await;
+        self.finalize_close_leg_ioc(pos, prep, res, now_ms)
     }
 
     fn apply_entry_fill(
@@ -2021,11 +2830,11 @@ impl Arb5Engine {
         if venue == pos.long_venue && side == Side::Sell {
             let pnl = (avg_fill_px - pos.long_entry_px) * filled_qty;
             self.realized_pnl_usd += pnl;
-            pos.long_qty = (pos.long_qty - filled_qty).max(0.0);
+            pos.long_qty = Self::clamp_fp_dust((pos.long_qty - filled_qty).max(0.0), pos.long_step_size);
         } else if venue == pos.short_venue && side == Side::Buy {
             let pnl = (pos.short_entry_px - avg_fill_px) * filled_qty;
             self.realized_pnl_usd += pnl;
-            pos.short_qty = (pos.short_qty - filled_qty).max(0.0);
+            pos.short_qty = Self::clamp_fp_dust((pos.short_qty - filled_qty).max(0.0), pos.short_step_size);
         }
     }
 
@@ -2041,6 +2850,12 @@ impl Arb5Engine {
         }
         self.cfg.risk.total_capital_usd + self.realized_pnl_usd + unrealized
     }
+}
+
+struct PreparedCloseLeg {
+    req: OrderRequest,
+    tracked: TrackedOrder,
+    orig_qty: f64,
 }
 
 enum LegCloseOutcome {

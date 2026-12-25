@@ -2,6 +2,7 @@ pub mod arcus;
 pub mod bulk;
 pub mod entropy;
 pub mod lighter;
+pub mod ondo;
 pub mod risex;
 
 use crate::config::{Arb5Config, LiveCredentials};
@@ -16,6 +17,51 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 use uuid::Uuid;
+
+/// Normalizes venue-specific raw market symbols (e.g. `BTC-USD`, `io:NVDA`, `XAU-USD`, `WTI-PERP`)
+/// into the canonical base symbol used by `arb5-gateway` and the strategy ledger.
+pub fn normalize_symbol(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_uppercase();
+    if let Some((_, rhs)) = s.split_once(':') {
+        s = rhs.to_string();
+    }
+    if let Some(stripped) = s.strip_suffix(".P") {
+        s = stripped.to_string();
+    }
+    if let Some((lhs, _)) = s.split_once('/') {
+        s = lhs.to_string();
+    }
+    for suf in [
+        "-USDC-PERP",
+        "-USDT-PERP",
+        "-USD-PERP",
+        "-PERP",
+        "_PERP",
+        "-USDC",
+        "-USDT",
+        "-USD",
+        "PERP",
+        "USDC",
+        "USDT",
+    ] {
+        if s.len() > suf.len() && s.ends_with(suf) {
+            s.truncate(s.len() - suf.len());
+            break;
+        }
+    }
+    if s.len() > 3 && s.ends_with("USD") && s != "EURUSD" && s != "GBPUSD" && s != "AUDUSD" && s != "NZDUSD" {
+        s.truncate(s.len() - 3);
+    }
+    let s = s.trim_end_matches(['-', '_']);
+    match s {
+        "XAU" => "GOLD".to_string(),
+        "XAG" => "SILVER".to_string(),
+        "WTI" => "CL".to_string(),
+        "BRENTOIL" => "BRENT".to_string(),
+        "SPACEX" => "SPCX".to_string(),
+        other => other.to_string(),
+    }
+}
 
 #[async_trait]
 pub trait VenueExecutor: Send + Sync {
@@ -120,6 +166,10 @@ pub struct ExecutionRouter {
 }
 
 impl ExecutionRouter {
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
     pub fn new_paper(cfg: Arb5Config) -> Self {
         Self {
             live: false,
@@ -148,7 +198,11 @@ impl ExecutionRouter {
         if let (Some(vc), Some(pk)) = (cfg.venue_cfg(Venue::Bulk), creds.bulk_private_key.as_deref())
         {
             if vc.enabled {
-                let ex = bulk::BulkExecutor::new(&vc.rest_url, pk)?;
+                let ex = bulk::BulkExecutor::new_with_account(
+                    &vc.rest_url,
+                    pk,
+                    creds.bulk_account_pubkey.as_deref(),
+                )?;
                 executors.insert(Venue::Bulk, Arc::new(ex));
                 info!("initialized live BULK executor (bulk-keychain Ed25519)");
             }
@@ -198,13 +252,18 @@ impl ExecutionRouter {
             creds.entropy_eth_private_key_hex.as_deref(),
         ) {
             if vc.enabled {
-                let ex = entropy::EntropyExecutor::new(
+                let ex = entropy::EntropyExecutor::new_with_dex(
                     &vc.rest_url,
                     pk_hex,
+                    creds.entropy_user_address.as_deref(),
                     creds.entropy_vault_address.as_deref(),
+                    vc.hip3_dex.as_deref(),
                 )?;
                 executors.insert(Venue::EntropyHl, Arc::new(ex));
-                info!("initialized live ENTROPY (Hyperliquid HIP-3) executor (EIP-712 L1)");
+                info!(
+                    hip3_dex = vc.hip3_dex.as_deref().unwrap_or("io"),
+                    "initialized live ENTROPY (Hyperliquid HIP-3) executor (EIP-712 L1)"
+                );
             }
         }
         if let (Some(vc), Some(pk_hex)) = (
@@ -222,6 +281,17 @@ impl ExecutionRouter {
                 )?;
                 executors.insert(Venue::Risex, Arc::new(ex));
                 info!("initialized live RISEX executor (V3 Permit EIP-712)");
+            }
+        }
+        if let (Some(vc), Some(key_id), Some(secret)) = (
+            cfg.venue_cfg(Venue::Ondo),
+            creds.ondo_api_key_id.as_deref(),
+            creds.ondo_api_secret.as_deref(),
+        ) {
+            if vc.enabled {
+                let ex = ondo::OndoExecutor::new(&vc.rest_url, key_id, secret)?;
+                executors.insert(Venue::Ondo, Arc::new(ex));
+                info!("initialized live ONDO PERPS executor (HMAC-SHA256)");
             }
         }
 
@@ -345,6 +415,20 @@ impl ExecutionRouter {
             .get(&req.venue)
             .ok_or_else(|| anyhow::anyhow!("no live executor configured for venue {}", req.venue))?;
         ex.query_order(req).await
+    }
+
+    pub async fn query_account_snapshot(&self, venue: Venue) -> Result<VenueSnapshot> {
+        if !self.live {
+            return Ok(VenueSnapshot {
+                venue: Some(venue),
+                ..Default::default()
+            });
+        }
+        let ex = self
+            .executors
+            .get(&venue)
+            .ok_or_else(|| anyhow::anyhow!("no live executor for {venue}"))?;
+        ex.query_account_snapshot().await
     }
 
     pub async fn query_all_snapshots(&self) -> HashMap<Venue, Result<VenueSnapshot>> {

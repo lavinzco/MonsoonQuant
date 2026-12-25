@@ -413,13 +413,19 @@ pub fn parse_lighter_order_lookup(
     for o in orders {
         let cidx = o
             .get("client_order_index")
-            .and_then(|v| v.as_i64())
-            .map(|n| n.to_string())
+            .and_then(|v| {
+                v.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_string))
+            })
             .unwrap_or_default();
         let oidx = o
             .get("order_index")
-            .and_then(|v| v.as_i64())
-            .map(|n| n.to_string())
+            .and_then(|v| {
+                v.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_string))
+            })
             .unwrap_or_default();
         let matched = if match_by_client {
             !cidx.is_empty() && cidx == target_id
@@ -446,7 +452,8 @@ pub fn parse_lighter_order_lookup(
             .to_ascii_lowercase();
         let status = match status_s.as_str() {
             "filled" => OrderStatus::Filled,
-            "canceled" | "cancelled" | "expired" => OrderStatus::Cancelled,
+            s if s.contains("cancel") || s.contains("expired") => OrderStatus::Cancelled,
+            s if s.contains("reject") || s.contains("fail") => OrderStatus::Rejected,
             "open" | "active" | "in-progress" => {
                 if filled > 1e-12 {
                     OrderStatus::PartiallyFilled
@@ -534,21 +541,54 @@ impl VenueExecutor for LighterExecutor {
     }
 
     async fn cancel_order(&self, req: &CancelRequest) -> Result<CancelAck> {
-        // P1-3: NEVER fall back to 0, and refuse to pass an unconfirmed `cid:` client_order_index as exchange order_index
+        // P1-3: NEVER fall back to 0, and NEVER pass a `cid:` client_order_index to SignCancelOrder.
+        // If `exchange_order_id` is still `cid:...`, first query Lighter to either confirm it is
+        // already terminal (e.g. `canceled-post-only`) or resolve its real numeric `order_index`.
         let market_idx: i64 = req
             .market_id
             .parse()
             .with_context(|| format!("invalid lighter numeric market_id for cancel: {}", req.market_id))?;
-        if req.exchange_order_id.starts_with("cid:") {
-            return Err(anyhow!(
-                "lighter cancel_order requires confirmed exchange order_index (got client_order_index `{}`); query_order first",
-                req.exchange_order_id
-            ));
-        }
-        let order_idx: i64 = req
-            .exchange_order_id
+        let resolved_oid_str = if req.exchange_order_id.starts_with("cid:") {
+            let q = OrderQuery {
+                venue: Venue::Lighter,
+                symbol: req.symbol.clone(),
+                raw_symbol: req.raw_symbol.clone(),
+                market_id: req.market_id.clone(),
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: req.exchange_order_id.clone(),
+                expected_qty: 0.0,
+            };
+            let ack = self.query_order(&q).await?;
+            if ack.status.is_terminal() {
+                return Ok(CancelAck {
+                    confirmed_cancelled: true,
+                    terminal_status: Some(ack.status),
+                    cum_filled_qty: Some(ack.filled_qty),
+                    avg_fill_px: Some(ack.avg_fill_px),
+                    cum_fee_usd: Some(ack.fee_usd),
+                    reason: ack.reason,
+                });
+            }
+            if ack.exchange_order_id.starts_with("cid:") || ack.exchange_order_id.is_empty() {
+                return Ok(CancelAck {
+                    confirmed_cancelled: false,
+                    terminal_status: None,
+                    cum_filled_qty: None,
+                    avg_fill_px: None,
+                    cum_fee_usd: None,
+                    reason: Some(format!(
+                        "lighter_cid_not_indexed_yet: {}",
+                        req.exchange_order_id
+                    )),
+                });
+            }
+            ack.exchange_order_id
+        } else {
+            req.exchange_order_id.clone()
+        };
+        let order_idx: i64 = resolved_oid_str
             .parse()
-            .with_context(|| format!("invalid lighter numeric exchange order_index for cancel: {}", req.exchange_order_id))?;
+            .with_context(|| format!("invalid lighter numeric exchange order_index for cancel: {resolved_oid_str}"))?;
         let nonce = self.next_nonce().await?;
         let (tx_type, tx_info, _) = unsafe {
             let f: Symbol<FnSignCancelOrder> = self._lib.get(b"SignCancelOrder")?;
@@ -669,6 +709,15 @@ impl VenueExecutor for LighterExecutor {
         let acct = val
             .pointer("/accounts/0")
             .ok_or_else(|| anyhow!("malformed lighter account snapshot (missing accounts[0]): {val}"))?;
+        let parse_num = |v: Option<&Value>| -> Option<f64> {
+            let v = v?;
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        };
+        snap.equity_usd = parse_num(acct.get("total_asset_value"))
+            .or_else(|| parse_num(acct.get("collateral")));
+        snap.available_margin_usd = parse_num(acct.get("available_balance"))
+            .or(snap.equity_usd);
         if let Some(positions) = acct.get("positions").and_then(|v| v.as_array()) {
             for p in positions {
                 if let (Some(sym), Some(sz_s)) = (
@@ -773,5 +822,31 @@ mod tests {
         );
         assert_eq!(ack_err.status, OrderStatus::Rejected);
         assert_eq!(ack_err.filled_qty, 0.0);
+    }
+
+    #[test]
+    fn test_lighter_parse_canceled_post_only_status() {
+        let q = OrderQuery {
+            venue: Venue::Lighter,
+            symbol: "MON".into(),
+            raw_symbol: "MON".into(),
+            market_id: "91".into(),
+            client_order_id: "c_mon".into(),
+            exchange_order_id: "cid:123456:0xabc".into(),
+            expected_qty: 500.0,
+        };
+        let body = serde_json::json!({
+            "orders": [{
+                "client_order_index": 123456,
+                "order_index": 987654321,
+                "status": "canceled-post-only",
+                "filled_base_amount": "0",
+                "price": "1.0"
+            }]
+        });
+        let ack = parse_lighter_order_lookup(&q, &body, false, 1000).unwrap();
+        assert_eq!(ack.status, OrderStatus::Cancelled);
+        assert_eq!(ack.exchange_order_id, "987654321");
+        assert!((ack.filled_qty - 0.0).abs() < 1e-12);
     }
 }

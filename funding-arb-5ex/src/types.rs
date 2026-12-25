@@ -11,15 +11,17 @@ pub enum Venue {
     Lighter,
     EntropyHl,
     Risex,
+    Ondo,
 }
 
 impl Venue {
-    pub const ALL: [Venue; 5] = [
+    pub const ALL: [Venue; 6] = [
         Venue::Bulk,
         Venue::Arcus,
         Venue::Lighter,
         Venue::EntropyHl,
         Venue::Risex,
+        Venue::Ondo,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -29,6 +31,7 @@ impl Venue {
             Venue::Lighter => "lighter",
             Venue::EntropyHl => "entropy_hl",
             Venue::Risex => "risex",
+            Venue::Ondo => "ondo",
         }
     }
 
@@ -39,6 +42,7 @@ impl Venue {
             "lighter" => Some(Venue::Lighter),
             "entropy_hl" | "entropy" | "io" => Some(Venue::EntropyHl),
             "risex" | "rise" => Some(Venue::Risex),
+            "ondo" | "ondo_perps" | "ondoperps" => Some(Venue::Ondo),
             _ => None,
         }
     }
@@ -343,6 +347,7 @@ pub enum OrderRole {
     EntryMaker,
     EntryTaker,
     HedgeTaker,
+    CloseMaker,
     CloseLeg,
 }
 
@@ -541,7 +546,7 @@ pub struct OrderQuery {
     pub expected_qty: f64,
 }
 
-/// Account snapshot for startup reconciliation (P1-4).
+/// Account snapshot for startup reconciliation and per-venue margin risk guards (P1-4).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VenueSnapshot {
     pub venue: Option<Venue>,
@@ -549,6 +554,12 @@ pub struct VenueSnapshot {
     pub positions: HashMap<String, f64>,
     /// Open order IDs currently resting on the venue.
     pub open_order_ids: Vec<String>,
+    /// Total account equity in USD (collateral + unrealized PnL), if reported by the venue.
+    #[serde(default)]
+    pub equity_usd: Option<f64>,
+    /// Free / available margin in USD for opening new positions, if reported by the venue.
+    #[serde(default)]
+    pub available_margin_usd: Option<f64>,
 }
 
 /// Quantizes `value` down to a multiple of `step` (if `step > 0`).

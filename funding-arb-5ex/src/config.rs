@@ -60,6 +60,45 @@ fn default_true() -> bool {
 fn default_one() -> f64 {
     1.0
 }
+fn default_fast_exit_apr_pct() -> f64 {
+    -20.0
+}
+fn default_fast_exit_confirm_ticks() -> u32 {
+    60
+}
+fn default_pre_open_safe_leverage() -> f64 {
+    4.0
+}
+fn default_pre_open_margin_buffer() -> f64 {
+    1.3
+}
+fn default_l1_min_free_margin_ratio() -> f64 {
+    0.35
+}
+fn default_l1_max_effective_leverage() -> f64 {
+    4.2
+}
+fn default_l2_equity_ratio() -> f64 {
+    0.56
+}
+fn default_l2_min_free_margin_ratio() -> f64 {
+    0.20
+}
+fn default_l2_max_effective_leverage() -> f64 {
+    6.0
+}
+fn default_l3_equity_ratio() -> f64 {
+    0.40
+}
+fn default_l3_min_free_margin_ratio() -> f64 {
+    0.10
+}
+fn default_l3_max_effective_leverage() -> f64 {
+    8.0
+}
+fn default_margin_poll_interval_ms() -> i64 {
+    15_000
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyConfig {
@@ -77,6 +116,14 @@ pub struct StrategyConfig {
     /// Exit hysteresis: close if current net carry drops below exit_min_apr_pct for exit_confirm_ticks
     pub exit_min_apr_pct: f64,
     pub exit_confirm_ticks: u32,
+    /// Faster exit threshold when carry flips strongly negative (default -20% APR for 60 ticks).
+    #[serde(default = "default_fast_exit_apr_pct")]
+    pub fast_exit_apr_pct: f64,
+    #[serde(default = "default_fast_exit_confirm_ticks")]
+    pub fast_exit_confirm_ticks: u32,
+    /// Use Maker-Taker passive exit on normal carry decay before falling back to concurrent IOC (default true).
+    #[serde(default = "default_true")]
+    pub maker_exit_enabled: bool,
     /// Optional portfolio rotation threshold (currently disabled unless `enable_rotation = true`; P2-2).
     #[serde(default)]
     pub enable_rotation: bool,
@@ -103,6 +150,38 @@ pub struct RiskConfig {
     pub hourly_stop_loss_usd: f64,
     pub daily_stop_loss_usd: f64,
     pub max_basis_jump_bps: f64,
+    /// Enable per-venue margin guard (L1 restrict-open, L2 auto-deleverage, L3 emergency close + halt)
+    /// and pre-open dual-venue available-margin gate.
+    #[serde(default = "default_true")]
+    pub venue_margin_guard_enabled: bool,
+    /// Safe leverage divisor used for pre-open required margin check (default 4.0x for 5x accounts).
+    #[serde(default = "default_pre_open_safe_leverage")]
+    pub pre_open_safe_leverage: f64,
+    /// Safety buffer multiplier on pre-open required margin (default 1.3x).
+    #[serde(default = "default_pre_open_margin_buffer")]
+    pub pre_open_margin_buffer: f64,
+    /// L1 (Yellow): block new opens on a venue when free_margin/equity < ratio or effective leverage > max.
+    #[serde(default = "default_l1_min_free_margin_ratio")]
+    pub l1_min_free_margin_ratio: f64,
+    #[serde(default = "default_l1_max_effective_leverage")]
+    pub l1_max_effective_leverage: f64,
+    /// L2 (Orange): auto-deleverage worst losing pair on a venue via concurrent dual-leg IOC.
+    #[serde(default = "default_l2_equity_ratio")]
+    pub l2_equity_ratio: f64,
+    #[serde(default = "default_l2_min_free_margin_ratio")]
+    pub l2_min_free_margin_ratio: f64,
+    #[serde(default = "default_l2_max_effective_leverage")]
+    pub l2_max_effective_leverage: f64,
+    /// L3 (Red): emergency close ALL pairs on a venue via concurrent dual-leg IOC + halt.
+    #[serde(default = "default_l3_equity_ratio")]
+    pub l3_equity_ratio: f64,
+    #[serde(default = "default_l3_min_free_margin_ratio")]
+    pub l3_min_free_margin_ratio: f64,
+    #[serde(default = "default_l3_max_effective_leverage")]
+    pub l3_max_effective_leverage: f64,
+    /// Periodic live account snapshot refresh interval (ms) while positions are open.
+    #[serde(default = "default_margin_poll_interval_ms")]
+    pub margin_poll_interval_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +253,7 @@ impl Arb5Config {
                 || u.contains("api.arcus.xyz")
                 || u.contains("api.rise.trade")
                 || u.contains("ws.rise.trade")
+                || u.contains("api.ondoperps.xyz")
         })
     }
 }
@@ -206,6 +286,7 @@ pub fn enforce_mainnet_safety_gate(
 #[derive(Default, Clone)]
 pub struct LiveCredentials {
     pub bulk_private_key: Option<String>,
+    pub bulk_account_pubkey: Option<String>,
     pub arcus_api_key: Option<String>,
     pub arcus_private_key_hex: Option<String>,
     pub arcus_account_id: Option<String>,
@@ -215,11 +296,14 @@ pub struct LiveCredentials {
     pub lighter_api_key_index: i32,
     pub lighter_chain_id: i32,
     pub entropy_eth_private_key_hex: Option<String>,
+    pub entropy_user_address: Option<String>,
     pub entropy_vault_address: Option<String>,
     pub risex_eth_private_key_hex: Option<String>,
     pub risex_account_address: Option<String>,
     pub risex_target_address: Option<String>,
     pub risex_verifying_contract: Option<String>,
+    pub ondo_api_key_id: Option<String>,
+    pub ondo_api_secret: Option<String>,
 }
 
 impl std::fmt::Debug for LiveCredentials {
@@ -230,6 +314,7 @@ impl std::fmt::Debug for LiveCredentials {
             .field("lighter", &self.lighter_api_private_key_hex.as_ref().map(|_| "[REDACTED]"))
             .field("entropy", &self.entropy_eth_private_key_hex.as_ref().map(|_| "[REDACTED]"))
             .field("risex", &self.risex_eth_private_key_hex.as_ref().map(|_| "[REDACTED]"))
+            .field("ondo", &self.ondo_api_secret.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -244,6 +329,7 @@ impl LiveCredentials {
         };
         Self {
             bulk_private_key: non_empty("BULK_PRIVATE_KEY"),
+            bulk_account_pubkey: non_empty("BULK_ACCOUNT_PUBKEY"),
             arcus_api_key: non_empty("ARCUS_API_KEY"),
             arcus_private_key_hex: non_empty("ARCUS_PRIVATE_KEY_HEX"),
             arcus_account_id: non_empty("ARCUS_ACCOUNT_ID"),
@@ -259,11 +345,14 @@ impl LiveCredentials {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(304),
             entropy_eth_private_key_hex: non_empty("ENTROPY_ETH_PRIVATE_KEY_HEX"),
+            entropy_user_address: non_empty("ENTROPY_USER_ADDRESS"),
             entropy_vault_address: non_empty("ENTROPY_VAULT_ADDRESS"),
             risex_eth_private_key_hex: non_empty("RISEX_ETH_PRIVATE_KEY_HEX"),
             risex_account_address: non_empty("RISEX_ACCOUNT_ADDRESS"),
             risex_target_address: non_empty("RISEX_TARGET_ADDRESS"),
             risex_verifying_contract: non_empty("RISEX_VERIFYING_CONTRACT"),
+            ondo_api_key_id: non_empty("ONDO_API_KEY_ID"),
+            ondo_api_secret: non_empty("ONDO_API_SECRET"),
         }
     }
 }

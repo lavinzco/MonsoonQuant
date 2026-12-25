@@ -186,9 +186,13 @@ fn base_sol_state(now_ms: i64, bulk_rate: f64, risex_rate: f64) -> MarketState {
 
 fn test_cfg() -> Arb5Config {
     let mut cfg = Arb5Config::load(std::path::Path::new("../config/arb5_funding.toml")).unwrap();
+    for v in cfg.venues.values_mut() {
+        v.enabled = true;
+    }
     cfg.strategy.min_persistence_ticks = 1;
     cfg.strategy.rwa_rth_only = false;
     cfg.strategy.exit_confirm_ticks = 2;
+    cfg.strategy.maker_exit_enabled = false;
     cfg
 }
 
@@ -1646,4 +1650,708 @@ async fn test_r4_05_stale_book_blocks_hedge_and_fresh_book_recovers_single_hedge
     assert_eq!(pos.state, PairState::PairedActive);
     assert!((pos.long_qty - 1.0).abs() < 1e-6);
     assert!((pos.short_qty - 1.0).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn test_sub_step_residual_dust_closes_via_one_step_reduce_only() {
+    let cfg = test_cfg();
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Submitted, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 0.0));
+    // Simulate exchange clipping a 1.0-step reduce_only close order down to exact 0.1 residual fill
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::Filled, 0.1, 185.0));
+
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "dust.db", "dust.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    let pos = crate::types::PairPosition {
+        pair_id: "dust-pair-1".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 1.0, // step_size=1.0 while residual long_qty=0.1 (< step_size)
+        short_tick_size: 0.01,
+        short_step_size: 1.0,
+        state: PairState::Closing,
+        target_notional_usd: 185.0,
+        long_qty: 0.1,
+        short_qty: 0.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 10_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: Some(now_ms - 1_000),
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(pos.pair_id.clone(), pos);
+
+    // Zero funding spread so engine closes the dust without opening a fresh pair afterwards
+    let st = base_sol_state(now_ms, 0.0, 0.0);
+    engine.on_tick(&st, now_ms).await.unwrap();
+    // Second tick resolves the Submitted reduce_only close order via query_order (filled 0.1)
+    let st2 = base_sol_state(now_ms + 1_000, 0.0, 0.0);
+    engine.on_tick(&st2, now_ms + 1_000).await.unwrap();
+
+    let placed = bulk_mock.placed_orders.lock().unwrap();
+    assert_eq!(placed.len(), 1, "sub-step residual must submit 1-step reduce_only close");
+    assert!(placed[0].reduce_only, "close order must be reduce_only");
+    assert!((placed[0].qty - 1.0).abs() < 1e-9, "close order qty must be 1 step (1.0)");
+    assert_eq!(placed[0].side, Side::Sell);
+
+    // Pair must cleanly transition to Flat (removed from active positions) instead of looping forever
+    assert!(
+        engine.positions.is_empty()
+            || engine
+                .positions
+                .values()
+                .all(|p| p.state == PairState::Flat),
+        "pair should be confirmed Flat after 0.1 residual filled"
+    );
+}
+
+#[tokio::test]
+async fn test_ghost_submitted_cid_order_self_heals_via_empty_live_snapshot() {
+    let cfg = test_cfg();
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Submitted, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 0.0));
+    // Simulate Lighter sendTx accepted as `cid:...` but never indexed in active/inactive orders
+    *bulk_mock.oid_override.lock().unwrap() = Some("cid:999001:0xdeadbeef".into());
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::Unknown, 0.0, 0.0));
+    *bulk_mock.cancel_confirmed.lock().unwrap() = false;
+
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "ghost.db", "ghost.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    // t=0: Open Maker on BULK -> Submitted with `cid:...` -> enters ReconcileRequired
+    let st0 = base_sol_state(now_ms, -0.00002, 0.00022);
+    engine.on_tick(&st0, now_ms).await.unwrap();
+    assert_eq!(engine.positions.len(), 1);
+    assert_eq!(
+        engine.positions.values().next().unwrap().state,
+        PairState::ReconcileRequired
+    );
+
+    // t=5s (< 15s grace): still stays ReconcileRequired (does not prematurely clear)
+    let st5 = base_sol_state(now_ms + 5_000, 0.0, 0.0);
+    engine.on_tick(&st5, now_ms + 5_000).await.unwrap();
+    assert_eq!(
+        engine.positions.values().next().unwrap().state,
+        PairState::ReconcileRequired
+    );
+
+    // t=16s (>= 15s grace): live snapshot confirms 0 open orders & 0 position -> self-heals to Flat & unpauses!
+    let st16 = base_sol_state(now_ms + 16_000, 0.0, 0.0);
+    engine.on_tick(&st16, now_ms + 16_000).await.unwrap();
+    assert!(
+        engine.positions.values().all(|p| p.state == PairState::Flat),
+        "ghost Submitted cid order should self-heal to Flat once live snapshot confirms 0 open orders & 0 position"
+    );
+    assert!(
+        engine.risk.new_opens_allowed(),
+        "new opens must resume automatically after ghost order self-heals"
+    );
+}
+
+#[tokio::test]
+async fn test_fully_filled_partially_filled_hedge_self_heals_to_paired_active() {
+    let cfg = test_cfg();
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Filled, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 0.0));
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::Unknown, 0.0, 0.0));
+
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "full_pf.db", "full_pf.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    let stuck_hedge = crate::types::TrackedOrder {
+        client_order_id: "c_hedge_full".into(),
+        exchange_order_id: "oid_bulk_full".into(),
+        pair_id: "arb5-bc03d0d8".into(),
+        venue: Venue::Bulk,
+        symbol: "SOL".into(),
+        raw_symbol: "SOL-USD".into(),
+        market_id: "SOL-USD".into(),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        role: crate::types::OrderRole::HedgeTaker,
+        price: 185.0,
+        qty: 2.0,
+        reduce_only: false,
+        tick_size: 0.01,
+        step_size: 0.1,
+        status: OrderStatus::PartiallyFilled,
+        cum_filled_qty: 2.0,
+        cum_filled_notional: 370.0,
+        hedged_qty: 0.0,
+        avg_fill_px: 185.0,
+        cum_fee_usd: 0.0,
+        cancel_requested: false,
+        strategy_owned: true,
+        placed_ms: now_ms - 60_000,
+        updated_ms: now_ms - 60_000,
+    };
+    let pos = crate::types::PairPosition {
+        pair_id: "arb5-bc03d0d8".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.1,
+        short_tick_size: 0.01,
+        short_step_size: 0.1,
+        state: PairState::HedgingTaker,
+        target_notional_usd: 370.0,
+        long_qty: 2.0,
+        short_qty: 2.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 60_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: vec![stuck_hedge],
+        unhedged_since_ms: Some(now_ms - 60_000),
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(pos.pair_key(), pos);
+
+    // Positive carry so pair stays open (PairedActive) rather than exiting
+    let st = base_sol_state(now_ms, -0.00002, 0.00022);
+    engine.on_tick(&st, now_ms).await.unwrap();
+
+    let updated = engine.positions.values().next().unwrap();
+    assert_eq!(updated.state, PairState::PairedActive);
+    assert!(updated.pending_orders.is_empty());
+    assert!(updated.unhedged_since_ms.is_none());
+}
+
+#[tokio::test]
+async fn test_fp_dust_clamps_to_flat_disabled_venue_disconnect_ignored_and_paper_funding_accrues() {
+    let mut cfg = test_cfg();
+    // Disable Arcus to verify disconnect alerts for disabled venues are ignored
+    if let Some(v) = cfg.venues.get_mut("arcus") {
+        v.enabled = false;
+    }
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64; // inside hour bucket 472222
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "opt4.db", "opt4.jsonl").unwrap();
+    let router = ExecutionRouter::new_paper(cfg.clone());
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    // 1. Disabled venue disconnect must NOT record FEED_DISCONNECT risk event
+    engine
+        .on_venue_disconnect(Some(Venue::Arcus), "venue_feed_down", now_ms)
+        .await;
+    assert!(
+        engine.ledger.risk_event_types().is_empty(),
+        "disabled venue disconnect must be ignored"
+    );
+
+    // 2. Pair with 1e-8 IEEE-754 floating-point dust clamps to 0.0 -> Flat immediately
+    let dust_pos = crate::types::PairPosition {
+        pair_id: "dust-fp-1".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.01,
+        short_tick_size: 0.01,
+        short_step_size: 0.01,
+        state: PairState::Closing,
+        target_notional_usd: 370.0,
+        long_qty: 1e-8,
+        short_qty: 0.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 10_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: Some(now_ms - 1_000),
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(dust_pos.pair_key(), dust_pos);
+
+    // 3. Active pair in Paper mode accrues simulated hourly funding when crossing UTC hour boundary
+    let active_pos = crate::types::PairPosition {
+        pair_id: "paper-fund-1".into(),
+        symbol: "BTC".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "BTC-USD".into(),
+        short_raw_symbol: "BTC-PERP".into(),
+        long_market_id: "BTC-USD".into(),
+        short_market_id: "1".into(),
+        long_tick_size: 0.1,
+        long_step_size: 0.001,
+        short_tick_size: 0.1,
+        short_step_size: 0.001,
+        state: PairState::PairedActive,
+        target_notional_usd: 1000.0,
+        long_qty: 0.01,
+        short_qty: 0.01,
+        long_entry_px: 100_000.0,
+        short_entry_px: 100_000.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: None,
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(active_pos.pair_key(), active_pos);
+
+    let mut st = base_sol_state(now_ms, 0.0, 0.0);
+    for (venue, rate) in [("bulk", -0.0001), ("risex", 0.0002)] {
+        st.apply_event(crate::marketdata::WireEvent::Book {
+            venue: venue.into(),
+            symbol: "BTC".into(),
+            raw_symbol: "BTC-USD".into(),
+            market_id: "1".into(),
+            bids: vec![[99_999.0, 1.0]],
+            asks: vec![[100_001.0, 1.0]],
+            mid: 100_000.0,
+            spread_bps: 0.2,
+            recv_ms: now_ms,
+            seq: 10,
+        });
+        st.apply_event(crate::marketdata::WireEvent::Funding {
+            venue: venue.into(),
+            symbol: "BTC".into(),
+            raw_symbol: "BTC-USD".into(),
+            market_id: "1".into(),
+            category: "crypto".into(),
+            rate_1h_dec: rate,
+            mark_px: 100_000.0,
+            index_px: 100_000.0,
+            funding_interval_h: 1.0,
+            next_funding_ms: 0,
+            tick_size: 0.1,
+            step_size: 0.001,
+            min_qty: 0.001,
+            min_notional: 10.0,
+            growth_mode: false,
+            recv_ms: now_ms,
+            seq: 11,
+        });
+    }
+
+    // First tick initializes hour bucket and clamps 1e-8 SOL dust to Flat
+    engine.on_tick(&st, now_ms).await.unwrap();
+    assert_eq!(
+        engine.positions["SOL:bulk:risex"].state,
+        PairState::Flat,
+        "1e-8 floating-point dust must clamp to 0.0 and transition to Flat"
+    );
+    assert!((engine.positions["BTC:bulk:risex"].accrued_funding_usd - 0.0).abs() < 1e-12);
+
+    // Next tick crosses into the next UTC hour (+3600s): 0.01 BTC * 100k * (0.0002 - (-0.0001)) = +$0.30!
+    let next_hour_ms = now_ms + 3_600_000;
+    for b in st.books.values_mut() {
+        b.recv_ms = next_hour_ms;
+    }
+    for f in st.fundings.values_mut() {
+        f.recv_ms = next_hour_ms;
+    }
+    engine.on_tick(&st, next_hour_ms).await.unwrap();
+    assert!(
+        (engine.positions["BTC:bulk:risex"].accrued_funding_usd - 0.30).abs() < 1e-9,
+        "expected +$0.30 simulated hourly funding, got {}",
+        engine.positions["BTC:bulk:risex"].accrued_funding_usd
+    );
+}
+
+#[tokio::test]
+async fn test_normal_exit_uses_maker_taker_then_closes_opposite_leg_to_flat() {
+    let mut cfg = test_cfg();
+    cfg.strategy.maker_exit_enabled = true;
+    cfg.strategy.exit_confirm_ticks = 2;
+
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Resting, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 3.5));
+
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let dir = tempdir().unwrap();
+    let now_ms = 1_700_000_000_000i64;
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "mk_exit.db", "mk_exit.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    let pos = crate::types::PairPosition {
+        pair_id: "mk-exit-1".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.1,
+        short_tick_size: 0.01,
+        short_step_size: 0.1,
+        state: PairState::PairedActive,
+        target_notional_usd: 370.0,
+        long_qty: 2.0,
+        short_qty: 2.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: None,
+        low_carry_ticks: 0,
+    };
+    engine.positions.insert(pos.pair_key(), pos);
+
+    // 2 ticks of zero carry trigger normal exit -> MUST place reduce_only ALO CloseMaker on BULK (0bp maker)
+    let st1 = base_sol_state(now_ms, 0.0, 0.0);
+    engine.on_tick(&st1, now_ms).await.unwrap();
+    let st2 = base_sol_state(now_ms + 1_000, 0.0, 0.0);
+    engine.on_tick(&st2, now_ms + 1_000).await.unwrap();
+
+    {
+        let bulk_placed = bulk_mock.placed_orders.lock().unwrap();
+        assert_eq!(bulk_placed.len(), 1, "must place passive ALO CloseMaker on BULK");
+        assert_eq!(bulk_placed[0].order_type, OrderType::Alo);
+        assert!(bulk_placed[0].reduce_only);
+        assert_eq!(bulk_placed[0].side, Side::Sell);
+        assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 0, "opposite leg waits until Maker fills");
+    }
+    let p_mid = engine.positions.values().next().unwrap();
+    assert_eq!(p_mid.state, PairState::Closing);
+    assert_eq!(
+        p_mid.active_maker_order.as_ref().unwrap().role,
+        crate::types::OrderRole::CloseMaker
+    );
+
+    // Maker exit fills on BULK -> immediately closes RiseX short leg via reduce_only IOC -> Flat!
+    *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::Filled, 2.0, 185.03));
+    let st3 = base_sol_state(now_ms + 2_000, 0.0, 0.0);
+    engine.on_tick(&st3, now_ms + 2_000).await.unwrap();
+
+    let risex_placed = risex_mock.placed_orders.lock().unwrap();
+    assert_eq!(risex_placed.len(), 1, "opposite leg must close via IOC after CloseMaker fills");
+    assert_eq!(risex_placed[0].order_type, OrderType::Ioc);
+    assert!(risex_placed[0].reduce_only);
+    assert_eq!(risex_placed[0].side, Side::Buy);
+    assert!((risex_placed[0].qty - 2.0).abs() < 1e-9);
+
+    let p_end = engine.positions.values().next().unwrap();
+    assert_eq!(p_end.state, PairState::Flat);
+    assert!(p_end.is_confirmed_flat());
+}
+
+#[tokio::test]
+async fn test_per_venue_margin_guard_pre_open_gate_and_l1_l2_l3_enforcement() {
+    let dir = tempdir().unwrap();
+    let mut cfg = test_cfg();
+    cfg.risk.total_capital_usd = 1000.0;
+    cfg.risk.target_pair_notional_usd = 600.0;
+    cfg.risk.max_pair_notional_usd = 800.0;
+    cfg.risk.max_venue_notional_usd = 2000.0;
+    cfg.risk.max_gross_notional_usd = 2000.0;
+    cfg.risk.max_concurrent_pairs = 3;
+    cfg.risk.venue_margin_guard_enabled = true;
+    cfg.risk.pre_open_safe_leverage = 4.0;
+    cfg.risk.pre_open_margin_buffer = 1.3;
+    cfg.risk.l1_min_free_margin_ratio = 0.35;
+    cfg.risk.l2_equity_ratio = 0.56;
+    cfg.risk.l3_equity_ratio = 0.40;
+    cfg.risk.margin_poll_interval_ms = 1_000;
+
+    let now_ms = 1_700_200_000_000i64;
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Filled, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 3.5));
+    let mut execs: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    execs.insert(Venue::Bulk, bulk_mock.clone());
+    execs.insert(Venue::Risex, risex_mock.clone());
+
+    let risk = RiskManager::new(
+        cfg.risk.clone(),
+        dir.path().join("stop_loss_margin_guard.json"),
+        now_ms / 1000,
+    )
+    .unwrap();
+    let ledger = LedgerStore::open(dir.path(), "margin_guard.db", "margin_guard.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), execs);
+    let mut engine = Arb5Engine::new(cfg.clone(), risk, router, ledger);
+
+    // 1. Seed initial $500 equity per venue and test pre-open available-margin gate
+    let mut st = base_sol_state(now_ms, -0.0005, 0.0005);
+    // Also add ETH books/fundings for multi-pair L2/L3 test
+    for (v, raw, mid_id) in [(Venue::Bulk, "ETH-USD", "ETH-USD"), (Venue::Risex, "ETH-PERP", "2")] {
+        st.books.insert(
+            (v, "ETH".into()),
+            crate::types::BookSnapshot {
+                venue: v,
+                symbol: "ETH".into(),
+                raw_symbol: raw.into(),
+                market_id: mid_id.into(),
+                bids: vec![[3049.5, 50.0]],
+                asks: vec![[3050.5, 50.0]],
+                mid: 3050.0,
+                spread_bps: 3.27,
+                recv_ms: now_ms,
+                seq: 1,
+            },
+        );
+    }
+
+    // Initialize baseline $500 equity on BULK & RiseX; BULK has $180 free (< $195 required for $600 @ 4x*1.3)
+    // but free_ratio = 180/500 = 0.36 >= 0.35 (Normal level, yet insufficient free margin for $600)
+    let lv = engine.risk.update_venue_margin(Venue::Bulk, 500.0, 180.0, 0.0, now_ms);
+    assert_eq!(lv, crate::risk::MarginGuardLevel::Normal);
+    engine.risk.update_venue_margin(Venue::Risex, 500.0, 400.0, 0.0, now_ms);
+
+    let opp = crate::types::Opportunity {
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        maker_venue: Venue::Bulk,
+        maker_side: Side::Buy,
+        taker_venue: Venue::Risex,
+        taker_side: Side::Sell,
+        long_rate_1h: -0.0005,
+        short_rate_1h: 0.0005,
+        gross_spread_1h: 0.001,
+        gross_apr_pct: 876.0,
+        entry_cost_bps: 3.5,
+        exit_cost_bps: 7.0,
+        rt_cost_bps: 10.5,
+        payback_hours: 1.0,
+        net_apr_pct: 800.0,
+        bottleneck_top5_usd: 50_000.0,
+        recommended_notional_usd: 600.0,
+        mid_dev_bps: 0.0,
+        long_mid: 185.0,
+        short_mid: 185.0,
+        detected_ms: now_ms,
+    };
+    match engine.risk.check_open(&opp, &engine.positions, &st) {
+        crate::risk::RiskDecision::Reject(r) => {
+            assert!(r.contains("insufficient_available_margin_bulk"), "got: {r}");
+        }
+        crate::risk::RiskDecision::Allow => panic!("should reject when available_margin < required"),
+    }
+
+    // 2. L1 Yellow: free_ratio = 150/500 = 0.30 < 0.35 -> blocks new opens on BULK
+    let lv1 = engine.risk.update_venue_margin(Venue::Bulk, 500.0, 150.0, 600.0, now_ms);
+    assert_eq!(lv1, crate::risk::MarginGuardLevel::L1RestrictOpen);
+    match engine.risk.check_open(&opp, &engine.positions, &st) {
+        crate::risk::RiskDecision::Reject(r) => {
+            assert!(r.contains("venue_margin_guard_L1RestrictOpen_bulk"), "got: {r}");
+        }
+        crate::risk::RiskDecision::Allow => panic!("L1 must block new opens on stressed venue"),
+    }
+
+    // 3. L2 Orange: Two active pairs (SOL losing -$160 on BULK, ETH winning +$10 on BULK).
+    //    BULK snapshot drops to equity=270 (270/500 = 0.54 < 0.56) -> MUST auto-deleverage ONLY SOL via IOC!
+    let sol_pos = crate::types::PairPosition {
+        pair_id: "arb5-sol-loser".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.1,
+        short_tick_size: 0.01,
+        short_step_size: 0.1,
+        state: PairState::PairedActive,
+        target_notional_usd: 740.0,
+        long_qty: 4.0,
+        short_qty: 4.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: None,
+        low_carry_ticks: 0,
+    };
+    let eth_pos = crate::types::PairPosition {
+        pair_id: "arb5-eth-winner".into(),
+        symbol: "ETH".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "ETH-USD".into(),
+        short_raw_symbol: "ETH-PERP".into(),
+        long_market_id: "ETH-USD".into(),
+        short_market_id: "2".into(),
+        long_tick_size: 0.1,
+        long_step_size: 0.01,
+        short_tick_size: 0.1,
+        short_step_size: 0.01,
+        state: PairState::PairedActive,
+        target_notional_usd: 600.0,
+        long_qty: 0.2,
+        short_qty: 0.2,
+        long_entry_px: 3000.0,
+        short_entry_px: 3000.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: None,
+        low_carry_ticks: 0,
+    };
+    let sol_key = sol_pos.pair_key();
+    let eth_key = eth_pos.pair_key();
+    engine.positions.insert(sol_key.clone(), sol_pos);
+    engine.positions.insert(eth_key.clone(), eth_pos);
+
+    // Move SOL price down to 145 on BOTH venues (delta-neutral overall, but BULK long loses -$160!)
+    for v in [Venue::Bulk, Venue::Risex] {
+        if let Some(b) = st.books.get_mut(&(v, "SOL".into())) {
+            b.bids = vec![[144.95, 500.0]];
+            b.asks = vec![[145.05, 500.0]];
+            b.mid = 145.0;
+            b.recv_ms = now_ms + 2_000;
+        }
+        if let Some(b) = st.books.get_mut(&(v, "ETH".into())) {
+            b.recv_ms = now_ms + 2_000;
+        }
+    }
+
+    let mut bulk_snap_l2 = VenueSnapshot {
+        venue: Some(Venue::Bulk),
+        equity_usd: Some(270.0),
+        available_margin_usd: Some(70.0),
+        ..Default::default()
+    };
+    bulk_snap_l2.positions.insert("SOL".into(), 4.0);
+    bulk_snap_l2.positions.insert("ETH".into(), 0.2);
+    *bulk_mock.snapshot_override.lock().unwrap() = Some(bulk_snap_l2);
+
+    let mut risex_snap_l2 = VenueSnapshot {
+        venue: Some(Venue::Risex),
+        equity_usd: Some(650.0),
+        available_margin_usd: Some(450.0),
+        ..Default::default()
+    };
+    risex_snap_l2.positions.insert("SOL".into(), -4.0);
+    risex_snap_l2.positions.insert("ETH".into(), -0.2);
+    *risex_mock.snapshot_override.lock().unwrap() = Some(risex_snap_l2);
+
+    engine.on_tick(&st, now_ms + 2_000).await.unwrap();
+
+    assert!(!engine.risk.halted, "L2 deleverage must NOT halt engine");
+    assert_eq!(engine.positions.get(&sol_key).unwrap().state, PairState::Flat, "L2 must close worst losing pair SOL");
+    assert_eq!(engine.positions.get(&eth_key).unwrap().state, PairState::PairedActive, "L2 must keep winning pair ETH open");
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 1);
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap()[0].symbol, "SOL");
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap()[0].order_type, OrderType::Ioc);
+    assert!(bulk_mock.placed_orders.lock().unwrap()[0].reduce_only);
+    assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 1);
+    assert_eq!(risex_mock.placed_orders.lock().unwrap()[0].symbol, "SOL");
+
+    // 4. L3 Red: BULK snapshot drops to equity=190 (190/500 = 0.38 < 0.40) -> MUST close ETH & HALT!
+    let mut bulk_snap_l3 = VenueSnapshot {
+        venue: Some(Venue::Bulk),
+        equity_usd: Some(190.0),
+        available_margin_usd: Some(20.0),
+        ..Default::default()
+    };
+    bulk_snap_l3.positions.insert("ETH".into(), 0.2);
+    *bulk_mock.snapshot_override.lock().unwrap() = Some(bulk_snap_l3);
+
+    let mut risex_snap_l3 = VenueSnapshot {
+        venue: Some(Venue::Risex),
+        equity_usd: Some(730.0),
+        available_margin_usd: Some(600.0),
+        ..Default::default()
+    };
+    risex_snap_l3.positions.insert("ETH".into(), -0.2);
+    *risex_mock.snapshot_override.lock().unwrap() = Some(risex_snap_l3);
+
+    for v in [Venue::Bulk, Venue::Risex] {
+        if let Some(b) = st.books.get_mut(&(v, "ETH".into())) {
+            b.recv_ms = now_ms + 4_000;
+        }
+    }
+
+    engine.on_tick(&st, now_ms + 4_000).await.unwrap();
+
+    assert!(engine.risk.halted, "L3 Red MUST halt engine");
+    assert_eq!(engine.positions.get(&eth_key).unwrap().state, PairState::Flat, "L3 must emergency-close ETH");
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 2);
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap()[1].symbol, "ETH");
+    assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 2);
+    assert_eq!(risex_mock.placed_orders.lock().unwrap()[1].symbol, "ETH");
 }
