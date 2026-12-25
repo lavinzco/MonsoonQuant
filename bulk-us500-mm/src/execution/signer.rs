@@ -71,6 +71,34 @@ impl BulkSigner {
         Ok(serde_json::to_value(signed_tx)?)
     }
 
+    /// 单笔 IOC 限价吃单（支持 reduce_only），供 Lead-Lag 狙击入场与强平兜底使用
+    pub fn sign_ioc_order(
+        &self,
+        symbol: &str,
+        is_buy: bool,
+        price: f64,
+        size: f64,
+        reduce_only: bool,
+    ) -> Result<Value> {
+        use bulk_keychain::{
+            Action, Keypair, Order, OrderItem, Pubkey, SignatureDomain, Signer, TimeInForce,
+        };
+
+        let keypair = Keypair::from_base58(&self.signer_secret_b58)?;
+        let account = Pubkey::from_base58(&self.account_pubkey)?;
+        let mut signer = Signer::new(keypair, SignatureDomain::Mainnet);
+
+        let mut order = Order::limit(symbol, is_buy, price, size, TimeInForce::Ioc);
+        if reduce_only {
+            order = order.reduce_only();
+        }
+        let item: OrderItem = order.into();
+        let nonce = bulk_keychain::nonce::current_timestamp_nanos();
+        let action = Action::Order { orders: vec![item] };
+        let signed_tx = signer.sign_action(&action, nonce, &account)?;
+        Ok(serde_json::to_value(signed_tx)?)
+    }
+
     /// 紧急全撤（cxa），供风控熔断、WS 断流、SIGINT/SIGTERM 与 panic hook 调用
     pub fn sign_cancel_all(&self, symbol: &str) -> Result<Value> {
         use bulk_keychain::{
