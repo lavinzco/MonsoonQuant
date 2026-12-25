@@ -128,6 +128,20 @@ hourly_stop_loss_usd = 150.0
 daily_stop_loss_usd = 350.0
 # Basis divergence emergency alert/close threshold (bps change from entry basis)
 max_basis_jump_bps = 150.0
+# Per-venue margin guard (L1 restrict-open / L2 auto-deleverage / L3 emergency close+halt)
+# and pre-open dual-venue available-margin gate (designed for up to 5x cross-margin accounts).
+venue_margin_guard_enabled = true
+pre_open_safe_leverage = 4.0
+pre_open_margin_buffer = 1.3
+l1_min_free_margin_ratio = 0.35
+l1_max_effective_leverage = 4.2
+l2_equity_ratio = 0.56
+l2_min_free_margin_ratio = 0.20
+l2_max_effective_leverage = 6.0
+l3_equity_ratio = 0.40
+l3_min_free_margin_ratio = 0.10
+l3_max_effective_leverage = 8.0
+margin_poll_interval_ms = 15000
 
 [storage]
 data_dir = "data/arb5"

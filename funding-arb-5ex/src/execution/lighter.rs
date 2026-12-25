@@ -709,6 +709,15 @@ impl VenueExecutor for LighterExecutor {
         let acct = val
             .pointer("/accounts/0")
             .ok_or_else(|| anyhow!("malformed lighter account snapshot (missing accounts[0]): {val}"))?;
+        let parse_num = |v: Option<&Value>| -> Option<f64> {
+            let v = v?;
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        };
+        snap.equity_usd = parse_num(acct.get("total_asset_value"))
+            .or_else(|| parse_num(acct.get("collateral")));
+        snap.available_margin_usd = parse_num(acct.get("available_balance"))
+            .or(snap.equity_usd);
         if let Some(positions) = acct.get("positions").and_then(|v| v.as_array()) {
             for p in positions {
                 if let (Some(sym), Some(sz_s)) = (

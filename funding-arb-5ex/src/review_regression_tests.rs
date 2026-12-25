@@ -2104,3 +2104,254 @@ async fn test_normal_exit_uses_maker_taker_then_closes_opposite_leg_to_flat() {
     assert_eq!(p_end.state, PairState::Flat);
     assert!(p_end.is_confirmed_flat());
 }
+
+#[tokio::test]
+async fn test_per_venue_margin_guard_pre_open_gate_and_l1_l2_l3_enforcement() {
+    let dir = tempdir().unwrap();
+    let mut cfg = test_cfg();
+    cfg.risk.total_capital_usd = 1000.0;
+    cfg.risk.target_pair_notional_usd = 600.0;
+    cfg.risk.max_pair_notional_usd = 800.0;
+    cfg.risk.max_venue_notional_usd = 2000.0;
+    cfg.risk.max_gross_notional_usd = 2000.0;
+    cfg.risk.max_concurrent_pairs = 3;
+    cfg.risk.venue_margin_guard_enabled = true;
+    cfg.risk.pre_open_safe_leverage = 4.0;
+    cfg.risk.pre_open_margin_buffer = 1.3;
+    cfg.risk.l1_min_free_margin_ratio = 0.35;
+    cfg.risk.l2_equity_ratio = 0.56;
+    cfg.risk.l3_equity_ratio = 0.40;
+    cfg.risk.margin_poll_interval_ms = 1_000;
+
+    let now_ms = 1_700_200_000_000i64;
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Filled, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 3.5));
+    let mut execs: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    execs.insert(Venue::Bulk, bulk_mock.clone());
+    execs.insert(Venue::Risex, risex_mock.clone());
+
+    let risk = RiskManager::new(
+        cfg.risk.clone(),
+        dir.path().join("stop_loss_margin_guard.json"),
+        now_ms / 1000,
+    )
+    .unwrap();
+    let ledger = LedgerStore::open(dir.path(), "margin_guard.db", "margin_guard.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), execs);
+    let mut engine = Arb5Engine::new(cfg.clone(), risk, router, ledger);
+
+    // 1. Seed initial $500 equity per venue and test pre-open available-margin gate
+    let mut st = base_sol_state(now_ms, -0.0005, 0.0005);
+    // Also add ETH books/fundings for multi-pair L2/L3 test
+    for (v, raw, mid_id) in [(Venue::Bulk, "ETH-USD", "ETH-USD"), (Venue::Risex, "ETH-PERP", "2")] {
+        st.books.insert(
+            (v, "ETH".into()),
+            crate::types::BookSnapshot {
+                venue: v,
+                symbol: "ETH".into(),
+                raw_symbol: raw.into(),
+                market_id: mid_id.into(),
+                bids: vec![[3049.5, 50.0]],
+                asks: vec![[3050.5, 50.0]],
+                mid: 3050.0,
+                spread_bps: 3.27,
+                recv_ms: now_ms,
+                seq: 1,
+            },
+        );
+    }
+
+    // Initialize baseline $500 equity on BULK & RiseX; BULK has $180 free (< $195 required for $600 @ 4x*1.3)
+    // but free_ratio = 180/500 = 0.36 >= 0.35 (Normal level, yet insufficient free margin for $600)
+    let lv = engine.risk.update_venue_margin(Venue::Bulk, 500.0, 180.0, 0.0, now_ms);
+    assert_eq!(lv, crate::risk::MarginGuardLevel::Normal);
+    engine.risk.update_venue_margin(Venue::Risex, 500.0, 400.0, 0.0, now_ms);
+
+    let opp = crate::types::Opportunity {
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        maker_venue: Venue::Bulk,
+        maker_side: Side::Buy,
+        taker_venue: Venue::Risex,
+        taker_side: Side::Sell,
+        long_rate_1h: -0.0005,
+        short_rate_1h: 0.0005,
+        gross_spread_1h: 0.001,
+        gross_apr_pct: 876.0,
+        entry_cost_bps: 3.5,
+        exit_cost_bps: 7.0,
+        rt_cost_bps: 10.5,
+        payback_hours: 1.0,
+        net_apr_pct: 800.0,
+        bottleneck_top5_usd: 50_000.0,
+        recommended_notional_usd: 600.0,
+        mid_dev_bps: 0.0,
+        long_mid: 185.0,
+        short_mid: 185.0,
+        detected_ms: now_ms,
+    };
+    match engine.risk.check_open(&opp, &engine.positions, &st) {
+        crate::risk::RiskDecision::Reject(r) => {
+            assert!(r.contains("insufficient_available_margin_bulk"), "got: {r}");
+        }
+        crate::risk::RiskDecision::Allow => panic!("should reject when available_margin < required"),
+    }
+
+    // 2. L1 Yellow: free_ratio = 150/500 = 0.30 < 0.35 -> blocks new opens on BULK
+    let lv1 = engine.risk.update_venue_margin(Venue::Bulk, 500.0, 150.0, 600.0, now_ms);
+    assert_eq!(lv1, crate::risk::MarginGuardLevel::L1RestrictOpen);
+    match engine.risk.check_open(&opp, &engine.positions, &st) {
+        crate::risk::RiskDecision::Reject(r) => {
+            assert!(r.contains("venue_margin_guard_L1RestrictOpen_bulk"), "got: {r}");
+        }
+        crate::risk::RiskDecision::Allow => panic!("L1 must block new opens on stressed venue"),
+    }
+
+    // 3. L2 Orange: Two active pairs (SOL losing -$160 on BULK, ETH winning +$10 on BULK).
+    //    BULK snapshot drops to equity=270 (270/500 = 0.54 < 0.56) -> MUST auto-deleverage ONLY SOL via IOC!
+    let sol_pos = crate::types::PairPosition {
+        pair_id: "arb5-sol-loser".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.1,
+        short_tick_size: 0.01,
+        short_step_size: 0.1,
+        state: PairState::PairedActive,
+        target_notional_usd: 740.0,
+        long_qty: 4.0,
+        short_qty: 4.0,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: None,
+        low_carry_ticks: 0,
+    };
+    let eth_pos = crate::types::PairPosition {
+        pair_id: "arb5-eth-winner".into(),
+        symbol: "ETH".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "ETH-USD".into(),
+        short_raw_symbol: "ETH-PERP".into(),
+        long_market_id: "ETH-USD".into(),
+        short_market_id: "2".into(),
+        long_tick_size: 0.1,
+        long_step_size: 0.01,
+        short_tick_size: 0.1,
+        short_step_size: 0.01,
+        state: PairState::PairedActive,
+        target_notional_usd: 600.0,
+        long_qty: 0.2,
+        short_qty: 0.2,
+        long_entry_px: 3000.0,
+        short_entry_px: 3000.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 60_000,
+        updated_ms: now_ms - 1_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: None,
+        low_carry_ticks: 0,
+    };
+    let sol_key = sol_pos.pair_key();
+    let eth_key = eth_pos.pair_key();
+    engine.positions.insert(sol_key.clone(), sol_pos);
+    engine.positions.insert(eth_key.clone(), eth_pos);
+
+    // Move SOL price down to 145 on BOTH venues (delta-neutral overall, but BULK long loses -$160!)
+    for v in [Venue::Bulk, Venue::Risex] {
+        if let Some(b) = st.books.get_mut(&(v, "SOL".into())) {
+            b.bids = vec![[144.95, 500.0]];
+            b.asks = vec![[145.05, 500.0]];
+            b.mid = 145.0;
+            b.recv_ms = now_ms + 2_000;
+        }
+        if let Some(b) = st.books.get_mut(&(v, "ETH".into())) {
+            b.recv_ms = now_ms + 2_000;
+        }
+    }
+
+    let mut bulk_snap_l2 = VenueSnapshot {
+        venue: Some(Venue::Bulk),
+        equity_usd: Some(270.0),
+        available_margin_usd: Some(70.0),
+        ..Default::default()
+    };
+    bulk_snap_l2.positions.insert("SOL".into(), 4.0);
+    bulk_snap_l2.positions.insert("ETH".into(), 0.2);
+    *bulk_mock.snapshot_override.lock().unwrap() = Some(bulk_snap_l2);
+
+    let mut risex_snap_l2 = VenueSnapshot {
+        venue: Some(Venue::Risex),
+        equity_usd: Some(650.0),
+        available_margin_usd: Some(450.0),
+        ..Default::default()
+    };
+    risex_snap_l2.positions.insert("SOL".into(), -4.0);
+    risex_snap_l2.positions.insert("ETH".into(), -0.2);
+    *risex_mock.snapshot_override.lock().unwrap() = Some(risex_snap_l2);
+
+    engine.on_tick(&st, now_ms + 2_000).await.unwrap();
+
+    assert!(!engine.risk.halted, "L2 deleverage must NOT halt engine");
+    assert_eq!(engine.positions.get(&sol_key).unwrap().state, PairState::Flat, "L2 must close worst losing pair SOL");
+    assert_eq!(engine.positions.get(&eth_key).unwrap().state, PairState::PairedActive, "L2 must keep winning pair ETH open");
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 1);
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap()[0].symbol, "SOL");
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap()[0].order_type, OrderType::Ioc);
+    assert!(bulk_mock.placed_orders.lock().unwrap()[0].reduce_only);
+    assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 1);
+    assert_eq!(risex_mock.placed_orders.lock().unwrap()[0].symbol, "SOL");
+
+    // 4. L3 Red: BULK snapshot drops to equity=190 (190/500 = 0.38 < 0.40) -> MUST close ETH & HALT!
+    let mut bulk_snap_l3 = VenueSnapshot {
+        venue: Some(Venue::Bulk),
+        equity_usd: Some(190.0),
+        available_margin_usd: Some(20.0),
+        ..Default::default()
+    };
+    bulk_snap_l3.positions.insert("ETH".into(), 0.2);
+    *bulk_mock.snapshot_override.lock().unwrap() = Some(bulk_snap_l3);
+
+    let mut risex_snap_l3 = VenueSnapshot {
+        venue: Some(Venue::Risex),
+        equity_usd: Some(730.0),
+        available_margin_usd: Some(600.0),
+        ..Default::default()
+    };
+    risex_snap_l3.positions.insert("ETH".into(), -0.2);
+    *risex_mock.snapshot_override.lock().unwrap() = Some(risex_snap_l3);
+
+    for v in [Venue::Bulk, Venue::Risex] {
+        if let Some(b) = st.books.get_mut(&(v, "ETH".into())) {
+            b.recv_ms = now_ms + 4_000;
+        }
+    }
+
+    engine.on_tick(&st, now_ms + 4_000).await.unwrap();
+
+    assert!(engine.risk.halted, "L3 Red MUST halt engine");
+    assert_eq!(engine.positions.get(&eth_key).unwrap().state, PairState::Flat, "L3 must emergency-close ETH");
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 2);
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap()[1].symbol, "ETH");
+    assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 2);
+    assert_eq!(risex_mock.placed_orders.lock().unwrap()[1].symbol, "ETH");
+}

@@ -546,7 +546,7 @@ pub struct OrderQuery {
     pub expected_qty: f64,
 }
 
-/// Account snapshot for startup reconciliation (P1-4).
+/// Account snapshot for startup reconciliation and per-venue margin risk guards (P1-4).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VenueSnapshot {
     pub venue: Option<Venue>,
@@ -554,6 +554,12 @@ pub struct VenueSnapshot {
     pub positions: HashMap<String, f64>,
     /// Open order IDs currently resting on the venue.
     pub open_order_ids: Vec<String>,
+    /// Total account equity in USD (collateral + unrealized PnL), if reported by the venue.
+    #[serde(default)]
+    pub equity_usd: Option<f64>,
+    /// Free / available margin in USD for opening new positions, if reported by the venue.
+    #[serde(default)]
+    pub available_margin_usd: Option<f64>,
 }
 
 /// Quantizes `value` down to a multiple of `step` (if `step > 0`).

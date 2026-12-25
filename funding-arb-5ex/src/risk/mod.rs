@@ -27,6 +27,29 @@ pub enum PauseReason {
     PairReconcileRequired(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarginGuardLevel {
+    Normal,
+    /// L1 (Yellow): block new opens on this venue.
+    L1RestrictOpen,
+    /// L2 (Orange): auto-deleverage worst losing pair on this venue via concurrent dual-leg IOC.
+    L2Deleverage,
+    /// L3 (Red): emergency close ALL pairs on this venue via concurrent dual-leg IOC + halt.
+    L3EmergencyCloseHalt,
+}
+
+#[derive(Debug, Clone)]
+pub struct VenueMarginState {
+    pub initial_equity_usd: f64,
+    pub equity_usd: f64,
+    pub available_margin_usd: f64,
+    #[allow(dead_code)]
+    pub venue_notional_usd: f64,
+    #[allow(dead_code)]
+    pub updated_ms: i64,
+    pub level: MarginGuardLevel,
+}
+
 /// Independent hard risk engine.
 /// Decouples opening permission (`halted` / `pause_reasons`) from residual position management (P0-6, R3-01).
 pub struct RiskManager {
@@ -35,6 +58,7 @@ pub struct RiskManager {
     pub halted: bool,
     pub halt_reason: Option<String>,
     pub pause_reasons: HashSet<PauseReason>,
+    pub venue_margins: HashMap<Venue, VenueMarginState>,
 }
 
 impl RiskManager {
@@ -52,7 +76,108 @@ impl RiskManager {
             halted: false,
             halt_reason: None,
             pause_reasons: HashSet::new(),
+            venue_margins: HashMap::new(),
         })
+    }
+
+    /// Updates per-venue equity/margin state from a fresh account snapshot and evaluates L1/L2/L3 guard level.
+    pub fn update_venue_margin(
+        &mut self,
+        venue: Venue,
+        equity_usd: f64,
+        available_margin_usd: f64,
+        venue_notional_usd: f64,
+        now_ms: i64,
+    ) -> MarginGuardLevel {
+        let prev_initial = self
+            .venue_margins
+            .get(&venue)
+            .map(|m| m.initial_equity_usd)
+            .filter(|v| *v > 0.0);
+        let initial_equity_usd = prev_initial.unwrap_or_else(|| equity_usd.max(0.0));
+
+        let level = if !self.cfg.venue_margin_guard_enabled {
+            MarginGuardLevel::Normal
+        } else {
+            let free_ratio = if equity_usd > 1e-9 {
+                available_margin_usd / equity_usd
+            } else {
+                0.0
+            };
+            let eq_ratio = if initial_equity_usd > 1e-9 {
+                equity_usd / initial_equity_usd
+            } else {
+                1.0
+            };
+            let eff_lev = if equity_usd > 1e-9 {
+                venue_notional_usd / equity_usd
+            } else if venue_notional_usd > 1e-9 {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+            let has_pos = venue_notional_usd > 1e-6;
+
+            if eq_ratio < self.cfg.l3_equity_ratio
+                || (has_pos
+                    && (free_ratio < self.cfg.l3_min_free_margin_ratio
+                        || eff_lev > self.cfg.l3_max_effective_leverage))
+            {
+                MarginGuardLevel::L3EmergencyCloseHalt
+            } else if eq_ratio < self.cfg.l2_equity_ratio
+                || (has_pos
+                    && (free_ratio < self.cfg.l2_min_free_margin_ratio
+                        || eff_lev > self.cfg.l2_max_effective_leverage))
+            {
+                MarginGuardLevel::L2Deleverage
+            } else if free_ratio < self.cfg.l1_min_free_margin_ratio
+                || (has_pos && eff_lev > self.cfg.l1_max_effective_leverage)
+            {
+                MarginGuardLevel::L1RestrictOpen
+            } else {
+                MarginGuardLevel::Normal
+            }
+        };
+
+        self.venue_margins.insert(
+            venue,
+            VenueMarginState {
+                initial_equity_usd,
+                equity_usd,
+                available_margin_usd,
+                venue_notional_usd,
+                updated_ms: now_ms,
+                level,
+            },
+        );
+        level
+    }
+
+    /// Required free margin on each venue to safely open `notional_usd` at `pre_open_safe_leverage` with buffer.
+    pub fn required_open_margin_usd(&self, notional_usd: f64) -> f64 {
+        let safe_lev = self.cfg.pre_open_safe_leverage.max(1.0);
+        let buf = self.cfg.pre_open_margin_buffer.max(1.0);
+        (notional_usd / safe_lev) * buf
+    }
+
+    /// Maximum single-leg notional allowed by both venues' latest `available_margin_usd` snapshots.
+    /// Returns `f64::INFINITY` if margin guard is disabled or neither venue has reported margin yet.
+    pub fn max_open_notional_for_margin(&self, long_venue: Venue, short_venue: Venue) -> f64 {
+        if !self.cfg.venue_margin_guard_enabled {
+            return f64::INFINITY;
+        }
+        let safe_lev = self.cfg.pre_open_safe_leverage.max(1.0);
+        let buf = self.cfg.pre_open_margin_buffer.max(1.0);
+        let mut cap = f64::INFINITY;
+        for v in [long_venue, short_venue] {
+            if let Some(vm) = self.venue_margins.get(&v) {
+                if vm.level != MarginGuardLevel::Normal {
+                    return 0.0;
+                }
+                cap = cap.min((vm.available_margin_usd / buf) * safe_lev);
+            }
+        }
+        cap.max(0.0)
     }
 
     pub fn update_equity(&mut self, now_secs: i64, equity_usd: f64) -> Result<Option<String>> {
@@ -215,6 +340,26 @@ impl RiskManager {
         let short_v = by_venue.get(&opp.short_venue).copied().unwrap_or(0.0);
         if short_v + opp.recommended_notional_usd > self.cfg.max_venue_notional_usd {
             return RiskDecision::Reject(format!("venue_notional_cap_{}", opp.short_venue));
+        }
+
+        if self.cfg.venue_margin_guard_enabled {
+            let req_margin = self.required_open_margin_usd(opp.recommended_notional_usd);
+            for v in [opp.long_venue, opp.short_venue] {
+                if let Some(vm) = self.venue_margins.get(&v) {
+                    if vm.level != MarginGuardLevel::Normal {
+                        return RiskDecision::Reject(format!(
+                            "venue_margin_guard_{:?}_{}",
+                            vm.level, v
+                        ));
+                    }
+                    if vm.available_margin_usd + 1e-6 < req_margin {
+                        return RiskDecision::Reject(format!(
+                            "insufficient_available_margin_{} (avail={:.2} < req={:.2})",
+                            v, vm.available_margin_usd, req_margin
+                        ));
+                    }
+                }
+            }
         }
 
         RiskDecision::Allow

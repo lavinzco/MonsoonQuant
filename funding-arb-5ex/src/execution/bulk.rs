@@ -80,6 +80,24 @@ impl BulkExecutor {
             venue: Some(Venue::Bulk),
             ..Default::default()
         };
+        let equity = value_to_f64(full.pointer("/margin/totalBalance"))
+            .or_else(|| value_to_f64(full.pointer("/margin/equity")))
+            .or_else(|| value_to_f64(full.get("equity")))
+            .or_else(|| value_to_f64(full.get("totalBalance")))
+            .or_else(|| value_to_f64(full.get("accountValue")));
+        let margin_used = value_to_f64(full.pointer("/margin/marginUsed"))
+            .or_else(|| value_to_f64(full.get("marginUsed")));
+        let avail = value_to_f64(full.pointer("/margin/availableBalance"))
+            .or_else(|| value_to_f64(full.pointer("/margin/availableMargin")))
+            .or_else(|| value_to_f64(full.get("availableBalance")))
+            .or_else(|| value_to_f64(full.get("availableMargin")))
+            .or_else(|| value_to_f64(full.get("freeCollateral")))
+            .or_else(|| match (equity, margin_used) {
+                (Some(eq), Some(used)) => Some((eq - used).max(0.0)),
+                _ => None,
+            });
+        snap.equity_usd = equity;
+        snap.available_margin_usd = avail;
         for p in positions {
             let Some(sym) = p.get("symbol").and_then(Value::as_str) else {
                 continue;

@@ -137,6 +137,19 @@ impl EntropyExecutor {
             venue: Some(Venue::EntropyHl),
             ..Default::default()
         };
+        let equity = hl_value_to_f64(ch_state.pointer("/marginSummary/accountValue"))
+            .or_else(|| hl_value_to_f64(ch_state.pointer("/crossMarginSummary/accountValue")));
+        let total_margin_used = hl_value_to_f64(ch_state.pointer("/marginSummary/totalMarginUsed"))
+            .or_else(|| hl_value_to_f64(ch_state.pointer("/crossMarginSummary/totalMarginUsed")));
+        let avail = hl_value_to_f64(ch_state.get("withdrawable")).or_else(|| {
+            match (equity, total_margin_used) {
+                (Some(eq), Some(used)) => Some((eq - used).max(0.0)),
+                (Some(eq), None) => Some(eq),
+                _ => None,
+            }
+        });
+        snap.equity_usd = equity;
+        snap.available_margin_usd = avail;
         for item in asset_positions {
             let pos = item.get("position").unwrap_or(item);
             let Some(coin) = pos.get("coin").and_then(Value::as_str) else {

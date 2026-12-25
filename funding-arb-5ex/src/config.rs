@@ -66,6 +66,39 @@ fn default_fast_exit_apr_pct() -> f64 {
 fn default_fast_exit_confirm_ticks() -> u32 {
     60
 }
+fn default_pre_open_safe_leverage() -> f64 {
+    4.0
+}
+fn default_pre_open_margin_buffer() -> f64 {
+    1.3
+}
+fn default_l1_min_free_margin_ratio() -> f64 {
+    0.35
+}
+fn default_l1_max_effective_leverage() -> f64 {
+    4.2
+}
+fn default_l2_equity_ratio() -> f64 {
+    0.56
+}
+fn default_l2_min_free_margin_ratio() -> f64 {
+    0.20
+}
+fn default_l2_max_effective_leverage() -> f64 {
+    6.0
+}
+fn default_l3_equity_ratio() -> f64 {
+    0.40
+}
+fn default_l3_min_free_margin_ratio() -> f64 {
+    0.10
+}
+fn default_l3_max_effective_leverage() -> f64 {
+    8.0
+}
+fn default_margin_poll_interval_ms() -> i64 {
+    15_000
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyConfig {
@@ -117,6 +150,38 @@ pub struct RiskConfig {
     pub hourly_stop_loss_usd: f64,
     pub daily_stop_loss_usd: f64,
     pub max_basis_jump_bps: f64,
+    /// Enable per-venue margin guard (L1 restrict-open, L2 auto-deleverage, L3 emergency close + halt)
+    /// and pre-open dual-venue available-margin gate.
+    #[serde(default = "default_true")]
+    pub venue_margin_guard_enabled: bool,
+    /// Safe leverage divisor used for pre-open required margin check (default 4.0x for 5x accounts).
+    #[serde(default = "default_pre_open_safe_leverage")]
+    pub pre_open_safe_leverage: f64,
+    /// Safety buffer multiplier on pre-open required margin (default 1.3x).
+    #[serde(default = "default_pre_open_margin_buffer")]
+    pub pre_open_margin_buffer: f64,
+    /// L1 (Yellow): block new opens on a venue when free_margin/equity < ratio or effective leverage > max.
+    #[serde(default = "default_l1_min_free_margin_ratio")]
+    pub l1_min_free_margin_ratio: f64,
+    #[serde(default = "default_l1_max_effective_leverage")]
+    pub l1_max_effective_leverage: f64,
+    /// L2 (Orange): auto-deleverage worst losing pair on a venue via concurrent dual-leg IOC.
+    #[serde(default = "default_l2_equity_ratio")]
+    pub l2_equity_ratio: f64,
+    #[serde(default = "default_l2_min_free_margin_ratio")]
+    pub l2_min_free_margin_ratio: f64,
+    #[serde(default = "default_l2_max_effective_leverage")]
+    pub l2_max_effective_leverage: f64,
+    /// L3 (Red): emergency close ALL pairs on a venue via concurrent dual-leg IOC + halt.
+    #[serde(default = "default_l3_equity_ratio")]
+    pub l3_equity_ratio: f64,
+    #[serde(default = "default_l3_min_free_margin_ratio")]
+    pub l3_min_free_margin_ratio: f64,
+    #[serde(default = "default_l3_max_effective_leverage")]
+    pub l3_max_effective_leverage: f64,
+    /// Periodic live account snapshot refresh interval (ms) while positions are open.
+    #[serde(default = "default_margin_poll_interval_ms")]
+    pub margin_poll_interval_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

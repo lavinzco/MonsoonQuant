@@ -1,7 +1,7 @@
 use crate::config::Arb5Config;
 use crate::execution::ExecutionRouter;
 use crate::marketdata::MarketState;
-use crate::risk::{PauseReason, RiskDecision, RiskManager};
+use crate::risk::{MarginGuardLevel, PauseReason, RiskDecision, RiskManager};
 use crate::storage::LedgerStore;
 use crate::strategy::scanner::OpportunityScanner;
 use crate::types::{
@@ -302,6 +302,42 @@ impl Arb5Engine {
             match res {
                 Ok(snap) => {
                     self.risk.clear_venue_account_pause_reasons(venue);
+
+                    if let Some(equity) = snap.equity_usd {
+                        let avail = snap.available_margin_usd.unwrap_or(equity);
+                        let venue_notional: f64 = self
+                            .positions
+                            .values()
+                            .filter(|p| p.state != PairState::Flat)
+                            .map(|p| {
+                                let mut n = 0.0;
+                                if p.long_venue == venue {
+                                    n += p.long_qty * p.long_entry_px;
+                                }
+                                if p.short_venue == venue {
+                                    n += p.short_qty * p.short_entry_px;
+                                }
+                                n
+                            })
+                            .sum();
+                        let level = self.risk.update_venue_margin(
+                            venue,
+                            equity,
+                            avail,
+                            venue_notional,
+                            now_ms,
+                        );
+                        if level != MarginGuardLevel::Normal {
+                            warn!(
+                                %venue,
+                                ?level,
+                                equity,
+                                avail,
+                                venue_notional,
+                                "per-venue margin guard elevated"
+                            );
+                        }
+                    }
 
                     let mut all_syms: HashSet<String> = snap.positions.keys().cloned().collect();
                     for p in self.positions.values().filter(|p| p.state != PairState::Flat) {
@@ -980,6 +1016,158 @@ impl Arb5Engine {
         }
     }
 
+    /// Computes unrealized PnL (USD) of `pos` specifically on `venue` using live mark/mid price.
+    fn leg_unrealized_pnl_on_venue(pos: &PairPosition, venue: Venue, state: &MarketState) -> f64 {
+        let mut pnl = 0.0;
+        if pos.long_venue == venue && pos.long_qty > 1e-9 {
+            let mid = state
+                .books
+                .get(&(pos.long_venue, pos.symbol.clone()))
+                .map(|b| b.mid)
+                .filter(|p| *p > 0.0)
+                .unwrap_or(pos.long_entry_px);
+            pnl += (mid - pos.long_entry_px) * pos.long_qty;
+        }
+        if pos.short_venue == venue && pos.short_qty > 1e-9 {
+            let mid = state
+                .books
+                .get(&(pos.short_venue, pos.symbol.clone()))
+                .map(|b| b.mid)
+                .filter(|p| *p > 0.0)
+                .unwrap_or(pos.short_entry_px);
+            pnl += (pos.short_entry_px - mid) * pos.short_qty;
+        }
+        pnl
+    }
+
+    /// Enforces per-venue L2 (auto-deleverage worst losing pair via concurrent dual-leg IOC)
+    /// and L3 (emergency close ALL pairs on that venue via concurrent dual-leg IOC + halt).
+    async fn enforce_venue_margin_guards(
+        &mut self,
+        state: &MarketState,
+        now_ms: i64,
+    ) -> Result<()> {
+        let stressed: Vec<(Venue, MarginGuardLevel, f64, f64)> = self
+            .risk
+            .venue_margins
+            .iter()
+            .filter(|(_, vm)| {
+                matches!(
+                    vm.level,
+                    MarginGuardLevel::L2Deleverage | MarginGuardLevel::L3EmergencyCloseHalt
+                )
+            })
+            .map(|(v, vm)| (*v, vm.level, vm.equity_usd, vm.available_margin_usd))
+            .collect();
+
+        for (venue, level, equity, avail) in stressed {
+            match level {
+                MarginGuardLevel::L3EmergencyCloseHalt => {
+                    let reason = format!(
+                        "venue_margin_L3_{venue}(equity={equity:.2},avail={avail:.2})"
+                    );
+                    if !self.risk.halted {
+                        self.risk.halted = true;
+                        self.risk.halt_reason = Some(reason.clone());
+                    }
+                    error!(%venue, equity, avail, "VENUE MARGIN L3 RED — emergency concurrent close all pairs & halt");
+                    let _ = self
+                        .ledger
+                        .record_risk_event(now_ms, "VENUE_MARGIN_L3_EMERGENCY", &reason);
+
+                    let keys: Vec<String> = self
+                        .positions
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.state != PairState::Flat
+                                && (p.long_venue == venue || p.short_venue == venue)
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in keys {
+                        let Some(mut pos) = self.positions.get(&key).cloned() else {
+                            continue;
+                        };
+                        if pos.active_maker_order.is_some() {
+                            self.request_cancel_maker(&mut pos, now_ms).await;
+                        }
+                        if pos.active_maker_order.is_none() {
+                            pos.state = PairState::Closing;
+                            self.close_pair_legs(&mut pos, state, now_ms).await?;
+                        }
+                        Self::recompute_pair_state(&mut pos, now_ms);
+                        self.positions.insert(key, pos.clone());
+                        self.persist_atomic_or_halt(&pos, None, now_ms);
+                    }
+                }
+                MarginGuardLevel::L2Deleverage => {
+                    let already_closing = self.positions.values().any(|p| {
+                        p.state == PairState::Closing
+                            && (p.long_venue == venue || p.short_venue == venue)
+                    });
+                    if already_closing {
+                        continue;
+                    }
+                    // Pick the PairedActive pair with the worst unrealized PnL on `venue`
+                    // (tie-breaker: largest notional on `venue`).
+                    let worst = self
+                        .positions
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.state == PairState::PairedActive
+                                && (p.long_venue == venue || p.short_venue == venue)
+                        })
+                        .map(|(k, p)| {
+                            let pnl = Self::leg_unrealized_pnl_on_venue(p, venue, state);
+                            let notional = if p.long_venue == venue {
+                                p.long_qty * p.long_entry_px
+                            } else {
+                                p.short_qty * p.short_entry_px
+                            };
+                            (k.clone(), pnl, notional)
+                        })
+                        .min_by(|a, b| {
+                            a.1.partial_cmp(&b.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| {
+                                    b.2.partial_cmp(&a.2)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                        });
+
+                    if let Some((key, leg_pnl, _)) = worst {
+                        if let Some(mut pos) = self.positions.get(&key).cloned() {
+                            warn!(
+                                %venue,
+                                pair_id = %pos.pair_id,
+                                symbol = %pos.symbol,
+                                leg_pnl,
+                                equity,
+                                avail,
+                                "VENUE MARGIN L2 ORANGE — auto-deleveraging worst losing pair via concurrent dual-leg IOC"
+                            );
+                            let _ = self.ledger.record_risk_event(
+                                now_ms,
+                                "VENUE_MARGIN_L2_DELEVERAGE",
+                                &format!(
+                                    "venue={venue} pair={} sym={} leg_pnl={leg_pnl:.2} equity={equity:.2} avail={avail:.2}",
+                                    pos.pair_id, pos.symbol
+                                ),
+                            );
+                            pos.state = PairState::Closing;
+                            self.close_pair_legs(&mut pos, state, now_ms).await?;
+                            Self::recompute_pair_state(&mut pos, now_ms);
+                            self.positions.insert(key, pos.clone());
+                            self.persist_atomic_or_halt(&pos, None, now_ms);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Main periodic strategy evaluation tick.
     pub async fn on_tick(&mut self, state: &MarketState, now_ms: i64) -> Result<()> {
         self.router.on_market_tick(state);
@@ -1001,11 +1189,23 @@ impl Arb5Engine {
             self.on_venue_disconnect(None, &reason, now_ms).await;
         }
 
-        // 2. Round 4 static check: Rate-limited periodic account snapshot re-check when account-level pause is active
-        if self.risk.has_account_pause_reasons()
-            && (now_ms - self.last_snapshot_reconcile_ms >= self.snapshot_reconcile_interval_ms)
-        {
+        // 2. Periodic account snapshot refresh:
+        //    - When account-level pause is active (Round 4 static check), OR
+        //    - When venue margin guard is enabled in live mode with active positions.
+        let has_active_positions = self.positions.values().any(|p| p.state != PairState::Flat);
+        let need_pause_recheck = self.risk.has_account_pause_reasons()
+            && (now_ms - self.last_snapshot_reconcile_ms >= self.snapshot_reconcile_interval_ms);
+        let need_margin_poll = self.cfg.risk.venue_margin_guard_enabled
+            && self.router.is_live()
+            && has_active_positions
+            && (now_ms - self.last_snapshot_reconcile_ms >= self.cfg.risk.margin_poll_interval_ms);
+        if need_pause_recheck || need_margin_poll {
             self.reconcile_account_snapshots(now_ms).await;
+        }
+
+        // 2.5. Enforce per-venue L2 (auto-deleverage worst losing pair) & L3 (emergency close all + halt)
+        if self.cfg.risk.venue_margin_guard_enabled {
+            self.enforce_venue_margin_guards(state, now_ms).await?;
         }
 
         // 3. ALWAYS manage existing positions
@@ -1089,7 +1289,13 @@ impl Arb5Engine {
             .max(short_fund.map(|f| f.min_notional).unwrap_or(0.0));
 
         let unhedged_budget = self.risk.remaining_unhedged_budget_usd(&self.positions, state);
-        let capped_notional = opp.recommended_notional_usd.min(unhedged_budget);
+        let margin_budget = self
+            .risk
+            .max_open_notional_for_margin(opp.long_venue, opp.short_venue);
+        let capped_notional = opp
+            .recommended_notional_usd
+            .min(unhedged_budget)
+            .min(margin_budget);
         let ref_mid = (opp.long_mid + opp.short_mid) * 0.5;
         let common_step = common_step_size(long_step, short_step);
         let qty = quantize_floor(capped_notional / ref_mid, common_step);
