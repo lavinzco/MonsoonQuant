@@ -186,13 +186,15 @@ class SymState:
 class LighterLiveClient:
     """Thin wrapper around official `lighter.SignerClient` matching `qfex_lighter_0fee_arb.py`."""
 
-    def __init__(self) -> None:
+    def __init__(self, initial_poll_delay_s: float = 0.35, poll_interval_s: float = 0.40) -> None:
         import lighter  # type: ignore
 
         self.base_url = os.environ.get("LIGHTER_BASE_URL", LIGHTER_BASE_URL)
         self.account_index = int(os.environ["LIGHTER_ACCOUNT_INDEX"])
         self.api_key_index = int(os.environ["LIGHTER_API_KEY_INDEX"])
         private_key = os.environ["LIGHTER_API_PRIVATE_KEY"]
+        self.initial_poll_delay_s = initial_poll_delay_s
+        self.poll_interval_s = poll_interval_s
         self.client = lighter.SignerClient(
             url=self.base_url,
             account_index=self.account_index,
@@ -283,8 +285,8 @@ class LighterLiveClient:
                 return "REJECTED", D0, 0.0, submit_rtt_ms, f"code={code},err={err}"
             return "UNKNOWN", D0, 0.0, submit_rtt_ms, f"unconfirmed:code={code},err={err}"
 
-        # Wait 350ms for Lighter Standard 300ms taker execution buffer, then poll gently (max 5 polls)
-        await asyncio.sleep(0.35)
+        # Standard: wait 350ms (300ms taker buffer); Premium: wait 60ms (0ms taker delay)
+        await asyncio.sleep(self.initial_poll_delay_s)
         for _ in range(5):
             token = self._auth_token()
             if token:
@@ -310,7 +312,7 @@ class LighterLiveClient:
                                 return "CANCELED", D0, 0.0, submit_rtt_ms, f"inactive:{st_raw}"
                 except Exception:
                     pass
-            await asyncio.sleep(0.40)
+            await asyncio.sleep(self.poll_interval_s)
 
         return "UNKNOWN", D0, 0.0, submit_rtt_ms, "poll_timeout"
 
@@ -368,6 +370,10 @@ class BinanceLighterLeadLag:
         self.rtt_cnt = 0
         self.mtm_sum = [0.0, 0.0, 0.0, 0.0]
         self.mtm_cnt = [0, 0, 0, 0]
+        self.miss_mtm_sum = [0.0, 0.0, 0.0, 0.0]
+        self.miss_mtm_cnt = [0, 0, 0, 0]
+        self.gross_pnl_usd = 0.0
+        self.total_fee_usd = 0.0
         self.realized_pnl_usd = 0.0
 
         self.log_path = Path(args.log_path)
@@ -428,6 +434,24 @@ class BinanceLighterLeadLag:
                 st.active_pos = ActivePos(side=side, qty=f_qty, entry_px=fill_px, opened_mono=time.monotonic())
             else:
                 self.misses += 1
+                # Reconcile UNKNOWN entry timeouts so a filled order is never orphaned
+                if self.is_live and self.live_client is not None and status == "UNKNOWN":
+                    await asyncio.sleep(0.5)
+                    positions = await self.live_client.fetch_positions()
+                    if positions is not None:
+                        live_pos = positions.get(st.market.market_id, D0)
+                        if abs(live_pos) >= st.market.lot_size_dec:
+                            rec_side = "BUY" if live_pos > D0 else "SELL"
+                            st.active_pos = ActivePos(
+                                side=rec_side, qty=abs(live_pos), entry_px=bbo_px, opened_mono=time.monotonic()
+                            )
+                            self.hits += 1
+                            self.misses = max(0, self.misses - 1)
+                            hit = True
+                            logging.warning(
+                                "RECONCILED UNKNOWN ENTRY %s %s qty=%s via AccountApi",
+                                st.market.symbol, rec_side, abs(live_pos),
+                            )
 
             st.pending_mtm.append(
                 PendingMtm(
@@ -479,19 +503,25 @@ class BinanceLighterLeadLag:
                 )
                 if status == "FILLED" and f_qty > D0:
                     sign = 1.0 if pos.side == "BUY" else -1.0
-                    pnl = sign * (avg_px - pos.entry_px) * float(f_qty)
-                    self.realized_pnl_usd += pnl
+                    gross_pnl = sign * (avg_px - pos.entry_px) * float(f_qty)
+                    fee_rate = self.args.taker_fee_bps * 1e-4
+                    fee_usd = (pos.entry_px + avg_px) * float(f_qty) * fee_rate
+                    net_pnl = gross_pnl - fee_usd
+                    self.gross_pnl_usd += gross_pnl
+                    self.total_fee_usd += fee_usd
+                    self.realized_pnl_usd += net_pnl
                     rem = pos.qty - f_qty
                     st.active_pos = ActivePos(pos.side, rem, pos.entry_px, pos.opened_mono) if rem >= st.market.lot_size_dec else None
                     logging.info(
-                        "EXIT %s %s (%s) qty=%s exit_px=%.5f pnl=$%+.4f rtt=%.1fms",
-                        st.market.symbol, exit_side, reason, f_qty, avg_px, pnl, rtt_ms,
+                        "EXIT %s %s (%s) qty=%s exit_px=%.5f gross=$%+.4f fee=$%.4f net=$%+.4f rtt=%.1fms",
+                        st.market.symbol, exit_side, reason, f_qty, avg_px, gross_pnl, fee_usd, net_pnl, rtt_ms,
                     )
                     self._log_jsonl({
                         "ev": "exit_fill", "ts_ms": now_ms(), "symbol": st.market.symbol,
                         "reason": reason, "exit_side": exit_side, "qty": float(f_qty),
-                        "entry_px": pos.entry_px, "exit_px": avg_px, "pnl_usd": round(pnl, 6),
-                        "rtt_ms": round(rtt_ms, 2), "detail": detail,
+                        "entry_px": pos.entry_px, "exit_px": avg_px,
+                        "gross_pnl_usd": round(gross_pnl, 6), "fee_usd": round(fee_usd, 6),
+                        "pnl_usd": round(net_pnl, 6), "rtt_ms": round(rtt_ms, 2), "detail": detail,
                     })
                     if self.realized_pnl_usd <= -self.args.daily_loss_limit:
                         self._trigger_hard_stop("daily_loss_limit")
@@ -566,9 +596,11 @@ class BinanceLighterLeadLag:
         sell_edge = (bid - implied) / bid * 1e4
 
         if jump_bps >= self.args.jump_bps and buy_edge >= self.args.min_edge_bps and (ask * ask_sz) >= self.args.order_usd:
+            st.in_flight = True
             st.last_fire_mono = now_mono
             asyncio.create_task(self._fire_ioc(st, "BUY", jump_bps, buy_edge, ask))
         elif jump_bps <= -self.args.jump_bps and sell_edge >= self.args.min_edge_bps and (bid * bid_sz) >= self.args.order_usd:
+            st.in_flight = True
             st.last_fire_mono = now_mono
             asyncio.create_task(self._fire_ioc(st, "SELL", jump_bps, sell_edge, bid))
 
@@ -601,6 +633,9 @@ class BinanceLighterLeadLag:
                     if pm.hit:
                         self.mtm_sum[i] += mtm
                         self.mtm_cnt[i] += 1
+                    else:
+                        self.miss_mtm_sum[i] += mtm
+                        self.miss_mtm_cnt[i] += 1
         while st.pending_mtm and st.pending_mtm[0].done[3]:
             done = st.pending_mtm.popleft()
             self._log_jsonl({
@@ -702,7 +737,7 @@ class BinanceLighterLeadLag:
                 elif upnl_bps >= self.args.take_profit_bps:
                     asyncio.create_task(self._unwind_pos(st, "take_profit", bbo))
                 elif held_s >= self.args.exit_hold_secs:
-                    asyncio.create_task(self._unwind_pos(st, "timeout_10s", bbo))
+                    asyncio.create_task(self._unwind_pos(st, f"timeout_{self.args.exit_hold_secs:g}s", bbo))
 
             if now_mono - last_summary >= 60.0:
                 last_summary = now_mono
@@ -711,23 +746,33 @@ class BinanceLighterLeadLag:
                 hit_pct = (100.0 * self.hits / self.triggers) if self.triggers else 0.0
                 avg_rtt = (self.rtt_sum / self.rtt_cnt) if self.rtt_cnt else 0.0
                 m = lambda i: (self.mtm_sum[i] / self.mtm_cnt[i]) if self.mtm_cnt[i] else 0.0
+                mm = lambda i: (self.miss_mtm_sum[i] / self.miss_mtm_cnt[i]) if self.miss_mtm_cnt[i] else 0.0
                 logging.info(
-                    "60s Summary | mode=%s ready=%d/%d open=%d triggers=%d hits=%d (%.1f%%) avg_rtt=%.1fms "
-                    "mtm(1/5/10/30s)=%+.2f/%+.2f/%+.2f/%+.2fbp pnl=$%+.4f",
-                    self.args.mode.upper(), ready, len(self.states), open_p, self.triggers, self.hits,
-                    hit_pct, avg_rtt, m(0), m(1), m(2), m(3), self.realized_pnl_usd,
+                    "60s Summary | mode=%s tier=%s ready=%d/%d open=%d triggers=%d hits=%d (%.1f%%) avg_rtt=%.1fms "
+                    "hit_mk(1/5/10s)=%+.2f/%+.2f/%+.2fbp miss_mk(1/5s)=%+.2f/%+.2fbp gross=$%+.4f fee=$%.4f net=$%+.4f",
+                    self.args.mode.upper(), self.args.account_tier.upper(), ready, len(self.states), open_p,
+                    self.triggers, self.hits, hit_pct, avg_rtt, m(0), m(1), m(2), mm(0), mm(1),
+                    self.gross_pnl_usd, self.total_fee_usd, self.realized_pnl_usd,
                 )
 
     async def run(self) -> None:
         if self.is_live:
-            self.live_client = LighterLiveClient()
+            is_prem = self.args.account_tier == "premium"
+            self.live_client = LighterLiveClient(
+                initial_poll_delay_s=0.06 if is_prem else 0.35,
+                poll_interval_s=0.25 if is_prem else 0.40,
+            )
             positions = await self.live_client.fetch_positions()
             if positions is not None:
                 for sym, st in self.states.items():
                     p = positions.get(st.market.market_id, D0)
                     if abs(p) >= st.market.lot_size_dec:
                         raise RuntimeError(f"Refusing to start with non-zero Lighter {sym} position: {p}")
-            logging.warning("LIVE MAINNET ENABLED on Lighter (0-Fee Taker) | symbols=%s", list(self.states.keys()))
+            logging.warning(
+                "LIVE MAINNET ENABLED on Lighter (%s, taker_fee=%.2fbp) | symbols=%s jump=%.1fbp edge=%.1fbp",
+                self.args.account_tier.upper(), self.args.taker_fee_bps, list(self.states.keys()),
+                self.args.jump_bps, self.args.min_edge_bps,
+            )
 
         tasks = [
             asyncio.create_task(self._run_binance_ws(), name="binance_ws"),
@@ -757,27 +802,37 @@ def run_self_test() -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="binance_usdm -> Lighter 0-Fee Multi-Symbol Lead-Lag IOC Engine")
+    p = argparse.ArgumentParser(description="binance_usdm -> Lighter Multi-Symbol Lead-Lag IOC Engine")
     p.add_argument("--mode", choices=("shadow", "live"), default="shadow")
     p.add_argument("--confirm-mainnet", action="store_true")
+    p.add_argument("--account-tier", choices=("standard", "premium"), default="standard")
+    p.add_argument("--taker-fee-bps", type=float, default=None, help="Override taker fee bps (default: 0.0 standard, 2.0 premium)")
     p.add_argument("--symbols", default=DEFAULT_SYMBOLS)
     p.add_argument("--order-usd", type=float, default=50.0)
     p.add_argument("--max-open-positions", type=int, default=2)
-    p.add_argument("--jump-bps", type=float, default=4.0)
-    p.add_argument("--min-edge-bps", type=float, default=4.0)
+    p.add_argument("--jump-bps", type=float, default=None, help="Default: 4.0 standard, 5.5 premium")
+    p.add_argument("--min-edge-bps", type=float, default=None, help="Default: 4.0 standard, 6.0 premium")
     p.add_argument("--entry-slip-bps", type=float, default=2.0)
     p.add_argument("--basis-ema-secs", type=float, default=60.0)
     p.add_argument("--warmup-secs", type=float, default=15.0)
     p.add_argument("--cooldown-ms", type=float, default=3000.0)
     p.add_argument("--exit-hold-secs", type=float, default=5.0)
-    p.add_argument("--take-profit-bps", type=float, default=8.0)
+    p.add_argument("--take-profit-bps", type=float, default=10.0)
     p.add_argument("--stop-loss-bps", type=float, default=12.0)
     p.add_argument("--daily-loss-limit", type=float, default=8.0)
     p.add_argument("--duration", type=float, default=0.0)
     p.add_argument("--log-path", default="logs/lighter_leadlag.jsonl")
     p.add_argument("--hard-stop-file", default="logs/lighter_leadlag_hard_stop.json")
     p.add_argument("--self-test", action="store_true")
-    return p.parse_args()
+    args = p.parse_args()
+    is_prem = args.account_tier == "premium"
+    if args.taker_fee_bps is None:
+        args.taker_fee_bps = 2.0 if is_prem else 0.0
+    if args.jump_bps is None:
+        args.jump_bps = 5.5 if is_prem else 4.0
+    if args.min_edge_bps is None:
+        args.min_edge_bps = 6.0 if is_prem else 4.0
+    return args
 
 
 async def async_main(args: argparse.Namespace) -> int:
