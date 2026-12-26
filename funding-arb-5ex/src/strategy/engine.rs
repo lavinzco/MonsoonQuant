@@ -33,6 +33,8 @@ pub struct Arb5Engine {
     stale_hedge_deferred: HashSet<String>,
     /// Cooldown map preventing immediate open->hedge-reject->flatten churn loops (R4-03).
     pair_cooldown_until_ms: HashMap<String, i64>,
+    /// Last slice submission timestamp per pair key for small-slice Maker scale-in cooldown.
+    pair_last_scale_in_ms: HashMap<String, i64>,
     /// Rate-limited periodic account snapshot re-check timestamp & interval (Round 4 static check).
     last_snapshot_reconcile_ms: i64,
     pub snapshot_reconcile_interval_ms: i64,
@@ -58,6 +60,7 @@ impl Arb5Engine {
             unhedged_alerted_pairs: HashSet::new(),
             stale_hedge_deferred: HashSet::new(),
             pair_cooldown_until_ms: HashMap::new(),
+            pair_last_scale_in_ms: HashMap::new(),
             last_snapshot_reconcile_ms: 0,
             snapshot_reconcile_interval_ms: 15_000,
             last_paper_funding_hour: None,
@@ -157,6 +160,11 @@ impl Arb5Engine {
         if pos.unhedged_qty() <= 1e-6 {
             pos.state = PairState::PairedActive;
             pos.unhedged_since_ms = None;
+            let live_notional =
+                (pos.long_qty * pos.long_entry_px).max(pos.short_qty * pos.short_entry_px);
+            if live_notional > 0.0 {
+                pos.target_notional_usd = live_notional;
+            }
         } else {
             pos.state = PairState::HedgingTaker;
             pos.unhedged_since_ms.get_or_insert(now_ms);
@@ -1225,14 +1233,76 @@ impl Arb5Engine {
                     continue;
                 }
             }
-            if let Some(existing) = self.positions.get(&key) {
+            let existing_snap = self.positions.get(&key).cloned();
+            if let Some(existing) = existing_snap {
                 if existing.state != PairState::Flat {
+                    // Small-slice Maker scale-in for already-hedged `PairedActive` pairs
+                    let last_slice_ms = self
+                        .pair_last_scale_in_ms
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(existing.opened_ms);
+                    if self.cfg.strategy.scale_in_enabled
+                        && self.cfg.strategy.execution_mode == ExecutionMode::MakerTaker
+                        && existing.state == PairState::PairedActive
+                        && existing.active_maker_order.is_none()
+                        && existing.pending_orders.is_empty()
+                        && existing.unhedged_qty() <= 1e-6
+                        && (now_ms - last_slice_ms >= self.cfg.strategy.scale_in_cooldown_ms)
+                    {
+                        let ref_mid = (opp.long_mid + opp.short_mid) * 0.5;
+                        let cur_notional = existing.long_qty.max(existing.short_qty) * ref_mid;
+                        let pair_target = opp
+                            .recommended_notional_usd
+                            .min(self.cfg.risk.max_pair_notional_usd);
+                        let remaining = pair_target - cur_notional;
+                        let slice_cap = if self.cfg.strategy.maker_slice_notional_usd > 0.0 {
+                            self.cfg.strategy.maker_slice_notional_usd
+                        } else {
+                            self.cfg.risk.max_unhedged_usd
+                        };
+                        let unhedged_budget =
+                            self.risk.remaining_unhedged_budget_usd(&self.positions, state);
+                        let margin_budget = self
+                            .risk
+                            .max_open_notional_for_margin(opp.long_venue, opp.short_venue);
+                        let add_notional = remaining
+                            .min(slice_cap)
+                            .min(unhedged_budget)
+                            .min(margin_budget);
+                        if add_notional >= 10.0 {
+                            match self.risk.check_scale_in(
+                                &existing,
+                                &opp,
+                                add_notional,
+                                &self.positions,
+                                state,
+                            ) {
+                                RiskDecision::Allow => {
+                                    self.scale_in_pair(&key, &opp, add_notional, state, now_ms)
+                                        .await?;
+                                }
+                                RiskDecision::Reject(reason) => {
+                                    tracing::debug!(pair = %key, %reason, "risk rejected scale-in slice");
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
             }
-            match self.risk.check_open(&opp, &self.positions, state) {
+            let mut open_opp = opp.clone();
+            if self.cfg.strategy.scale_in_enabled
+                && self.cfg.strategy.execution_mode == ExecutionMode::MakerTaker
+                && self.cfg.strategy.maker_slice_notional_usd > 0.0
+            {
+                open_opp.recommended_notional_usd = open_opp
+                    .recommended_notional_usd
+                    .min(self.cfg.strategy.maker_slice_notional_usd);
+            }
+            match self.risk.check_open(&open_opp, &self.positions, state) {
                 RiskDecision::Allow => {
-                    self.open_pair(&opp, state, now_ms).await?;
+                    self.open_pair(&open_opp, state, now_ms).await?;
                 }
                 RiskDecision::Reject(reason) => {
                     tracing::debug!(pair = %key, %reason, "risk rejected opportunity");
@@ -1550,6 +1620,7 @@ impl Arb5Engine {
         }
 
         if pos.state != PairState::Flat || !pos.is_confirmed_flat() {
+            self.pair_last_scale_in_ms.insert(key.clone(), now_ms);
             info!(
                 pair_id = %pos.pair_id,
                 symbol = %pos.symbol,
@@ -1565,6 +1636,259 @@ impl Arb5Engine {
             self.positions.insert(key, pos.clone());
             self.persist_atomic_or_halt(&pos, None, now_ms);
         }
+        Ok(())
+    }
+
+    /// Places a small passive ALO Maker slice to incrementally scale up an existing `PairedActive` pair.
+    /// On fill, hedges only the new slice via `execute_taker_leg`; on cancel/reject, cleanly returns
+    /// to `PairedActive` without disturbing existing hedged legs.
+    async fn scale_in_pair(
+        &mut self,
+        key: &str,
+        opp: &Opportunity,
+        add_notional_usd: f64,
+        state: &MarketState,
+        now_ms: i64,
+    ) -> Result<()> {
+        if !self.router.has_venue(opp.long_venue) || !self.router.has_venue(opp.short_venue) {
+            return Ok(());
+        }
+        let Some(mut pos) = self.positions.get(key).cloned() else {
+            return Ok(());
+        };
+        if pos.state != PairState::PairedActive
+            || pos.active_maker_order.is_some()
+            || !pos.pending_orders.is_empty()
+            || pos.unhedged_qty() > 1e-6
+        {
+            return Ok(());
+        }
+
+        let long_book = match state.fresh_book(
+            opp.long_venue,
+            &opp.symbol,
+            now_ms,
+            self.cfg.transport.stale_book_ms,
+        ) {
+            Some(b) => b,
+            None => return Ok(()),
+        };
+        let short_book = match state.fresh_book(
+            opp.short_venue,
+            &opp.symbol,
+            now_ms,
+            self.cfg.transport.stale_book_ms,
+        ) {
+            Some(b) => b,
+            None => return Ok(()),
+        };
+        let long_fund = state.fundings.get(&(opp.long_venue, opp.symbol.clone()));
+        let short_fund = state.fundings.get(&(opp.short_venue, opp.symbol.clone()));
+        let min_qty = long_fund
+            .map(|f| f.min_qty)
+            .unwrap_or(0.0)
+            .max(short_fund.map(|f| f.min_qty).unwrap_or(0.0));
+        let min_notional = long_fund
+            .map(|f| f.min_notional)
+            .unwrap_or(0.0)
+            .max(short_fund.map(|f| f.min_notional).unwrap_or(0.0));
+
+        let unhedged_budget = self.risk.remaining_unhedged_budget_usd(&self.positions, state);
+        let ref_mid = (opp.long_mid + opp.short_mid) * 0.5;
+        let common_step = common_step_size(pos.long_step_size, pos.short_step_size);
+        let qty = quantize_floor(add_notional_usd.min(unhedged_budget) / ref_mid, common_step);
+        let quantized_notional = qty * ref_mid;
+        if qty <= 0.0
+            || qty < min_qty
+            || quantized_notional < min_notional.max(10.0)
+            || quantized_notional > unhedged_budget + 1e-6
+        {
+            return Ok(());
+        }
+
+        let maker_book = if opp.maker_venue == opp.long_venue {
+            long_book
+        } else {
+            short_book
+        };
+        let (m_tick, m_step) = if opp.maker_venue == opp.long_venue {
+            (pos.long_tick_size, pos.long_step_size)
+        } else {
+            (pos.short_tick_size, pos.short_step_size)
+        };
+        let raw_px = match opp.maker_side {
+            Side::Buy => maker_book.best_bid().map(|b| b.0).unwrap_or(maker_book.mid),
+            Side::Sell => maker_book.best_ask().map(|a| a.0).unwrap_or(maker_book.mid),
+        };
+        let maker_px = quantize_price(raw_px, m_tick, opp.maker_side);
+        let cid = Self::new_client_order_id(&pos.pair_id, "smk");
+        let req = OrderRequest {
+            client_order_id: cid,
+            venue: opp.maker_venue,
+            symbol: opp.symbol.clone(),
+            raw_symbol: maker_book.raw_symbol.clone(),
+            market_id: maker_book.market_id.clone(),
+            side: opp.maker_side,
+            order_type: OrderType::Alo,
+            price: maker_px,
+            qty,
+            reduce_only: false,
+            tick_size: m_tick,
+            step_size: m_step,
+        };
+
+        let mut tracked = TrackedOrder {
+            client_order_id: req.client_order_id.clone(),
+            exchange_order_id: String::new(),
+            pair_id: pos.pair_id.clone(),
+            venue: req.venue,
+            symbol: req.symbol.clone(),
+            raw_symbol: req.raw_symbol.clone(),
+            market_id: req.market_id.clone(),
+            side: req.side,
+            order_type: req.order_type,
+            role: OrderRole::EntryMaker,
+            price: req.price,
+            qty: req.qty,
+            reduce_only: false,
+            tick_size: req.tick_size,
+            step_size: req.step_size,
+            status: OrderStatus::Submitted,
+            cum_filled_qty: 0.0,
+            cum_filled_notional: 0.0,
+            hedged_qty: 0.0,
+            avg_fill_px: 0.0,
+            cum_fee_usd: 0.0,
+            cancel_requested: false,
+            strategy_owned: true,
+            placed_ms: now_ms,
+            updated_ms: now_ms,
+        };
+        let cur_notional = pos.long_qty.max(pos.short_qty) * ref_mid;
+        pos.target_notional_usd = cur_notional + quantized_notional;
+        pos.active_maker_order = Some(tracked.clone());
+        pos.state = PairState::MakerResting;
+        pos.updated_ms = now_ms;
+        self.positions.insert(key.to_string(), pos.clone());
+        self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+        if self.risk.halted {
+            return Ok(());
+        }
+
+        let ack = match self.router.place_order(&req, state).await {
+            Ok(a) => a,
+            Err(e) => {
+                warn!(pair_id = %pos.pair_id, error = %e, "scale-in maker order RPC error; entering ReconcileRequired");
+                tracked.status = OrderStatus::Unknown;
+                pos.active_maker_order = None;
+                pos.pending_orders.push(tracked.clone());
+                pos.state = PairState::ReconcileRequired;
+                self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                    tracked.client_order_id.clone(),
+                ));
+                self.risk.add_pause_reason(PauseReason::PairReconcileRequired(
+                    pos.pair_id.clone(),
+                ));
+                self.positions.insert(key.to_string(), pos.clone());
+                self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+                return Ok(());
+            }
+        };
+        let _ = self.ledger.record_order(&req, &ack);
+
+        tracked.exchange_order_id = ack.exchange_order_id.clone();
+        tracked.status = ack.status;
+        tracked.cum_filled_qty = ack.filled_qty;
+        tracked.cum_filled_notional = ack.filled_qty * ack.avg_fill_px;
+        tracked.avg_fill_px = ack.avg_fill_px;
+        tracked.cum_fee_usd = ack.fee_usd;
+        tracked.updated_ms = now_ms;
+
+        match ack.status {
+            OrderStatus::Filled | OrderStatus::PartiallyFilled => {
+                self.apply_entry_fill(
+                    &mut pos,
+                    opp.maker_venue,
+                    opp.maker_side,
+                    ack.filled_qty,
+                    ack.avg_fill_px,
+                    ack.fee_usd,
+                    now_ms,
+                );
+                pos.active_maker_order = if ack.status == OrderStatus::PartiallyFilled {
+                    Some(tracked.clone())
+                } else {
+                    None
+                };
+                pos.state = PairState::HedgingTaker;
+                pos.unhedged_since_ms = Some(now_ms);
+                self.positions.insert(key.to_string(), pos.clone());
+                self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+
+                let hedged_now = self
+                    .execute_taker_leg(
+                        &mut pos,
+                        opp.taker_venue,
+                        opp.taker_side,
+                        ack.filled_qty,
+                        OrderRole::HedgeTaker,
+                        state,
+                        now_ms,
+                    )
+                    .await?;
+                tracked.hedged_qty += hedged_now;
+                if ack.status == OrderStatus::PartiallyFilled && pos.active_maker_order.is_some() {
+                    pos.active_maker_order = Some(tracked.clone());
+                }
+                Self::recompute_pair_state(&mut pos, now_ms);
+                self.positions.insert(key.to_string(), pos.clone());
+                self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+            }
+            OrderStatus::Resting | OrderStatus::Submitted => {
+                pos.active_maker_order = Some(tracked.clone());
+                Self::recompute_pair_state(&mut pos, now_ms);
+                if pos.state == PairState::ReconcileRequired {
+                    self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                        tracked.client_order_id.clone(),
+                    ));
+                    self.risk.add_pause_reason(PauseReason::PairReconcileRequired(
+                        pos.pair_id.clone(),
+                    ));
+                }
+                self.positions.insert(key.to_string(), pos.clone());
+                self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+            }
+            OrderStatus::Unknown => {
+                pos.active_maker_order = None;
+                pos.pending_orders.push(tracked.clone());
+                pos.state = PairState::ReconcileRequired;
+                self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                    tracked.client_order_id.clone(),
+                ));
+                self.risk.add_pause_reason(PauseReason::PairReconcileRequired(
+                    pos.pair_id.clone(),
+                ));
+                self.positions.insert(key.to_string(), pos.clone());
+                self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+            }
+            OrderStatus::Cancelled | OrderStatus::Rejected => {
+                pos.active_maker_order = None;
+                Self::recompute_pair_state(&mut pos, now_ms);
+                self.positions.insert(key.to_string(), pos.clone());
+                self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+            }
+        }
+
+        self.pair_last_scale_in_ms.insert(key.to_string(), now_ms);
+        info!(
+            pair_id = %pos.pair_id,
+            symbol = %pos.symbol,
+            slice_notional = format!("{quantized_notional:.1}"),
+            long_qty = pos.long_qty,
+            short_qty = pos.short_qty,
+            state = ?pos.state,
+            "submitted maker scale-in slice"
+        );
         Ok(())
     }
 

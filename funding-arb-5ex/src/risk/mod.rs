@@ -365,6 +365,97 @@ impl RiskManager {
         RiskDecision::Allow
     }
 
+    /// Risk check for scaling into an ALREADY-OPEN `PairedActive` pair with an additional small Maker slice.
+    /// Unlike `check_open`, does not count the existing pair as a new concurrent pair, and validates
+    /// incremental notional + available margin for `add_notional_usd`.
+    pub fn check_scale_in(
+        &self,
+        pos: &PairPosition,
+        opp: &Opportunity,
+        add_notional_usd: f64,
+        positions: &HashMap<String, PairPosition>,
+        market: &MarketState,
+    ) -> RiskDecision {
+        if !self.new_opens_allowed() {
+            return RiskDecision::Reject(format!(
+                "scale_in_blocked(halted={}, pause_reasons={:?})",
+                self.halted || self.stop_loss.is_tripped(),
+                self.pause_reasons
+            ));
+        }
+        if add_notional_usd <= 0.0 {
+            return RiskDecision::Reject("scale_in_non_positive_notional".into());
+        }
+        if !market.is_venue_healthy(opp.long_venue) || !market.is_venue_healthy(opp.short_venue) {
+            return RiskDecision::Reject("venue_feed_unhealthy".into());
+        }
+        for p in positions.values() {
+            if p.state == PairState::ReconcileRequired {
+                return RiskDecision::Reject(format!("reconcile_required_on_{}", p.pair_id));
+            }
+            if p.pending_orders.iter().any(|o| o.status.is_open_or_ambiguous()) {
+                return RiskDecision::Reject(format!("unconfirmed_order_on_{}", p.pair_id));
+            }
+        }
+        if self.remaining_unhedged_budget_usd(positions, market) + 1e-6 < add_notional_usd {
+            return RiskDecision::Reject("unhedged_budget_insufficient_for_slice".into());
+        }
+
+        let ref_mid = (opp.long_mid + opp.short_mid) * 0.5;
+        let cur_pair_notional = pos.long_qty.max(pos.short_qty) * ref_mid;
+        if cur_pair_notional + add_notional_usd > self.cfg.max_pair_notional_usd + 1e-6 {
+            return RiskDecision::Reject("pair_notional_exceeds_cap".into());
+        }
+
+        let mut gross = 0.0;
+        let mut by_venue: HashMap<Venue, f64> = HashMap::new();
+        for p in positions.values().filter(|p| p.state != PairState::Flat) {
+            let l_notional = p.target_notional_usd.max(p.long_qty * p.long_entry_px);
+            let s_notional = p.target_notional_usd.max(p.short_qty * p.short_entry_px);
+            gross += l_notional + s_notional;
+            *by_venue.entry(p.long_venue).or_insert(0.0) += l_notional;
+            *by_venue.entry(p.short_venue).or_insert(0.0) += s_notional;
+        }
+
+        let add_gross = add_notional_usd * 2.0;
+        if gross + add_gross > self.cfg.max_gross_notional_usd + 1e-6 {
+            return RiskDecision::Reject(format!(
+                "gross_notional_cap ({:.0} + {:.0} > {:.0})",
+                gross, add_gross, self.cfg.max_gross_notional_usd
+            ));
+        }
+        let long_v = by_venue.get(&opp.long_venue).copied().unwrap_or(0.0);
+        if long_v + add_notional_usd > self.cfg.max_venue_notional_usd + 1e-6 {
+            return RiskDecision::Reject(format!("venue_notional_cap_{}", opp.long_venue));
+        }
+        let short_v = by_venue.get(&opp.short_venue).copied().unwrap_or(0.0);
+        if short_v + add_notional_usd > self.cfg.max_venue_notional_usd + 1e-6 {
+            return RiskDecision::Reject(format!("venue_notional_cap_{}", opp.short_venue));
+        }
+
+        if self.cfg.venue_margin_guard_enabled {
+            let req_margin = self.required_open_margin_usd(add_notional_usd);
+            for v in [opp.long_venue, opp.short_venue] {
+                if let Some(vm) = self.venue_margins.get(&v) {
+                    if vm.level != MarginGuardLevel::Normal {
+                        return RiskDecision::Reject(format!(
+                            "venue_margin_guard_{:?}_{}",
+                            vm.level, v
+                        ));
+                    }
+                    if vm.available_margin_usd + 1e-6 < req_margin {
+                        return RiskDecision::Reject(format!(
+                            "insufficient_available_margin_{} (avail={:.2} < req={:.2})",
+                            v, vm.available_margin_usd, req_margin
+                        ));
+                    }
+                }
+            }
+        }
+
+        RiskDecision::Allow
+    }
+
     pub fn check_basis_jump(&self, pos: &PairPosition, long_mid: f64, short_mid: f64) -> Option<f64> {
         if long_mid <= 0.0 || short_mid <= 0.0 {
             return None;
