@@ -1,0 +1,120 @@
+# BULK BTC-USD 小额实盘实验配置（200 USDT 账户，Binance 永续领先源）
+# 基于 30 分钟 EC2 东京实测标定：delta0 = 1.0 bps + 60s EMA 基差对齐 + 0ms Binance 异动快撤
+# 运行方式（默认必须显式双开关授权主网写操作）：
+#   BULK_API_PRIVATE_KEY=... BULK_LIVE_MAINNET=true BULK_CONFIRM_LIVE=YES \
+#     ./target/release/bulk-us500-mm --config config.btc.200u.toml
+
+[exchange]
+symbol = "BTC-USD"
+rest_base_url = "https://mainnet-api1.bulk.trade/api/v1"
+ws_url = "wss://mainnet-ws1.bulk.trade"
+# 使用 Binance 永续 bookTicker 作为 0ms 事件驱动领先参考源
+ref_feed_source = "binance"
+binance_ws_url = "wss://fstream.binance.com/ws"
+binance_ref_symbol = "btcusdt"
+# 保留兼容字段（ref_feed_source="binance" 时不启用）
+enable_hl_ref = false
+hl_ws_url = "wss://api.hyperliquid.xyz/ws"
+hl_ref_coin = "BTC"
+
+[quote]
+# BULK BTC-USD 实盘盘口常驻 1 tick (~0.002 bps)，min_spread_bps 设为 0.0 不门控，完全由 base_edge_offset_bps=1.0 控制退边
+min_spread_bps = 0.0
+levels_per_side = 1
+# 200u 实验：单档 $55（刚好覆盖 BULK $50 最小名义额）
+level_notional_usd = 55.0
+level_step_bps = 0.50
+# 0->1 实盘拿样本：BULK BTC-USD 盘口常驻 0.002 bps，退 0.05 bps (~24 ticks) 才能排进可成交区
+base_edge_offset_bps = 0.05
+price_hysteresis_bps = 0.10
+size_hysteresis_ratio = 0.15
+allow_alo_slide = false
+allow_improve_bbo_in_normal = false
+# 强跟随 Binance 扣除 60s EMA 基差后的公允价偏移
+ref_basis_skew_weight = 0.85
+# BTC 为 7x24 加密市场，关闭美股盘前/开盘/尾盘时段门控
+open_hour_defense_enabled = false
+open_hour_min_spread_bps = 0.0
+open_hour_extra_edge_bps = 0.0
+open_close_reduce_only = false
+reduce_lead_minutes = 0
+premarket_defense_enabled = false
+premarket_min_spread_bps = 0.0
+premarket_extra_edge_bps = 0.0
+spread_exit_ratio = 0.50
+same_px_keep_min_size_ratio = 0.40
+enable_dust_netting = true
+allow_reduce_1tick_improve = true
+reduce_improve_min_spread_bps = 0.005
+
+[inventory]
+# 200u 实验：硬上限 $165（3 笔单档），软上限 $110（2 笔单档后暂停加仓）
+hard_cap_usd = 165.0
+hard_cap_buffer_ratio = 1.15
+soft_cap_ratio = 0.67
+base_skew_bps_at_full = 2.00
+flatten_extra_skew_bps = 0.50
+asym_retreat_start_ratio = 0.25
+asym_retreat_min_bps = 0.25
+asym_retreat_max_bps = 0.80
+# 加密波动更快，持仓超过 3 分钟即渐进加偏斜加速周转
+long_aging_start_secs = 180
+long_aging_skew_bps_per_min = 0.10
+long_aging_max_extra_skew_bps = 1.50
+short_aging_start_secs = 180
+short_aging_skew_bps_per_min = 0.10
+short_aging_max_extra_skew_bps = 1.50
+post_fill_same_side_cooldown_ms = 500
+post_fill_window_secs = 20
+post_fill_step_back_bps = 0.25
+post_fill_max_step_back_bps = 0.75
+
+[risk]
+# 200u 实验严控单小时/单日止损（2% / 4% 账户权益）
+hourly_loss_limit_usd = 4.0
+daily_loss_limit_usd = 8.0
+ws_stale_timeout_ms = 2000
+l2_stale_timeout_ms = 15000
+vol_jump_window_ms = 1000
+vol_jump_halt_bps = 5.0
+vol_jump_cooldown_secs = 10
+# 60s EMA 跟踪 BULK-Binance 基差（实测约 -9 bps 附近波动）
+ref_basis_ema_secs = 60.0
+ref_basis_warmup_secs = 15
+ref_basis_deadband_bps = 0.20
+ref_basis_retreat_trigger_bps = 0.50
+ref_basis_retreat_bps = 0.80
+ref_basis_dev_halt_bps = 8.0
+# Binance 0ms 事件驱动快撤门控：200ms 跳 1.0 bps 立即撤非减仓侧，1s 跳 1.5 bps 撤单
+lighter_fast_window_ms = 200
+lighter_fast_cancel_bps = 1.00
+lighter_slow_window_ms = 1000
+lighter_slow_retreat_bps = 0.80
+lighter_slow_retreat_edge_bps = 0.40
+lighter_slow_cancel_bps = 1.50
+lighter_one_sided_cooldown_ms = 600
+event_naked_expose_bps = 0.25
+# 关闭 OBI 与 local_vol 误杀（实盘 68 分钟 OBI 撤单 908 次导致 0 成交），仅保留 Binance 领先源作主信号
+obi_levels = 5
+obi_retreat_trigger = 1.01
+obi_max_retreat_bps = 0.0
+obi_pause_trigger = 1.01
+local_vol_widen_start_bps = 10.0
+local_vol_widen_max_bps = 0.0
+trade_sweep_window_ms = 2000
+trade_sweep_pause_notional_usd = 20000.0
+twap_window_secs = 60
+twap_min_notional_usd = 30000.0
+twap_imbalance_trigger = 0.65
+twap_retreat_bps = 0.40
+flatten_timeout_secs = 120
+flatten_log_interval_secs = 30
+max_plausible_notional_to_equity_ratio = 5.0
+quote_actions_per_sec = 3.0
+quote_burst = 12.0
+cancel_reserve_actions_per_sec = 1.0
+cancel_reserve_burst = 16.0
+
+[telemetry]
+ledger_dir = "logs/btc_200u"
+est_maker_rebate_bps = 0.0

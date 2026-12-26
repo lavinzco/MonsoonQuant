@@ -1022,6 +1022,8 @@ mod tests {
             rest_base_url: "http://127.0.0.1:9".into(),
             ws_url: "ws://127.0.0.1:9".into(),
             ref_feed_source: Some(RefFeedSource::None),
+            binance_ws_url: "ws://127.0.0.1:9".into(),
+            binance_ref_symbol: "btcusdt".into(),
             lighter_rest_details_url: "http://127.0.0.1:9".into(),
             lighter_ws_url: "ws://127.0.0.1:9".into(),
             lighter_ref_symbol: "US500".into(),

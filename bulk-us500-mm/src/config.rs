@@ -35,6 +35,14 @@ fn default_lighter_ref_symbol() -> String {
     "US500".to_string()
 }
 
+fn default_binance_ws_url() -> String {
+    "wss://fstream.binance.com/ws".to_string()
+}
+
+fn default_binance_ref_symbol() -> String {
+    "btcusdt".to_string()
+}
+
 fn default_open_hour_defense_enabled() -> bool {
     true
 }
@@ -313,6 +321,7 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefFeedSource {
+    Binance,
     Lighter,
     Hyperliquid,
     None,
@@ -323,9 +332,13 @@ pub struct ExchangeConfig {
     pub symbol: String,
     pub rest_base_url: String,
     pub ws_url: String,
-    /// 可选慢参考源；省略时若 enable_hl_ref=true 默认切至 Lighter US500（更稳、P99 ~5.8ms）
+    /// 可选领先/慢参考源："binance"（加密首选）| "lighter"（美股 RWA 首选）| "hyperliquid" | "none"
     #[serde(default)]
     pub ref_feed_source: Option<RefFeedSource>,
+    #[serde(default = "default_binance_ws_url")]
+    pub binance_ws_url: String,
+    #[serde(default = "default_binance_ref_symbol")]
+    pub binance_ref_symbol: String,
     #[serde(default = "default_lighter_rest_details_url")]
     pub lighter_rest_details_url: String,
     #[serde(default = "default_lighter_ws_url")]

@@ -7,8 +7,12 @@ use shadow::{BulkGridConfig, BulkShadowEngine};
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    client_async_tls, connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+};
 use tracing::{info, warn};
 
 const BINANCE_FUTURES_WS: &str =
@@ -30,6 +34,7 @@ enum MarketEvent {
     },
     BulkBookUpdate {
         symbol: &'static str,
+        mid_px: Option<f64>,
     },
     BulkUnmatched,
 }
@@ -119,6 +124,8 @@ async fn main() -> Result<()> {
     let mut binance_ticks: HashMap<&'static str, u64> = HashMap::new();
     let mut book_updates: HashMap<&'static str, u64> = HashMap::new();
     let mut trade_counts: HashMap<&'static str, u64> = HashMap::new();
+    let mut last_bn_mid: HashMap<&'static str, f64> = HashMap::new();
+    let mut last_bulk_mid: HashMap<&'static str, f64> = HashMap::new();
     let mut unmatched_bulk: u64 = 0;
 
     for sym in SYMBOLS {
@@ -153,6 +160,7 @@ async fn main() -> Result<()> {
                 match ev {
                     MarketEvent::BinanceFair { symbol, ts_ms, fair_px } => {
                         *binance_ticks.entry(symbol).or_insert(0) += 1;
+                        last_bn_mid.insert(symbol, fair_px);
                         if let Some(eng) = engines.get_mut(symbol) {
                             eng.on_fair_price(ts_ms, fair_px);
                         }
@@ -163,8 +171,11 @@ async fn main() -> Result<()> {
                             eng.on_bulk_trade(ts_ms, price);
                         }
                     }
-                    MarketEvent::BulkBookUpdate { symbol } => {
+                    MarketEvent::BulkBookUpdate { symbol, mid_px } => {
                         *book_updates.entry(symbol).or_insert(0) += 1;
+                        if let Some(m) = mid_px {
+                            last_bulk_mid.insert(symbol, m);
+                        }
                     }
                     MarketEvent::BulkUnmatched => {
                         unmatched_bulk += 1;
@@ -186,6 +197,13 @@ async fn main() -> Result<()> {
                             Some(s) => format!("{s:.1}s"),
                             None => "N/A".to_string(),
                         };
+                        let bn_px = last_bn_mid.get(sym).copied().unwrap_or(0.0);
+                        let bk_px = last_bulk_mid.get(sym).copied().unwrap_or(0.0);
+                        let basis_bps = if bn_px > 0.0 && bk_px > 0.0 {
+                            (bk_px - bn_px) / bn_px * 10_000.0
+                        } else {
+                            0.0
+                        };
                         info!(
                             symbol = sym,
                             fills = st.fills,
@@ -195,6 +213,9 @@ async fn main() -> Result<()> {
                             mk_1s_bps = format!("{:+.2}", st.avg_1s_bps()),
                             mk_10s_bps = format!("{:+.2}", st.avg_10s_bps()),
                             mk_60s_bps = format!("{:+.2}", st.avg_60s_bps()),
+                            bn_mid = format!("{:.2}", bn_px),
+                            bulk_mid = format!("{:.2}", bk_px),
+                            basis_bps = format!("{:+.2}", basis_bps),
                             bn_ticks = binance_ticks[sym],
                             bulk_trades = trade_counts[sym],
                             bulk_book_msgs = book_updates[sym],
@@ -208,11 +229,48 @@ async fn main() -> Result<()> {
     }
 }
 
+async fn connect_ws_maybe_proxy(
+    url: &str,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    if let Ok(proxy) = env::var("WS_PROXY") {
+        let proxy = proxy
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        if !proxy.is_empty() {
+            let without_scheme = url
+                .trim_start_matches("wss://")
+                .trim_start_matches("ws://");
+            let host_port = without_scheme.split('/').next().unwrap_or("");
+            let target = if host_port.contains(':') {
+                host_port.to_string()
+            } else {
+                format!("{host_port}:443")
+            };
+            let mut stream = TcpStream::connect(proxy).await?;
+            let req = format!(
+                "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await?;
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await?;
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            if !resp.starts_with("HTTP/1.1 200") && !resp.starts_with("HTTP/1.0 200") {
+                anyhow::bail!("proxy CONNECT failed: {}", resp.lines().next().unwrap_or(""));
+            }
+            let (ws, _) = client_async_tls(url, stream).await?;
+            return Ok(ws);
+        }
+    }
+    let (ws, _) = connect_async(url).await?;
+    Ok(ws)
+}
+
 async fn run_binance_feed(tx: mpsc::Sender<MarketEvent>) {
     loop {
         info!("连接 Binance 永续 bookTicker WS...");
-        match connect_async(BINANCE_FUTURES_WS).await {
-            Ok((mut ws, _)) => {
+        match connect_ws_maybe_proxy(BINANCE_FUTURES_WS).await {
+            Ok(mut ws) => {
                 info!("Binance 永续 WS 已连接");
                 loop {
                     match tokio::time::timeout(Duration::from_secs(30), ws.next()).await {
@@ -364,12 +422,32 @@ fn dispatch_bulk_frame(v: &serde_json::Value, tx: &mpsc::Sender<MarketEvent>) {
                 .and_then(match_symbol)
         });
         if let Some(symbol) = sym {
-            let _ = tx.try_send(MarketEvent::BulkBookUpdate { symbol });
+            let mid_px = extract_book_mid(v);
+            let _ = tx.try_send(MarketEvent::BulkBookUpdate { symbol, mid_px });
             return;
         }
     }
 
     let _ = tx.try_send(MarketEvent::BulkUnmatched);
+}
+
+fn extract_book_mid(v: &serde_json::Value) -> Option<f64> {
+    let levels = v.pointer("/data/book/levels").and_then(|x| x.as_array())?;
+    let bid = levels
+        .first()
+        .and_then(|b| b.as_array())
+        .and_then(|b| b.first())
+        .and_then(|l| parse_f64(l.get("px")))?;
+    let ask = levels
+        .get(1)
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first())
+        .and_then(|l| parse_f64(l.get("px")))?;
+    if bid > 0.0 && ask > 0.0 {
+        Some(0.5 * (bid + ask))
+    } else {
+        None
+    }
 }
 
 fn match_symbol(text: &str) -> Option<&'static str> {
