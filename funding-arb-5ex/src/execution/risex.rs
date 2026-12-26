@@ -1,5 +1,5 @@
 use crate::execution::entropy::keccak256;
-use crate::execution::VenueExecutor;
+use crate::execution::{normalize_symbol, VenueExecutor};
 use crate::types::{
     CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
     Venue, VenueSnapshot,
@@ -700,7 +700,7 @@ impl VenueExecutor for RisexExecutor {
                         let side = p.get("side").and_then(|v| v.as_i64()).unwrap_or(0);
                         let signed = if side == 0 { sz } else { -sz };
                         if signed.abs() > 1e-12 {
-                            snap.positions.insert(sym.to_ascii_uppercase(), signed);
+                            *snap.positions.entry(normalize_symbol(sym)).or_insert(0.0) += signed;
                         }
                     }
                 }
