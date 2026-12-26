@@ -80,17 +80,18 @@ impl BulkExecutor {
             venue: Some(Venue::Bulk),
             ..Default::default()
         };
-        let equity = value_to_f64(full.pointer("/margin/totalBalance"))
+        let equity = value_to_f64(full.pointer("/margin/totalMargin"))
+            .or_else(|| value_to_f64(full.pointer("/margin/totalBalance")))
             .or_else(|| value_to_f64(full.pointer("/margin/equity")))
             .or_else(|| value_to_f64(full.get("equity")))
             .or_else(|| value_to_f64(full.get("totalBalance")))
             .or_else(|| value_to_f64(full.get("accountValue")));
         let margin_used = value_to_f64(full.pointer("/margin/marginUsed"))
             .or_else(|| value_to_f64(full.get("marginUsed")));
-        let avail = value_to_f64(full.pointer("/margin/availableBalance"))
-            .or_else(|| value_to_f64(full.pointer("/margin/availableMargin")))
-            .or_else(|| value_to_f64(full.get("availableBalance")))
+        let avail = value_to_f64(full.pointer("/margin/availableMargin"))
+            .or_else(|| value_to_f64(full.pointer("/margin/availableBalance")))
             .or_else(|| value_to_f64(full.get("availableMargin")))
+            .or_else(|| value_to_f64(full.get("availableBalance")))
             .or_else(|| value_to_f64(full.get("freeCollateral")))
             .or_else(|| match (equity, margin_used) {
                 (Some(eq), Some(used)) => Some((eq - used).max(0.0)),
@@ -142,14 +143,22 @@ impl BulkExecutor {
             }
             let orig_signed = value_to_f64(o.get("originalSize")).unwrap_or(0.0);
             let rem_signed = value_to_f64(o.get("size")).unwrap_or(orig_signed);
-            let side = if rem_signed < 0.0 || orig_signed < 0.0 {
+            let side = if let Some(s) = o.get("side").and_then(Value::as_str) {
+                if s.eq_ignore_ascii_case("sell") {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                }
+            } else if rem_signed < 0.0 || orig_signed < 0.0 {
                 Side::Sell
             } else {
                 Side::Buy
             };
-            let filled_qty = value_to_f64(o.get("filledSize"))
-                .map(f64::abs)
-                .unwrap_or_else(|| (orig_signed.abs() - rem_signed.abs()).max(0.0));
+            let filled_qty = value_to_f64(
+                o.get("executedSize").or_else(|| o.get("filledSize")),
+            )
+            .map(f64::abs)
+            .unwrap_or_else(|| (orig_signed.abs() - rem_signed.abs()).max(0.0));
             let avg_fill_px = value_to_f64(o.get("vwap"))
                 .filter(|p| *p > 0.0)
                 .or_else(|| value_to_f64(o.get("avgPrice")).filter(|p| *p > 0.0))
@@ -199,7 +208,13 @@ impl BulkExecutor {
             if oid != req.exchange_order_id {
                 continue;
             }
-            let side = if let Some(is_buy) = o.get("isBuy").and_then(Value::as_bool) {
+            let side = if let Some(s) = o.get("side").and_then(Value::as_str) {
+                if s.eq_ignore_ascii_case("sell") {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                }
+            } else if let Some(is_buy) = o.get("isBuy").and_then(Value::as_bool) {
                 if is_buy { Side::Buy } else { Side::Sell }
             } else {
                 let s = value_to_f64(o.get("originalSize").or_else(|| o.get("origSz")).or_else(|| o.get("size")))
@@ -207,7 +222,8 @@ impl BulkExecutor {
                 if s < 0.0 { Side::Sell } else { Side::Buy }
             };
             let filled_qty = value_to_f64(
-                o.get("filledSize")
+                o.get("executedSize")
+                    .or_else(|| o.get("filledSize"))
                     .or_else(|| o.get("filledSz"))
                     .or_else(|| o.get("fillSz"))
                     .or_else(|| o.get("totalSz")),
@@ -228,6 +244,12 @@ impl BulkExecutor {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            // Safety guard: NEVER report `Filled` with 0.0 filled_qty! If BULK reports status="filled"
+            // without a positive executedSize/filledSize, return `None` so `query_order` falls through
+            // to `parse_order_from_fills` instead of silently dropping the fill and leaving an unhedged leg.
+            if status_raw == "filled" && filled_qty <= 1e-12 {
+                return None;
+            }
             let is_fully_filled = req.expected_qty > 0.0 && filled_qty >= req.expected_qty - 1e-9;
             let status = match status_raw.as_str() {
                 "filled" => OrderStatus::Filled,
@@ -289,23 +311,46 @@ impl BulkExecutor {
         let mut side = Side::Buy;
         let mut matched = false;
         for f in list {
-            let oid = f
+            let oid_direct = f
                 .get("orderId")
                 .or_else(|| f.get("oid"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if oid != req.exchange_order_id {
+            let oid_maker = f
+                .get("orderIdMaker")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let oid_taker = f
+                .get("orderIdTaker")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_maker_match = !oid_maker.is_empty() && oid_maker == req.exchange_order_id;
+            let is_taker_match = !oid_taker.is_empty() && oid_taker == req.exchange_order_id;
+            let is_direct_match = !oid_direct.is_empty() && oid_direct == req.exchange_order_id;
+            if !is_direct_match && !is_maker_match && !is_taker_match {
                 continue;
             }
             matched = true;
             if let Some(is_buy) = f.get("isBuy").and_then(Value::as_bool) {
                 side = if is_buy { Side::Buy } else { Side::Sell };
             }
-            let sz = value_to_f64(f.get("size").or_else(|| f.get("sz")))
-                .map(f64::abs)
-                .unwrap_or(0.0);
+            let sz = value_to_f64(
+                f.get("amount")
+                    .or_else(|| f.get("size"))
+                    .or_else(|| f.get("sz")),
+            )
+            .map(f64::abs)
+            .unwrap_or(0.0);
             let px = value_to_f64(f.get("price").or_else(|| f.get("px"))).unwrap_or(0.0);
-            let fee = value_to_f64(f.get("fee")).map(f64::abs).unwrap_or(0.0);
+            let fee = if is_maker_match {
+                value_to_f64(f.get("makerFee").or_else(|| f.get("fee")))
+            } else if is_taker_match {
+                value_to_f64(f.get("takerFee").or_else(|| f.get("fee")))
+            } else {
+                value_to_f64(f.get("fee"))
+            }
+            .map(f64::abs)
+            .unwrap_or(0.0);
             total_qty += sz;
             total_notional += sz * px;
             total_fee += fee;
@@ -464,38 +509,130 @@ impl BulkExecutor {
             };
         }
 
-        let status_obj = body
-            .pointer("/response/data/statuses/0")
-            .and_then(Value::as_object);
-        let (status_tag, status_inner) = status_obj
-            .and_then(|m| m.iter().next())
-            .map(|(k, v)| (k.to_ascii_lowercase(), v))
-            .unwrap_or_else(|| (String::new(), body));
-
-        let filled_qty = value_to_f64(
-            status_inner
-                .get("totalSz")
-                .or_else(|| status_inner.get("filledSz"))
-                .or_else(|| status_inner.get("filledSize"))
-                .or_else(|| body.get("filledSize")),
-        )
-        .map(f64::abs)
-        .unwrap_or(0.0);
-        let avg_px = value_to_f64(
-            status_inner
-                .get("avgPx")
-                .or_else(|| status_inner.get("vwap"))
-                .or_else(|| status_inner.get("avgPrice"))
-                .or_else(|| body.get("avgPrice")),
-        )
-        .unwrap_or(req.price);
-        let fee_usd = value_to_f64(status_inner.get("fee").or_else(|| body.get("fee")))
-            .map(f64::abs)
-            .unwrap_or(0.0);
+        // Aggregate across ALL entries in `/response/data/statuses` (an IOC order sweeping multiple
+        // maker levels returns multiple `filled` entries in `statuses[]`).
+        let statuses_arr = body
+            .pointer("/response/data/statuses")
+            .and_then(Value::as_array);
+        let (status_tag, status_inner, filled_qty, avg_px, fee_usd) =
+            if let Some(arr) = statuses_arr.filter(|a| a.len() > 1) {
+                let mut sum_qty = 0.0;
+                let mut sum_notional = 0.0;
+                let mut sum_fee = 0.0;
+                let mut last_tag = String::new();
+                let mut last_inner = body;
+                let mut has_resting = false;
+                let mut has_cancelled = false;
+                let mut has_rejected = false;
+                for entry in arr {
+                    let Some(obj) = entry.as_object() else {
+                        continue;
+                    };
+                    let Some((k, v)) = obj.iter().next() else {
+                        continue;
+                    };
+                    let tag = k.to_ascii_lowercase();
+                    if matches!(tag.as_str(), "resting" | "working" | "triggered") {
+                        has_resting = true;
+                    } else if matches!(tag.as_str(), "cancelled" | "canceled") {
+                        has_cancelled = true;
+                    } else if tag.starts_with("rejected") || tag == "error" {
+                        has_rejected = true;
+                    }
+                    let q = value_to_f64(
+                        v.get("executedSize")
+                            .or_else(|| v.get("totalSz"))
+                            .or_else(|| v.get("filledSz"))
+                            .or_else(|| v.get("filledSize"))
+                            .or_else(|| v.get("amount")),
+                    )
+                    .map(f64::abs)
+                    .unwrap_or(0.0);
+                    let px = value_to_f64(
+                        v.get("avgPx")
+                            .or_else(|| v.get("vwap"))
+                            .or_else(|| v.get("avgPrice"))
+                            .or_else(|| v.get("price"))
+                            .or_else(|| v.get("px")),
+                    )
+                    .unwrap_or(req.price);
+                    let f = value_to_f64(v.get("fee").or_else(|| v.get("takerFee")))
+                        .map(f64::abs)
+                        .unwrap_or(0.0);
+                    sum_qty += q;
+                    sum_notional += q * px;
+                    sum_fee += f;
+                    last_tag = tag;
+                    last_inner = v;
+                }
+                let vwap = if sum_qty > 1e-12 {
+                    sum_notional / sum_qty
+                } else {
+                    req.price
+                };
+                let agg_tag = if sum_qty >= req.qty - 1e-9 && req.qty > 0.0 {
+                    "filled".to_string()
+                } else if has_resting {
+                    "resting".to_string()
+                } else if has_cancelled {
+                    "cancelled".to_string()
+                } else if has_rejected && sum_qty <= 1e-12 {
+                    "rejected".to_string()
+                } else if sum_qty > 1e-12 {
+                    "partiallyfilled".to_string()
+                } else {
+                    last_tag
+                };
+                (agg_tag, last_inner, sum_qty, vwap, sum_fee)
+            } else {
+                let status_obj = body
+                    .pointer("/response/data/statuses/0")
+                    .and_then(Value::as_object);
+                let (tag, inner) = status_obj
+                    .and_then(|m| m.iter().next())
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                    .unwrap_or_else(|| (String::new(), body));
+                let fq = value_to_f64(
+                    inner
+                        .get("executedSize")
+                        .or_else(|| inner.get("totalSz"))
+                        .or_else(|| inner.get("filledSz"))
+                        .or_else(|| inner.get("filledSize"))
+                        .or_else(|| inner.get("amount"))
+                        .or_else(|| body.get("executedSize"))
+                        .or_else(|| body.get("filledSize")),
+                )
+                .map(f64::abs)
+                .unwrap_or(0.0);
+                let px = value_to_f64(
+                    inner
+                        .get("avgPx")
+                        .or_else(|| inner.get("vwap"))
+                        .or_else(|| inner.get("avgPrice"))
+                        .or_else(|| inner.get("price"))
+                        .or_else(|| body.get("avgPrice")),
+                )
+                .unwrap_or(req.price);
+                let fee = value_to_f64(
+                    inner
+                        .get("fee")
+                        .or_else(|| inner.get("takerFee"))
+                        .or_else(|| body.get("fee")),
+                )
+                .map(f64::abs)
+                .unwrap_or(0.0);
+                (tag, inner, fq, px, fee)
+            };
 
         let is_fully_filled = req.qty > 0.0 && filled_qty >= req.qty - 1e-9;
         let status = match status_tag.as_str() {
-            "filled" => OrderStatus::Filled,
+            "filled" => {
+                if filled_qty > 1e-12 {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::Unknown
+                }
+            }
             "partiallyfilled" => {
                 if is_fully_filled {
                     OrderStatus::Filled
@@ -667,9 +804,16 @@ impl VenueExecutor for BulkExecutor {
             } else {
                 None
             },
-            cum_filled_qty: body.get("filledSize").and_then(|v| v.as_f64()),
-            avg_fill_px: body.get("avgPrice").and_then(|v| v.as_f64()),
-            cum_fee_usd: body.get("fee").and_then(|v| v.as_f64()).map(f64::abs),
+            cum_filled_qty: value_to_f64(
+                body.get("executedSize").or_else(|| body.get("filledSize")),
+            )
+            .map(f64::abs),
+            avg_fill_px: value_to_f64(
+                body.get("avgPrice")
+                    .or_else(|| body.get("vwap"))
+                    .or_else(|| body.get("avgPx")),
+            ),
+            cum_fee_usd: value_to_f64(body.get("fee")).map(f64::abs),
             reason: if ok {
                 None
             } else {
@@ -909,5 +1053,142 @@ mod tests {
         let ack_full = BulkExecutor::parse_place_order_response(&req, true, 200, &full_working, 3001);
         assert_eq!(ack_full.status, OrderStatus::Filled);
         assert!((ack_full.filled_qty - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_bulk_real_crcl_order_history_fills_multifill_and_margin_parsing() {
+        // 1. Real CRCL orderHistory payload uses `executedSize` + `side: "sell"` + `vwap`
+        let hist = json!({
+            "data": [{
+                "orderId": "EnyqpZYFVuMAbCc9p7ZW9RBsN7WGRH6vR2HYBt8iRKeR",
+                "symbol": "CRCL-USD",
+                "side": "sell",
+                "orderType": "limit",
+                "tif": "postOnly",
+                "price": 47.502,
+                "vwap": 47.502,
+                "originalSize": 10.527,
+                "executedSize": 10.527,
+                "status": "filled"
+            }]
+        });
+        let q = OrderQuery {
+            venue: Venue::Bulk,
+            symbol: "CRCL".into(),
+            raw_symbol: "CRCL-USD".into(),
+            market_id: "CRCL-USD".into(),
+            client_order_id: "arb5-801f84b4-mk-b7ee05ba".into(),
+            exchange_order_id: "EnyqpZYFVuMAbCc9p7ZW9RBsN7WGRH6vR2HYBt8iRKeR".into(),
+            expected_qty: 10.527,
+        };
+        let ack = BulkExecutor::parse_order_from_history(&q, &hist, 4000).unwrap();
+        assert_eq!(ack.status, OrderStatus::Filled);
+        assert_eq!(ack.side, Side::Sell);
+        assert!((ack.filled_qty - 10.527).abs() < 1e-9);
+        assert!((ack.avg_fill_px - 47.502).abs() < 1e-9);
+
+        // 2. Defensive guard: status="filled" with missing/0 executedSize must return None (fall through to fills)
+        let bad_hist = json!({
+            "data": [{
+                "orderId": "EnyqpZYFVuMAbCc9p7ZW9RBsN7WGRH6vR2HYBt8iRKeR",
+                "symbol": "CRCL-USD",
+                "side": "sell",
+                "status": "filled"
+            }]
+        });
+        assert!(
+            BulkExecutor::parse_order_from_history(&q, &bad_hist, 4001).is_none(),
+            "must never return Filled with 0.0 filled_qty"
+        );
+
+        // 3. Real CRCL fills payload uses `orderIdMaker` / `orderIdTaker` + `amount` + `makerFee`/`takerFee`
+        let fills = json!({
+            "data": [
+                {
+                    "orderIdMaker": "EnyqpZYFVuMAbCc9p7ZW9RBsN7WGRH6vR2HYBt8iRKeR",
+                    "orderIdTaker": "ELbcJ3dXh8oEtPp7KH9N2JgNLfNV8tHPtN7WUZ6mnt6f",
+                    "isBuy": false,
+                    "symbol": "CRCL-USD",
+                    "amount": 1e-08,
+                    "price": 47.502,
+                    "makerFee": 0.0,
+                    "takerFee": 0.0,
+                    "fee": 0.0
+                },
+                {
+                    "orderIdMaker": "EnyqpZYFVuMAbCc9p7ZW9RBsN7WGRH6vR2HYBt8iRKeR",
+                    "orderIdTaker": "A4gXNYgy7Q1Vv17ZDxLfaUAQYKQUTU8eJHrt8bzS3wi2",
+                    "isBuy": false,
+                    "symbol": "CRCL-USD",
+                    "amount": 10.52699999,
+                    "price": 47.502,
+                    "makerFee": 0.0,
+                    "takerFee": -0.075008,
+                    "fee": 0.0
+                }
+            ]
+        });
+        let fack = BulkExecutor::parse_order_from_fills(&q, &fills, 4002).unwrap();
+        assert_eq!(fack.status, OrderStatus::Filled);
+        assert!((fack.filled_qty - 10.527).abs() < 1e-9);
+        assert!((fack.avg_fill_px - 47.502).abs() < 1e-9);
+        assert!((fack.fee_usd - 0.0).abs() < 1e-9);
+
+        // Taker match picks up abs(takerFee)
+        let q_taker = OrderQuery {
+            exchange_order_id: "A4gXNYgy7Q1Vv17ZDxLfaUAQYKQUTU8eJHrt8bzS3wi2".into(),
+            expected_qty: 10.52699999,
+            ..q.clone()
+        };
+        let tack = BulkExecutor::parse_order_from_fills(&q_taker, &fills, 4003).unwrap();
+        assert!((tack.filled_qty - 10.52699999).abs() < 1e-9);
+        assert!((tack.fee_usd - 0.075008).abs() < 1e-9);
+
+        // 4. Multi-fill IOC response aggregates all `statuses[]` entries
+        let ioc_req = OrderRequest {
+            client_order_id: "c_close".into(),
+            venue: Venue::Bulk,
+            symbol: "CRCL".into(),
+            raw_symbol: "CRCL-USD".into(),
+            market_id: "CRCL-USD".into(),
+            side: Side::Buy,
+            order_type: OrderType::Ioc,
+            price: 47.60,
+            qty: 3.59488228,
+            reduce_only: true,
+            tick_size: 0.001,
+            step_size: 0.001,
+        };
+        let multi_fill_body = json!({
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": {
+                    "statuses": [
+                        { "filled": { "oid": "oid1", "totalSz": 3.44240551, "avgPx": 47.53 } },
+                        { "filled": { "oid": "oid2", "totalSz": 0.15247677, "avgPx": 47.54 } }
+                    ]
+                }
+            }
+        });
+        let mack = BulkExecutor::parse_place_order_response(&ioc_req, true, 200, &multi_fill_body, 4004);
+        assert_eq!(mack.status, OrderStatus::Filled);
+        assert!((mack.filled_qty - 3.59488228).abs() < 1e-9);
+
+        // 5. Real BULK fullAccount.margin uses `totalMargin` and `availableMargin`
+        let snap_raw = json!([{
+            "fullAccount": {
+                "margin": {
+                    "totalMargin": 519.683875,
+                    "availableMargin": 519.683875,
+                    "marginUsed": 0.0
+                },
+                "positions": [],
+                "openOrders": []
+            }
+        }]);
+        let snap = BulkExecutor::parse_full_account_snapshot(&snap_raw).unwrap();
+        assert!((snap.equity_usd.unwrap() - 519.683875).abs() < 1e-9);
+        assert!((snap.available_margin_usd.unwrap() - 519.683875).abs() < 1e-9);
     }
 }

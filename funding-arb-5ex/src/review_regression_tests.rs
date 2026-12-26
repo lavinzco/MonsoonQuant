@@ -193,6 +193,7 @@ fn test_cfg() -> Arb5Config {
     cfg.strategy.rwa_rth_only = false;
     cfg.strategy.exit_confirm_ticks = 2;
     cfg.strategy.maker_exit_enabled = false;
+    cfg.strategy.scale_in_enabled = false;
     cfg
 }
 
@@ -2354,4 +2355,80 @@ async fn test_per_venue_margin_guard_pre_open_gate_and_l1_l2_l3_enforcement() {
     assert_eq!(bulk_mock.placed_orders.lock().unwrap()[1].symbol, "ETH");
     assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 2);
     assert_eq!(risex_mock.placed_orders.lock().unwrap()[1].symbol, "ETH");
+}
+
+#[tokio::test]
+async fn test_small_slice_maker_scale_in_builds_position_incrementally_and_respects_caps() {
+    let dir = tempdir().unwrap();
+    let mut cfg = test_cfg();
+    cfg.strategy.scale_in_enabled = true;
+    cfg.strategy.maker_slice_notional_usd = 200.0; // ~1.0 SOL @ $185 per slice
+    cfg.strategy.scale_in_cooldown_ms = 5_000;
+    cfg.risk.target_pair_notional_usd = 560.0; // ~3.0 SOL total target
+    cfg.risk.max_pair_notional_usd = 1000.0;
+    cfg.risk.max_unhedged_usd = 250.0;
+    cfg.risk.venue_margin_guard_enabled = false;
+
+    let now_ms = 1_700_300_000_000i64;
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Filled, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 3.5));
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl_scale.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "scale_in.db", "scale_in.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    // Slice 1: opens 1.0 SOL (~$185 <= $200 slice cap) and hedges on RiseX -> PairedActive
+    let st1 = base_sol_state(now_ms, -0.0005, 0.0005);
+    engine.on_tick(&st1, now_ms).await.unwrap();
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 1);
+    assert!((bulk_mock.placed_orders.lock().unwrap()[0].qty - 1.0).abs() < 1e-6);
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap()[0].order_type, OrderType::Alo);
+    let p1 = engine.positions.values().next().unwrap();
+    assert_eq!(p1.state, PairState::PairedActive);
+    assert!((p1.long_qty - 1.0).abs() < 1e-6);
+    assert!((p1.short_qty - 1.0).abs() < 1e-6);
+
+    // Within cooldown (+2s): MUST NOT place slice 2 yet
+    let st_cd = base_sol_state(now_ms + 2_000, -0.0005, 0.0005);
+    engine.on_tick(&st_cd, now_ms + 2_000).await.unwrap();
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 1);
+
+    // After cooldown (+6s): Slice 2 adds another 1.0 SOL -> total 2.0 SOL (~$370)
+    let st2 = base_sol_state(now_ms + 6_000, -0.0005, 0.0005);
+    engine.on_tick(&st2, now_ms + 6_000).await.unwrap();
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 2);
+    assert!((bulk_mock.placed_orders.lock().unwrap()[1].qty - 1.0).abs() < 1e-6);
+    let p2 = engine.positions.values().next().unwrap();
+    assert_eq!(p2.state, PairState::PairedActive);
+    assert!((p2.long_qty - 2.0).abs() < 1e-6);
+    assert!((p2.short_qty - 2.0).abs() < 1e-6);
+
+    // Rejected scale-in slice (+12s): MUST keep pair in PairedActive (NEVER drop to Flat!)
+    *bulk_mock.place_status.lock().unwrap() = OrderStatus::Rejected;
+    let st_rej = base_sol_state(now_ms + 12_000, -0.0005, 0.0005);
+    engine.on_tick(&st_rej, now_ms + 12_000).await.unwrap();
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 3);
+    let p_rej = engine.positions.values().next().unwrap();
+    assert_eq!(p_rej.state, PairState::PairedActive);
+    assert!((p_rej.long_qty - 2.0).abs() < 1e-6);
+    assert!((p_rej.short_qty - 2.0).abs() < 1e-6);
+
+    // Restore Filled and scale in Slice 3 (+18s): adds 1.0 SOL -> total 3.0 SOL (~$555)
+    *bulk_mock.place_status.lock().unwrap() = OrderStatus::Filled;
+    let st3 = base_sol_state(now_ms + 18_000, -0.0005, 0.0005);
+    engine.on_tick(&st3, now_ms + 18_000).await.unwrap();
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 4);
+    let p3 = engine.positions.values().next().unwrap();
+    assert_eq!(p3.state, PairState::PairedActive);
+    assert!((p3.long_qty - 3.0).abs() < 1e-6);
+    assert!((p3.short_qty - 3.0).abs() < 1e-6);
+
+    // Target reached ($555 vs $560 target, remaining $5 < $10 min notional): (+25s) NO further slice!
+    let st4 = base_sol_state(now_ms + 25_000, -0.0005, 0.0005);
+    engine.on_tick(&st4, now_ms + 25_000).await.unwrap();
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 4, "must stop scaling in once target reached");
 }

@@ -1,4 +1,4 @@
-use crate::execution::VenueExecutor;
+use crate::execution::{normalize_symbol, VenueExecutor};
 use crate::types::{
     CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
     Venue, VenueSnapshot,
@@ -727,7 +727,8 @@ impl VenueExecutor for LighterExecutor {
                     if let Ok(sz) = sz_s.parse::<f64>() {
                         let sign = p.get("sign").and_then(|v| v.as_i64()).unwrap_or(1) as f64;
                         if sz.abs() > 1e-12 {
-                            snap.positions.insert(sym.to_ascii_uppercase(), sz * sign);
+                            *snap.positions.entry(normalize_symbol(sym)).or_insert(0.0) +=
+                                sz * sign;
                         }
                     }
                 }

@@ -99,6 +99,12 @@ fn default_l3_max_effective_leverage() -> f64 {
 fn default_margin_poll_interval_ms() -> i64 {
     15_000
 }
+fn default_maker_slice_notional_usd() -> f64 {
+    250.0
+}
+fn default_scale_in_cooldown_ms() -> i64 {
+    5_000
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyConfig {
@@ -124,6 +130,15 @@ pub struct StrategyConfig {
     /// Use Maker-Taker passive exit on normal carry decay before falling back to concurrent IOC (default true).
     #[serde(default = "default_true")]
     pub maker_exit_enabled: bool,
+    /// Enable small-slice Maker scale-in on `PairedActive` pairs until reaching `target_pair_notional_usd`.
+    #[serde(default = "default_true")]
+    pub scale_in_enabled: bool,
+    /// Maximum USD notional per individual Maker entry slice (default 250.0; <= 0 falls back to max_unhedged_usd).
+    #[serde(default = "default_maker_slice_notional_usd")]
+    pub maker_slice_notional_usd: f64,
+    /// Minimum cooldown (ms) between consecutive scale-in slices on the same pair (default 5000ms).
+    #[serde(default = "default_scale_in_cooldown_ms")]
+    pub scale_in_cooldown_ms: i64,
     /// Optional portfolio rotation threshold (currently disabled unless `enable_rotation = true`; P2-2).
     #[serde(default)]
     pub enable_rotation: bool,

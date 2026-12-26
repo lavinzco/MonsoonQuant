@@ -101,6 +101,10 @@ fast_exit_apr_pct = -20.0
 fast_exit_confirm_ticks = 60
 # Use Maker-Taker passive exit on normal carry-decay closes (falls back to concurrent dual-leg IOC on timeout/emergency)
 maker_exit_enabled = true
+# Small-slice Maker scale-in: build a pair incrementally in small ALO slices to cap per-slice unhedged exposure
+scale_in_enabled = true
+maker_slice_notional_usd = 250.0
+scale_in_cooldown_ms = 5000
 # Rotation (explicitly disabled until multi-pair cost-aware rotation is enabled; P2-2)
 enable_rotation = false
 rotation_min_gain_apr_pct = 15.0
