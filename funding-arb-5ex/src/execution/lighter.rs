@@ -696,31 +696,15 @@ impl VenueExecutor for LighterExecutor {
 
     async fn funding_history(&self, since_ms: i64) -> Result<Vec<super::funding::Payment>> {
         let token = self.create_auth_token()?;
-        let mut result = Vec::new();
-        let mut cursor = String::new();
-        let mut seen_cursors = std::collections::HashSet::new();
-        for _ in 0..25 {
-            let mut req = self
-                .http
-                .get(format!("{}/api/v1/positionFunding", self.rest_url))
-                .header("Authorization", &token)
-                .query(&[("account_index", self.account_index), ("limit", 100)]);
-            if !cursor.is_empty() {
-                req = req.query(&[("cursor", &cursor)]);
-            }
-            let page: Value = req.send().await?.error_for_status()?.json().await?;
-            let parsed = super::funding::parse_page(Venue::Lighter, &page, since_ms)?;
-            cursor = page["next_cursor"].as_str().unwrap_or_default().to_owned();
-            let stop = super::funding::should_stop_reverse_pagination(&parsed, since_ms, &cursor);
-            result.extend(parsed.payments);
-            if stop {
-                return Ok(result);
-            }
-            if !seen_cursors.insert(cursor.clone()) {
-                return Ok(result);
-            }
-        }
-        Err(anyhow!("funding pagination exceeded safety limit"))
+        fetch_position_funding_pages(
+            &self.http,
+            &self.rest_url,
+            self.account_index,
+            &token,
+            since_ms,
+            25,
+        )
+        .await
     }
 
     async fn query_account_snapshot(&self) -> Result<VenueSnapshot> {
@@ -801,6 +785,52 @@ impl VenueExecutor for LighterExecutor {
         }
         Ok(snap)
     }
+}
+
+async fn fetch_position_funding_pages(
+    http: &Client,
+    rest_url: &str,
+    account_index: i64,
+    token: &str,
+    since_ms: i64,
+    max_pages: usize,
+) -> Result<Vec<super::funding::Payment>> {
+    let start_ts_secs = since_ms.div_euclid(1000).max(0);
+    let mut result = Vec::new();
+    let mut cursor = String::new();
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for _ in 0..max_pages {
+        let mut req = http
+            .get(format!("{rest_url}/api/v1/positionFunding"))
+            .header("Authorization", token)
+            .query(&[
+                ("account_index", account_index),
+                ("limit", 100),
+                ("start_timestamp", start_ts_secs),
+            ]);
+        if !cursor.is_empty() {
+            req = req.query(&[("cursor", &cursor)]);
+        }
+        let page: Value = req.send().await?.error_for_status()?.json().await?;
+        let parsed = super::funding::parse_page(Venue::Lighter, &page, since_ms)?;
+        cursor = page["next_cursor"].as_str().unwrap_or_default().to_owned();
+        let stop = super::funding::should_stop_reverse_pagination(&parsed, since_ms, &cursor);
+        for payment in parsed.payments {
+            if seen_ids.insert(payment.id().to_owned()) {
+                result.push(payment);
+            }
+        }
+        if stop {
+            return Ok(result);
+        }
+        if !seen_cursors.insert(cursor.clone()) {
+            return Err(anyhow!(
+                "funding pagination cursor loop detected (cursor={cursor})"
+            ));
+        }
+    }
+    Err(anyhow!("funding pagination exceeded safety limit"))
 }
 
 #[cfg(test)]
@@ -890,5 +920,128 @@ mod tests {
         let fill = parse_lighter_order_lookup(&q, &trade, false, 1000).unwrap();
         assert!((fill.avg_fill_px - 0.99).abs() < 1e-12);
         assert!((ack.filled_qty - 0.0).abs() < 1e-12);
+    }
+
+    async fn spawn_mock_funding_server(
+        pages: Vec<Value>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_reqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen_reqs.clone();
+        tokio::spawn(async move {
+            let mut idx = 0usize;
+            while idx < pages.len() {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                seen_clone.lock().unwrap().push(req_line);
+                let body = pages[idx].to_string();
+                idx += 1;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), seen_reqs)
+    }
+
+    #[tokio::test]
+    async fn fa01_pagination_stops_past_cutoff_on_11_page_history_and_dedups() {
+        let since_ms = 1_700_000_000_000_i64;
+        // 11 pages total; page 1 has 2 in-window rows (including exact boundary),
+        // page 2 has a cross-page duplicate + an old row >5m past cutoff,
+        // pages 3..11 are old history with non-empty next_cursor.
+        let mut pages = vec![
+            serde_json::json!({
+                "position_fundings": [
+                    {"timestamp": 1_700_003_600, "market_id": 1, "funding_id": 100, "change": "0.50"},
+                    {"timestamp": 1_700_000_000, "market_id": 1, "funding_id": 99, "change": "0.25"}
+                ],
+                "next_cursor": "c2"
+            }),
+            serde_json::json!({
+                "position_fundings": [
+                    {"timestamp": 1_700_000_000, "market_id": 1, "funding_id": 99, "change": "0.25"},
+                    {"timestamp": 1_699_990_000, "market_id": 1, "funding_id": 98, "change": "0.10"}
+                ],
+                "next_cursor": "c3"
+            }),
+        ];
+        for i in 3..=11 {
+            pages.push(serde_json::json!({
+                "position_fundings": [
+                    {"timestamp": 1_699_900_000 - i * 3600, "market_id": 1, "funding_id": 90 - i, "change": "0.10"}
+                ],
+                "next_cursor": format!("c{}", i + 1)
+            }));
+        }
+        let (base, reqs) = spawn_mock_funding_server(pages).await;
+        let client = Client::new();
+        let rows = fetch_position_funding_pages(&client, &base, 42, "tok", since_ms, 10)
+            .await
+            .expect("must stop early past cutoff instead of hitting page limit");
+        assert_eq!(rows.len(), 2, "must include exact boundary and deduplicate cross-page id=99");
+        let captured = reqs.lock().unwrap();
+        assert_eq!(captured.len(), 2, "must stop after page 2 without fetching pages 3..11");
+        assert!(
+            captured[0].contains("start_timestamp=1700000000"),
+            "must pass start_timestamp in Unix seconds: {}",
+            captured[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn fa01_pagination_rejects_cursor_loop_and_in_window_overflow_without_silent_truncation() {
+        let since_ms = 1_700_000_000_000_i64;
+        // Case A: repeated cursor while still inside window -> must return Err
+        let loop_pages = vec![
+            serde_json::json!({
+                "position_fundings": [
+                    {"timestamp": 1_700_003_600, "market_id": 1, "funding_id": 200, "change": "0.50"}
+                ],
+                "next_cursor": "stuck"
+            }),
+            serde_json::json!({
+                "position_fundings": [
+                    {"timestamp": 1_700_003_500, "market_id": 1, "funding_id": 199, "change": "0.40"}
+                ],
+                "next_cursor": "stuck"
+            }),
+        ];
+        let (base_loop, _) = spawn_mock_funding_server(loop_pages).await;
+        let client = Client::new();
+        let err_loop = fetch_position_funding_pages(&client, &base_loop, 42, "tok", since_ms, 10).await;
+        assert!(err_loop.is_err(), "cursor loop must return Err instead of silently truncating");
+
+        // Case B: all pages inside window exceed max_pages -> must return Err
+        let overflow_pages = vec![
+            serde_json::json!({
+                "position_fundings": [
+                    {"timestamp": 1_700_003_600, "market_id": 1, "funding_id": 300, "change": "0.50"}
+                ],
+                "next_cursor": "n2"
+            }),
+            serde_json::json!({
+                "position_fundings": [
+                    {"timestamp": 1_700_003_500, "market_id": 1, "funding_id": 299, "change": "0.40"}
+                ],
+                "next_cursor": "n3"
+            }),
+        ];
+        let (base_over, _) = spawn_mock_funding_server(overflow_pages).await;
+        let err_over = fetch_position_funding_pages(&client, &base_over, 42, "tok", since_ms, 2).await;
+        assert!(err_over.is_err(), "in-window page overflow must return Err");
     }
 }

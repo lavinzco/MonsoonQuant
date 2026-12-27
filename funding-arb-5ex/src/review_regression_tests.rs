@@ -2595,48 +2595,98 @@ fn test_funding_batch_isolates_ambiguous_row_and_applies_remaining_rows() {
         }
     };
 
-    // Two overlapping active pairs on Lighter market_id="10" (SOL) -> ambiguous funding!
+    // A: unique BTC pair (market_id="30")
+    let btc_p = mk_pos("pair-btc-1", "BTC", Venue::Bulk, "30");
+    // B: two overlapping active SOL pairs (market_id="10") -> ambiguous!
     let sol_p1 = mk_pos("pair-sol-1", "SOL", Venue::Bulk, "10");
-    let sol_p2 = mk_pos("pair-sol-2", "SOL", Venue::EntropyHl, "10");
-    // One unique active pair on Lighter market_id="20" (ETH) -> must still be applied!
+    let mut sol_p2 = mk_pos("pair-sol-2", "SOL", Venue::EntropyHl, "10");
+    // C: unique ETH pair (market_id="20")
     let eth_p = mk_pos("pair-eth-1", "ETH", Venue::Bulk, "20");
 
+    ledger.upsert_position(&btc_p).unwrap();
     ledger.upsert_position(&sol_p1).unwrap();
     ledger.upsert_position(&sol_p2).unwrap();
     ledger.upsert_position(&eth_p).unwrap();
 
     let router = ExecutionRouter::new_paper(cfg.clone());
     let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
-    engine.positions.insert(sol_p1.pair_key(), sol_p1);
-    engine.positions.insert(sol_p2.pair_key(), sol_p2);
+    let btc_key = btc_p.pair_key();
+    let sol1_key = sol_p1.pair_key();
+    let sol2_key = sol_p2.pair_key();
     let eth_key = eth_p.pair_key();
+    engine.positions.insert(btc_key.clone(), btc_p);
+    engine.positions.insert(sol1_key.clone(), sol_p1);
+    engine.positions.insert(sol2_key.clone(), sol_p2.clone());
     engine.positions.insert(eth_key.clone(), eth_p);
 
-    // Batch puts the ambiguous SOL payment FIRST and a future-timestamp payment SECOND,
-    // followed by the valid ETH payment THIRD.
+    // Order: A (BTC unique), B (SOL ambiguous), C (ETH unique), D (unmatched market 99)
     let raw = serde_json::json!({
         "position_fundings": [
-            {"timestamp": (now_ms - 1_800_000) / 1000, "market_id": 10, "funding_id": 101, "change": 1.25},
-            {"timestamp": (now_ms + 60_000) / 1000, "market_id": 20, "funding_id": 102, "change": 9.99},
-            {"timestamp": (now_ms - 1_200_000) / 1000, "market_id": 20, "funding_id": 103, "change": 2.50}
+            {"timestamp": (now_ms - 1_800_000) / 1000, "market_id": 30, "funding_id": 100, "change": 1.00},
+            {"timestamp": (now_ms - 1_500_000) / 1000, "market_id": 10, "funding_id": 101, "change": 1.25},
+            {"timestamp": (now_ms - 1_200_000) / 1000, "market_id": 20, "funding_id": 102, "change": 2.50},
+            {"timestamp": (now_ms - 1_000_000) / 1000, "market_id": 99, "funding_id": 103, "change": 0.75}
         ]
     });
-    let rows = crate::execution::funding::parse(Venue::Lighter, &raw, since_ms).unwrap();
-    assert_eq!(rows.len(), 3);
 
-    let (applied, errors) = engine
-        .ingest_funding_batch(Venue::Lighter, since_ms, rows, now_ms)
+    // Run 1: A and C applied once, B skipped with attribution error, D unmatched
+    let rows1 = crate::execution::funding::parse(Venue::Lighter, &raw, since_ms).unwrap();
+    let r1 = engine
+        .ingest_funding_batch(Venue::Lighter, since_ms, rows1, now_ms)
         .unwrap();
-    assert_eq!(applied, 1, "valid ETH row must still be applied after bad rows");
-    assert_eq!(errors, 2, "ambiguous SOL + future row must be counted as row errors");
-    assert!((engine.realized_pnl_usd - 2.50).abs() < 1e-9);
+    assert_eq!(r1.applied, 2, "A and C must both be applied");
+    assert_eq!(r1.duplicates, 0);
+    assert_eq!(r1.unmatched, 1, "D must be counted as unmatched");
+    assert_eq!(r1.attribution_errors, 1, "B must be counted as attribution error");
+    assert!((engine.realized_pnl_usd - 3.50).abs() < 1e-9);
+    assert!((engine.positions.get(&btc_key).unwrap().accrued_funding_usd - 1.00).abs() < 1e-9);
     assert!((engine.positions.get(&eth_key).unwrap().accrued_funding_usd - 2.50).abs() < 1e-9);
-    assert!(
-        engine
-            .ledger
-            .risk_event_types()
-            .iter()
-            .any(|t| t == "FUNDING_ATTRIBUTION_ERROR"),
-        "skipped rows must emit FUNDING_ATTRIBUTION_ERROR risk alert"
-    );
+    assert_eq!(engine.positions.get(&sol1_key).unwrap().accrued_funding_usd, 0.0);
+    assert_eq!(engine.positions.get(&sol2_key).unwrap().accrued_funding_usd, 0.0);
+    assert!(engine
+        .ledger
+        .risk_event_types()
+        .iter()
+        .any(|t| t == "FUNDING_ATTRIBUTION_ERROR"));
+
+    // Run 2 (idempotent replay of identical batch): A and C must NOT double-count
+    let rows2 = crate::execution::funding::parse(Venue::Lighter, &raw, since_ms).unwrap();
+    let r2 = engine
+        .ingest_funding_batch(Venue::Lighter, since_ms, rows2, now_ms)
+        .unwrap();
+    assert_eq!(r2.applied, 0);
+    assert_eq!(r2.duplicates, 2);
+    assert_eq!(r2.unmatched, 1);
+    assert_eq!(r2.attribution_errors, 1);
+    assert!((engine.realized_pnl_usd - 3.50).abs() < 1e-9);
+
+    // Resolve B's ambiguity (sol_p2 closed before B's timestamp) -> Run 3 backfills B once!
+    sol_p2.state = PairState::Flat;
+    sol_p2.updated_ms = now_ms - 2_000_000;
+    engine.ledger.upsert_position(&sol_p2).unwrap();
+    engine.positions.insert(sol2_key.clone(), sol_p2);
+    let rows3 = crate::execution::funding::parse(Venue::Lighter, &raw, since_ms).unwrap();
+    let r3 = engine
+        .ingest_funding_batch(Venue::Lighter, since_ms, rows3, now_ms)
+        .unwrap();
+    assert_eq!(r3.applied, 1, "B must backfill exactly once after ambiguity resolved");
+    assert_eq!(r3.duplicates, 2, "A and C remain deduplicated");
+    assert_eq!(r3.unmatched, 1);
+    assert_eq!(r3.attribution_errors, 0);
+    assert!((engine.realized_pnl_usd - 4.75).abs() < 1e-9);
+    assert!((engine.positions.get(&sol1_key).unwrap().accrued_funding_usd - 1.25).abs() < 1e-9);
+
+    // Run 4: systemic SQLite failure must return Err (distinguished from attribution/unmatched)
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("funding_iso.db")).unwrap();
+        conn.execute("DROP TABLE funding_settlements", []).unwrap();
+    }
+    let raw_new = serde_json::json!({
+        "position_fundings": [
+            {"timestamp": (now_ms - 500_000) / 1000, "market_id": 20, "funding_id": 104, "change": 0.50}
+        ]
+    });
+    let rows4 = crate::execution::funding::parse(Venue::Lighter, &raw_new, since_ms).unwrap();
+    let err_db = engine.ingest_funding_batch(Venue::Lighter, since_ms, rows4, now_ms);
+    assert!(err_db.is_err(), "systemic SQLite failure must abort batch with Err");
 }

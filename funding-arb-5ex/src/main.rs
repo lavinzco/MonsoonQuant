@@ -280,8 +280,19 @@ async fn main() -> Result<()> {
             Some((venue, since, batch)) = funding_rx.recv() => {
                 let now = chrono::Utc::now().timestamp_millis();
                 match batch {
-                    Ok(rows) => {
-                        if let Err(err) = engine.ingest_funding_batch(venue, since, rows, now) {
+                    Ok(rows) => match engine.ingest_funding_batch(venue, since, rows, now) {
+                        Ok(report) if report.attribution_errors > 0 => {
+                            warn!(
+                                %venue,
+                                applied = report.applied,
+                                duplicates = report.duplicates,
+                                unmatched = report.unmatched,
+                                attribution_errors = report.attribution_errors,
+                                "funding history batch completed with attribution errors"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
                             warn!(%venue, %err, "funding history batch failed");
                             let _ = engine.ledger.record_risk_event(
                                 now,
@@ -289,7 +300,7 @@ async fn main() -> Result<()> {
                                 &format!("venue={venue} err={err}"),
                             );
                         }
-                    }
+                    },
                     Err(err) => {
                         warn!(%venue, %err, "funding history incomplete");
                         let _ = engine.ledger.record_risk_event(

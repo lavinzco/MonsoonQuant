@@ -15,6 +15,14 @@ use std::collections::{HashMap, HashSet};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FundingBatchReport {
+    pub applied: usize,
+    pub duplicates: usize,
+    pub unmatched: usize,
+    pub attribution_errors: usize,
+}
+
 /// Core 5-exchange funding arbitrage engine hardened through Round 4 (`funding-arb-5ex-review-round4.md`):
 /// - R4-01: Unified strict `(venue, symbol, client_order_id / exchange_order_id)` order matching + uniqueness check.
 /// - R4-02: Receiptless pre-submit orders (`exchange_order_id == ""`) block opens on recovery and are actively queried by `client_order_id`.
@@ -516,18 +524,18 @@ impl Arb5Engine {
     }
 
     /// Processes a venue funding history batch row-by-row so a single unattributable
-    /// or malformed payment cannot abort subsequent valid settlements in the same batch.
-    /// Returns `(applied_count, error_count)`.
+    /// payment (e.g. ambiguous allocation or future timestamp) cannot abort subsequent
+    /// valid settlements in the same batch. Systemic ledger/SQLite write failures still
+    /// abort immediately to avoid inconsistent state.
     pub fn ingest_funding_batch(
         &mut self,
         venue: Venue,
         since_ms: i64,
         rows: Vec<Payment>,
         now_ms: i64,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<FundingBatchReport> {
         let candidates = self.ledger.settlement_candidates(since_ms)?;
-        let mut applied_count = 0usize;
-        let mut error_count = 0usize;
+        let mut report = FundingBatchReport::default();
         for row in rows {
             let row_id = row.id().to_owned();
             let row_market = row.market().to_owned();
@@ -535,30 +543,36 @@ impl Arb5Engine {
             match row.attribute(venue, &candidates, now_ms) {
                 Ok(Some(payment)) => match self.apply_funding_settlement(payment) {
                     Ok(true) => {
-                        applied_count += 1;
+                        report.applied += 1;
                         info!(%venue, settlement_id = %row_id, "account funding settlement applied");
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        report.duplicates += 1;
+                    }
                     Err(err) => {
-                        error_count += 1;
-                        warn!(
+                        error!(
                             %venue,
                             settlement_id = %row_id,
                             market = %row_market,
                             ts_ms = row_ts,
                             %err,
-                            "failed to persist attributed funding settlement; continuing batch"
+                            "systemic ledger persistence failure while applying funding settlement; aborting batch"
                         );
                         let _ = self.ledger.record_risk_event(
                             now_ms,
                             "FUNDING_SETTLEMENT_ERROR",
-                            &format!("venue={venue} settlement_id={row_id} err={err}"),
+                            &format!(
+                                "venue={venue} settlement_id={row_id} market={row_market} ts_ms={row_ts} err={err}"
+                            ),
                         );
+                        return Err(err);
                     }
                 },
-                Ok(None) => {}
+                Ok(None) => {
+                    report.unmatched += 1;
+                }
                 Err(err) => {
-                    error_count += 1;
+                    report.attribution_errors += 1;
                     warn!(
                         %venue,
                         settlement_id = %row_id,
@@ -570,12 +584,14 @@ impl Arb5Engine {
                     let _ = self.ledger.record_risk_event(
                         now_ms,
                         "FUNDING_ATTRIBUTION_ERROR",
-                        &format!("venue={venue} settlement_id={row_id} market={row_market} ts_ms={row_ts} err={err}"),
+                        &format!(
+                            "venue={venue} settlement_id={row_id} market={row_market} ts_ms={row_ts} err={err}"
+                        ),
                     );
                 }
             }
         }
-        Ok((applied_count, error_count))
+        Ok(report)
     }
 
     fn in_flight_hedge_qty(pos: &PairPosition, hedge_venue: Venue, hedge_side: Side) -> f64 {
