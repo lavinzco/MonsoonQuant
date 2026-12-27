@@ -84,13 +84,13 @@ symbol_blocklist = []
 # Minimum annualized net funding carry (%) after round-trip fees + VWAP slippage
 min_net_apr_pct = 20.0
 # Maximum hours to break even on round-trip entry/exit costs
-max_payback_hours = 48.0
+max_payback_hours = 24.0
 # Minimum 5-level top-of-book USD liquidity on the bottleneck leg
 min_bottleneck_top5_usd = 5000.0
 # Maximum sum of half-spreads + VWAP slippage (bps) for round-trip
 max_rt_cost_bps = 25.0
 # Hard asset-identity / FX / Quanto collision guard: |mid_A / mid_B - 1| <= max_mid_dev_bps
-max_mid_dev_bps = 100.0
+max_mid_dev_bps = 25.0
 # Minimum consecutive scanner ticks an opportunity must persist before opening (30s)
 min_persistence_ticks = 30
 # Exit hysteresis: close if current net carry drops below exit_min_apr_pct for exit_confirm_ticks (5 min)

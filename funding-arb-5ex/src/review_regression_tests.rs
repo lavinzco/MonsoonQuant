@@ -2018,6 +2018,15 @@ async fn test_fp_dust_clamps_to_flat_disabled_venue_disconnect_ignored_and_paper
 
 #[tokio::test]
 async fn test_normal_exit_uses_maker_taker_then_closes_opposite_leg_to_flat() {
+    exercise_maker_exit(false).await;
+}
+
+#[tokio::test]
+async fn partial_close_reserves_submitted_ioc() {
+    exercise_maker_exit(true).await;
+}
+
+async fn exercise_maker_exit(delayed: bool) {
     let mut cfg = test_cfg();
     cfg.strategy.maker_exit_enabled = true;
     cfg.strategy.exit_confirm_ticks = 2;
@@ -2089,6 +2098,26 @@ async fn test_normal_exit_uses_maker_taker_then_closes_opposite_leg_to_flat() {
         crate::types::OrderRole::CloseMaker
     );
 
+    if delayed {
+        *risex_mock.place_status.lock().unwrap() = OrderStatus::Submitted;
+        *risex_mock.query_override.lock().unwrap() = Some((OrderStatus::Unknown, 0.0, 0.0));
+        for (tick, qty) in [(2, 0.5), (3, 1.0), (4, 1.0)] {
+            *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::PartiallyFilled, qty, 185.03));
+            let t = now_ms + tick * 1000;
+            engine.on_tick(&base_sol_state(t, 0.0, 0.0), t).await.unwrap();
+        }
+        let requests: Vec<_> = risex_mock.placed_orders.lock().unwrap().iter().map(|r| r.qty).collect();
+        assert_eq!(requests, vec![0.5, 0.5]);
+        *risex_mock.query_override.lock().unwrap() = Some((OrderStatus::Filled, 0.5, 185.0));
+        for t in [now_ms + 5000, now_ms + 6000] {
+            engine.on_tick(&base_sol_state(t, 0.0, 0.0), t).await.unwrap();
+        }
+        let p = engine.positions.values().next().unwrap();
+        assert_eq!((p.long_qty, p.short_qty), (1.0, 1.0));
+        assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 2);
+        return;
+    }
+
     // Maker exit fills on BULK -> immediately closes RiseX short leg via reduce_only IOC -> Flat!
     *bulk_mock.query_override.lock().unwrap() = Some((OrderStatus::Filled, 2.0, 185.03));
     let st3 = base_sol_state(now_ms + 2_000, 0.0, 0.0);
@@ -2108,6 +2137,15 @@ async fn test_normal_exit_uses_maker_taker_then_closes_opposite_leg_to_flat() {
 
 #[tokio::test]
 async fn test_per_venue_margin_guard_pre_open_gate_and_l1_l2_l3_enforcement() {
+    exercise_margin(false).await;
+}
+
+#[tokio::test]
+async fn repeated_l3_reserves_pending_orders() {
+    exercise_margin(true).await;
+}
+
+async fn exercise_margin(delayed: bool) {
     let dir = tempdir().unwrap();
     let mut cfg = test_cfg();
     cfg.risk.total_capital_usd = 1000.0;
@@ -2340,6 +2378,12 @@ async fn test_per_venue_margin_guard_pre_open_gate_and_l1_l2_l3_enforcement() {
     };
     risex_snap_l3.positions.insert("ETH".into(), -0.2);
     *risex_mock.snapshot_override.lock().unwrap() = Some(risex_snap_l3);
+    if delayed {
+        for ex in [&bulk_mock, &risex_mock] {
+            *ex.place_status.lock().unwrap() = OrderStatus::Submitted;
+            *ex.query_override.lock().unwrap() = Some((OrderStatus::Unknown, 0.0, 0.0));
+        }
+    }
 
     for v in [Venue::Bulk, Venue::Risex] {
         if let Some(b) = st.books.get_mut(&(v, "ETH".into())) {
@@ -2350,6 +2394,12 @@ async fn test_per_venue_margin_guard_pre_open_gate_and_l1_l2_l3_enforcement() {
     engine.on_tick(&st, now_ms + 4_000).await.unwrap();
 
     assert!(engine.risk.halted, "L3 Red MUST halt engine");
+    if delayed {
+        engine.on_tick(&st, now_ms + 4100).await.unwrap();
+        assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 2);
+        assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 2);
+        return;
+    }
     assert_eq!(engine.positions.get(&eth_key).unwrap().state, PairState::Flat, "L3 must emergency-close ETH");
     assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 2);
     assert_eq!(bulk_mock.placed_orders.lock().unwrap()[1].symbol, "ETH");

@@ -44,6 +44,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     confirm_mainnet: bool,
 
+    /// Read account positions and settlement coverage, without opening the ledger or trading.
+    #[arg(long)]
+    inspect_accounts: bool,
+
     #[arg(long)]
     uds: Option<PathBuf>,
 
@@ -93,6 +97,39 @@ async fn main() -> Result<()> {
     );
     let now_secs = chrono::Utc::now().timestamp();
 
+    if cli.inspect_accounts {
+        anyhow::ensure!(live_mode, "inspection needs live credentials");
+        let router = ExecutionRouter::new_live(cfg.clone(), &LiveCredentials::from_env())?;
+        for (venue, result) in router.query_all_snapshots().await {
+            let snap = result.map_err(|_| anyhow::anyhow!("snapshot unavailable for {venue}"))?;
+            println!("SNAP {}", serde_json::json!({"venue": venue.as_str(),
+                "positions":snap.positions,"orders":snap.open_order_ids.len(),
+                "equity":snap.equity_usd,"available":snap.available_margin_usd}));
+        }
+        let db = rusqlite::Connection::open_with_flags(data_dir.join(&sqlite_file),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut stmt = db.prepare("SELECT t.payload_json FROM tracked_orders t JOIN positions p
+            ON p.pair_id=t.pair_id WHERE t.venue='lighter' AND t.status='Filled' AND p.state!='Flat'")?;
+        let orders = stmt.query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for raw in orders {
+            let order: types::TrackedOrder = serde_json::from_str(&raw)?;
+            let req = types::OrderQuery {
+                venue: order.venue, symbol: order.symbol, raw_symbol: order.raw_symbol,
+                market_id: order.market_id, client_order_id: order.client_order_id,
+                exchange_order_id: order.exchange_order_id, expected_qty: order.qty,
+            };
+            let ack = router.query_order(&req).await.map_err(|_| anyhow::anyhow!("order lookup failed"))?;
+            println!("FILL {}", serde_json::json!({"symbol":req.symbol, "side":order.side,
+                "qty":ack.filled_qty,"px":ack.avg_fill_px,"recorded":order.avg_fill_px}));
+        }
+        for (venue, ex) in router.funding_sources() {
+            let rows = ex.funding_history(now_secs * 1000 - 86_400_000).await
+                .map_err(|_| anyhow::anyhow!("funding unavailable for {venue}"))?;
+            println!("FUND {venue} {}", rows.len());
+        }
+        return Ok(());
+    }
+
     let risk = RiskManager::new(cfg.risk.clone(), stop_loss_path, now_secs)?;
     let ledger = LedgerStore::open_with_identity(
         &data_dir,
@@ -103,7 +140,7 @@ async fn main() -> Result<()> {
 
     let router = if live_mode {
         let creds = LiveCredentials::from_env();
-        info!(?creds, "initializing LIVE execution router");
+        info!("initializing LIVE execution router");
         ExecutionRouter::new_live(cfg.clone(), &creds)?
     } else {
         info!("initializing PAPER (dry-run) execution router");
@@ -145,6 +182,23 @@ async fn main() -> Result<()> {
         .recover_from_storage(chrono::Utc::now().timestamp_millis())
         .await?;
 
+    // Dedicated bounded workers keep account HTTP latency out of the execution loop.
+    let (funding_tx, mut funding_rx) = tokio::sync::mpsc::channel(8);
+    if live_mode {
+        for (venue, ex) in engine.router.funding_sources() {
+            let tx = funding_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    let since = chrono::Utc::now().timestamp_millis() - 86_400_000;
+                    let batch = tokio::time::timeout(Duration::from_secs(20), ex.funding_history(since))
+                        .await.unwrap_or_else(|_| Err(anyhow::anyhow!("funding timeout")));
+                    if tx.send((venue, since, batch)).await.is_err() { break; }
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                }
+            });
+        }
+    }
+    drop(funding_tx);
     let mut eval_interval =
         tokio::time::interval(Duration::from_millis(cfg.strategy.eval_interval_ms));
     let deadline = if cli.duration_secs > 0 {
@@ -193,6 +247,10 @@ async fn main() -> Result<()> {
                         } = &wev
                         {
                             if let Some(v) = types::Venue::from_str_opt(venue) {
+                                if live_mode && execution::funding::supported(v) {
+                                    // Account history is authoritative, never mix gateway IDs.
+                                    continue;
+                                }
                                 if let Err(e) = engine.apply_funding_settlement(types::FundingSettlement {
                                     settlement_id: settlement_id.clone(),
                                     pair_id: pair_id.clone(),
@@ -217,6 +275,24 @@ async fn main() -> Result<()> {
                             engine.on_venue_disconnect(Some(disconnected_venue), "venue_feed_down", now_ms).await;
                         }
                     }
+                }
+            }
+            Some((venue, since, batch)) = funding_rx.recv() => {
+                let now = chrono::Utc::now().timestamp_millis();
+                let result = batch.and_then(|rows| {
+                    let candidates = engine.ledger.settlement_candidates(since)?;
+                    for row in rows {
+                        if let Some(payment) = row.attribute(venue, &candidates, now)? {
+                            if engine.apply_funding_settlement(payment)? {
+                                info!(%venue, "account funding settlement applied");
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(err) = result {
+                    warn!(%venue, %err, "funding history incomplete");
+                    let _ = engine.ledger.record_risk_event(now, "FUNDING_HISTORY_ERROR", venue.as_str());
                 }
             }
             _ = eval_interval.tick() => {

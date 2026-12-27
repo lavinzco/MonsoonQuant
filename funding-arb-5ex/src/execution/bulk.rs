@@ -22,6 +22,18 @@ pub struct BulkExecutor {
     http: Client,
 }
 
+fn fill_id(v: &Value) -> Option<String> {
+    if let (Some(slot), Some(seq)) = (v.get("slot"), v.get("sequence")) {
+        if slot.is_u64() && seq.is_u64() { return Some(format!("slot:{slot}:{seq}")); }
+    }
+    let id = v.get("fillId").or_else(|| v.get("tradeId")).or_else(|| v.get("executionId"))?;
+    match id {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
 impl BulkExecutor {
     #[allow(dead_code)]
     pub fn new(rest_url: &str, private_key_b58: &str) -> Result<Self> {
@@ -119,6 +131,7 @@ impl BulkExecutor {
                 snap.open_order_ids.push(oid.to_string());
             }
         }
+        ensure!(snap.open_order_ids.len() == open_orders.len(), "unidentified BULK open order");
         Ok(snap)
     }
 
@@ -312,6 +325,7 @@ impl BulkExecutor {
         let mut total_fee = 0.0;
         let mut side = Side::Buy;
         let mut matched = false;
+        let mut seen = std::collections::HashSet::new();
         for f in list {
             let oid_direct = f
                 .get("orderId")
@@ -331,6 +345,9 @@ impl BulkExecutor {
             let is_direct_match = !oid_direct.is_empty() && oid_direct == req.exchange_order_id;
             if !is_direct_match && !is_maker_match && !is_taker_match {
                 continue;
+            }
+            if let Some(id) = fill_id(f) {
+                if !seen.insert(id) { continue; }
             }
             matched = true;
             if let Some(is_buy) = f.get("isBuy").and_then(Value::as_bool) {
@@ -357,7 +374,8 @@ impl BulkExecutor {
             total_notional += sz * px;
             total_fee += fee;
         }
-        if !matched {
+        if !matched || !total_qty.is_finite() || !total_notional.is_finite()
+            || (req.expected_qty > 0.0 && total_qty > req.expected_qty + 1e-9) {
             return None;
         }
         let avg_fill_px = if total_qty > 1e-12 {
@@ -526,6 +544,7 @@ impl BulkExecutor {
                 let mut has_resting = false;
                 let mut has_cancelled = false;
                 let mut has_rejected = false;
+                let mut seen = std::collections::HashSet::new();
                 for entry in arr {
                     let Some(obj) = entry.as_object() else {
                         continue;
@@ -561,6 +580,19 @@ impl BulkExecutor {
                     let f = value_to_f64(v.get("fee").or_else(|| v.get("takerFee")))
                         .map(f64::abs)
                         .unwrap_or(0.0);
+                    if let Some(id) = fill_id(v) {
+                        if !seen.insert(id) { continue; }
+                    }
+                    // A complete aggregate and its component fills can coexist.
+                    // Prefer a single full execution, including its fee and VWAP.
+                    if req.qty > 0.0 && (q - req.qty).abs() <= 1e-12 {
+                        sum_qty = q;
+                        sum_notional = q * px;
+                        sum_fee = f;
+                        last_tag = tag;
+                        last_inner = v;
+                        break;
+                    }
                     sum_qty += q;
                     sum_notional += q * px;
                     sum_fee += f;
@@ -572,20 +604,27 @@ impl BulkExecutor {
                 } else {
                     req.price
                 };
-                let agg_tag = if sum_qty >= req.qty - 1e-9 && req.qty > 0.0 {
+                // BULK may return both per-fill and cumulative summary entries in `statuses[]`
+                // (e.g. two 6.19 entries for a 6.19 order); never report filled_qty > req.qty.
+                let clamped_qty = if req.qty > 0.0 {
+                    sum_qty.min(req.qty)
+                } else {
+                    sum_qty
+                };
+                let agg_tag = if clamped_qty >= req.qty - 1e-9 && req.qty > 0.0 {
                     "filled".to_string()
                 } else if has_resting {
                     "resting".to_string()
                 } else if has_cancelled {
                     "cancelled".to_string()
-                } else if has_rejected && sum_qty <= 1e-12 {
+                } else if has_rejected && clamped_qty <= 1e-12 {
                     "rejected".to_string()
-                } else if sum_qty > 1e-12 {
+                } else if clamped_qty > 1e-12 {
                     "partiallyfilled".to_string()
                 } else {
                     last_tag
                 };
-                (agg_tag, last_inner, sum_qty, vwap, sum_fee)
+                (agg_tag, last_inner, clamped_qty, vwap, sum_fee)
             } else {
                 let status_obj = body
                     .pointer("/response/data/statuses/0")
@@ -605,6 +644,7 @@ impl BulkExecutor {
                         .or_else(|| body.get("filledSize")),
                 )
                 .map(f64::abs)
+                .map(|q| if req.qty > 0.0 { q.min(req.qty) } else { q })
                 .unwrap_or(0.0);
                 let px = value_to_f64(
                     inner
@@ -752,6 +792,12 @@ impl BulkExecutor {
         );
         let cum_fee_usd = value_to_f64(status_inner.get("fee").or_else(|| body.get("fee")))
             .map(f64::abs);
+        // A fill racing cancellation must be looked up before detaching the maker.
+        let ok = ok && match status_tag.as_deref() {
+            Some("filled" | "partiallyfilled" | "partially_filled") =>
+                cum_filled_qty.is_some_and(|q| q > 0.0 && q.is_finite()),
+            _ => true,
+        };
         CancelAck {
             confirmed_cancelled: ok,
             terminal_status,
@@ -910,6 +956,11 @@ impl VenueExecutor for BulkExecutor {
             reason: Some("bulk_order_not_found_in_open_history_or_fills".into()),
             ts_ms: now_ms,
         })
+    }
+
+    async fn funding_history(&self, since_ms: i64) -> Result<Vec<super::funding::Payment>> {
+        let rows = self.post_account_query(json!({"type":"fundingHistory","user":self.account_pubkey})).await?;
+        super::funding::parse(Venue::Bulk, &rows, since_ms)
     }
 
     async fn query_account_snapshot(&self) -> Result<VenueSnapshot> {
@@ -1172,6 +1223,15 @@ mod tests {
             expected_qty: 10.52699999,
             ..q.clone()
         };
+        let missing = json!({"response":{"data":{"statuses":[{"filled":{"oid":"a"}}]}}});
+        assert!(!BulkExecutor::parse_cancel_order_response(true, 200, &missing).confirmed_cancelled);
+        let mut duplicate = fills["data"][1].clone();
+        duplicate["slot"] = json!(123);
+        duplicate["sequence"] = json!(37);
+        let repeated = json!({"data": [duplicate, duplicate]});
+        let one = BulkExecutor::parse_order_from_fills(&q_taker, &repeated, 4003).unwrap();
+        assert!((one.fee_usd - 0.075008).abs() < 1e-9);
+        assert!((one.filled_qty - q_taker.expected_qty).abs() < 1e-9);
         let tack = BulkExecutor::parse_order_from_fills(&q_taker, &fills, 4003).unwrap();
         assert!((tack.filled_qty - 10.52699999).abs() < 1e-9);
         assert!((tack.fee_usd - 0.075008).abs() < 1e-9);
@@ -1268,5 +1328,27 @@ mod tests {
         let hack = BulkExecutor::parse_order_from_history(&q_ant, &hist_partial, 4005).unwrap();
         assert_eq!(hack.status, OrderStatus::Cancelled);
         assert!((hack.filled_qty - 1.37928289).abs() < 1e-9);
+
+        // 8. Duplicate summary entries in multi-fill IOC `statuses[]` MUST clamp filled_qty <= req.qty
+        let cl_close_req = OrderRequest {
+            qty: 6.19,
+            price: 81.187,
+            ..ioc_req
+        };
+        let dup_fill_body = json!({
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": {
+                    "statuses": [
+                        { "filled": { "oid": "oid_a", "totalSz": 6.19, "avgPx": 81.047 } },
+                        { "filled": { "oid": "oid_b", "totalSz": 6.19, "avgPx": 81.047 } }
+                    ]
+                }
+            }
+        });
+        let dack = BulkExecutor::parse_place_order_response(&cl_close_req, true, 200, &dup_fill_body, 4006);
+        assert_eq!(dack.status, OrderStatus::Filled);
+        assert!((dack.filled_qty - 6.19).abs() < 1e-9, "filled_qty must be clamped to req.qty (6.19), got {}", dack.filled_qty);
     }
 }

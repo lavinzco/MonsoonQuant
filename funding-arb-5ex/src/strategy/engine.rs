@@ -495,7 +495,7 @@ impl Arb5Engine {
             .cloned()
             .map(|mut p| {
                 p.accrued_funding_usd += s.amount_usd;
-                p.updated_ms = s.ts_ms;
+                p.updated_ms = p.updated_ms.max(s.ts_ms);
                 p
             });
 
@@ -549,7 +549,7 @@ impl Arb5Engine {
         } else {
             prev_qty * ord.avg_fill_px
         };
-        let new_cum_qty = upd.cum_filled_qty.max(prev_qty);
+        let new_cum_qty = upd.cum_filled_qty.min(ord.qty).max(prev_qty);
         let delta_qty = (new_cum_qty - prev_qty).max(0.0);
         let delta_fee = (upd.cum_fee_usd - ord.cum_fee_usd).max(0.0);
         ord.cum_fee_usd = upd.cum_fee_usd.max(ord.cum_fee_usd);
@@ -664,7 +664,13 @@ impl Arb5Engine {
                 } else {
                     pos.short_qty
                 };
-                let to_close = (mk.cum_filled_qty - mk.hedged_qty).min(opp_rem).max(0.0);
+                // Reserve the outstanding remainder even when the IOC acknowledgement is lost.
+                let reserved: f64 = pos.pending_orders.iter()
+                    .filter(|o| o.reduce_only && o.venue == opp_venue && o.status.is_open_or_ambiguous())
+                    .map(|o| (o.qty - o.cum_filled_qty).max(0.0)).sum();
+                let maker_rem = if mk.venue == pos.long_venue { pos.long_qty } else { pos.short_qty };
+                let to_close = ((mk.cum_filled_qty - mk.hedged_qty).min(opp_rem - maker_rem)
+                    - reserved).max(0.0);
 
                 if mk.status.is_terminal() {
                     self.risk.clear_order_pause_reasons(&mk.client_order_id);
@@ -819,6 +825,11 @@ impl Arb5Engine {
         if delta_fill > 1e-12 {
             if ord.reduce_only {
                 self.apply_close_fill(&mut pos, ord.venue, ord.side, delta_fill, inc_px, delta_fee);
+                if let Some(mk) = pos.active_maker_order.as_mut() {
+                    if mk.role == OrderRole::CloseMaker && mk.venue != ord.venue {
+                        mk.hedged_qty = (mk.hedged_qty + delta_fill).min(mk.cum_filled_qty);
+                    }
+                }
             } else {
                 self.apply_entry_fill(
                     &mut pos, ord.venue, ord.side, delta_fill, inc_px, delta_fee, upd.ts_ms,
@@ -2399,8 +2410,24 @@ impl Arb5Engine {
                             >= self.cfg.strategy.maker_requote_bps
                     })
                     .unwrap_or(false);
+                let ttl = self.cfg.strategy.maker_quote_timeout_ms;
+                // Only renew an untouched scale-in at the exact BBO. Revalidate
+                // both legs every tick, without advancing scanner persistence.
+                let renew = elapsed >= ttl && elapsed < ttl.saturating_mul(3)
+                    && mk.role == OrderRole::EntryMaker && mk.status == OrderStatus::Resting
+                    && mk.cum_filled_qty == 0.0 && !mk.cancel_requested
+                    && pos.long_qty > 0.0 && pos.short_qty > 0.0
+                    && !Self::unhedged_is_hedgeable(&pos) && pos.pending_orders.is_empty()
+                    && self.risk.new_opens_allowed()
+                    && state.fresh_book(mk.venue, &pos.symbol, now_ms, self.cfg.transport.stale_book_ms)
+                        .and_then(|b| match mk.side { Side::Buy => b.best_bid(), Side::Sell => b.best_ask() })
+                        .is_some_and(|(px, _)| (px - mk.price).abs() < 1e-10)
+                    && self.scanner.clone().scan(&self.cfg, state, &self.router.available_venues(), now_ms)
+                        .iter().any(|opp| opp.pair_key() == key && opp.maker_venue == mk.venue
+                            && opp.maker_side == mk.side && matches!(self.risk.check_scale_in(
+                                &pos, opp, mk.qty * mk.price, &self.positions, state), RiskDecision::Allow));
                 if (self.risk.halted
-                    || elapsed >= self.cfg.strategy.maker_quote_timeout_ms
+                    || (elapsed >= ttl && !renew)
                     || price_drifted)
                     && !mk.exchange_order_id.is_empty()
                 {
@@ -2811,6 +2838,14 @@ impl Arb5Engine {
         state: &MarketState,
         now_ms: i64,
     ) -> Result<()> {
+        // The L3 guard may run on every tick and from both venues.
+        // Never issue another full close while an earlier order can still execute.
+        if pos.active_maker_order.is_some()
+            || pos.pending_orders.iter().any(|o| o.status.is_open_or_ambiguous())
+        {
+            Self::recompute_pair_state(pos, now_ms);
+            return Ok(());
+        }
         let mut had_ambiguous = false;
         let mut had_incomplete = false;
 
@@ -3166,6 +3201,9 @@ impl Arb5Engine {
             }
             pos.short_qty = new_qty;
         }
+        if pos.long_entry_px > 0.0 && pos.short_entry_px > 0.0 {
+            pos.entry_basis_bps = (pos.short_entry_px / pos.long_entry_px - 1.0) * 10_000.0;
+        }
     }
 
     fn apply_close_fill(
@@ -3180,11 +3218,11 @@ impl Arb5Engine {
         pos.realized_fees_usd += fee_usd;
         self.realized_pnl_usd -= fee_usd;
         if venue == pos.long_venue && side == Side::Sell {
-            let pnl = (avg_fill_px - pos.long_entry_px) * filled_qty;
+            let pnl = (avg_fill_px - pos.long_entry_px) * filled_qty.min(pos.long_qty);
             self.realized_pnl_usd += pnl;
             pos.long_qty = Self::clamp_fp_dust((pos.long_qty - filled_qty).max(0.0), pos.long_step_size);
         } else if venue == pos.short_venue && side == Side::Buy {
-            let pnl = (pos.short_entry_px - avg_fill_px) * filled_qty;
+            let pnl = (pos.short_entry_px - avg_fill_px) * filled_qty.min(pos.short_qty);
             self.realized_pnl_usd += pnl;
             pos.short_qty = Self::clamp_fp_dust((pos.short_qty - filled_qty).max(0.0), pos.short_step_size);
         }

@@ -435,23 +435,28 @@ pub fn parse_lighter_order_lookup(
         if !matched {
             continue;
         }
-        let filled: f64 = o
-            .get("filled_base_amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0);
-        let avg_px: f64 = o
-            .get("price")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0);
+        let amount = |key: &str| {
+            let v = o.get(key)?;
+            v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok())
+                .filter(|n| n.is_finite() && *n >= 0.0)
+        };
+        let filled = amount("filled_base_amount")?;
+        if req.expected_qty > 0.0 && filled > req.expected_qty + 1e-9 {
+            return None;
+        }
+        // IOC price is a limit. Missing execution value requires reconciliation.
+        let avg_px = if filled > 0.0 {
+            let px = amount("filled_quote_amount")? / filled;
+            if !px.is_finite() || px <= 0.0 { return None; }
+            px
+        } else { 0.0 };
         let status_s = o
             .get("status")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
         let status = match status_s.as_str() {
-            "filled" => OrderStatus::Filled,
+            "filled" if filled > 0.0 => OrderStatus::Filled,
             s if s.contains("cancel") || s.contains("expired") => OrderStatus::Cancelled,
             s if s.contains("reject") || s.contains("fail") => OrderStatus::Rejected,
             "open" | "active" | "in-progress" => {
@@ -689,6 +694,24 @@ impl VenueExecutor for LighterExecutor {
         })
     }
 
+    async fn funding_history(&self, since_ms: i64) -> Result<Vec<super::funding::Payment>> {
+        let token = self.create_auth_token()?;
+        let mut result = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..10 {
+            let mut req = self.http.get(format!("{}/api/v1/positionFunding", self.rest_url))
+                .header("Authorization", &token)
+                .query(&[("account_index", self.account_index), ("limit", 100)]);
+            if !cursor.is_empty() { req = req.query(&[("cursor", &cursor)]); }
+            let page: Value = req.send().await?.error_for_status()?.json().await?;
+            let rows = super::funding::parse(Venue::Lighter, &page, since_ms)?;
+            result.extend(rows);
+            cursor = page["next_cursor"].as_str().unwrap_or_default().to_owned();
+            if cursor.is_empty() { return Ok(result); }
+        }
+        Err(anyhow!("funding pagination exceeded safety limit"))
+    }
+
     async fn query_account_snapshot(&self) -> Result<VenueSnapshot> {
         let mut snap = VenueSnapshot {
             venue: Some(Venue::Lighter),
@@ -761,9 +784,9 @@ impl VenueExecutor for LighterExecutor {
             .and_then(|v| v.as_array())
             .ok_or_else(|| anyhow!("malformed lighter active orders response: {active_val}"))?;
         for o in orders {
-            if let Some(oidx) = o.get("order_index").and_then(|v| v.as_i64()) {
-                snap.open_order_ids.push(oidx.to_string());
-            }
+            let id = o["order_index"].as_u64().or_else(|| o["order_index"].as_str()?.parse().ok())
+                .ok_or_else(|| anyhow!("unidentified Lighter open order"))?;
+            snap.open_order_ids.push(id.to_string());
         }
         Ok(snap)
     }
@@ -848,6 +871,13 @@ mod tests {
         let ack = parse_lighter_order_lookup(&q, &body, false, 1000).unwrap();
         assert_eq!(ack.status, OrderStatus::Cancelled);
         assert_eq!(ack.exchange_order_id, "987654321");
+        let mut trade = body.clone();
+        trade["orders"][0]["status"] = json!("filled");
+        trade["orders"][0]["filled_base_amount"] = json!("500");
+        assert!(parse_lighter_order_lookup(&q, &trade, false, 1000).is_none());
+        trade["orders"][0]["filled_quote_amount"] = json!("495");
+        let fill = parse_lighter_order_lookup(&q, &trade, false, 1000).unwrap();
+        assert!((fill.avg_fill_px - 0.99).abs() < 1e-12);
         assert!((ack.filled_qty - 0.0).abs() < 1e-12);
     }
 }
