@@ -172,6 +172,7 @@ impl EntropyExecutor {
                 }
             }
         }
+        ensure!(snap.open_order_ids.len() == orders_arr.len(), "unidentified Hyperliquid open order");
         Ok(snap)
     }
 
@@ -669,6 +670,12 @@ impl VenueExecutor for EntropyExecutor {
             }
         };
         Ok(Self::parse_order_status(req, &val, now_ms))
+    }
+
+    async fn funding_history(&self, since_ms: i64) -> Result<Vec<super::funding::Payment>> {
+        let rows = self.post_info(json!({"type":"userFunding","user":self.query_user_address,
+            "startTime":since_ms})).await?;
+        super::funding::parse(Venue::EntropyHl, &rows, since_ms)
     }
 
     async fn query_account_snapshot(&self) -> Result<VenueSnapshot> {

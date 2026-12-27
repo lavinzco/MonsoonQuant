@@ -1,6 +1,7 @@
 pub mod arcus;
 pub mod bulk;
 pub mod entropy;
+pub mod funding;
 pub mod lighter;
 pub mod ondo;
 pub mod risex;
@@ -71,6 +72,9 @@ pub trait VenueExecutor: Send + Sync {
     async fn cancel_order(&self, req: &CancelRequest) -> Result<CancelAck>;
     async fn query_order(&self, req: &OrderQuery) -> Result<OrderAck>;
     async fn query_account_snapshot(&self) -> Result<VenueSnapshot>;
+    async fn funding_history(&self, _since_ms: i64) -> Result<Vec<funding::Payment>> {
+        bail!("account funding unavailable")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +328,11 @@ impl ExecutionRouter {
                 .filter(|v| self.cfg.is_venue_enabled(*v))
                 .collect()
         }
+    }
+
+    pub fn funding_sources(&self) -> Vec<(Venue, Arc<dyn VenueExecutor>)> {
+        self.executors.iter().filter(|(v, _)| funding::supported(**v) && self.cfg.is_venue_enabled(**v))
+            .map(|(&v, ex)| (v, ex.clone())).collect()
     }
 
     pub fn has_venue(&self, venue: Venue) -> bool {

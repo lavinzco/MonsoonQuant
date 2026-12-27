@@ -23,6 +23,8 @@ pub struct RecoveredState {
 pub struct LedgerStore {
     conn: Connection,
     jsonl: File,
+    jsonl_path: std::path::PathBuf,
+    jsonl_bytes: u64,
     identity: String,
 }
 
@@ -146,6 +148,8 @@ impl LedgerStore {
 
         Ok(Self {
             conn,
+            jsonl_bytes: jsonl.metadata()?.len(),
+            jsonl_path,
             jsonl,
             identity: identity.to_string(),
         })
@@ -339,6 +343,13 @@ impl LedgerStore {
         }))
     }
 
+    pub fn settlement_candidates(&self, since_ms: i64) -> Result<Vec<PairPosition>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM positions WHERE state != 'Flat' OR updated_ms >= ?1")?;
+        let rows = stmt.query_map([since_ms], |r| r.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
     pub fn upsert_position(&mut self, pos: &PairPosition) -> Result<()> {
         let state_str = format!("{:?}", pos.state);
         let payload = serde_json::to_string(pos)?;
@@ -494,7 +505,19 @@ impl LedgerStore {
 
     fn append_jsonl(&mut self, val: &serde_json::Value) -> Result<()> {
         let line = serde_json::to_string(val)?;
+        if self.jsonl_bytes >= 256 * 1024 * 1024 {
+            let archive = self.jsonl_path.with_extension(format!("{}.jsonl", uuid::Uuid::new_v4()));
+            fs::rename(&self.jsonl_path, &archive)?;
+            match OpenOptions::new().create_new(true).append(true).open(&self.jsonl_path) {
+                Ok(next) => { self.jsonl = next; self.jsonl_bytes = 0; }
+                Err(e) => {
+                    if !self.jsonl_path.exists() { fs::rename(&archive, &self.jsonl_path)?; }
+                    return Err(e.into());
+                }
+            }
+        }
         writeln!(self.jsonl, "{line}")?;
+        self.jsonl_bytes += line.len() as u64 + 1;
         self.jsonl.flush()?;
         Ok(())
     }
@@ -505,6 +528,19 @@ mod tests {
     use super::*;
     use crate::types::{OrderStatus, OrderType, Side, Venue};
     use tempfile::tempdir;
+
+    #[test]
+    fn rotates_ledger_without_losing_events() {
+        let dir = tempdir().unwrap();
+        let mut store = LedgerStore::open(dir.path(), "test.db", "events.jsonl").unwrap();
+        store.append_jsonl(&json!(1)).unwrap();
+        store.jsonl_bytes = 256 * 1024 * 1024;
+        store.append_jsonl(&json!(2)).unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("events.jsonl")).unwrap(), "2\n");
+        assert!(fs::read_dir(dir.path()).unwrap().flatten().any(|f|
+            f.file_name().to_string_lossy().starts_with("events.") &&
+            fs::read_to_string(f.path()).unwrap() == "1\n"));
+    }
 
     #[test]
     fn test_sqlite_wal_and_jsonl_persistence_and_identity_isolation() {

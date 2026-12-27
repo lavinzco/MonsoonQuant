@@ -11,6 +11,7 @@ const DEFAULT_HOLD_HOURS_FOR_NET_APR: f64 = 168.0; // 7-day amortization horizon
 /// - Scans ONLY the intersection of enabled, healthy, and executor-backed venues (P1-2).
 /// - Computes entry and exit costs separately (P2-2): entry uses Maker+Taker (or DualTaker),
 ///   exit conservatively assumes BOTH legs cross as Taker with directional exit slippage.
+#[derive(Clone)]
 pub struct OpportunityScanner {
     persistence: HashMap<String, u32>,
 }
