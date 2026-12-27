@@ -253,11 +253,13 @@ impl BulkExecutor {
             let is_fully_filled = req.expected_qty > 0.0 && filled_qty >= req.expected_qty - 1e-9;
             let status = match status_raw.as_str() {
                 "filled" => OrderStatus::Filled,
+                // `orderHistory` only holds closed/terminal orders (open orders live in `fullAccount.openOrders`).
+                // A `partiallyFilled` entry in `orderHistory` means the remainder was cancelled/expired.
                 "partiallyfilled" | "partially_filled" => {
                     if is_fully_filled {
                         OrderStatus::Filled
                     } else {
-                        OrderStatus::PartiallyFilled
+                        OrderStatus::Cancelled
                     }
                 }
                 "cancelled" | "canceled" | "expired" => OrderStatus::Cancelled,
@@ -697,6 +699,72 @@ impl BulkExecutor {
             ts_ms: now_ms,
         }
     }
+    /// Parses BULK `POST /api/v1/order` cancel response.
+    /// On BULK, cancelling a partially-filled resting order returns `statuses[0] = {"partiallyFilled": {totalSz, avgPx, oid}}`
+    /// and immediately removes the resting remainder from the book (subsequent cancels return `cancelOneRejected: order not found`).
+    pub fn parse_cancel_order_response(http_ok: bool, http_code: u16, body: &Value) -> CancelAck {
+        let top_ok = http_ok
+            && body.get("error").is_none()
+            && body
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s == "ok")
+                .unwrap_or(true);
+        let status_entry = body
+            .pointer("/response/data/statuses/0")
+            .and_then(Value::as_object)
+            .and_then(|m| m.iter().next());
+        let (status_tag, status_inner) = match status_entry {
+            Some((k, v)) => (Some(k.to_ascii_lowercase()), v),
+            None => (None, body),
+        };
+        let (ok, terminal_status) = if !top_ok {
+            (false, None)
+        } else {
+            match status_tag.as_deref() {
+                Some("cancelled" | "canceled") => (true, Some(OrderStatus::Cancelled)),
+                Some("partiallyfilled" | "partially_filled") => {
+                    (true, Some(OrderStatus::Cancelled))
+                }
+                Some("filled") => (true, Some(OrderStatus::Filled)),
+                Some(_) => (false, None),
+                None => (true, Some(OrderStatus::Cancelled)),
+            }
+        };
+        let cum_filled_qty = value_to_f64(
+            status_inner
+                .get("executedSize")
+                .or_else(|| status_inner.get("totalSz"))
+                .or_else(|| status_inner.get("filledSz"))
+                .or_else(|| status_inner.get("filledSize"))
+                .or_else(|| body.get("executedSize"))
+                .or_else(|| body.get("filledSize")),
+        )
+        .map(f64::abs);
+        let avg_fill_px = value_to_f64(
+            status_inner
+                .get("avgPx")
+                .or_else(|| status_inner.get("vwap"))
+                .or_else(|| status_inner.get("avgPrice"))
+                .or_else(|| body.get("avgPrice"))
+                .or_else(|| body.get("vwap"))
+                .or_else(|| body.get("avgPx")),
+        );
+        let cum_fee_usd = value_to_f64(status_inner.get("fee").or_else(|| body.get("fee")))
+            .map(f64::abs);
+        CancelAck {
+            confirmed_cancelled: ok,
+            terminal_status,
+            cum_filled_qty,
+            avg_fill_px,
+            cum_fee_usd,
+            reason: if ok {
+                None
+            } else {
+                Some(format!("bulk_cancel_failed http={} body={}", http_code, body))
+            },
+        }
+    }
 }
 
 #[async_trait]
@@ -779,47 +847,11 @@ impl VenueExecutor for BulkExecutor {
             .context("POST bulk cancel")?;
         let sc = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
-        let top_ok = sc.is_success()
-            && body.get("error").is_none()
-            && body
-                .get("status")
-                .and_then(Value::as_str)
-                .map(|s| s == "ok")
-                .unwrap_or(true);
-        let status_tag = body
-            .pointer("/response/data/statuses/0")
-            .and_then(Value::as_object)
-            .and_then(|m| m.keys().next())
-            .map(|k| k.to_ascii_lowercase());
-        let ok = top_ok
-            && match status_tag.as_deref() {
-                Some("cancelled" | "canceled") => true,
-                Some(_) => false,
-                None => true,
-            };
-        Ok(CancelAck {
-            confirmed_cancelled: ok,
-            terminal_status: if ok {
-                Some(OrderStatus::Cancelled)
-            } else {
-                None
-            },
-            cum_filled_qty: value_to_f64(
-                body.get("executedSize").or_else(|| body.get("filledSize")),
-            )
-            .map(f64::abs),
-            avg_fill_px: value_to_f64(
-                body.get("avgPrice")
-                    .or_else(|| body.get("vwap"))
-                    .or_else(|| body.get("avgPx")),
-            ),
-            cum_fee_usd: value_to_f64(body.get("fee")).map(f64::abs),
-            reason: if ok {
-                None
-            } else {
-                Some(format!("bulk_cancel_failed http={} body={}", sc.as_u16(), body))
-            },
-        })
+        Ok(Self::parse_cancel_order_response(
+            sc.is_success(),
+            sc.as_u16(),
+            &body,
+        ))
     }
 
     async fn query_order(&self, req: &OrderQuery) -> Result<OrderAck> {
@@ -1190,5 +1222,51 @@ mod tests {
         let snap = BulkExecutor::parse_full_account_snapshot(&snap_raw).unwrap();
         assert!((snap.equity_usd.unwrap() - 519.683875).abs() < 1e-9);
         assert!((snap.available_margin_usd.unwrap() - 519.683875).abs() < 1e-9);
+
+        // 6. Real ANT cancel response returning `statuses[0].partiallyFilled` MUST confirm cancel + extract fill
+        let cancel_partial_body = json!({
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": {
+                    "statuses": [{
+                        "partiallyFilled": {
+                            "avgPx": 157.522,
+                            "oid": "F5gLB7M3kZKHsAcYeWd1tQvzsHcbzpEzQd9FnczrMTmJ",
+                            "totalSz": 1.37928289
+                        }
+                    }]
+                }
+            }
+        });
+        let cack = BulkExecutor::parse_cancel_order_response(true, 200, &cancel_partial_body);
+        assert!(cack.confirmed_cancelled, "partiallyFilled cancel response removes resting remainder");
+        assert_eq!(cack.terminal_status, Some(OrderStatus::Cancelled));
+        assert!((cack.cum_filled_qty.unwrap() - 1.37928289).abs() < 1e-9);
+        assert!((cack.avg_fill_px.unwrap() - 157.522).abs() < 1e-9);
+
+        // 7. `orderHistory` status="partiallyFilled" MUST resolve as terminal Cancelled (never infinite poll)
+        let hist_partial = json!({
+            "data": [{
+                "orderId": "F5gLB7M3kZKHsAcYeWd1tQvzsHcbzpEzQd9FnczrMTmJ",
+                "symbol": "ANT-USD",
+                "side": "buy",
+                "vwap": 157.522,
+                "originalSize": 1.6,
+                "executedSize": 1.37928289,
+                "status": "partiallyFilled"
+            }]
+        });
+        let q_ant = OrderQuery {
+            exchange_order_id: "F5gLB7M3kZKHsAcYeWd1tQvzsHcbzpEzQd9FnczrMTmJ".into(),
+            symbol: "ANT".into(),
+            raw_symbol: "ANT-USD".into(),
+            market_id: "ANT-USD".into(),
+            expected_qty: 1.6,
+            ..q.clone()
+        };
+        let hack = BulkExecutor::parse_order_from_history(&q_ant, &hist_partial, 4005).unwrap();
+        assert_eq!(hack.status, OrderStatus::Cancelled);
+        assert!((hack.filled_qty - 1.37928289).abs() < 1e-9);
     }
 }
