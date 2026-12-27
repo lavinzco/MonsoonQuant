@@ -572,20 +572,27 @@ impl BulkExecutor {
                 } else {
                     req.price
                 };
-                let agg_tag = if sum_qty >= req.qty - 1e-9 && req.qty > 0.0 {
+                // BULK may return both per-fill and cumulative summary entries in `statuses[]`
+                // (e.g. two 6.19 entries for a 6.19 order); never report filled_qty > req.qty.
+                let clamped_qty = if req.qty > 0.0 {
+                    sum_qty.min(req.qty)
+                } else {
+                    sum_qty
+                };
+                let agg_tag = if clamped_qty >= req.qty - 1e-9 && req.qty > 0.0 {
                     "filled".to_string()
                 } else if has_resting {
                     "resting".to_string()
                 } else if has_cancelled {
                     "cancelled".to_string()
-                } else if has_rejected && sum_qty <= 1e-12 {
+                } else if has_rejected && clamped_qty <= 1e-12 {
                     "rejected".to_string()
-                } else if sum_qty > 1e-12 {
+                } else if clamped_qty > 1e-12 {
                     "partiallyfilled".to_string()
                 } else {
                     last_tag
                 };
-                (agg_tag, last_inner, sum_qty, vwap, sum_fee)
+                (agg_tag, last_inner, clamped_qty, vwap, sum_fee)
             } else {
                 let status_obj = body
                     .pointer("/response/data/statuses/0")
@@ -605,6 +612,7 @@ impl BulkExecutor {
                         .or_else(|| body.get("filledSize")),
                 )
                 .map(f64::abs)
+                .map(|q| if req.qty > 0.0 { q.min(req.qty) } else { q })
                 .unwrap_or(0.0);
                 let px = value_to_f64(
                     inner
@@ -1268,5 +1276,27 @@ mod tests {
         let hack = BulkExecutor::parse_order_from_history(&q_ant, &hist_partial, 4005).unwrap();
         assert_eq!(hack.status, OrderStatus::Cancelled);
         assert!((hack.filled_qty - 1.37928289).abs() < 1e-9);
+
+        // 8. Duplicate summary entries in multi-fill IOC `statuses[]` MUST clamp filled_qty <= req.qty
+        let cl_close_req = OrderRequest {
+            qty: 6.19,
+            price: 81.187,
+            ..ioc_req
+        };
+        let dup_fill_body = json!({
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": {
+                    "statuses": [
+                        { "filled": { "oid": "oid_a", "totalSz": 6.19, "avgPx": 81.047 } },
+                        { "filled": { "oid": "oid_b", "totalSz": 6.19, "avgPx": 81.047 } }
+                    ]
+                }
+            }
+        });
+        let dack = BulkExecutor::parse_place_order_response(&cl_close_req, true, 200, &dup_fill_body, 4006);
+        assert_eq!(dack.status, OrderStatus::Filled);
+        assert!((dack.filled_qty - 6.19).abs() < 1e-9, "filled_qty must be clamped to req.qty (6.19), got {}", dack.filled_qty);
     }
 }
