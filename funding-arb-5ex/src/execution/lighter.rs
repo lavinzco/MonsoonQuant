@@ -698,16 +698,27 @@ impl VenueExecutor for LighterExecutor {
         let token = self.create_auth_token()?;
         let mut result = Vec::new();
         let mut cursor = String::new();
-        for _ in 0..10 {
-            let mut req = self.http.get(format!("{}/api/v1/positionFunding", self.rest_url))
+        let mut seen_cursors = std::collections::HashSet::new();
+        for _ in 0..25 {
+            let mut req = self
+                .http
+                .get(format!("{}/api/v1/positionFunding", self.rest_url))
                 .header("Authorization", &token)
                 .query(&[("account_index", self.account_index), ("limit", 100)]);
-            if !cursor.is_empty() { req = req.query(&[("cursor", &cursor)]); }
+            if !cursor.is_empty() {
+                req = req.query(&[("cursor", &cursor)]);
+            }
             let page: Value = req.send().await?.error_for_status()?.json().await?;
-            let rows = super::funding::parse(Venue::Lighter, &page, since_ms)?;
-            result.extend(rows);
+            let parsed = super::funding::parse_page(Venue::Lighter, &page, since_ms)?;
             cursor = page["next_cursor"].as_str().unwrap_or_default().to_owned();
-            if cursor.is_empty() { return Ok(result); }
+            let stop = super::funding::should_stop_reverse_pagination(&parsed, since_ms, &cursor);
+            result.extend(parsed.payments);
+            if stop {
+                return Ok(result);
+            }
+            if !seen_cursors.insert(cursor.clone()) {
+                return Ok(result);
+            }
         }
         Err(anyhow!("funding pagination exceeded safety limit"))
     }

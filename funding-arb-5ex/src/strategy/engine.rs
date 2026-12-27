@@ -1,4 +1,5 @@
 use crate::config::Arb5Config;
+use crate::execution::funding::Payment;
 use crate::execution::ExecutionRouter;
 use crate::marketdata::MarketState;
 use crate::risk::{MarginGuardLevel, PauseReason, RiskDecision, RiskManager};
@@ -512,6 +513,69 @@ impl Arb5Engine {
             self.positions.insert(updated.pair_key(), updated);
         }
         Ok(true)
+    }
+
+    /// Processes a venue funding history batch row-by-row so a single unattributable
+    /// or malformed payment cannot abort subsequent valid settlements in the same batch.
+    /// Returns `(applied_count, error_count)`.
+    pub fn ingest_funding_batch(
+        &mut self,
+        venue: Venue,
+        since_ms: i64,
+        rows: Vec<Payment>,
+        now_ms: i64,
+    ) -> Result<(usize, usize)> {
+        let candidates = self.ledger.settlement_candidates(since_ms)?;
+        let mut applied_count = 0usize;
+        let mut error_count = 0usize;
+        for row in rows {
+            let row_id = row.id().to_owned();
+            let row_market = row.market().to_owned();
+            let row_ts = row.ts_ms();
+            match row.attribute(venue, &candidates, now_ms) {
+                Ok(Some(payment)) => match self.apply_funding_settlement(payment) {
+                    Ok(true) => {
+                        applied_count += 1;
+                        info!(%venue, settlement_id = %row_id, "account funding settlement applied");
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        error_count += 1;
+                        warn!(
+                            %venue,
+                            settlement_id = %row_id,
+                            market = %row_market,
+                            ts_ms = row_ts,
+                            %err,
+                            "failed to persist attributed funding settlement; continuing batch"
+                        );
+                        let _ = self.ledger.record_risk_event(
+                            now_ms,
+                            "FUNDING_SETTLEMENT_ERROR",
+                            &format!("venue={venue} settlement_id={row_id} err={err}"),
+                        );
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    error_count += 1;
+                    warn!(
+                        %venue,
+                        settlement_id = %row_id,
+                        market = %row_market,
+                        ts_ms = row_ts,
+                        %err,
+                        "skipping unattributable funding row; continuing batch"
+                    );
+                    let _ = self.ledger.record_risk_event(
+                        now_ms,
+                        "FUNDING_ATTRIBUTION_ERROR",
+                        &format!("venue={venue} settlement_id={row_id} market={row_market} ts_ms={row_ts} err={err}"),
+                    );
+                }
+            }
+        }
+        Ok((applied_count, error_count))
     }
 
     fn in_flight_hedge_qty(pos: &PairPosition, hedge_venue: Venue, hedge_side: Side) -> f64 {

@@ -2546,3 +2546,97 @@ async fn test_sub_step_unhedged_dust_does_not_trigger_emergency_flatten() {
     assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 0, "must NOT flatten BULK leg over sub-step dust");
     assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 0, "must NOT flatten opposite leg over sub-step dust");
 }
+
+#[test]
+fn test_funding_batch_isolates_ambiguous_row_and_applies_remaining_rows() {
+    let dir = tempdir().unwrap();
+    let cfg = test_cfg();
+    let now_ms = 1_700_500_000_000i64;
+    let since_ms = now_ms - 86_400_000;
+    let risk = RiskManager::new(
+        cfg.risk.clone(),
+        dir.path().join("sl_funding_iso.json"),
+        now_ms / 1000,
+    )
+    .unwrap();
+    let mut ledger =
+        LedgerStore::open(dir.path(), "funding_iso.db", "funding_iso.jsonl").unwrap();
+
+    let mk_pos = |pair_id: &str, sym: &str, short_venue: Venue, market_id: &str| {
+        crate::types::PairPosition {
+            pair_id: pair_id.into(),
+            symbol: sym.into(),
+            category: crate::types::AssetCategory::Crypto,
+            long_venue: Venue::Lighter,
+            short_venue,
+            long_raw_symbol: sym.into(),
+            short_raw_symbol: format!("{sym}-USD"),
+            long_market_id: market_id.into(),
+            short_market_id: format!("{sym}-USD"),
+            long_tick_size: 0.01,
+            long_step_size: 0.001,
+            short_tick_size: 0.01,
+            short_step_size: 0.001,
+            state: PairState::PairedActive,
+            target_notional_usd: 500.0,
+            long_qty: 2.0,
+            short_qty: 2.0,
+            long_entry_px: 100.0,
+            short_entry_px: 100.0,
+            entry_basis_bps: 0.0,
+            opened_ms: now_ms - 7_200_000,
+            updated_ms: now_ms - 3_600_000,
+            accrued_funding_usd: 0.0,
+            realized_fees_usd: 0.0,
+            active_maker_order: None,
+            pending_orders: Vec::new(),
+            unhedged_since_ms: None,
+            low_carry_ticks: 0,
+        }
+    };
+
+    // Two overlapping active pairs on Lighter market_id="10" (SOL) -> ambiguous funding!
+    let sol_p1 = mk_pos("pair-sol-1", "SOL", Venue::Bulk, "10");
+    let sol_p2 = mk_pos("pair-sol-2", "SOL", Venue::EntropyHl, "10");
+    // One unique active pair on Lighter market_id="20" (ETH) -> must still be applied!
+    let eth_p = mk_pos("pair-eth-1", "ETH", Venue::Bulk, "20");
+
+    ledger.upsert_position(&sol_p1).unwrap();
+    ledger.upsert_position(&sol_p2).unwrap();
+    ledger.upsert_position(&eth_p).unwrap();
+
+    let router = ExecutionRouter::new_paper(cfg.clone());
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+    engine.positions.insert(sol_p1.pair_key(), sol_p1);
+    engine.positions.insert(sol_p2.pair_key(), sol_p2);
+    let eth_key = eth_p.pair_key();
+    engine.positions.insert(eth_key.clone(), eth_p);
+
+    // Batch puts the ambiguous SOL payment FIRST and a future-timestamp payment SECOND,
+    // followed by the valid ETH payment THIRD.
+    let raw = serde_json::json!({
+        "position_fundings": [
+            {"timestamp": (now_ms - 1_800_000) / 1000, "market_id": 10, "funding_id": 101, "change": 1.25},
+            {"timestamp": (now_ms + 60_000) / 1000, "market_id": 20, "funding_id": 102, "change": 9.99},
+            {"timestamp": (now_ms - 1_200_000) / 1000, "market_id": 20, "funding_id": 103, "change": 2.50}
+        ]
+    });
+    let rows = crate::execution::funding::parse(Venue::Lighter, &raw, since_ms).unwrap();
+    assert_eq!(rows.len(), 3);
+
+    let (applied, errors) = engine
+        .ingest_funding_batch(Venue::Lighter, since_ms, rows, now_ms)
+        .unwrap();
+    assert_eq!(applied, 1, "valid ETH row must still be applied after bad rows");
+    assert_eq!(errors, 2, "ambiguous SOL + future row must be counted as row errors");
+    assert!((engine.realized_pnl_usd - 2.50).abs() < 1e-9);
+    assert!((engine.positions.get(&eth_key).unwrap().accrued_funding_usd - 2.50).abs() < 1e-9);
+    assert!(
+        engine
+            .ledger
+            .risk_event_types()
+            .iter()
+            .any(|t| t == "FUNDING_ATTRIBUTION_ERROR"),
+        "skipped rows must emit FUNDING_ATTRIBUTION_ERROR risk alert"
+    );
+}

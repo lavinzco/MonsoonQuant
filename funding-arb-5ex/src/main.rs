@@ -279,20 +279,25 @@ async fn main() -> Result<()> {
             }
             Some((venue, since, batch)) = funding_rx.recv() => {
                 let now = chrono::Utc::now().timestamp_millis();
-                let result = batch.and_then(|rows| {
-                    let candidates = engine.ledger.settlement_candidates(since)?;
-                    for row in rows {
-                        if let Some(payment) = row.attribute(venue, &candidates, now)? {
-                            if engine.apply_funding_settlement(payment)? {
-                                info!(%venue, "account funding settlement applied");
-                            }
+                match batch {
+                    Ok(rows) => {
+                        if let Err(err) = engine.ingest_funding_batch(venue, since, rows, now) {
+                            warn!(%venue, %err, "funding history batch failed");
+                            let _ = engine.ledger.record_risk_event(
+                                now,
+                                "FUNDING_HISTORY_ERROR",
+                                &format!("venue={venue} err={err}"),
+                            );
                         }
                     }
-                    Ok(())
-                });
-                if let Err(err) = result {
-                    warn!(%venue, %err, "funding history incomplete");
-                    let _ = engine.ledger.record_risk_event(now, "FUNDING_HISTORY_ERROR", venue.as_str());
+                    Err(err) => {
+                        warn!(%venue, %err, "funding history incomplete");
+                        let _ = engine.ledger.record_risk_event(
+                            now,
+                            "FUNDING_HISTORY_ERROR",
+                            &format!("venue={venue} err={err}"),
+                        );
+                    }
                 }
             }
             _ = eval_interval.tick() => {
