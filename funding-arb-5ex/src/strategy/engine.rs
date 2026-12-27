@@ -91,6 +91,30 @@ impl Arb5Engine {
         }
     }
 
+    /// Returns true if the pair has an unhedged quantity large enough to actually be hedged
+    /// (i.e. >= 1 step on the lagging leg, or a completely single-legged position).
+    /// Prevents sub-step fractional fill rounding dust (e.g. BULK 1.37928289 vs Lighter 1.3792
+    /// with step=0.0001 -> diff 0.00008289) from triggering R4-03 emergency flattening.
+    fn unhedged_is_hedgeable(pos: &PairPosition) -> bool {
+        let diff = pos.unhedged_qty();
+        if diff <= 1e-9 {
+            return false;
+        }
+        if pos.long_qty <= 1e-9 || pos.short_qty <= 1e-9 {
+            return true;
+        }
+        let lagging_step = if pos.long_qty > pos.short_qty {
+            pos.short_step_size
+        } else {
+            pos.long_step_size
+        };
+        if lagging_step > 0.0 && lagging_step.is_finite() {
+            diff >= lagging_step - 1e-12
+        } else {
+            diff > 1e-6
+        }
+    }
+
     /// Unified state machine transition rule (R2-03, R3-02, R4-02).
     fn recompute_pair_state(pos: &mut PairPosition, now_ms: i64) {
         pos.long_qty = Self::clamp_fp_dust(pos.long_qty, pos.long_step_size);
@@ -157,7 +181,7 @@ impl Arb5Engine {
         if pos.state == PairState::Closing {
             return;
         }
-        if pos.unhedged_qty() <= 1e-6 {
+        if !Self::unhedged_is_hedgeable(pos) {
             pos.state = PairState::PairedActive;
             pos.unhedged_since_ms = None;
             let live_notional =
@@ -1247,7 +1271,7 @@ impl Arb5Engine {
                         && existing.state == PairState::PairedActive
                         && existing.active_maker_order.is_none()
                         && existing.pending_orders.is_empty()
-                        && existing.unhedged_qty() <= 1e-6
+                        && !Self::unhedged_is_hedgeable(&existing)
                         && (now_ms - last_slice_ms >= self.cfg.strategy.scale_in_cooldown_ms)
                     {
                         let ref_mid = (opp.long_mid + opp.short_mid) * 0.5;
@@ -1659,7 +1683,7 @@ impl Arb5Engine {
         if pos.state != PairState::PairedActive
             || pos.active_maker_order.is_some()
             || !pos.pending_orders.is_empty()
-            || pos.unhedged_qty() > 1e-6
+            || Self::unhedged_is_hedgeable(&pos)
         {
             return Ok(());
         }
@@ -2423,8 +2447,9 @@ impl Arb5Engine {
             // =========================================================================
             // STEP C (R3-04, R4-03): Independent unhedged risk timer
             // Runs REGARDLESS of `pos.state` (MakerResting, HedgingTaker, ReconcileRequired)!
+            // Ignores sub-step rounding dust (< 1 step on the lagging leg) when both legs are open.
             // =========================================================================
-            if pos.unhedged_qty() > 1e-9 {
+            if Self::unhedged_is_hedgeable(&pos) {
                 let since = *pos.unhedged_since_ms.get_or_insert(now_ms);
                 let unhedged_elapsed = now_ms - since;
                 if unhedged_elapsed >= self.cfg.strategy.unhedged_timeout_ms {
@@ -2481,6 +2506,9 @@ impl Arb5Engine {
             } else {
                 self.unhedged_alerted_pairs.remove(&pos.pair_id);
                 self.stale_hedge_deferred.remove(&pos.pair_id);
+                if pos.state == PairState::HedgingTaker {
+                    Self::recompute_pair_state(&mut pos, now_ms);
+                }
             }
 
             // =========================================================================

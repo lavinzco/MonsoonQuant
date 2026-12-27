@@ -2432,3 +2432,67 @@ async fn test_small_slice_maker_scale_in_builds_position_incrementally_and_respe
     engine.on_tick(&st4, now_ms + 25_000).await.unwrap();
     assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 4, "must stop scaling in once target reached");
 }
+
+#[tokio::test]
+async fn test_sub_step_unhedged_dust_does_not_trigger_emergency_flatten() {
+    let dir = tempdir().unwrap();
+    let mut cfg = test_cfg();
+    cfg.strategy.unhedged_timeout_ms = 5_000;
+    cfg.risk.venue_margin_guard_enabled = false;
+
+    let now_ms = 1_700_400_000_000i64;
+    let bulk_mock = Arc::new(MockVenueExecutor::new(Venue::Bulk, OrderStatus::Filled, 0.0));
+    let risex_mock = Arc::new(MockVenueExecutor::new(Venue::Risex, OrderStatus::Filled, 3.5));
+    let mut map: HashMap<Venue, Arc<dyn VenueExecutor>> = HashMap::new();
+    map.insert(Venue::Bulk, bulk_mock.clone());
+    map.insert(Venue::Risex, risex_mock.clone());
+
+    let risk = RiskManager::new(cfg.risk.clone(), dir.path().join("sl_dust.json"), now_ms / 1000).unwrap();
+    let ledger = LedgerStore::open(dir.path(), "dust_unhedged.db", "dust_unhedged.jsonl").unwrap();
+    let router = ExecutionRouter::new_with_custom_executors(cfg.clone(), map);
+    let mut engine = Arb5Engine::new(cfg, risk, router, ledger);
+
+    // Reproduce ANT incident: BULK filled 1.37928289, opposite leg hedged 1.3792 (step=0.0001),
+    // leaving 0.00008289 (< step_size 0.0001) unhedgeable rounding dust.
+    let pos = crate::types::PairPosition {
+        pair_id: "arb5-ant-dust".into(),
+        symbol: "SOL".into(),
+        category: crate::types::AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Risex,
+        long_raw_symbol: "SOL-USD".into(),
+        short_raw_symbol: "SOL-PERP".into(),
+        long_market_id: "SOL-USD".into(),
+        short_market_id: "3".into(),
+        long_tick_size: 0.01,
+        long_step_size: 0.0001,
+        short_tick_size: 0.01,
+        short_step_size: 0.0001,
+        state: PairState::HedgingTaker,
+        target_notional_usd: 255.0,
+        long_qty: 1.37928289,
+        short_qty: 1.3792,
+        long_entry_px: 185.0,
+        short_entry_px: 185.0,
+        entry_basis_bps: 0.0,
+        opened_ms: now_ms - 10_000,
+        updated_ms: now_ms - 10_000,
+        accrued_funding_usd: 0.0,
+        realized_fees_usd: 0.0,
+        active_maker_order: None,
+        pending_orders: Vec::new(),
+        unhedged_since_ms: Some(now_ms - 10_000), // already past 5s timeout!
+        low_carry_ticks: 0,
+    };
+    let key = pos.pair_key();
+    engine.positions.insert(key.clone(), pos);
+
+    let st = base_sol_state(now_ms, -0.0005, 0.0005);
+    engine.on_tick(&st, now_ms).await.unwrap();
+
+    let p = engine.positions.get(&key).unwrap();
+    assert_eq!(p.state, PairState::PairedActive, "sub-step dust must settle to PairedActive, not emergency flatten");
+    assert!(p.unhedged_since_ms.is_none());
+    assert_eq!(bulk_mock.placed_orders.lock().unwrap().len(), 0, "must NOT flatten BULK leg over sub-step dust");
+    assert_eq!(risex_mock.placed_orders.lock().unwrap().len(), 0, "must NOT flatten opposite leg over sub-step dust");
+}
