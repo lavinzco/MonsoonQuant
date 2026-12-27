@@ -6,7 +6,7 @@ QFEX 相关的做市与套利方向已**正式放弃**，不再开发、维护�
 - `py-analytics/`：Python `qfex_analytics` 盘后复盘与报表套件
 - `config/qfex_300u.toml`：QFEX 300u 共享配置
 - `proto/market_feed.schema.json`：原 QFEX UDS 行情流契约
-- `scripts/`：`probe_qfex_tokyo.py`、`qfex_candidates_audit.py`、`qfex_review.py`、`run_qfex_e2e_demo.sh`
+- `scripts/`：`probe_qfex_tokyo.py`、`qfex_candidates_audit.py`、`qfex_review.py`、`run_qfex_e2e_demo.sh`、`qfex_lighter_0fee_arb.py`、`test_qfex_lighter_0fee_arb.py`
 
 > 注：根目录下的 `go-marketdata/` 已演进为 Funding Arb 多所行情网关（`cmd/arb5-gateway`），继续作为当前主线保留。
 
