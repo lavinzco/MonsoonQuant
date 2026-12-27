@@ -22,7 +22,8 @@ def scan(path):
    out[s,x,y]=[len(d),st.mean(d),sum(i>0 for i in d)/len(d),sum(d)/60,st.median(sp),dep[len(d)//10],sum(d)/60-st.median(sp),st.mean(d[:len(d)//2]),st.mean(d[len(d)//2:])]
  return out
 a,b=[scan(p) for p in [next((root/'dextool_recent_package_final').glob('*to*')),next(root.glob('analysis*'))]]
-with open('perp_scan.csv','w',newline='') as h:
+out_csv=pathlib.Path(__file__).resolve().parents[1]/'audit'/'perp_scan.csv'
+with open(out_csv,'w',newline='') as h:
  w=csv.writer(h)
  w.writerow(['symbol','short','long']+[p+i for p in ['late_','early_'] for i in 'minutes bp_h positive_fraction gross_bp median_roundtrip_spread_bp depth_p10_usd after_spread_bp first_half_bp_h second_half_bp_h'.split()])
  for k,v in sorted(b.items(),key=lambda r:-r[1][6]):

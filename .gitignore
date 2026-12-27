@@ -1,10 +1,3 @@
-# Rust build artifacts
-/target/
-/bulk-us500-mm/target/
-/arcus-rwa-mm/target/
-/qfex-rwa-mm/target/
-/funding-arb-5ex/target/
-
 # Secrets & local runtime configs (NEVER commit credentials)
 .env
 .env.*
@@ -12,38 +5,48 @@
 config.toml
 !config.example.toml
 
-# Live / shadow telemetry & dual-record outputs
+# Live / shadow telemetry, recordings & logs
 *.jsonl
 *.log
 *.out
 /logs/
-/bulk-us500-mm/logs/
-/arcus-rwa-mm/logs/*
-!/arcus-rwa-mm/logs/.gitkeep
-/qfex-rwa-mm/logs/*
-!/qfex-rwa-mm/logs/.gitkeep
-/funding-arb-5ex/logs/
+/data/
+/reports/
+/risex-arcus-open/runs/
 
-# Native shared libraries
-*.so
-*.dll
-*.dylib
+# Active Rust / Go build artifacts
+/target/
+/funding-arb-5ex/target/
+/go-marketdata/bin/
 
+# Python
 __pycache__/
 *.py[cod]
 .venv/
+
+# Node / Web Console
 node_modules/
 /web-console/dist/
 /console-api/console_cursor.json
-/risex-arcus-open/runs/
-/paper-sim/target/
 
-# Polyglot QFEX build & runtime outputs
-/go-marketdata/bin/
-/data/
-/reports/
+# Databases, sockets & native libs
 *.db
 *.db-wal
 *.db-shm
 *.sock
+*.so
+*.dll
+*.dylib
 .DS_Store
+
+# Archived Rust build artifacts & logs
+/archive/target/
+/archive/bulk-us500-mm/target/
+/archive/bulk-us500-mm/logs/
+/archive/arcus-rwa-mm/target/
+/archive/arcus-rwa-mm/logs/*
+!/archive/arcus-rwa-mm/logs/.gitkeep
+/archive/paper-sim/target/
+/archive/qfex/qfex-rwa-mm/target/
+/archive/qfex/qfex-rwa-mm/logs/*
+!/archive/qfex/qfex-rwa-mm/logs/.gitkeep

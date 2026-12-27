@@ -1,47 +1,51 @@
-.PHONY: help build build-go build-rust test test-go test-rust test-py e2e-sim report clean
+.PHONY: help build build-go build-rust test test-go test-rust test-carry test-funding-audit test-risex test-console build-console clean
 
-CONFIG ?= config/qfex_300u.toml
-UDS_PATH ?= /tmp/fhft_qfex_md.sock
-DATA_DIR ?= data/qfex
-REPORT_DIR ?= reports/latest
-ENV ?= mainnet
-SIM_SECS ?= 15
+PYTHON ?= python3
+UDS_PATH ?= /tmp/fhft_arb5_md.sock
 
 help:
-	@echo "fHFT QFEX 三语言架构 (Go 行情网关 + Rust 策略/风控/落库 + Python 复盘/报告)"
+	@echo "MonsoonQuant — Funding Arb 主线 (Lighter / Bulk / Entropy / Ondo) & RISEx 观察线"
 	@echo ""
-	@echo "  make build       编译 Go 行情网关与 Rust 交易引擎"
-	@echo "  make test        运行 Go / Rust / Python 全部单元测试"
-	@echo "  make e2e-sim     一键启动 Go 仿真行情源 -> Rust Paper 策略引擎 -> Python 复盘报告"
-	@echo "  make report      对 $(DATA_DIR) 下的 SQLite/JSONL 数据执行数据整理并生成 MD + HTML 报告"
+	@echo "  make build               编译 Go 行情网关 (arb5-gateway) 与 Rust 引擎 (funding-arb-5ex)"
+	@echo "  make test                运行 Go / Rust / Python 全部核心单元测试"
+	@echo "  make test-go             运行 Go 行情网关测试 (go-marketdata)"
+	@echo "  make test-rust           运行 Rust Funding Arb 引擎测试 (funding-arb-5ex)"
+	@echo "  make test-carry          运行 Python Funding Arb 回放套件测试 (carry-mm)"
+	@echo "  make test-funding-audit  运行跨所资金费率离线审计测试"
+	@echo "  make test-risex          运行 RISEx 观察线测试 (risex-arcus-open)"
+	@echo "  make test-console        运行观测服务测试 (console-api)"
+	@echo "  make build-console       构建 React + TypeScript 监控前端 (web-console)"
 
 build: build-go build-rust
 
 build-go:
-	cd go-marketdata && go build -mod=vendor -o bin/md-gateway ./cmd/md-gateway
+	cd go-marketdata && go build -mod=vendor -o bin/arb5-gateway ./cmd/arb5-gateway
 
 build-rust:
-	cargo build --release --manifest-path qfex-rwa-mm/Cargo.toml
+	cargo build --release --manifest-path funding-arb-5ex/Cargo.toml
 
-test: test-go test-rust test-py
+test: test-go test-rust test-carry test-funding-audit test-risex test-console
 
 test-go:
-	cd go-marketdata && go test -mod=vendor -v ./...
+	cd go-marketdata && go test -mod=vendor ./...
 
 test-rust:
-	cargo test --manifest-path qfex-rwa-mm/Cargo.toml
+	cargo test --manifest-path funding-arb-5ex/Cargo.toml
 
-test-py:
-	PYTHONPATH=py-analytics python3 -m unittest discover -s py-analytics/tests -v
+test-carry:
+	cd carry-mm && $(PYTHON) -m unittest discover -p "test_*.py" -v
 
-e2e-sim: build-go build-rust
-	./scripts/run_qfex_e2e_demo.sh $(SIM_SECS) $(CONFIG) $(UDS_PATH) $(DATA_DIR) $(REPORT_DIR)
+test-funding-audit:
+	$(PYTHON) -m unittest discover -s scripts -p "test_funding_audit.py" -v
 
-report:
-	PYTHONPATH=py-analytics python3 -m qfex_analytics.cli report \
-		--db $(DATA_DIR)/qfex_trading_$(ENV).db \
-		--network $(ENV) \
-		--out-dir $(REPORT_DIR)
+test-risex:
+	cd risex-arcus-open && $(PYTHON) -m unittest discover -s tests -v
+
+test-console:
+	cd console-api && $(PYTHON) -m unittest discover -s tests -v
+
+build-console:
+	cd web-console && npm install && npm run build
 
 clean:
 	rm -f $(UDS_PATH)
