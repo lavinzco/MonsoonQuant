@@ -1,8 +1,8 @@
 use crate::execution::entropy::keccak256;
 use crate::execution::{normalize_symbol, VenueExecutor};
 use crate::types::{
-    CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
-    Venue, VenueSnapshot,
+    CancelAck, CancelRequest, FeeStatus, OrderAck, OrderQuery, OrderRequest, OrderStatus,
+    OrderType, Side, Venue, VenueSnapshot,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -342,6 +342,7 @@ impl RisexExecutor {
                 cum_filled_qty: None,
                 avg_fill_px: None,
                 cum_fee_usd: None,
+                fee_status: FeeStatus::Missing,
                 reason: Some(format!("risex_cancel_http_{http_code}: {body}")),
             };
         }
@@ -352,6 +353,7 @@ impl RisexExecutor {
                 cum_filled_qty: None,
                 avg_fill_px: None,
                 cum_fee_usd: None,
+                fee_status: FeeStatus::Missing,
                 reason: Some(format!("risex_cancel_rejected: {body}")),
             };
         }
@@ -360,9 +362,10 @@ impl RisexExecutor {
             .or_else(|| body.pointer("/data/status"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .trim()
             .to_ascii_lowercase();
         let confirmed = matches!(status_s.as_str(), "cancelled" | "canceled")
-            || body.get("cancelled") == Some(&Value::Bool(true));
+            || (status_s.is_empty() && body.get("cancelled") == Some(&Value::Bool(true)));
         let filled = body
             .get("filled_size")
             .or_else(|| body.pointer("/data/filled_size"))
@@ -377,6 +380,7 @@ impl RisexExecutor {
             cum_filled_qty: filled,
             avg_fill_px: None,
             cum_fee_usd: None,
+            fee_status: FeeStatus::Missing,
             reason: if confirmed {
                 None
             } else {
@@ -408,9 +412,12 @@ impl RisexExecutor {
         Some(found)
     }
 
-    /// Strictly parses RISEx `/v1/trade-history` response: requires an explicit `trades` array
-    /// and rejects error/empty objects (Round 4 static check).
-    pub fn parse_trade_history_fills(val: &Value, exchange_order_id: &str) -> Option<(f64, f64, f64)> {
+    /// Strictly parses RISEx `/v1/trade-history` response: requires an explicit `trades` array,
+    /// parses both numeric and string amounts/fees, and distinguishes missing fees from confirmed zero fees.
+    pub fn parse_trade_history_fills(
+        val: &Value,
+        exchange_order_id: &str,
+    ) -> Option<(f64, f64, f64, FeeStatus)> {
         if val.get("error").is_some() || val.get("success") == Some(&Value::Bool(false)) {
             return None;
         }
@@ -418,9 +425,19 @@ impl RisexExecutor {
             .pointer("/data/trades")
             .or_else(|| val.get("trades"))
             .and_then(|v| v.as_array())?;
+        let parse_num = |v: Option<&Value>| -> Option<f64> {
+            let v = v?;
+            v.as_f64()
+                .or_else(|| v.as_i64().map(|n| n as f64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                .filter(|x| x.is_finite())
+        };
         let mut q = 0.0;
         let mut n = 0.0;
         let mut f_sum = 0.0;
+        let mut matched = 0usize;
+        let mut any_fee_missing = false;
+        let mut any_fee_reported = false;
         for tr in arr {
             let oid = tr
                 .get("order_id")
@@ -431,28 +448,30 @@ impl RisexExecutor {
                 })
                 .unwrap_or_default();
             if oid == exchange_order_id {
-                let sz: f64 = tr
-                    .get("size")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0.0);
-                let px: f64 = tr
-                    .get("price")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0.0);
-                let f: f64 = tr
-                    .get("fee")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0)
-                    .abs();
+                matched += 1;
+                let sz = parse_num(tr.get("size")).map(f64::abs).unwrap_or(0.0);
+                let px = parse_num(tr.get("price")).unwrap_or(0.0);
+                let (f_val, f_st) = FeeStatus::from_optional_fee(parse_num(tr.get("fee")));
+                match f_st {
+                    FeeStatus::Missing => any_fee_missing = true,
+                    FeeStatus::Reported => any_fee_reported = true,
+                    FeeStatus::ConfirmedZero => {}
+                }
                 q += sz;
                 n += sz * px;
-                f_sum += f;
+                f_sum += f_val;
             }
         }
-        Some((q, n, f_sum))
+        let fee_status = if matched == 0 {
+            FeeStatus::ConfirmedZero
+        } else if any_fee_missing {
+            FeeStatus::Missing
+        } else if any_fee_reported || f_sum > 1e-12 {
+            FeeStatus::Reported
+        } else {
+            FeeStatus::ConfirmedZero
+        };
+        Some((q, n, f_sum, fee_status))
     }
 
     /// Round 3/4 Static Check P0: Combines open-order presence, trade-history cumulative fills,
@@ -535,6 +554,7 @@ impl VenueExecutor for RisexExecutor {
                     filled_qty: 0.0,
                     avg_fill_px: 0.0,
                     fee_usd: 0.0,
+                    fee_status: FeeStatus::Missing,
                     reason: Some(format!("transport_error: {e}")),
                     ts_ms: now_ms,
                 });
@@ -554,6 +574,7 @@ impl VenueExecutor for RisexExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::ConfirmedZero,
                 reason: Some(format!("http {}: {}", sc.as_u16(), val)),
                 ts_ms: now_ms,
             });
@@ -574,6 +595,7 @@ impl VenueExecutor for RisexExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::Missing,
                 reason: Some(format!("missing_order_id: {val}")),
                 ts_ms: now_ms,
             });
@@ -594,6 +616,7 @@ impl VenueExecutor for RisexExecutor {
             filled_qty: 0.0,
             avg_fill_px: 0.0,
             fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             reason: None,
             ts_ms: now_ms,
         })
@@ -648,18 +671,23 @@ impl VenueExecutor for RisexExecutor {
             "{}/v1/trade-history?account={}&market_id={}&limit=50",
             self.rest_url, self.account_address, req.market_id
         );
-        let (trades_ok, qty, notional, fee) = match self.http.get(&trades_url).send().await {
+        let (trades_ok, qty, notional, fee, parsed_fee_status) = match self.http.get(&trades_url).send().await {
             Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
                 Ok(val) => match Self::parse_trade_history_fills(&val, &req.exchange_order_id) {
-                    Some((q, n, f_sum)) => (true, q, n, f_sum),
-                    None => (false, 0.0, 0.0, 0.0),
+                    Some((q, n, f_sum, fst)) => (true, q, n, f_sum, fst),
+                    None => (false, 0.0, 0.0, 0.0, FeeStatus::Missing),
                 },
-                Err(_) => (false, 0.0, 0.0, 0.0),
+                Err(_) => (false, 0.0, 0.0, 0.0, FeeStatus::Missing),
             },
-            _ => (false, 0.0, 0.0, 0.0),
+            _ => (false, 0.0, 0.0, 0.0, FeeStatus::Missing),
         };
 
         let status = Self::resolve_order_query_status(open_ok, is_open, trades_ok, qty, req.expected_qty);
+        let fee_status = if !trades_ok {
+            FeeStatus::Missing
+        } else {
+            parsed_fee_status
+        };
         Ok(OrderAck {
             client_order_id: req.client_order_id.clone(),
             exchange_order_id: req.exchange_order_id.clone(),
@@ -670,6 +698,7 @@ impl VenueExecutor for RisexExecutor {
             filled_qty: qty,
             avg_fill_px: if qty > 0.0 { notional / qty } else { 0.0 },
             fee_usd: fee,
+            fee_status,
             reason: if status == OrderStatus::Unknown {
                 Some(format!("risex_query_incomplete(open_ok={open_ok},trades_ok={trades_ok})"))
             } else {

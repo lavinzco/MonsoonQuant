@@ -621,6 +621,10 @@ func arb5FirstString(m map[string]any, keys ...string) string {
 			if strings.TrimSpace(t) != "" {
 				return strings.TrimSpace(t)
 			}
+		case json.Number:
+			if strings.TrimSpace(t.String()) != "" {
+				return strings.TrimSpace(t.String())
+			}
 		case float64:
 			return strconv.FormatInt(int64(t), 10)
 		}
@@ -640,6 +644,10 @@ func arb5FirstFloat(m map[string]any, keys ...string) float64 {
 		switch t := v.(type) {
 		case float64:
 			return t
+		case json.Number:
+			if f, err := t.Float64(); err == nil {
+				return f
+			}
 		case string:
 			if f, err := strconv.ParseFloat(strings.TrimSpace(t), 64); err == nil {
 				return f

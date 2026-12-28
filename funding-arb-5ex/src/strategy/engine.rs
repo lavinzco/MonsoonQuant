@@ -3,17 +3,73 @@ use crate::execution::funding::Payment;
 use crate::execution::ExecutionRouter;
 use crate::marketdata::MarketState;
 use crate::risk::{MarginGuardLevel, PauseReason, RiskDecision, RiskManager};
-use crate::storage::LedgerStore;
+use crate::storage::{ExecutionFillUpsertOutcome, LedgerStore};
 use crate::strategy::scanner::OpportunityScanner;
 use crate::types::{
-    common_step_size, quantize_floor, quantize_price, AssetCategory, CancelRequest, ExecutionMode,
-    FundingSettlement, Opportunity, OrderQuery, OrderRequest, OrderRole, OrderStatus, OrderType,
-    OrderUpdateEvent, PairPosition, PairState, Side, TrackedOrder, Venue,
+    common_step_size, quantize_floor, quantize_price, AssetCategory, CancelRequest, ExecutionFill,
+    ExecutionMode, FeeStatus, FundingSettlement, Opportunity, OrderAck, OrderQuery, OrderRequest,
+    OrderRole, OrderStatus, OrderType, OrderUpdateEvent, PairPosition, PairState, Side,
+    TrackedOrder, Venue, VenueSnapshot,
 };
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+const CANCEL_BACKOFF_BASE_MS: i64 = 1_000;
+const CANCEL_NOT_FOUND_BACKOFF_BASE_MS: i64 = 2_000;
+const CANCEL_BACKOFF_MAX_MS: i64 = 30_000;
+const CANCEL_VERIFY_CONFIRMATIONS_REQUIRED: u32 = 2;
+const EVENT_LOG_RATE_LIMIT_MS: i64 = 10_000;
+
+fn is_cancel_not_found(reason: Option<&str>) -> bool {
+    let Some(r) = reason else {
+        return false;
+    };
+    let lc = r.to_ascii_lowercase();
+    lc.contains("not found")
+        || lc.contains("not_found")
+        || lc.contains("unknown order")
+        || lc.contains("does not exist")
+        || lc.contains("already closed")
+}
+
+fn compute_cancel_backoff_ms(attempts: u32, not_found: bool) -> i64 {
+    let base = if not_found {
+        CANCEL_NOT_FOUND_BACKOFF_BASE_MS
+    } else {
+        CANCEL_BACKOFF_BASE_MS
+    };
+    let shift = attempts.saturating_sub(1).min(5);
+    base.saturating_mul(1i64 << shift).min(CANCEL_BACKOFF_MAX_MS)
+}
+
+fn cid_index_from_exchange_id(exchange_order_id: &str) -> Option<&str> {
+    let rest = exchange_order_id.strip_prefix("cid:")?;
+    let idx = rest.split(':').next()?;
+    (!idx.is_empty()).then_some(idx)
+}
+
+fn order_matches_snapshot_open_id(
+    ord: &TrackedOrder,
+    venue: Venue,
+    oid: &str,
+    snap: &VenueSnapshot,
+) -> bool {
+    if ord.venue != venue {
+        return false;
+    }
+    if ord.exchange_order_id == oid {
+        return true;
+    }
+    if let (Some(cidx), Some(snap_cidx)) = (
+        cid_index_from_exchange_id(&ord.exchange_order_id),
+        snap.open_order_client_ids.get(oid),
+    ) {
+        return cidx == snap_cidx;
+    }
+    false
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FundingBatchReport {
@@ -21,6 +77,24 @@ pub struct FundingBatchReport {
     pub duplicates: usize,
     pub unmatched: usize,
     pub attribution_errors: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ExecutionFillBatchReport {
+    pub inserted: usize,
+    pub fee_upgraded: usize,
+    pub duplicates: usize,
+    pub conflicts: usize,
+    pub order_fees_backfilled: usize,
+    pub fee_delta_usd: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EquityBreakdown {
+    pub full_equity_usd: f64,
+    pub confirmed_realized_equity_usd: f64,
+    pub fully_valued_pairs_equity_usd: f64,
+    pub untrusted_legs: HashSet<(Venue, String)>,
 }
 
 /// Core 5-exchange funding arbitrage engine hardened through Round 4 (`funding-arb-5ex-review-round4.md`):
@@ -38,8 +112,8 @@ pub struct Arb5Engine {
     pub positions: HashMap<String, PairPosition>,
     pub realized_pnl_usd: f64,
     unhedged_alerted_pairs: HashSet<String>,
-    /// Pairs whose hedge was deferred specifically due to a stale/missing book (R4-05).
-    stale_hedge_deferred: HashSet<String>,
+    /// Persisted map of pairs whose hedge was deferred due to stale/missing book or disconnect-discovered fill (pair_id -> reason).
+    stale_hedge_deferred: HashMap<String, String>,
     /// Cooldown map preventing immediate open->hedge-reject->flatten churn loops (R4-03).
     pair_cooldown_until_ms: HashMap<String, i64>,
     /// Last slice submission timestamp per pair key for small-slice Maker scale-in cooldown.
@@ -49,6 +123,8 @@ pub struct Arb5Engine {
     pub snapshot_reconcile_interval_ms: i64,
     /// Last UTC hour bucket (`now_ms / 3_600_000`) settled for simulated hourly funding in Paper mode.
     last_paper_funding_hour: Option<i64>,
+    /// Rate-limiter map for repetitive risk/diagnostic events (key -> last_emitted_ms).
+    event_rate_limit_ms: HashMap<String, i64>,
 }
 
 impl Arb5Engine {
@@ -67,13 +143,61 @@ impl Arb5Engine {
             positions: HashMap::new(),
             realized_pnl_usd: 0.0,
             unhedged_alerted_pairs: HashSet::new(),
-            stale_hedge_deferred: HashSet::new(),
+            stale_hedge_deferred: HashMap::new(),
             pair_cooldown_until_ms: HashMap::new(),
             pair_last_scale_in_ms: HashMap::new(),
             last_snapshot_reconcile_ms: 0,
             snapshot_reconcile_interval_ms: 15_000,
             last_paper_funding_hour: None,
+            event_rate_limit_ms: HashMap::new(),
         }
+    }
+
+    /// Returns true if a diagnostic/risk event for `key` should be emitted now (rate-limited by `interval_ms`).
+    fn should_emit_rate_limited(&mut self, key: &str, now_ms: i64, interval_ms: i64) -> bool {
+        if let Some(&last_ms) = self.event_rate_limit_ms.get(key) {
+            if now_ms.saturating_sub(last_ms) < interval_ms {
+                return false;
+            }
+        }
+        self.event_rate_limit_ms.insert(key.to_string(), now_ms);
+        true
+    }
+
+    /// Computes local signed position across all non-flat pairs for `(venue, symbol)`,
+    /// substituting `override_pos` for its own `pair_id` when evaluating an in-flight working copy.
+    fn local_signed_position_for(
+        &self,
+        venue: Venue,
+        symbol: &str,
+        override_pos: Option<&PairPosition>,
+    ) -> f64 {
+        let mut total = 0.0;
+        let override_id = override_pos.map(|p| p.pair_id.as_str());
+        for p in self.positions.values() {
+            if override_id == Some(p.pair_id.as_str()) {
+                continue;
+            }
+            if p.symbol == symbol && p.state != PairState::Flat {
+                if p.long_venue == venue {
+                    total += p.long_qty;
+                }
+                if p.short_venue == venue {
+                    total -= p.short_qty;
+                }
+            }
+        }
+        if let Some(p) = override_pos {
+            if p.symbol == symbol && p.state != PairState::Flat {
+                if p.long_venue == venue {
+                    total += p.long_qty;
+                }
+                if p.short_venue == venue {
+                    total -= p.short_qty;
+                }
+            }
+        }
+        total
     }
 
     /// R4-01: Single canonical order-matching rule shared by BOTH pair lookup and inner order lookup.
@@ -204,12 +328,14 @@ impl Arb5Engine {
         }
     }
 
-    /// P1-4 + R2-04 + R3-01 + R4-02: Restores persisted positions & orphan tracked orders,
-    /// pauses opens for ANY receiptless/unconfirmed Maker or pending order, and reconciles snapshots.
+    /// P1-4 + R2-04 + R3-01 + R4-02: Restores persisted positions, orphan tracked orders,
+    /// deferred hedges, and any interrupted execution-fill fee backfills; pauses opens for ANY
+    /// receiptless/unconfirmed Maker or pending order, and reconciles snapshots.
     pub async fn recover_from_storage(&mut self, now_ms: i64) -> Result<()> {
         let rec = self.ledger.load_state()?;
         self.positions = rec.positions;
         self.realized_pnl_usd = rec.realized_pnl_usd;
+        self.stale_hedge_deferred = rec.deferred_hedges;
 
         // R2-04: Re-attach any non-terminal tracked_order not already attached to a loaded position
         for ord in rec.active_tracked_orders {
@@ -294,11 +420,24 @@ impl Arb5Engine {
             self.positions.insert(key, pos);
         }
 
-        // R4-02: Pause opens for ANY receiptless, Submitted, or Unknown active_maker_order or pending_order!
+        // Defense-in-depth: promote any legacy Maker order stranded in `pending_orders` back to
+        // `active_maker_order`, pause opens for ANY receiptless/Submitted/Unknown order, and
+        // ensure recovered unhedged non-Closing pairs without open/unknown hedge orders are queued
+        // for deferred hedge convergence (never double-hedging when a hedge order is already in flight!).
         let keys: Vec<String> = self.positions.keys().cloned().collect();
         for key in keys {
             if let Some(pos) = self.positions.get_mut(&key) {
                 let mut mutated = false;
+                if pos.active_maker_order.is_none() {
+                    if let Some(idx) = pos.pending_orders.iter().position(|o| {
+                        matches!(o.role, OrderRole::EntryMaker | OrderRole::CloseMaker)
+                            && o.status.is_open_or_ambiguous()
+                    }) {
+                        let mk = pos.pending_orders.remove(idx);
+                        pos.active_maker_order = Some(mk);
+                        mutated = true;
+                    }
+                }
                 if let Some(ref mk) = pos.active_maker_order {
                     if mk.exchange_order_id.is_empty()
                         || matches!(mk.status, OrderStatus::Submitted | OrderStatus::Unknown)
@@ -324,12 +463,46 @@ impl Arb5Engine {
                         ));
                     }
                 }
+                if pos.state != PairState::Closing
+                    && pos.state != PairState::Flat
+                    && Self::unhedged_is_hedgeable(pos)
+                    && !Self::has_any_open_hedge_order(pos)
+                {
+                    let (h_venue, h_side) = if pos.long_qty > pos.short_qty {
+                        (pos.short_venue, Side::Sell)
+                    } else {
+                        (pos.long_venue, Side::Buy)
+                    };
+                    if !Self::has_unknown_hedge_order(pos, h_venue, h_side)
+                        && Self::in_flight_hedge_qty(pos, h_venue, h_side) <= 1e-12
+                    {
+                        self.stale_hedge_deferred
+                            .entry(pos.pair_id.clone())
+                            .or_insert_with(|| "recovered_unhedged".to_string());
+                        pos.unhedged_since_ms.get_or_insert(now_ms);
+                        mutated = true;
+                    }
+                }
                 if mutated {
                     let snap = pos.clone();
                     let _ = self.ledger.upsert_position(&snap);
                 }
             }
         }
+
+        // Remove deferred_hedges entries for positions that are no longer active/unhedged.
+        let valid_pair_ids: HashSet<String> = self
+            .positions
+            .values()
+            .filter(|p| p.state != PairState::Flat && Self::unhedged_is_hedgeable(p))
+            .map(|p| p.pair_id.clone())
+            .collect();
+        self.stale_hedge_deferred
+            .retain(|pid, _| valid_pair_ids.contains(pid));
+
+        // Converge any execution-fill fee backfills persisted before a crash that did not finish
+        // updating `orders` / `positions` / `realized_pnl_usd`.
+        let _ = self.reconcile_pending_execution_fill_fees(now_ms)?;
 
         self.reconcile_account_snapshots(now_ms).await;
         Ok(())
@@ -404,20 +577,23 @@ impl Arb5Engine {
                             })
                             .sum();
                         if (venue_signed - local_signed).abs() > 1e-6 {
-                            warn!(
-                                %venue,
-                                %sym,
-                                venue_signed,
-                                local_signed,
-                                "bidirectional position mismatch — pausing new opens"
-                            );
-                            let _ = self.ledger.record_risk_event(
-                                now_ms,
-                                "STARTUP_RECONCILE_MISMATCH",
-                                &format!(
-                                    "venue={venue} sym={sym} venue={venue_signed} local={local_signed}"
-                                ),
-                            );
+                            let rl_key = format!("reconcile_mismatch:{venue}:{sym}");
+                            if self.should_emit_rate_limited(&rl_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                                warn!(
+                                    %venue,
+                                    %sym,
+                                    venue_signed,
+                                    local_signed,
+                                    "bidirectional position mismatch — pausing new opens"
+                                );
+                                let _ = self.ledger.record_risk_event(
+                                    now_ms,
+                                    "STARTUP_RECONCILE_MISMATCH",
+                                    &format!(
+                                        "venue={venue} sym={sym} venue={venue_signed} local={local_signed}"
+                                    ),
+                                );
+                            }
                             self.risk.add_pause_reason(PauseReason::AccountPositionMismatch {
                                 venue,
                                 symbol: sym,
@@ -428,23 +604,26 @@ impl Arb5Engine {
                         let tracked = self.positions.values().any(|p| {
                             p.active_maker_order
                                 .as_ref()
-                                .map(|m| m.venue == venue && m.exchange_order_id == *oid)
+                                .map(|m| order_matches_snapshot_open_id(m, venue, oid, &snap))
                                 .unwrap_or(false)
                                 || p.pending_orders
                                     .iter()
-                                    .any(|o| o.venue == venue && o.exchange_order_id == *oid)
+                                    .any(|o| order_matches_snapshot_open_id(o, venue, oid, &snap))
                         });
                         if !tracked {
-                            warn!(
-                                %venue,
-                                oid = %oid,
-                                "untracked open order found on venue — pausing new opens"
-                            );
-                            let _ = self.ledger.record_risk_event(
-                                now_ms,
-                                "STARTUP_UNTRACKED_OPEN_ORDER",
-                                &format!("venue={venue} oid={oid}"),
-                            );
+                            let rl_key = format!("untracked_open:{venue}:{oid}");
+                            if self.should_emit_rate_limited(&rl_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                                warn!(
+                                    %venue,
+                                    oid = %oid,
+                                    "untracked open order found on venue — pausing new opens"
+                                );
+                                let _ = self.ledger.record_risk_event(
+                                    now_ms,
+                                    "STARTUP_UNTRACKED_OPEN_ORDER",
+                                    &format!("venue={venue} oid={oid}"),
+                                );
+                            }
                             self.risk.add_pause_reason(PauseReason::AccountUntrackedOpenOrder {
                                 venue,
                                 order_id: oid.clone(),
@@ -453,12 +632,15 @@ impl Arb5Engine {
                     }
                 }
                 Err(e) => {
-                    warn!(%venue, error = %e, "account snapshot query failed — pausing new opens");
-                    let _ = self.ledger.record_risk_event(
-                        now_ms,
-                        "STARTUP_SNAPSHOT_ERROR",
-                        &format!("venue={venue} err={e}"),
-                    );
+                    let rl_key = format!("snapshot_err:{venue}");
+                    if self.should_emit_rate_limited(&rl_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                        warn!(%venue, error = %e, "account snapshot query failed — pausing new opens");
+                        let _ = self.ledger.record_risk_event(
+                            now_ms,
+                            "STARTUP_SNAPSHOT_ERROR",
+                            &format!("venue={venue} err={e}"),
+                        );
+                    }
                     self.risk
                         .add_pause_reason(PauseReason::AccountSnapshotFailed(venue));
                 }
@@ -472,16 +654,34 @@ impl Arb5Engine {
         format!("arb5-{short_pair}-{tag}-{uniq}")
     }
 
+    fn record_order_or_halt(&mut self, req: &OrderRequest, ack: &OrderAck, now_ms: i64) {
+        if let Err(e) = self.ledger.record_order(req, ack) {
+            error!(
+                client_order_id = %req.client_order_id,
+                venue = %req.venue,
+                error = %e,
+                "CRITICAL: SQLite record_order failed — halting new opens"
+            );
+            self.risk.halted = true;
+            self.risk.halt_reason = Some(format!("ledger_record_order_error: {e}"));
+            let _ = self
+                .ledger
+                .record_risk_event(now_ms, "LEDGER_PERSIST_ERROR", &e.to_string());
+        }
+    }
+
     fn persist_atomic_or_halt(
         &mut self,
         pos: &PairPosition,
         ord: Option<&TrackedOrder>,
         now_ms: i64,
     ) {
-        if let Err(e) = self
-            .ledger
-            .save_state_atomic(pos, ord, self.realized_pnl_usd)
-        {
+        if let Err(e) = self.ledger.save_state_and_deferred_atomic(
+            pos,
+            ord,
+            self.realized_pnl_usd,
+            &self.stale_hedge_deferred,
+        ) {
             error!(
                 pair_id = %pos.pair_id,
                 error = %e,
@@ -594,6 +794,332 @@ impl Arb5Engine {
         Ok(report)
     }
 
+    /// Reconciles persisted `execution_fills` against one strategy order (`orders`, in-memory
+    /// `TrackedOrder`, `positions`, `realized_pnl_usd`) idempotently without double-counting or
+    /// premature `Missing -> Reported` completion on non-terminal/partial orders.
+    fn reconcile_order_execution_fills(
+        &mut self,
+        venue: Venue,
+        oid: &str,
+        now_ms: i64,
+        report: &mut ExecutionFillBatchReport,
+    ) -> Result<()> {
+        let Some(order_rec) = self.ledger.find_order_by_exchange_id(venue, oid)? else {
+            return Ok(());
+        };
+        let agg = self.ledger.aggregate_execution_fills_for_order(venue, oid)?;
+        if agg.fill_count == 0 {
+            return Ok(());
+        }
+
+        // Check in-memory TrackedOrder (if still active/pending) so live polling and backfill
+        // share one authoritative accounted fee baseline regardless of arrival order!
+        let mut live_ord_loc: Option<(String, bool, usize, f64, FeeStatus)> = None;
+        for (k, p) in &self.positions {
+            if let Some(ref mk) = p.active_maker_order {
+                if mk.client_order_id == order_rec.client_order_id {
+                    live_ord_loc = Some((k.clone(), true, 0, mk.cum_fee_usd, mk.fee_status));
+                    break;
+                }
+            }
+            if let Some((idx, po)) = p
+                .pending_orders
+                .iter()
+                .enumerate()
+                .find(|(_, o)| o.client_order_id == order_rec.client_order_id)
+            {
+                live_ord_loc = Some((k.clone(), false, idx, po.cum_fee_usd, po.fee_status));
+                break;
+            }
+        }
+
+        let is_order_terminal = matches!(
+            order_rec.status.as_str(),
+            "Filled" | "Cancelled" | "Rejected"
+        );
+        let qty_covered = is_order_terminal
+            && order_rec.filled_qty > 1e-12
+            && (agg.total_qty - order_rec.filled_qty).abs() <= 1e-6;
+        let fills_complete = agg.missing_fee_fills == 0 && qty_covered;
+
+        let accounted_fee = order_rec
+            .fee_usd
+            .max(0.0)
+            .max(live_ord_loc.as_ref().map(|x| x.3.max(0.0)).unwrap_or(0.0));
+        let effective_order_fee_status = match (
+            order_rec.fee_status,
+            live_ord_loc.as_ref().map(|x| x.4),
+        ) {
+            (FeeStatus::Missing, Some(FeeStatus::Missing)) | (FeeStatus::Missing, None) => {
+                FeeStatus::Missing
+            }
+            (FeeStatus::Missing, Some(other)) => other,
+            (other, _) => other,
+        };
+
+        if effective_order_fee_status != FeeStatus::Missing {
+            // Order already had a non-missing fee; only apply positive incremental delta if the
+            // order is NOT yet terminal/complete and fills grew beyond accounted_fee, or alert
+            // when complete fills disagree with the recorded final fee.
+            if !is_order_terminal && agg.reported_fee_usd > accounted_fee + 1e-9 {
+                let delta_fee = agg.reported_fee_usd - accounted_fee;
+                let new_order_fee = accounted_fee + delta_fee;
+                let new_realized = self.realized_pnl_usd - delta_fee;
+                let mut updated_pos_key: Option<String> = None;
+                let mut updated_pos = order_rec
+                    .pair_id
+                    .as_deref()
+                    .and_then(|pid| {
+                        self.positions
+                            .iter()
+                            .find(|(_, p)| p.pair_id == pid)
+                            .map(|(k, p)| (k.clone(), p.clone()))
+                    })
+                    .map(|(k, mut p)| {
+                        p.realized_fees_usd += delta_fee;
+                        p.updated_ms = p.updated_ms.max(now_ms);
+                        updated_pos_key = Some(k);
+                        p
+                    });
+                let mut updated_tracked: Option<TrackedOrder> = None;
+                if let Some((ref k, is_mk, idx, _, _)) = live_ord_loc {
+                    let target_pos = if updated_pos_key.as_deref() == Some(k.as_str()) {
+                        updated_pos.as_mut()
+                    } else {
+                        updated_pos = self.positions.get(k).cloned();
+                        updated_pos_key = Some(k.clone());
+                        if let Some(ref mut p) = updated_pos {
+                            p.realized_fees_usd += delta_fee;
+                            p.updated_ms = p.updated_ms.max(now_ms);
+                        }
+                        updated_pos.as_mut()
+                    };
+                    if let Some(p) = target_pos {
+                        let ord_ref = if is_mk {
+                            p.active_maker_order.as_mut()
+                        } else {
+                            p.pending_orders.get_mut(idx)
+                        };
+                        if let Some(o) = ord_ref {
+                            o.cum_fee_usd = o.cum_fee_usd.max(new_order_fee);
+                            o.updated_ms = o.updated_ms.max(now_ms);
+                            updated_tracked = Some(o.clone());
+                        }
+                    }
+                }
+                self.ledger.apply_order_fee_backfill_atomic(
+                    &order_rec.client_order_id,
+                    new_order_fee,
+                    FeeStatus::Missing,
+                    new_realized,
+                    updated_pos.as_ref(),
+                    updated_tracked.as_ref(),
+                )?;
+                self.realized_pnl_usd = new_realized;
+                if let (Some(k), Some(p)) = (updated_pos_key, updated_pos) {
+                    self.positions.insert(k, p);
+                }
+                report.order_fees_backfilled += 1;
+                report.fee_delta_usd += delta_fee;
+            } else if fills_complete && (agg.reported_fee_usd - accounted_fee).abs() > 1e-6 {
+                report.conflicts += 1;
+                warn!(
+                    %venue,
+                    order_id = %oid,
+                    recorded_fee = accounted_fee,
+                    fills_fee = agg.reported_fee_usd,
+                    "order fee conflicts with complete execution fills"
+                );
+                let _ = self.ledger.record_risk_event(
+                    now_ms,
+                    "FILL_FEE_CONFLICT",
+                    &format!(
+                        "venue={venue} order_id={oid} order_fee={:.8} fills_fee={:.8}",
+                        accounted_fee, agg.reported_fee_usd
+                    ),
+                );
+            }
+            return Ok(());
+        }
+
+        // Order previously had Missing fee: apply ONLY the incremental delta above accounted_fee,
+        // and ONLY upgrade `fee_status` out of `Missing` once the order is terminal AND all filled
+        // quantity is covered by non-missing fills!
+        let delta_fee = (agg.reported_fee_usd - accounted_fee).max(0.0);
+        let new_fee_status = if fills_complete {
+            if agg.reported_fee_usd > 1e-12 || agg.reported_fee_fills > 0 {
+                FeeStatus::Reported
+            } else {
+                FeeStatus::ConfirmedZero
+            }
+        } else {
+            FeeStatus::Missing
+        };
+        if delta_fee <= 1e-12 && new_fee_status == order_rec.fee_status {
+            return Ok(());
+        }
+
+        let new_order_fee = accounted_fee + delta_fee;
+        let new_realized = self.realized_pnl_usd - delta_fee;
+        let mut updated_pos_key: Option<String> = None;
+        let mut updated_pos = order_rec
+            .pair_id
+            .as_deref()
+            .and_then(|pid| {
+                self.positions
+                    .iter()
+                    .find(|(_, p)| p.pair_id == pid)
+                    .map(|(k, p)| (k.clone(), p.clone()))
+            })
+            .map(|(k, mut p)| {
+                p.realized_fees_usd += delta_fee;
+                p.updated_ms = p.updated_ms.max(now_ms);
+                updated_pos_key = Some(k);
+                p
+            });
+        let mut updated_tracked: Option<TrackedOrder> = None;
+        if let Some((ref k, is_mk, idx, _, _)) = live_ord_loc {
+            let target_pos = if updated_pos_key.as_deref() == Some(k.as_str()) {
+                updated_pos.as_mut()
+            } else {
+                updated_pos = self.positions.get(k).cloned();
+                updated_pos_key = Some(k.clone());
+                if let Some(ref mut p) = updated_pos {
+                    p.realized_fees_usd += delta_fee;
+                    p.updated_ms = p.updated_ms.max(now_ms);
+                }
+                updated_pos.as_mut()
+            };
+            if let Some(p) = target_pos {
+                let ord_ref = if is_mk {
+                    p.active_maker_order.as_mut()
+                } else {
+                    p.pending_orders.get_mut(idx)
+                };
+                if let Some(o) = ord_ref {
+                    o.cum_fee_usd = o.cum_fee_usd.max(new_order_fee);
+                    if new_fee_status != FeeStatus::Missing {
+                        o.fee_status = new_fee_status;
+                    }
+                    o.updated_ms = o.updated_ms.max(now_ms);
+                    updated_tracked = Some(o.clone());
+                }
+            }
+        }
+
+        self.ledger.apply_order_fee_backfill_atomic(
+            &order_rec.client_order_id,
+            new_order_fee,
+            new_fee_status,
+            new_realized,
+            updated_pos.as_ref(),
+            updated_tracked.as_ref(),
+        )?;
+        self.realized_pnl_usd = new_realized;
+        if let (Some(k), Some(p)) = (updated_pos_key, updated_pos) {
+            self.positions.insert(k, p);
+        }
+        report.order_fees_backfilled += 1;
+        report.fee_delta_usd += delta_fee;
+        Ok(())
+    }
+
+    /// Reconciles all persisted `(venue, order_id)` fill sets against strategy orders on startup
+    /// so a crash between `upsert_execution_fill_atomic` and `apply_order_fee_backfill_atomic`
+    /// always converges cleanly without losing or double-deducting fees.
+    pub fn reconcile_pending_execution_fill_fees(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<ExecutionFillBatchReport> {
+        let mut report = ExecutionFillBatchReport::default();
+        let pairs = self.ledger.list_execution_fill_orders()?;
+        for (venue, oid) in pairs {
+            self.reconcile_order_execution_fills(venue, &oid, now_ms, &mut report)?;
+        }
+        Ok(report)
+    }
+
+    /// Ingests live exchange execution fills deduplicated by `(venue, fill_id)`, upgrades any
+    /// previously `Missing`-fee fills and strategy orders atomically into `realized_pnl_usd`,
+    /// `positions`, and `orders`, and alerts on conflicting fill or fee values without silent overwrite.
+    pub fn ingest_execution_fills(
+        &mut self,
+        venue: Venue,
+        fills: Vec<ExecutionFill>,
+        now_ms: i64,
+    ) -> Result<ExecutionFillBatchReport> {
+        let mut report = ExecutionFillBatchReport::default();
+        let mut touched_order_ids: HashSet<String> = HashSet::new();
+        let mut max_exec_ts_ms: i64 = 0;
+
+        for fill in fills {
+            if fill.venue != venue
+                || fill.fill_id.trim().is_empty()
+                || !fill.qty.is_finite()
+                || fill.qty <= 0.0
+                || !fill.price.is_finite()
+                || fill.price <= 0.0
+            {
+                continue;
+            }
+            if fill.executed_ts_ms > max_exec_ts_ms {
+                max_exec_ts_ms = fill.executed_ts_ms;
+            }
+            match self.ledger.upsert_execution_fill_atomic(&fill)? {
+                ExecutionFillUpsertOutcome::Inserted => {
+                    report.inserted += 1;
+                    if !fill.order_id.trim().is_empty() {
+                        touched_order_ids.insert(fill.order_id.clone());
+                    }
+                }
+                ExecutionFillUpsertOutcome::FeeUpgraded { .. } => {
+                    report.fee_upgraded += 1;
+                    if !fill.order_id.trim().is_empty() {
+                        touched_order_ids.insert(fill.order_id.clone());
+                    }
+                }
+                ExecutionFillUpsertOutcome::DuplicateUnchanged => {
+                    report.duplicates += 1;
+                    // Also re-check order-level accounting on DuplicateUnchanged so crash recovery
+                    // or late-created orders converge even when the fill row already existed!
+                    if !fill.order_id.trim().is_empty() {
+                        touched_order_ids.insert(fill.order_id.clone());
+                    }
+                }
+                ExecutionFillUpsertOutcome::Conflict { reason } => {
+                    report.conflicts += 1;
+                    warn!(
+                        %venue,
+                        fill_id = %fill.fill_id,
+                        order_id = %fill.order_id,
+                        %reason,
+                        "execution fill conflict detected — refusing silent overwrite"
+                    );
+                    let _ = self.ledger.record_risk_event(
+                        now_ms,
+                        "FILL_FEE_CONFLICT",
+                        &format!(
+                            "venue={venue} fill_id={} order_id={} {reason}",
+                            fill.fill_id, fill.order_id
+                        ),
+                    );
+                }
+            }
+        }
+
+        let mut sorted_oids: Vec<String> = touched_order_ids.into_iter().collect();
+        sorted_oids.sort();
+        for oid in sorted_oids {
+            self.reconcile_order_execution_fills(venue, &oid, now_ms, &mut report)?;
+        }
+
+        if max_exec_ts_ms > 0 {
+            let _ = self.ledger.save_fill_watermark_ms(venue, max_exec_ts_ms);
+        }
+
+        Ok(report)
+    }
+
     fn in_flight_hedge_qty(pos: &PairPosition, hedge_venue: Venue, hedge_side: Side) -> f64 {
         pos.pending_orders
             .iter()
@@ -622,6 +1148,34 @@ impl Arb5Engine {
             .any(|o| !o.reduce_only && o.role == OrderRole::HedgeTaker && o.status.is_open_or_ambiguous())
     }
 
+    /// Detects out-of-order / regressive order snapshots (shrinking cumulative filled qty,
+    /// shrinking non-missing cumulative fee, or terminal `Filled` with zero fill qty) that MUST
+    /// NEVER be allowed to detach an active order or silently overwrite tracked state.
+    fn detect_regressive_update(ord: &TrackedOrder, upd: &OrderUpdateEvent) -> Option<String> {
+        if upd.cum_filled_qty + 1e-12 < ord.cum_filled_qty {
+            return Some(format!(
+                "regressive_filled_qty prev={:.8} incoming={:.8} status={:?}",
+                ord.cum_filled_qty, upd.cum_filled_qty, upd.status
+            ));
+        }
+        if upd.fee_status != FeeStatus::Missing
+            && ord.fee_status != FeeStatus::Missing
+            && upd.cum_fee_usd + 1e-9 < ord.cum_fee_usd
+        {
+            return Some(format!(
+                "regressive_fee_usd prev={:.8} incoming={:.8} status={:?}",
+                ord.cum_fee_usd, upd.cum_fee_usd, upd.status
+            ));
+        }
+        if upd.status == OrderStatus::Filled && upd.cum_filled_qty <= 1e-12 && ord.qty > 1e-12 {
+            return Some(format!(
+                "terminal_filled_without_qty expected_qty={:.8} incoming_qty={:.8}",
+                ord.qty, upd.cum_filled_qty
+            ));
+        }
+        None
+    }
+
     fn compute_incremental_fill(ord: &mut TrackedOrder, upd: &OrderUpdateEvent) -> (f64, f64, f64) {
         let prev_qty = ord.cum_filled_qty;
         let prev_notional = if ord.cum_filled_notional > 0.0 || prev_qty == 0.0 {
@@ -633,6 +1187,26 @@ impl Arb5Engine {
         let delta_qty = (new_cum_qty - prev_qty).max(0.0);
         let delta_fee = (upd.cum_fee_usd - ord.cum_fee_usd).max(0.0);
         ord.cum_fee_usd = upd.cum_fee_usd.max(ord.cum_fee_usd);
+        if delta_qty > 1e-12 {
+            // A newly discovered fill with omitted fee MUST degrade `ord.fee_status` to `Missing`
+            // rather than retaining an earlier resting `ConfirmedZero`!
+            if upd.fee_status == FeeStatus::Missing {
+                ord.fee_status = FeeStatus::Missing;
+            } else if ord.fee_status != FeeStatus::Missing || prev_qty <= 1e-12 {
+                ord.fee_status =
+                    if ord.cum_fee_usd > 1e-12 || upd.fee_status == FeeStatus::Reported {
+                        FeeStatus::Reported
+                    } else {
+                        FeeStatus::ConfirmedZero
+                    };
+            }
+        } else if upd.fee_status != FeeStatus::Missing {
+            ord.fee_status = if ord.cum_fee_usd > 1e-12 || upd.fee_status == FeeStatus::Reported {
+                FeeStatus::Reported
+            } else {
+                FeeStatus::ConfirmedZero
+            };
+        }
 
         if delta_qty > 1e-12 {
             let new_cum_notional = if upd.avg_fill_px > 0.0 {
@@ -710,12 +1284,48 @@ impl Arb5Engine {
 
         if is_maker {
             let mut mk = pos.active_maker_order.clone().unwrap();
+            let mk_cid = mk.client_order_id.clone();
+            if let Some(reg_reason) = Self::detect_regressive_update(&mk, &upd) {
+                warn!(
+                    pair_id = %pos.pair_id,
+                    venue = %mk.venue,
+                    cid = %mk.client_order_id,
+                    oid = %mk.exchange_order_id,
+                    reason = %reg_reason,
+                    "stale or conflicting order update rejected; retaining active Maker in ReconcileRequired"
+                );
+                let rl_key = format!("stale_ord_upd:{}:{}", mk.client_order_id, reg_reason);
+                if self.should_emit_rate_limited(&rl_key, upd.ts_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                    let _ = self.ledger.record_risk_event(
+                        upd.ts_ms,
+                        "STALE_OR_CONFLICTING_ORDER_UPDATE",
+                        &format!(
+                            "pair={} venue={} cid={} oid={} {reg_reason}",
+                            pos.pair_id, mk.venue, mk.client_order_id, mk.exchange_order_id
+                        ),
+                    );
+                }
+                mk.cancel_verify_clean_count = 0;
+                mk.updated_ms = upd.ts_ms;
+                pos.active_maker_order = Some(mk.clone());
+                pos.state = PairState::ReconcileRequired;
+                self.risk
+                    .add_pause_reason(PauseReason::PendingOrderUnconfirmed(mk_cid));
+                self.risk
+                    .add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+                self.positions.insert(key, pos.clone());
+                self.persist_atomic_or_halt(&pos, Some(&mk), upd.ts_ms);
+                return Ok(());
+            }
             let (delta_fill, inc_px, delta_fee) = Self::compute_incremental_fill(&mut mk, &upd);
             if !upd.exchange_order_id.is_empty() {
                 mk.exchange_order_id = upd.exchange_order_id.clone();
             }
             if !mk.status.is_terminal() {
                 mk.status = upd.status;
+                if upd.status != OrderStatus::Unknown {
+                    mk.cancel_verify_clean_count = 0;
+                }
             }
             mk.updated_ms = upd.ts_ms;
 
@@ -785,9 +1395,14 @@ impl Arb5Engine {
                     } else {
                         pos.short_qty
                     };
-                    mk.hedged_qty += (opp_before - opp_after).max(0.0);
-                    if !mk.status.is_terminal() && pos.active_maker_order.is_some() {
-                        pos.active_maker_order = Some(mk.clone());
+                    let closed_delta = (opp_before - opp_after).max(0.0);
+                    if closed_delta > 1e-12 {
+                        if let Some(cur_mk) = pos.active_maker_order.as_mut() {
+                            if cur_mk.client_order_id == mk_cid {
+                                cur_mk.hedged_qty += closed_delta;
+                                cur_mk.updated_ms = upd.ts_ms;
+                            }
+                        }
                     }
                     if matches!(outcome, LegCloseOutcome::Ambiguous(_)) {
                         pos.state = PairState::ReconcileRequired;
@@ -799,8 +1414,9 @@ impl Arb5Engine {
                             self.risk.clear_pair_reconcile_pause(&pos.pair_id);
                         }
                     }
+                    let live_mk = pos.active_maker_order.clone();
                     self.positions.insert(key, pos.clone());
-                    self.persist_atomic_or_halt(&pos, Some(&mk), upd.ts_ms);
+                    self.persist_atomic_or_halt(&pos, live_mk.as_ref(), upd.ts_ms);
                 }
                 return Ok(());
             }
@@ -850,15 +1466,30 @@ impl Arb5Engine {
             self.persist_atomic_or_halt(&pos, Some(&mk), upd.ts_ms);
 
             if to_hedge > 1e-9 && !has_unknown_hedge {
-                // R4-04: Unified StopLoss policy — NEVER submit a new non-reduce-only hedge order after StopLoss!
-                if self.risk.halted || self.risk.stop_loss.is_tripped() {
+                // R4-04 + Unreconciled protection: NEVER submit a new non-reduce-only hedge order
+                // after StopLoss OR when the target hedge venue is unreconciled!
+                if self.risk.halted
+                    || self.risk.stop_loss.is_tripped()
+                    || self.risk.is_venue_account_unreconciled(hedge_venue)
+                {
+                    let evt_type = if self.risk.is_venue_account_unreconciled(hedge_venue)
+                        && !self.risk.halted
+                        && !self.risk.stop_loss.is_tripped()
+                    {
+                        "UNRECONCILED_VENUE_BLOCKED_HEDGE"
+                    } else {
+                        "STOP_LOSS_LATE_FILL_DIRECT_REDUCE"
+                    };
                     let _ = self.ledger.record_risk_event(
                         upd.ts_ms,
-                        "STOP_LOSS_LATE_FILL_DIRECT_REDUCE",
-                        &format!("pair={} venue={} filled={}", pos.pair_id, mk.venue, mk.cum_filled_qty),
+                        evt_type,
+                        &format!(
+                            "pair={} maker_venue={} hedge_venue={} filled={}",
+                            pos.pair_id, mk.venue, hedge_venue, mk.cum_filled_qty
+                        ),
                     );
                     if pos.active_maker_order.is_some() {
-                        self.request_cancel_maker(&mut pos, upd.ts_ms).await;
+                        self.request_cancel_maker(&mut pos, Some(state), upd.ts_ms).await;
                     }
                     if pos.active_maker_order.is_none() && !Self::has_any_open_hedge_order(&pos) {
                         pos.state = PairState::Closing;
@@ -876,23 +1507,64 @@ impl Arb5Engine {
                             upd.ts_ms,
                         )
                         .await?;
-                    mk.hedged_qty += hedged_now;
-                    if !mk.status.is_terminal() && pos.active_maker_order.is_some() {
-                        pos.active_maker_order = Some(mk.clone());
+                    // NEVER overwrite `pos.active_maker_order` with a stale outer `mk` copy:
+                    // `execute_taker_leg` may have mutated `cancel_attempts`/`next_cancel_ms`
+                    // or detached `active_maker_order` via `request_cancel_maker`.
+                    if hedged_now > 1e-12 {
+                        if let Some(cur_mk) = pos.active_maker_order.as_mut() {
+                            if cur_mk.client_order_id == mk_cid {
+                                cur_mk.hedged_qty += hedged_now;
+                                cur_mk.updated_ms = upd.ts_ms;
+                            }
+                        }
                     }
                 }
                 Self::recompute_pair_state(&mut pos, upd.ts_ms);
                 if pos.state != PairState::ReconcileRequired {
                     self.risk.clear_pair_reconcile_pause(&pos.pair_id);
                 }
+                let live_mk = pos.active_maker_order.clone();
                 self.positions.insert(key, pos.clone());
-                self.persist_atomic_or_halt(&pos, Some(&mk), upd.ts_ms);
+                self.persist_atomic_or_halt(&pos, live_mk.as_ref(), upd.ts_ms);
             }
             return Ok(());
         }
 
-        // Pending order update (`EntryTaker`, `HedgeTaker`, `CloseLeg`)
+        // Pending order update (`EntryTaker`, `HedgeTaker`, `CloseLeg`, or fallback `EntryMaker`)
         let mut ord = pos.pending_orders[pending_idx].clone();
+        if let Some(reg_reason) = Self::detect_regressive_update(&ord, &upd) {
+            warn!(
+                pair_id = %pos.pair_id,
+                venue = %ord.venue,
+                cid = %ord.client_order_id,
+                oid = %ord.exchange_order_id,
+                reason = %reg_reason,
+                "stale or conflicting pending order update rejected; retaining order in ReconcileRequired"
+            );
+            let rl_key = format!("stale_ord_upd:{}:{}", ord.client_order_id, reg_reason);
+            if self.should_emit_rate_limited(&rl_key, upd.ts_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                let _ = self.ledger.record_risk_event(
+                    upd.ts_ms,
+                    "STALE_OR_CONFLICTING_ORDER_UPDATE",
+                    &format!(
+                        "pair={} venue={} cid={} oid={} {reg_reason}",
+                        pos.pair_id, ord.venue, ord.client_order_id, ord.exchange_order_id
+                    ),
+                );
+            }
+            ord.cancel_verify_clean_count = 0;
+            ord.updated_ms = upd.ts_ms;
+            pos.pending_orders[pending_idx] = ord.clone();
+            pos.state = PairState::ReconcileRequired;
+            self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                ord.client_order_id.clone(),
+            ));
+            self.risk
+                .add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+            self.positions.insert(key, pos.clone());
+            self.persist_atomic_or_halt(&pos, Some(&ord), upd.ts_ms);
+            return Ok(());
+        }
         let (delta_fill, inc_px, delta_fee) = Self::compute_incremental_fill(&mut ord, &upd);
         if !upd.exchange_order_id.is_empty() {
             ord.exchange_order_id = upd.exchange_order_id.clone();
@@ -934,7 +1606,7 @@ impl Arb5Engine {
 
         let follow_up: Option<(Venue, Side, f64)> = if !ord.reduce_only {
             match ord.role {
-                OrderRole::EntryTaker => {
+                OrderRole::EntryTaker | OrderRole::EntryMaker => {
                     let hedge_venue = if ord.venue == pos.long_venue {
                         pos.short_venue
                     } else {
@@ -992,8 +1664,18 @@ impl Arb5Engine {
         self.persist_atomic_or_halt(&pos, Some(&ord), upd.ts_ms);
 
         if let Some((target_venue, target_side, qty_needed)) = follow_up {
-            // R4-04: Unified StopLoss policy — reduce-only on filled leg instead of opening non-reduce-only Leg 2!
-            if self.risk.halted || self.risk.stop_loss.is_tripped() {
+            // R4-04 + Unreconciled protection: reduce-only on filled leg instead of opening non-reduce-only Leg 2!
+            if self.risk.halted
+                || self.risk.stop_loss.is_tripped()
+                || self.risk.is_venue_account_unreconciled(target_venue)
+            {
+                if self.risk.is_venue_account_unreconciled(target_venue) {
+                    let _ = self.ledger.record_risk_event(
+                        upd.ts_ms,
+                        "UNRECONCILED_VENUE_BLOCKED_HEDGE",
+                        &format!("pair={} target_venue={} qty={qty_needed}", pos.pair_id, target_venue),
+                    );
+                }
                 pos.state = PairState::Closing;
                 self.close_pair_legs(&mut pos, state, upd.ts_ms).await?;
             } else {
@@ -1042,8 +1724,55 @@ impl Arb5Engine {
                 continue;
             };
             if let Some(mk) = pos.active_maker_order.clone() {
-                if venue.is_none() || venue == Some(mk.venue) {
-                    self.request_cancel_maker(&mut pos, now_ms).await;
+                let affects_order = venue.is_none()
+                    || venue == Some(mk.venue)
+                    || (!mk.reduce_only
+                        && (venue == Some(pos.long_venue) || venue == Some(pos.short_venue)));
+                if affects_order {
+                    self.request_cancel_maker(&mut pos, None, now_ms).await;
+                    self.positions.insert(key, pos.clone());
+                    self.persist_atomic_or_halt(&pos, None, now_ms);
+                }
+            }
+        }
+    }
+
+    /// Immediately cancels any risk-bearing (`!reduce_only`) `EntryMaker` for pairs whose long or
+    /// short leg matches `(venue, symbol)` when a symbol-level book invalidation arrives.
+    pub async fn on_symbol_book_invalidated(
+        &mut self,
+        venue: Venue,
+        symbol: &str,
+        reason: &str,
+        state: &MarketState,
+        now_ms: i64,
+    ) {
+        let keys: Vec<String> = self.positions.keys().cloned().collect();
+        for key in keys {
+            let Some(mut pos) = self.positions.get(&key).cloned() else {
+                continue;
+            };
+            if pos.symbol != symbol || (pos.long_venue != venue && pos.short_venue != venue) {
+                continue;
+            }
+            if let Some(mk) = pos.active_maker_order.clone() {
+                if !mk.reduce_only {
+                    let rl_key = format!("sym_invalid_cancel:{}:{}:{}", pos.pair_id, venue, symbol);
+                    if self.should_emit_rate_limited(&rl_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                        warn!(
+                            pair_id = %pos.pair_id,
+                            %venue,
+                            %symbol,
+                            %reason,
+                            "symbol book invalidated; cancelling risk-bearing EntryMaker immediately"
+                        );
+                        let _ = self.ledger.record_risk_event(
+                            now_ms,
+                            "SYMBOL_BOOK_INVALIDATED_CANCEL",
+                            &format!("pair={} venue={venue} sym={symbol} reason={reason}", pos.pair_id),
+                        );
+                    }
+                    self.request_cancel_maker(&mut pos, Some(state), now_ms).await;
                     self.positions.insert(key, pos.clone());
                     self.persist_atomic_or_halt(&pos, None, now_ms);
                 }
@@ -1114,6 +1843,7 @@ impl Arb5Engine {
                         symbol: pos.symbol.clone(),
                         amount_usd: amt,
                         ts_ms: now_ms,
+                        recorded_ms: Some(now_ms),
                     });
                 }
             }
@@ -1133,6 +1863,7 @@ impl Arb5Engine {
                         symbol: pos.symbol.clone(),
                         amount_usd: amt,
                         ts_ms: now_ms,
+                        recorded_ms: Some(now_ms),
                     });
                 }
             }
@@ -1212,7 +1943,7 @@ impl Arb5Engine {
                             continue;
                         };
                         if pos.active_maker_order.is_some() {
-                            self.request_cancel_maker(&mut pos, now_ms).await;
+                            self.request_cancel_maker(&mut pos, Some(state), now_ms).await;
                         }
                         if pos.active_maker_order.is_none() {
                             pos.state = PairState::Closing;
@@ -1298,9 +2029,45 @@ impl Arb5Engine {
 
         let now_secs = now_ms / 1000;
 
-        // 1. Mark-to-market equity & persistent rolling stop-loss check
-        let equity = self.compute_equity_usd(state);
-        if let Some(reason) = self.risk.update_equity(now_secs, equity)? {
+        // 1. Mark-to-market equity & persistent rolling stop-loss check (with time-bounded valuation guard).
+        // Missing valuation on one symbol MUST NEVER mask determinable hard stop-loss from realized
+        // losses or fully-valued pairs, and MUST NEVER fabricate $0 unrealized for a missing leg of a
+        // hedged pair!
+        let eq = self.compute_equity_breakdown(state, now_ms);
+        self.risk
+            .set_untrusted_valuations(eq.untrusted_legs.clone());
+        let mut stop_loss_trip_reason: Option<(String, f64)> = None;
+        if !eq.untrusted_legs.is_empty() {
+            let rl_key = "untrusted_valuation_alert";
+            if self.should_emit_rate_limited(rl_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                warn!(
+                    legs = ?eq.untrusted_legs,
+                    "open position leg lacks fresh trusted valuation; pausing new opens and cancelling EntryMaker"
+                );
+                let _ = self.ledger.record_risk_event(
+                    now_ms,
+                    "UNTRUSTED_VALUATION",
+                    &format!("legs={:?}", eq.untrusted_legs),
+                );
+            }
+            if let Some(reason) = self.risk.check_determinable_equity(
+                now_secs,
+                eq.confirmed_realized_equity_usd,
+                "confirmed_realized",
+            )? {
+                stop_loss_trip_reason = Some((reason, eq.confirmed_realized_equity_usd));
+            } else if let Some(reason) = self.risk.check_determinable_equity(
+                now_secs,
+                eq.fully_valued_pairs_equity_usd,
+                "fully_valued_pairs",
+            )? {
+                stop_loss_trip_reason = Some((reason, eq.fully_valued_pairs_equity_usd));
+            }
+        } else if let Some(reason) = self.risk.update_equity(now_secs, eq.full_equity_usd)? {
+            stop_loss_trip_reason = Some((reason, eq.full_equity_usd));
+        }
+
+        if let Some((reason, equity)) = stop_loss_trip_reason {
             error!(
                 reason,
                 equity,
@@ -1586,7 +2353,12 @@ impl Arb5Engine {
                     hedged_qty: 0.0,
                     avg_fill_px: 0.0,
                     cum_fee_usd: 0.0,
+                    fee_status: FeeStatus::Missing,
                     cancel_requested: false,
+                    cancel_attempts: 0,
+                    last_cancel_ms: 0,
+                    next_cancel_ms: 0,
+                    cancel_verify_clean_count: 0,
                     strategy_owned: true,
                     placed_ms: now_ms,
                     updated_ms: now_ms,
@@ -1600,10 +2372,9 @@ impl Arb5Engine {
                 let ack = match self.router.place_order(&req, state).await {
                     Ok(a) => a,
                     Err(e) => {
-                        warn!(pair_id = %pos.pair_id, error = %e, "maker order RPC error; entering ReconcileRequired");
+                        warn!(pair_id = %pos.pair_id, error = %e, "maker order RPC error; retaining active_maker_order in ReconcileRequired");
                         tracked.status = OrderStatus::Unknown;
-                        pos.active_maker_order = None;
-                        pos.pending_orders.push(tracked.clone());
+                        pos.active_maker_order = Some(tracked.clone());
                         pos.state = PairState::ReconcileRequired;
                         self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
                             tracked.client_order_id.clone(),
@@ -1616,7 +2387,7 @@ impl Arb5Engine {
                         return Ok(());
                     }
                 };
-                let _ = self.ledger.record_order(&req, &ack);
+                self.record_order_or_halt(&req, &ack, now_ms);
 
                 tracked.exchange_order_id = ack.exchange_order_id.clone();
                 tracked.status = ack.status;
@@ -1624,7 +2395,9 @@ impl Arb5Engine {
                 tracked.cum_filled_notional = ack.filled_qty * ack.avg_fill_px;
                 tracked.avg_fill_px = ack.avg_fill_px;
                 tracked.cum_fee_usd = ack.fee_usd;
+                tracked.fee_status = ack.fee_status;
                 tracked.updated_ms = now_ms;
+                let tracked_cid = tracked.client_order_id.clone();
 
                 match ack.status {
                     OrderStatus::Filled | OrderStatus::PartiallyFilled => {
@@ -1658,12 +2431,22 @@ impl Arb5Engine {
                                 now_ms,
                             )
                             .await?;
-                        tracked.hedged_qty += hedged_now;
-                        if ack.status == OrderStatus::PartiallyFilled && pos.active_maker_order.is_some() {
-                            pos.active_maker_order = Some(tracked.clone());
+                        if hedged_now > 1e-12 {
+                            tracked.hedged_qty += hedged_now;
+                            if let Some(cur_mk) = pos.active_maker_order.as_mut() {
+                                if cur_mk.client_order_id == tracked_cid {
+                                    cur_mk.hedged_qty += hedged_now;
+                                    cur_mk.updated_ms = now_ms;
+                                }
+                            }
                         }
                         Self::recompute_pair_state(&mut pos, now_ms);
-                        self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+                        let persist_mk = if ack.status == OrderStatus::Filled {
+                            Some(tracked.clone())
+                        } else {
+                            pos.active_maker_order.clone()
+                        };
+                        self.persist_atomic_or_halt(&pos, persist_mk.as_ref(), now_ms);
                     }
                     OrderStatus::Resting | OrderStatus::Submitted => {
                         pos.active_maker_order = Some(tracked.clone());
@@ -1679,8 +2462,7 @@ impl Arb5Engine {
                         self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
                     }
                     OrderStatus::Unknown => {
-                        pos.active_maker_order = None;
-                        pos.pending_orders.push(tracked.clone());
+                        pos.active_maker_order = Some(tracked.clone());
                         pos.state = PairState::ReconcileRequired;
                         self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
                             tracked.client_order_id.clone(),
@@ -1692,8 +2474,47 @@ impl Arb5Engine {
                     }
                     OrderStatus::Cancelled | OrderStatus::Rejected => {
                         pos.active_maker_order = None;
-                        pos.state = PairState::Flat;
-                        self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+                        if ack.filled_qty > 1e-12 {
+                            self.apply_entry_fill(
+                                &mut pos,
+                                opp.maker_venue,
+                                opp.maker_side,
+                                ack.filled_qty,
+                                ack.avg_fill_px,
+                                ack.fee_usd,
+                                now_ms,
+                            );
+                            pos.state = PairState::HedgingTaker;
+                            pos.unhedged_since_ms = Some(now_ms);
+                            self.positions.insert(key.clone(), pos.clone());
+                            self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+
+                            if self.risk.halted
+                                || self.risk.stop_loss.is_tripped()
+                                || self.risk.is_venue_account_unreconciled(opp.taker_venue)
+                            {
+                                pos.state = PairState::Closing;
+                                self.close_pair_legs(&mut pos, state, now_ms).await?;
+                            } else {
+                                let hedged_now = self
+                                    .execute_taker_leg(
+                                        &mut pos,
+                                        opp.taker_venue,
+                                        opp.taker_side,
+                                        ack.filled_qty,
+                                        OrderRole::HedgeTaker,
+                                        state,
+                                        now_ms,
+                                    )
+                                    .await?;
+                                tracked.hedged_qty += hedged_now;
+                            }
+                            Self::recompute_pair_state(&mut pos, now_ms);
+                            self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+                        } else {
+                            pos.state = PairState::Flat;
+                            self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+                        }
                     }
                 }
             }
@@ -1874,7 +2695,12 @@ impl Arb5Engine {
             hedged_qty: 0.0,
             avg_fill_px: 0.0,
             cum_fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             cancel_requested: false,
+            cancel_attempts: 0,
+            last_cancel_ms: 0,
+            next_cancel_ms: 0,
+            cancel_verify_clean_count: 0,
             strategy_owned: true,
             placed_ms: now_ms,
             updated_ms: now_ms,
@@ -1893,10 +2719,9 @@ impl Arb5Engine {
         let ack = match self.router.place_order(&req, state).await {
             Ok(a) => a,
             Err(e) => {
-                warn!(pair_id = %pos.pair_id, error = %e, "scale-in maker order RPC error; entering ReconcileRequired");
+                warn!(pair_id = %pos.pair_id, error = %e, "scale-in maker order RPC error; retaining active_maker_order in ReconcileRequired");
                 tracked.status = OrderStatus::Unknown;
-                pos.active_maker_order = None;
-                pos.pending_orders.push(tracked.clone());
+                pos.active_maker_order = Some(tracked.clone());
                 pos.state = PairState::ReconcileRequired;
                 self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
                     tracked.client_order_id.clone(),
@@ -1909,7 +2734,7 @@ impl Arb5Engine {
                 return Ok(());
             }
         };
-        let _ = self.ledger.record_order(&req, &ack);
+        self.record_order_or_halt(&req, &ack, now_ms);
 
         tracked.exchange_order_id = ack.exchange_order_id.clone();
         tracked.status = ack.status;
@@ -1917,7 +2742,9 @@ impl Arb5Engine {
         tracked.cum_filled_notional = ack.filled_qty * ack.avg_fill_px;
         tracked.avg_fill_px = ack.avg_fill_px;
         tracked.cum_fee_usd = ack.fee_usd;
+        tracked.fee_status = ack.fee_status;
         tracked.updated_ms = now_ms;
+        let tracked_cid = tracked.client_order_id.clone();
 
         match ack.status {
             OrderStatus::Filled | OrderStatus::PartiallyFilled => {
@@ -1951,13 +2778,23 @@ impl Arb5Engine {
                         now_ms,
                     )
                     .await?;
-                tracked.hedged_qty += hedged_now;
-                if ack.status == OrderStatus::PartiallyFilled && pos.active_maker_order.is_some() {
-                    pos.active_maker_order = Some(tracked.clone());
+                if hedged_now > 1e-12 {
+                    tracked.hedged_qty += hedged_now;
+                    if let Some(cur_mk) = pos.active_maker_order.as_mut() {
+                        if cur_mk.client_order_id == tracked_cid {
+                            cur_mk.hedged_qty += hedged_now;
+                            cur_mk.updated_ms = now_ms;
+                        }
+                    }
                 }
                 Self::recompute_pair_state(&mut pos, now_ms);
+                let persist_mk = if ack.status == OrderStatus::Filled {
+                    Some(tracked.clone())
+                } else {
+                    pos.active_maker_order.clone()
+                };
                 self.positions.insert(key.to_string(), pos.clone());
-                self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+                self.persist_atomic_or_halt(&pos, persist_mk.as_ref(), now_ms);
             }
             OrderStatus::Resting | OrderStatus::Submitted => {
                 pos.active_maker_order = Some(tracked.clone());
@@ -1974,8 +2811,7 @@ impl Arb5Engine {
                 self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
             }
             OrderStatus::Unknown => {
-                pos.active_maker_order = None;
-                pos.pending_orders.push(tracked.clone());
+                pos.active_maker_order = Some(tracked.clone());
                 pos.state = PairState::ReconcileRequired;
                 self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
                     tracked.client_order_id.clone(),
@@ -1988,9 +2824,49 @@ impl Arb5Engine {
             }
             OrderStatus::Cancelled | OrderStatus::Rejected => {
                 pos.active_maker_order = None;
-                Self::recompute_pair_state(&mut pos, now_ms);
-                self.positions.insert(key.to_string(), pos.clone());
-                self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+                if ack.filled_qty > 1e-12 {
+                    self.apply_entry_fill(
+                        &mut pos,
+                        opp.maker_venue,
+                        opp.maker_side,
+                        ack.filled_qty,
+                        ack.avg_fill_px,
+                        ack.fee_usd,
+                        now_ms,
+                    );
+                    pos.state = PairState::HedgingTaker;
+                    pos.unhedged_since_ms = Some(now_ms);
+                    self.positions.insert(key.to_string(), pos.clone());
+                    self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+
+                    if self.risk.halted
+                        || self.risk.stop_loss.is_tripped()
+                        || self.risk.is_venue_account_unreconciled(opp.taker_venue)
+                    {
+                        pos.state = PairState::Closing;
+                        self.close_pair_legs(&mut pos, state, now_ms).await?;
+                    } else {
+                        let hedged_now = self
+                            .execute_taker_leg(
+                                &mut pos,
+                                opp.taker_venue,
+                                opp.taker_side,
+                                ack.filled_qty,
+                                OrderRole::HedgeTaker,
+                                state,
+                                now_ms,
+                            )
+                            .await?;
+                        tracked.hedged_qty += hedged_now;
+                    }
+                    Self::recompute_pair_state(&mut pos, now_ms);
+                    self.positions.insert(key.to_string(), pos.clone());
+                    self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+                } else {
+                    Self::recompute_pair_state(&mut pos, now_ms);
+                    self.positions.insert(key.to_string(), pos.clone());
+                    self.persist_atomic_or_halt(&pos, Some(&tracked), now_ms);
+                }
             }
         }
 
@@ -2024,6 +2900,34 @@ impl Arb5Engine {
         if qty <= 1e-12 {
             return Ok(0.0);
         }
+        // Unreconciled protection: NEVER submit a non-reduce-only order to an unreconciled venue!
+        if self.risk.is_venue_account_unreconciled(venue) {
+            warn!(
+                pair_id = %pos.pair_id,
+                %venue,
+                symbol = %pos.symbol,
+                ?role,
+                qty,
+                "blocked non-reduce-only taker order because venue is unreconciled"
+            );
+            let _ = self.ledger.record_risk_event(
+                now_ms,
+                "UNRECONCILED_VENUE_BLOCKED_RISK_INCREASE",
+                &format!("pair={} venue={} sym={} role={:?} qty={qty}", pos.pair_id, venue, pos.symbol, role),
+            );
+            pos.state = PairState::ReconcileRequired;
+            self.risk
+                .add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+            if pos
+                .active_maker_order
+                .as_ref()
+                .map(|m| !m.reduce_only)
+                .unwrap_or(false)
+            {
+                self.request_cancel_maker(pos, Some(state), now_ms).await;
+            }
+            return Ok(0.0);
+        }
         // R4-05: Strict book freshness & venue health check! Never submit a hedge using stale quotes!
         let book = match state.fresh_book(
             venue,
@@ -2048,9 +2952,11 @@ impl Arb5Engine {
                     pos.unhedged_since_ms.get_or_insert(now_ms);
                 }
                 if role == OrderRole::HedgeTaker {
-                    self.stale_hedge_deferred.insert(pos.pair_id.clone());
+                    self.stale_hedge_deferred
+                        .insert(pos.pair_id.clone(), "stale_book_hedge_blocked".into());
                 }
                 Self::recompute_pair_state(pos, now_ms);
+                self.persist_atomic_or_halt(pos, None, now_ms);
                 return Ok(0.0);
             }
         };
@@ -2122,7 +3028,12 @@ impl Arb5Engine {
             hedged_qty: 0.0,
             avg_fill_px: 0.0,
             cum_fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             cancel_requested: false,
+            cancel_attempts: 0,
+            last_cancel_ms: 0,
+            next_cancel_ms: 0,
+            cancel_verify_clean_count: 0,
             strategy_owned: true,
             placed_ms: now_ms,
             updated_ms: now_ms,
@@ -2166,7 +3077,7 @@ impl Arb5Engine {
                 return Ok(0.0);
             }
         };
-        let _ = self.ledger.record_order(&req, &ack);
+        self.record_order_or_halt(&req, &ack, now_ms);
 
         tracked.exchange_order_id = ack.exchange_order_id.clone();
         tracked.status = ack.status;
@@ -2174,6 +3085,7 @@ impl Arb5Engine {
         tracked.cum_filled_notional = ack.filled_qty * ack.avg_fill_px;
         tracked.avg_fill_px = ack.avg_fill_px;
         tracked.cum_fee_usd = ack.fee_usd;
+        tracked.fee_status = ack.fee_status;
         tracked.updated_ms = now_ms;
 
         let filled = ack.filled_qty;
@@ -2211,7 +3123,7 @@ impl Arb5Engine {
                     pos.unhedged_since_ms.get_or_insert(now_ms);
                 }
                 if pos.active_maker_order.is_some() {
-                    self.request_cancel_maker(pos, now_ms).await;
+                    self.request_cancel_maker(pos, Some(state), now_ms).await;
                 }
             }
         } else {
@@ -2232,13 +3144,193 @@ impl Arb5Engine {
         Ok(filled)
     }
 
-    async fn request_cancel_maker(&mut self, pos: &mut PairPosition, now_ms: i64) {
+    /// Dispatches the opposite-leg hedge or reduce-only close after a fill delta is discovered
+    /// during cancel confirmation or cancel-not-found verification, or defers it safely when no
+    /// fresh `MarketState` is available (e.g. during feed disconnect).
+    async fn handle_cancel_discovered_fill(
+        &mut self,
+        pos: &mut PairPosition,
+        mk_role: OrderRole,
+        mk_cid: &str,
+        mk_venue: Venue,
+        mk_cum_filled: f64,
+        mk_hedged: f64,
+        state: Option<&MarketState>,
+        now_ms: i64,
+    ) {
+        if mk_role == OrderRole::CloseMaker {
+            let opp_venue = if mk_venue == pos.long_venue {
+                pos.short_venue
+            } else {
+                pos.long_venue
+            };
+            let opp_side = if opp_venue == pos.long_venue {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            let opp_rem = if opp_venue == pos.long_venue {
+                pos.long_qty
+            } else {
+                pos.short_qty
+            };
+            let reserved: f64 = pos
+                .pending_orders
+                .iter()
+                .filter(|o| o.reduce_only && o.venue == opp_venue && o.status.is_open_or_ambiguous())
+                .map(|o| (o.qty - o.cum_filled_qty).max(0.0))
+                .sum();
+            let maker_rem = if mk_venue == pos.long_venue {
+                pos.long_qty
+            } else {
+                pos.short_qty
+            };
+            let to_close = ((mk_cum_filled - mk_hedged).min(opp_rem - maker_rem) - reserved).max(0.0);
+            if to_close <= 1e-9 {
+                return;
+            }
+            if let Some(st) = state {
+                let opp_before = opp_rem;
+                let outcome = self
+                    .close_leg_ioc(pos, opp_venue, opp_side, to_close, st, now_ms)
+                    .await;
+                let opp_after = if opp_venue == pos.long_venue {
+                    pos.long_qty
+                } else {
+                    pos.short_qty
+                };
+                let closed_delta = (opp_before - opp_after).max(0.0);
+                if closed_delta > 1e-12 {
+                    if let Some(cur_mk) = pos.active_maker_order.as_mut() {
+                        if cur_mk.client_order_id == mk_cid {
+                            cur_mk.hedged_qty += closed_delta;
+                            cur_mk.updated_ms = now_ms;
+                        }
+                    }
+                }
+                if matches!(outcome, LegCloseOutcome::Ambiguous(_)) {
+                    pos.state = PairState::ReconcileRequired;
+                    self.risk
+                        .add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+                } else {
+                    Self::recompute_pair_state(pos, now_ms);
+                    if pos.state != PairState::ReconcileRequired {
+                        self.risk.clear_pair_reconcile_pause(&pos.pair_id);
+                    }
+                }
+                let live_mk = pos.active_maker_order.clone();
+                self.persist_atomic_or_halt(pos, live_mk.as_ref(), now_ms);
+            } else {
+                pos.state = PairState::Closing;
+                let live_mk = pos.active_maker_order.clone();
+                self.persist_atomic_or_halt(pos, live_mk.as_ref(), now_ms);
+            }
+            return;
+        }
+
+        // EntryMaker fill discovered during cancel / cancel-verify: MUST hedge or defer!
+        let hedge_venue = if mk_venue == pos.long_venue {
+            pos.short_venue
+        } else {
+            pos.long_venue
+        };
+        let hedge_side = if hedge_venue == pos.long_venue {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let in_flight = Self::in_flight_hedge_qty(pos, hedge_venue, hedge_side);
+        let has_unknown_hedge = Self::has_unknown_hedge_order(pos, hedge_venue, hedge_side);
+        let to_hedge = (mk_cum_filled - mk_hedged - in_flight).max(0.0);
+        if to_hedge <= 1e-9 || has_unknown_hedge {
+            return;
+        }
+        if pos.unhedged_qty() > 1e-9 {
+            pos.unhedged_since_ms.get_or_insert(now_ms);
+        }
+        let Some(st) = state else {
+            self.stale_hedge_deferred.insert(
+                pos.pair_id.clone(),
+                "cancel_discovered_fill_without_state".into(),
+            );
+            let live_mk = pos.active_maker_order.clone();
+            self.persist_atomic_or_halt(pos, live_mk.as_ref(), now_ms);
+            return;
+        };
+
+        if self.risk.halted
+            || self.risk.stop_loss.is_tripped()
+            || self.risk.is_venue_account_unreconciled(hedge_venue)
+        {
+            let evt_type = if self.risk.is_venue_account_unreconciled(hedge_venue)
+                && !self.risk.halted
+                && !self.risk.stop_loss.is_tripped()
+            {
+                "UNRECONCILED_VENUE_BLOCKED_HEDGE"
+            } else {
+                "STOP_LOSS_LATE_FILL_DIRECT_REDUCE"
+            };
+            let _ = self.ledger.record_risk_event(
+                now_ms,
+                evt_type,
+                &format!(
+                    "pair={} maker_venue={} hedge_venue={} filled={}",
+                    pos.pair_id, mk_venue, hedge_venue, mk_cum_filled
+                ),
+            );
+            if pos.active_maker_order.is_none() && !Self::has_any_open_hedge_order(pos) {
+                pos.state = PairState::Closing;
+                let _ = self.close_pair_legs(pos, st, now_ms).await;
+            }
+        } else if let Ok(hedged_now) = Box::pin(self.execute_taker_leg(
+            pos,
+            hedge_venue,
+            hedge_side,
+            to_hedge,
+            OrderRole::HedgeTaker,
+            st,
+            now_ms,
+        ))
+        .await
+        {
+            if hedged_now > 1e-12 {
+                if let Some(cur_mk) = pos.active_maker_order.as_mut() {
+                    if cur_mk.client_order_id == mk_cid {
+                        cur_mk.hedged_qty += hedged_now;
+                        cur_mk.updated_ms = now_ms;
+                    }
+                }
+            }
+        }
+        Self::recompute_pair_state(pos, now_ms);
+        if pos.state != PairState::ReconcileRequired {
+            self.risk.clear_pair_reconcile_pause(&pos.pair_id);
+        }
+        let live_mk = pos.active_maker_order.clone();
+        self.persist_atomic_or_halt(pos, live_mk.as_ref(), now_ms);
+    }
+
+    async fn request_cancel_maker(
+        &mut self,
+        pos: &mut PairPosition,
+        state: Option<&MarketState>,
+        now_ms: i64,
+    ) {
         let Some(mut mk) = pos.active_maker_order.clone() else {
             return;
         };
+        // Rate-limit & exponential backoff: prevent cancel storms (e.g. repeated BULK HTTP 200 order not found)
+        // and avoid colliding with STEP A ghost-order snapshot verification backoff on the same tick.
+        if mk.next_cancel_ms > 0 && now_ms < mk.next_cancel_ms {
+            return;
+        }
         mk.cancel_requested = true;
+        mk.cancel_attempts = mk.cancel_attempts.saturating_add(1);
+        mk.last_cancel_ms = now_ms;
         mk.updated_ms = now_ms;
         if mk.exchange_order_id.is_empty() {
+            mk.cancel_verify_clean_count = 0;
+            mk.next_cancel_ms = now_ms + compute_cancel_backoff_ms(mk.cancel_attempts, false);
             pos.active_maker_order = Some(mk.clone());
             pos.state = PairState::ReconcileRequired;
             self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
@@ -2257,9 +3349,19 @@ impl Arb5Engine {
             client_order_id: mk.client_order_id.clone(),
             exchange_order_id: mk.exchange_order_id.clone(),
         };
-        match self.router.cancel_order(&req).await {
+        let unconfirmed_reason: Option<String> = match self.router.cancel_order(&req).await {
             Ok(ack) if ack.confirmed_cancelled => {
-                if let Some(cum) = ack.cum_filled_qty {
+                let mut discovered_fill = false;
+                if ack.cum_filled_qty.is_some()
+                    || ack.terminal_status == Some(OrderStatus::Filled)
+                {
+                    let cum = ack.cum_filled_qty.unwrap_or(0.0);
+                    let fee_st = if ack.fee_status != FeeStatus::Missing {
+                        ack.fee_status
+                    } else {
+                        FeeStatus::from_optional_fee(ack.cum_fee_usd).1
+                    };
+                    let fee_val = ack.cum_fee_usd.map(f64::abs).unwrap_or(0.0);
                     let fake_upd = OrderUpdateEvent {
                         client_order_id: mk.client_order_id.clone(),
                         exchange_order_id: mk.exchange_order_id.clone(),
@@ -2268,13 +3370,49 @@ impl Arb5Engine {
                         status: ack.terminal_status.unwrap_or(OrderStatus::Cancelled),
                         cum_filled_qty: cum,
                         avg_fill_px: ack.avg_fill_px.unwrap_or(mk.price),
-                        cum_fee_usd: ack.cum_fee_usd.unwrap_or(mk.cum_fee_usd),
+                        cum_fee_usd: if fee_st == FeeStatus::Missing {
+                            mk.cum_fee_usd
+                        } else {
+                            fee_val
+                        },
+                        fee_status: fee_st,
                         ts_ms: now_ms,
                         reason: ack.reason.clone(),
                     };
+                    if let Some(reg_reason) = Self::detect_regressive_update(&mk, &fake_upd) {
+                        warn!(
+                            pair_id = %pos.pair_id,
+                            venue = %mk.venue,
+                            cid = %mk.client_order_id,
+                            oid = %mk.exchange_order_id,
+                            reason = %reg_reason,
+                            "stale or conflicting cancel response rejected; retaining active Maker in ReconcileRequired"
+                        );
+                        let _ = self.ledger.record_risk_event(
+                            now_ms,
+                            "STALE_OR_CONFLICTING_ORDER_UPDATE",
+                            &format!(
+                                "pair={} venue={} cid={} oid={} source=cancel_ack {reg_reason}",
+                                pos.pair_id, mk.venue, mk.client_order_id, mk.exchange_order_id
+                            ),
+                        );
+                        mk.cancel_verify_clean_count = 0;
+                        mk.next_cancel_ms = now_ms + compute_cancel_backoff_ms(mk.cancel_attempts, false);
+                        pos.active_maker_order = Some(mk.clone());
+                        pos.state = PairState::ReconcileRequired;
+                        self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                            mk.client_order_id.clone(),
+                        ));
+                        self.risk.add_pause_reason(PauseReason::PairReconcileRequired(
+                            pos.pair_id.clone(),
+                        ));
+                        self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                        return;
+                    }
                     let (delta, inc_px, delta_fee) =
                         Self::compute_incremental_fill(&mut mk, &fake_upd);
                     if delta > 1e-12 {
+                        discovered_fill = true;
                         if mk.role == OrderRole::CloseMaker {
                             self.apply_close_fill(pos, mk.venue, mk.side, delta, inc_px, delta_fee);
                         } else {
@@ -2288,6 +3426,7 @@ impl Arb5Engine {
                     }
                 }
                 mk.status = ack.terminal_status.unwrap_or(OrderStatus::Cancelled);
+                mk.cancel_verify_clean_count = 0;
                 self.risk.clear_order_pause_reasons(&mk.client_order_id);
                 pos.active_maker_order = None;
                 Self::recompute_pair_state(pos, now_ms);
@@ -2295,28 +3434,289 @@ impl Arb5Engine {
                     self.risk.clear_pair_reconcile_pause(&pos.pair_id);
                 }
                 self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                if discovered_fill {
+                    self.handle_cancel_discovered_fill(
+                        pos,
+                        mk.role,
+                        &mk.client_order_id,
+                        mk.venue,
+                        mk.cum_filled_qty,
+                        mk.hedged_qty,
+                        state,
+                        now_ms,
+                    )
+                    .await;
+                }
+                return;
             }
-            Ok(ack) => {
-                warn!(
-                    pair_id = %pos.pair_id,
-                    oid = %mk.exchange_order_id,
-                    reason = ?ack.reason,
-                    "cancel not yet confirmed; retaining active_maker_order"
-                );
-                pos.active_maker_order = Some(mk.clone());
-                self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+            Ok(ack) => Some(ack.reason.unwrap_or_else(|| "cancel_unconfirmed".into())),
+            Err(e) => Some(format!("cancel_rpc_error: {e}")),
+        };
+
+        let reason_str = unconfirmed_reason.unwrap_or_else(|| "cancel_unconfirmed".into());
+        let not_found = is_cancel_not_found(Some(&reason_str));
+        let backoff_ms = compute_cancel_backoff_ms(mk.cancel_attempts, not_found);
+        mk.next_cancel_ms = now_ms + backoff_ms;
+
+        warn!(
+            pair_id = %pos.pair_id,
+            venue = %mk.venue,
+            oid = %mk.exchange_order_id,
+            attempt = mk.cancel_attempts,
+            backoff_ms,
+            not_found,
+            reason = %reason_str,
+            "cancel not confirmed; applying backoff and idempotent verification"
+        );
+        let rl_key = format!("cancel_unconfirmed:{}", mk.client_order_id);
+        if self.should_emit_rate_limited(&rl_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+            let _ = self.ledger.record_risk_event(
+                now_ms,
+                "CANCEL_UNCONFIRMED",
+                &format!(
+                    "pair={} venue={} cid={} oid={} attempt={} backoff_ms={} reason={}",
+                    pos.pair_id, mk.venue, mk.client_order_id, mk.exchange_order_id, mk.cancel_attempts, backoff_ms, reason_str
+                ),
+            );
+        }
+
+        // Idempotent verification of order fills and live account position when cancel returned `not found`.
+        // NEVER declare cancel succeeded solely from `not found`!
+        if not_found {
+            let q = OrderQuery {
+                venue: mk.venue,
+                symbol: mk.symbol.clone(),
+                raw_symbol: mk.raw_symbol.clone(),
+                market_id: mk.market_id.clone(),
+                client_order_id: mk.client_order_id.clone(),
+                exchange_order_id: mk.exchange_order_id.clone(),
+                expected_qty: mk.qty,
+            };
+            match self.router.query_order(&q).await {
+                Ok(qack) if qack.status != OrderStatus::Unknown => {
+                    let upd = OrderUpdateEvent {
+                        client_order_id: mk.client_order_id.clone(),
+                        exchange_order_id: if qack.exchange_order_id.is_empty() {
+                            mk.exchange_order_id.clone()
+                        } else {
+                            qack.exchange_order_id.clone()
+                        },
+                        venue: mk.venue,
+                        symbol: mk.symbol.clone(),
+                        status: qack.status,
+                        cum_filled_qty: qack.filled_qty,
+                        avg_fill_px: qack.avg_fill_px,
+                        cum_fee_usd: qack.fee_usd,
+                        fee_status: qack.fee_status,
+                        ts_ms: now_ms,
+                        reason: qack.reason.clone(),
+                    };
+                    if let Some(reg_reason) = Self::detect_regressive_update(&mk, &upd) {
+                        warn!(
+                            pair_id = %pos.pair_id,
+                            venue = %mk.venue,
+                            cid = %mk.client_order_id,
+                            oid = %mk.exchange_order_id,
+                            reason = %reg_reason,
+                            "stale or conflicting query_order after cancel not_found rejected; retaining active Maker in ReconcileRequired"
+                        );
+                        let _ = self.ledger.record_risk_event(
+                            now_ms,
+                            "STALE_OR_CONFLICTING_ORDER_UPDATE",
+                            &format!(
+                                "pair={} venue={} cid={} oid={} source=cancel_verify_query {reg_reason}",
+                                pos.pair_id, mk.venue, mk.client_order_id, mk.exchange_order_id
+                            ),
+                        );
+                        mk.cancel_verify_clean_count = 0;
+                        pos.active_maker_order = Some(mk.clone());
+                        pos.state = PairState::ReconcileRequired;
+                        self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                            mk.client_order_id.clone(),
+                        ));
+                        self.risk.add_pause_reason(PauseReason::PairReconcileRequired(
+                            pos.pair_id.clone(),
+                        ));
+                        self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                        return;
+                    }
+                    let (delta, inc_px, delta_fee) = Self::compute_incremental_fill(&mut mk, &upd);
+                    if delta > 1e-12 {
+                        if mk.role == OrderRole::CloseMaker {
+                            self.apply_close_fill(pos, mk.venue, mk.side, delta, inc_px, delta_fee);
+                        } else {
+                            self.apply_entry_fill(
+                                pos, mk.venue, mk.side, delta, inc_px, delta_fee, now_ms,
+                            );
+                        }
+                    } else if delta_fee > 1e-12 {
+                        pos.realized_fees_usd += delta_fee;
+                        self.realized_pnl_usd -= delta_fee;
+                    }
+                    mk.status = qack.status;
+                    mk.cancel_verify_clean_count = 0;
+                    if qack.status.is_terminal() {
+                        self.risk.clear_order_pause_reasons(&mk.client_order_id);
+                        pos.active_maker_order = None;
+                        Self::recompute_pair_state(pos, now_ms);
+                        if pos.state != PairState::ReconcileRequired {
+                            self.risk.clear_pair_reconcile_pause(&pos.pair_id);
+                        }
+                    } else {
+                        // Order is still live (Resting/PartiallyFilled): retain with backoff, never treat as cancelled.
+                        pos.active_maker_order = Some(mk.clone());
+                    }
+                    self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                    if delta > 1e-12 {
+                        self.handle_cancel_discovered_fill(
+                            pos,
+                            mk.role,
+                            &mk.client_order_id,
+                            mk.venue,
+                            mk.cum_filled_qty,
+                            mk.hedged_qty,
+                            state,
+                            now_ms,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                Err(query_err) => {
+                    mk.cancel_verify_clean_count = 0;
+                    warn!(
+                        pair_id = %pos.pair_id,
+                        venue = %mk.venue,
+                        oid = %mk.exchange_order_id,
+                        error = %query_err,
+                        "order query failed after cancel not_found; resetting clean count and retaining order"
+                    );
+                    pos.active_maker_order = Some(mk.clone());
+                    pos.state = PairState::ReconcileRequired;
+                    self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                        mk.client_order_id.clone(),
+                    ));
+                    self.risk
+                        .add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+                    self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                    return;
+                }
+                Ok(_) => {}
             }
-            Err(e) => {
-                warn!(
-                    pair_id = %pos.pair_id,
-                    oid = %mk.exchange_order_id,
-                    error = %e,
-                    "cancel RPC failed; retaining active_maker_order"
-                );
-                pos.active_maker_order = Some(mk.clone());
-                self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+
+            // `query_order` returned Unknown -> verify against live account snapshot (open orders + position).
+            match self.router.query_account_snapshot(mk.venue).await {
+                Ok(snap) => {
+                    let still_open = snap
+                        .open_order_ids
+                        .iter()
+                        .any(|oid| order_matches_snapshot_open_id(&mk, mk.venue, oid, &snap));
+                    if still_open {
+                        mk.cancel_verify_clean_count = 0;
+                        pos.active_maker_order = Some(mk.clone());
+                        self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                        return;
+                    }
+                    let venue_signed = snap.positions.get(&mk.symbol).copied().unwrap_or(0.0);
+                    let local_signed =
+                        self.local_signed_position_for(mk.venue, &mk.symbol, Some(pos));
+                    if (venue_signed - local_signed).abs() > 1e-6 {
+                        // Position disagrees -> likely filled while cancel said `not found`! NEVER declare cancelled!
+                        mk.cancel_verify_clean_count = 0;
+                        pos.active_maker_order = Some(mk.clone());
+                        pos.state = PairState::ReconcileRequired;
+                        self.risk.add_pause_reason(PauseReason::AccountPositionMismatch {
+                            venue: mk.venue,
+                            symbol: mk.symbol.clone(),
+                        });
+                        self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                            mk.client_order_id.clone(),
+                        ));
+                        self.risk
+                            .add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+                        let mm_key = format!("cancel_pos_mismatch:{}", mk.client_order_id);
+                        if self.should_emit_rate_limited(&mm_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                            error!(
+                                pair_id = %pos.pair_id,
+                                venue = %mk.venue,
+                                symbol = %mk.symbol,
+                                oid = %mk.exchange_order_id,
+                                venue_signed,
+                                local_signed,
+                                "cancel returned not found BUT live venue position differs from local — refusing to mark cancelled"
+                            );
+                            let _ = self.ledger.record_risk_event(
+                                now_ms,
+                                "CANCEL_VERIFY_POSITION_MISMATCH",
+                                &format!(
+                                    "pair={} venue={} sym={} oid={} venue_pos={} local_pos={}",
+                                    pos.pair_id, mk.venue, mk.symbol, mk.exchange_order_id, venue_signed, local_signed
+                                ),
+                            );
+                        }
+                        self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                        return;
+                    }
+
+                    // Order is absent from open_order_ids AND live position matches local tracked position.
+                    // Require CANCEL_VERIFY_CONFIRMATIONS_REQUIRED consecutive clean verifications across
+                    // backoff-spaced attempts before detaching so eventual-consistency lag never drops a fill.
+                    mk.cancel_verify_clean_count = mk.cancel_verify_clean_count.saturating_add(1);
+                    if mk.cancel_verify_clean_count >= CANCEL_VERIFY_CONFIRMATIONS_REQUIRED {
+                        warn!(
+                            pair_id = %pos.pair_id,
+                            venue = %mk.venue,
+                            oid = %mk.exchange_order_id,
+                            confirmations = mk.cancel_verify_clean_count,
+                            "unconfirmed cancel verified absent in openOrders with reconciled live position; resolving as Cancelled"
+                        );
+                        mk.status = OrderStatus::Cancelled;
+                        self.risk.clear_order_pause_reasons(&mk.client_order_id);
+                        pos.active_maker_order = None;
+                        Self::recompute_pair_state(pos, now_ms);
+                        if pos.state != PairState::ReconcileRequired {
+                            self.risk.clear_pair_reconcile_pause(&pos.pair_id);
+                        }
+                        self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                        return;
+                    }
+                    // First clean verification: retain order in ReconcileRequired until second confirmation.
+                    pos.active_maker_order = Some(mk.clone());
+                    pos.state = PairState::ReconcileRequired;
+                    self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                        mk.client_order_id.clone(),
+                    ));
+                    self.risk
+                        .add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+                    self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                    return;
+                }
+                Err(snap_err) => {
+                    mk.cancel_verify_clean_count = 0;
+                    warn!(
+                        pair_id = %pos.pair_id,
+                        venue = %mk.venue,
+                        oid = %mk.exchange_order_id,
+                        error = %snap_err,
+                        "account snapshot verification failed after cancel not_found; retaining order in ReconcileRequired"
+                    );
+                    pos.active_maker_order = Some(mk.clone());
+                    pos.state = PairState::ReconcileRequired;
+                    self.risk.add_pause_reason(PauseReason::PendingOrderUnconfirmed(
+                        mk.client_order_id.clone(),
+                    ));
+                    self.risk
+                        .add_pause_reason(PauseReason::PairReconcileRequired(pos.pair_id.clone()));
+                    self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
+                    return;
+                }
             }
         }
+
+        // Non-not_found cancel error/pending: reset clean counter so stale clean counts cannot carry over.
+        mk.cancel_verify_clean_count = 0;
+        pos.active_maker_order = Some(mk.clone());
+        self.persist_atomic_or_halt(pos, Some(&mk), now_ms);
     }
 
     async fn manage_positions(&mut self, state: &MarketState, now_ms: i64) -> Result<()> {
@@ -2358,7 +3758,11 @@ impl Arb5Engine {
                     let has_new_info = ack.status != OrderStatus::Unknown
                         && (ack.status.is_terminal()
                             || ack.filled_qty > ord.cum_filled_qty + 1e-12
+                            || ack.filled_qty + 1e-12 < ord.cum_filled_qty
                             || ack.fee_usd > ord.cum_fee_usd + 1e-12
+                            || (ack.fee_status != FeeStatus::Missing
+                                && ord.fee_status != FeeStatus::Missing
+                                && ack.fee_usd + 1e-9 < ord.cum_fee_usd)
                             || ack.status != ord.status
                             || (!ack.exchange_order_id.is_empty()
                                 && ack.exchange_order_id != ord.exchange_order_id));
@@ -2373,61 +3777,159 @@ impl Arb5Engine {
                                 cum_filled_qty: ack.filled_qty,
                                 avg_fill_px: ack.avg_fill_px,
                                 cum_fee_usd: ack.fee_usd,
+                                fee_status: ack.fee_status,
                                 ts_ms: now_ms,
                                 reason: ack.reason,
                             },
                             state,
                         )
                         .await?;
+                    } else if ack.status != OrderStatus::Unknown && !ack.status.is_terminal() {
+                        // Any live order evidence (even with unchanged status/qty) MUST immediately
+                        // reset `cancel_verify_clean_count` so intermittent `Unknown` polls cannot
+                        // accumulate clean confirmations across live sightings and detach a live order!
+                        let mut updated_pair_and_ord: Option<(PairPosition, TrackedOrder)> = None;
+                        if let Some(pos_mut) = self.positions.get_mut(&key) {
+                            let mut changed_ord: Option<TrackedOrder> = None;
+                            if let Some(ref mut mk) = pos_mut.active_maker_order {
+                                if mk.client_order_id == ord.client_order_id
+                                    && mk.cancel_verify_clean_count > 0
+                                {
+                                    mk.cancel_verify_clean_count = 0;
+                                    mk.updated_ms = now_ms;
+                                    changed_ord = Some(mk.clone());
+                                }
+                            }
+                            if changed_ord.is_none() {
+                                if let Some(po) = pos_mut
+                                    .pending_orders
+                                    .iter_mut()
+                                    .find(|o| o.client_order_id == ord.client_order_id)
+                                {
+                                    if po.cancel_verify_clean_count > 0 {
+                                        po.cancel_verify_clean_count = 0;
+                                        po.updated_ms = now_ms;
+                                        changed_ord = Some(po.clone());
+                                    }
+                                }
+                            }
+                            if let Some(ord_snap) = changed_ord {
+                                updated_pair_and_ord = Some((pos_mut.clone(), ord_snap));
+                            }
+                        }
+                        if let Some((pos_snap, ord_snap)) = updated_pair_and_ord {
+                            self.persist_atomic_or_halt(&pos_snap, Some(&ord_snap), now_ms);
+                        }
                     } else if ack.status == OrderStatus::Unknown
                         && ord.status == OrderStatus::Submitted
                         && ord.cum_filled_qty < 1e-12
                         && (ord.exchange_order_id.is_empty()
                             || ord.exchange_order_id.starts_with("cid:"))
                         && now_ms.saturating_sub(ord.placed_ms) >= 15_000
+                        && now_ms >= ord.next_cancel_ms
                     {
                         // Self-heal unindexed ghost `Submitted` orders (e.g. Lighter ALO tx dropped by
-                        // sequencer before getting an `order_index`): ONLY clear after a live venue
-                        // account snapshot confirms 0 open orders AND 0 position for this symbol.
-                        let local_leg_qty = if ord.venue == initial_pos.long_venue {
-                            initial_pos.long_qty
-                        } else {
-                            initial_pos.short_qty
-                        };
-                        if local_leg_qty.abs() < 1e-9 {
-                            if let Ok(snap) = self.router.query_account_snapshot(ord.venue).await {
+                        // sequencer before getting an `order_index`): unified with the 2-consecutive
+                        // clean-snapshot policy (open order absent + live position matches local).
+                        let local_signed =
+                            self.local_signed_position_for(ord.venue, &ord.symbol, None);
+                        let mut ghost_ready_to_resolve = false;
+                        let mut updated_pair_and_ord: Option<(PairPosition, TrackedOrder)> = None;
+                        match self.router.query_account_snapshot(ord.venue).await {
+                            Ok(snap) => {
+                                let still_open = snap.open_order_ids.iter().any(|oid| {
+                                    order_matches_snapshot_open_id(&ord, ord.venue, oid, &snap)
+                                });
                                 let venue_pos =
                                     snap.positions.get(&ord.symbol).copied().unwrap_or(0.0);
-                                if snap.open_order_ids.is_empty() && venue_pos.abs() < 1e-9 {
-                                    warn!(
-                                        pair_id = %initial_pos.pair_id,
-                                        venue = %ord.venue,
-                                        symbol = %ord.symbol,
-                                        cid = %ord.client_order_id,
-                                        oid = %ord.exchange_order_id,
-                                        age_ms = now_ms.saturating_sub(ord.placed_ms),
-                                        "ghost Submitted order confirmed absent by live account snapshot (0 open orders, 0 position); resolving as Cancelled"
-                                    );
-                                    self.on_order_update(
-                                        OrderUpdateEvent {
-                                            client_order_id: ord.client_order_id.clone(),
-                                            exchange_order_id: ord.exchange_order_id.clone(),
-                                            venue: ord.venue,
-                                            symbol: ord.symbol.clone(),
-                                            status: OrderStatus::Cancelled,
-                                            cum_filled_qty: 0.0,
-                                            avg_fill_px: 0.0,
-                                            cum_fee_usd: 0.0,
-                                            ts_ms: now_ms,
-                                            reason: Some(
-                                                "confirmed_absent_by_live_account_snapshot".into(),
-                                            ),
-                                        },
-                                        state,
-                                    )
-                                    .await?;
+                                let clean = !still_open && (venue_pos - local_signed).abs() <= 1e-6;
+                                if let Some(pos_mut) = self.positions.get_mut(&key) {
+                                    let target = pos_mut
+                                        .active_maker_order
+                                        .as_mut()
+                                        .filter(|m| m.client_order_id == ord.client_order_id)
+                                        .or_else(|| {
+                                            pos_mut
+                                                .pending_orders
+                                                .iter_mut()
+                                                .find(|o| o.client_order_id == ord.client_order_id)
+                                        });
+                                    if let Some(t) = target {
+                                        if clean {
+                                            t.cancel_verify_clean_count =
+                                                t.cancel_verify_clean_count.saturating_add(1);
+                                            t.next_cancel_ms =
+                                                now_ms + CANCEL_NOT_FOUND_BACKOFF_BASE_MS;
+                                            t.updated_ms = now_ms;
+                                            ghost_ready_to_resolve = t.cancel_verify_clean_count
+                                                >= CANCEL_VERIFY_CONFIRMATIONS_REQUIRED;
+                                        } else {
+                                            t.cancel_verify_clean_count = 0;
+                                            t.next_cancel_ms =
+                                                now_ms + CANCEL_NOT_FOUND_BACKOFF_BASE_MS;
+                                            t.updated_ms = now_ms;
+                                        }
+                                        let t_snap = t.clone();
+                                        updated_pair_and_ord = Some((pos_mut.clone(), t_snap));
+                                    }
                                 }
                             }
+                            Err(_) => {
+                                if let Some(pos_mut) = self.positions.get_mut(&key) {
+                                    let target = pos_mut
+                                        .active_maker_order
+                                        .as_mut()
+                                        .filter(|m| m.client_order_id == ord.client_order_id)
+                                        .or_else(|| {
+                                            pos_mut
+                                                .pending_orders
+                                                .iter_mut()
+                                                .find(|o| o.client_order_id == ord.client_order_id)
+                                        });
+                                    if let Some(t) = target {
+                                        t.cancel_verify_clean_count = 0;
+                                        t.next_cancel_ms =
+                                            now_ms + CANCEL_NOT_FOUND_BACKOFF_BASE_MS;
+                                        t.updated_ms = now_ms;
+                                        let t_snap = t.clone();
+                                        updated_pair_and_ord = Some((pos_mut.clone(), t_snap));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((pos_snap, ord_snap)) = updated_pair_and_ord {
+                            self.persist_atomic_or_halt(&pos_snap, Some(&ord_snap), now_ms);
+                        }
+                        if ghost_ready_to_resolve {
+                            warn!(
+                                pair_id = %initial_pos.pair_id,
+                                venue = %ord.venue,
+                                symbol = %ord.symbol,
+                                cid = %ord.client_order_id,
+                                oid = %ord.exchange_order_id,
+                                age_ms = now_ms.saturating_sub(ord.placed_ms),
+                                "ghost Submitted order confirmed absent across consecutive live account snapshots; resolving as Cancelled"
+                            );
+                            self.on_order_update(
+                                OrderUpdateEvent {
+                                    client_order_id: ord.client_order_id.clone(),
+                                    exchange_order_id: ord.exchange_order_id.clone(),
+                                    venue: ord.venue,
+                                    symbol: ord.symbol.clone(),
+                                    status: OrderStatus::Cancelled,
+                                    cum_filled_qty: 0.0,
+                                    avg_fill_px: 0.0,
+                                    cum_fee_usd: 0.0,
+                                    fee_status: FeeStatus::ConfirmedZero,
+                                    ts_ms: now_ms,
+                                    reason: Some(
+                                        "confirmed_absent_by_consecutive_live_account_snapshots"
+                                            .into(),
+                                    ),
+                                },
+                                state,
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -2506,47 +4008,185 @@ impl Arb5Engine {
                         .iter().any(|opp| opp.pair_key() == key && opp.maker_venue == mk.venue
                             && opp.maker_side == mk.side && matches!(self.risk.check_scale_in(
                                 &pos, opp, mk.qty * mk.price, &self.positions, state), RiskDecision::Allow));
+                let entry_blocked_by_unreconciled = !mk.reduce_only
+                    && (self.risk.is_venue_account_unreconciled(pos.long_venue)
+                        || self.risk.is_venue_account_unreconciled(pos.short_venue));
+                let entry_blocked_by_untrusted_valuation =
+                    !mk.reduce_only && self.risk.has_untrusted_valuations();
+                let long_book_ok = state
+                    .fresh_book(
+                        pos.long_venue,
+                        &pos.symbol,
+                        now_ms,
+                        self.cfg.transport.stale_book_ms,
+                    )
+                    .is_some();
+                let short_book_ok = state
+                    .fresh_book(
+                        pos.short_venue,
+                        &pos.symbol,
+                        now_ms,
+                        self.cfg.transport.stale_book_ms,
+                    )
+                    .is_some();
+                let entry_book_unhealthy = !mk.reduce_only && (!long_book_ok || !short_book_ok);
                 if (self.risk.halted
+                    || entry_blocked_by_unreconciled
+                    || entry_blocked_by_untrusted_valuation
+                    || entry_book_unhealthy
+                    || mk.cancel_requested
                     || (elapsed >= ttl && !renew)
                     || price_drifted)
                     && !mk.exchange_order_id.is_empty()
                 {
-                    self.request_cancel_maker(&mut pos, now_ms).await;
+                    self.request_cancel_maker(&mut pos, Some(state), now_ms).await;
                 }
             }
 
             // =========================================================================
-            // STEP B2 (R4-05): Retry a stale-deferred hedge ONCE when fresh book returns!
+            // STEP B2 (R4-05): Retry a stale-deferred hedge ONCE when fresh book returns,
+            // and unwind any deferred CloseMaker opposite-leg delta once fresh book returns.
             // =========================================================================
-            if self.stale_hedge_deferred.contains(&pos.pair_id)
-                && !self.risk.halted
-                && !self.risk.stop_loss.is_tripped()
-                && pos.unhedged_qty() > 1e-9
+            if let Some(mk) = pos.active_maker_order.clone() {
+                if mk.role == OrderRole::CloseMaker {
+                    let opp_venue = if mk.venue == pos.long_venue {
+                        pos.short_venue
+                    } else {
+                        pos.long_venue
+                    };
+                    let opp_side = if opp_venue == pos.long_venue {
+                        Side::Sell
+                    } else {
+                        Side::Buy
+                    };
+                    let opp_rem = if opp_venue == pos.long_venue {
+                        pos.long_qty
+                    } else {
+                        pos.short_qty
+                    };
+                    let reserved: f64 = pos
+                        .pending_orders
+                        .iter()
+                        .filter(|o| {
+                            o.reduce_only && o.venue == opp_venue && o.status.is_open_or_ambiguous()
+                        })
+                        .map(|o| (o.qty - o.cum_filled_qty).max(0.0))
+                        .sum();
+                    let maker_rem = if mk.venue == pos.long_venue {
+                        pos.long_qty
+                    } else {
+                        pos.short_qty
+                    };
+                    let to_close =
+                        ((mk.cum_filled_qty - mk.hedged_qty).min(opp_rem - maker_rem) - reserved)
+                            .max(0.0);
+                    if to_close > 1e-9
+                        && state
+                            .fresh_book(
+                                opp_venue,
+                                &pos.symbol,
+                                now_ms,
+                                self.cfg.transport.stale_book_ms,
+                            )
+                            .is_some()
+                    {
+                        let opp_before = opp_rem;
+                        let outcome = self
+                            .close_leg_ioc(&mut pos, opp_venue, opp_side, to_close, state, now_ms)
+                            .await;
+                        let opp_after = if opp_venue == pos.long_venue {
+                            pos.long_qty
+                        } else {
+                            pos.short_qty
+                        };
+                        let closed_delta = (opp_before - opp_after).max(0.0);
+                        if closed_delta > 1e-12 {
+                            if let Some(cur_mk) = pos.active_maker_order.as_mut() {
+                                if cur_mk.client_order_id == mk.client_order_id {
+                                    cur_mk.hedged_qty += closed_delta;
+                                    cur_mk.updated_ms = now_ms;
+                                }
+                            }
+                        }
+                        if matches!(outcome, LegCloseOutcome::Ambiguous(_)) {
+                            pos.state = PairState::ReconcileRequired;
+                            self.risk.add_pause_reason(PauseReason::PairReconcileRequired(
+                                pos.pair_id.clone(),
+                            ));
+                        } else {
+                            Self::recompute_pair_state(&mut pos, now_ms);
+                        }
+                    }
+                }
+            }
+
+            if self.stale_hedge_deferred.contains_key(&pos.pair_id)
+                && Self::unhedged_is_hedgeable(&pos)
                 && !Self::has_any_open_hedge_order(&pos)
             {
-                let (h_venue, h_side, need) = if pos.long_qty > pos.short_qty {
+                let (h_venue, h_side, raw_need) = if pos.long_qty > pos.short_qty {
                     (pos.short_venue, Side::Sell, pos.long_qty - pos.short_qty)
                 } else {
                     (pos.long_venue, Side::Buy, pos.short_qty - pos.long_qty)
                 };
-                if state
-                    .fresh_book(h_venue, &pos.symbol, now_ms, self.cfg.transport.stale_book_ms)
-                    .is_some()
-                {
-                    self.stale_hedge_deferred.remove(&pos.pair_id);
-                    let hedged = self
-                        .execute_taker_leg(
-                            &mut pos,
-                            h_venue,
-                            h_side,
-                            need,
-                            OrderRole::HedgeTaker,
-                            state,
-                            now_ms,
-                        )
-                        .await?;
-                    if let Some(ref mut mk) = pos.active_maker_order {
-                        mk.hedged_qty += hedged;
+                let in_flight = Self::in_flight_hedge_qty(&pos, h_venue, h_side);
+                let has_unknown = Self::has_unknown_hedge_order(&pos, h_venue, h_side);
+                let need = (raw_need - in_flight).max(0.0);
+                if need > 1e-9 && !has_unknown {
+                    if self.risk.halted
+                        || self.risk.stop_loss.is_tripped()
+                        || self.risk.is_venue_account_unreconciled(h_venue)
+                    {
+                        if self.risk.is_venue_account_unreconciled(h_venue)
+                            && !self.risk.halted
+                            && !self.risk.stop_loss.is_tripped()
+                        {
+                            let rl_key = format!("unrec_deferred_hedge:{}:{h_venue}", pos.pair_id);
+                            if self.should_emit_rate_limited(&rl_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                                let _ = self.ledger.record_risk_event(
+                                    now_ms,
+                                    "UNRECONCILED_VENUE_BLOCKED_HEDGE",
+                                    &format!("pair={} venue={} sym={} deferred_hedge_blocked", pos.pair_id, h_venue, pos.symbol),
+                                );
+                            }
+                        }
+                        if pos
+                            .active_maker_order
+                            .as_ref()
+                            .map(|m| !m.reduce_only)
+                            .unwrap_or(false)
+                        {
+                            self.request_cancel_maker(&mut pos, Some(state), now_ms).await;
+                        }
+                        if (self.risk.halted || self.risk.stop_loss.is_tripped())
+                            && pos.active_maker_order.is_none()
+                        {
+                            self.stale_hedge_deferred.remove(&pos.pair_id);
+                            pos.state = PairState::Closing;
+                            self.close_pair_legs(&mut pos, state, now_ms).await?;
+                        }
+                    } else if state
+                        .fresh_book(h_venue, &pos.symbol, now_ms, self.cfg.transport.stale_book_ms)
+                        .is_some()
+                    {
+                        self.stale_hedge_deferred.remove(&pos.pair_id);
+                        let hedged = self
+                            .execute_taker_leg(
+                                &mut pos,
+                                h_venue,
+                                h_side,
+                                need,
+                                OrderRole::HedgeTaker,
+                                state,
+                                now_ms,
+                            )
+                            .await?;
+                        if hedged > 1e-12 {
+                            if let Some(ref mut mk) = pos.active_maker_order {
+                                mk.hedged_qty += hedged;
+                                mk.updated_ms = now_ms;
+                            }
+                        }
                     }
                 }
             }
@@ -2582,7 +4222,7 @@ impl Arb5Engine {
                     } else {
                         // R4-03: No open hedge order -> cancel any remaining Maker quote FIRST, then flatten!
                         if pos.active_maker_order.is_some() {
-                            self.request_cancel_maker(&mut pos, now_ms).await;
+                            self.request_cancel_maker(&mut pos, Some(state), now_ms).await;
                         }
                         if self.unhedged_alerted_pairs.insert(pos.pair_id.clone()) {
                             error!(
@@ -2626,22 +4266,70 @@ impl Arb5Engine {
                     self.close_pair_legs(&mut pos, state, now_ms).await?;
                 }
                 PairState::PairedActive => {
-                    let long_mid = state
-                        .books
-                        .get(&(pos.long_venue, pos.symbol.clone()))
-                        .map(|b| b.mid);
-                    let short_mid = state
-                        .books
-                        .get(&(pos.short_venue, pos.symbol.clone()))
-                        .map(|b| b.mid);
-                    if let (Some(lm), Some(sm)) = (long_mid, short_mid) {
-                        if let Some(jump) = self.risk.check_basis_jump(&pos, lm, sm) {
-                            warn!(pair_id = %pos.pair_id, jump_bps = format!("{jump:.1}"), "basis jump alert");
+                    let long_q = state.is_book_quarantined(pos.long_venue, &pos.symbol);
+                    let short_q = state.is_book_quarantined(pos.short_venue, &pos.symbol);
+                    if long_q || short_q {
+                        let q_key = format!("book_anomaly:{}", pos.pair_id);
+                        if self.should_emit_rate_limited(&q_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                            let lr = state.quarantine_reason(pos.long_venue, &pos.symbol).unwrap_or("ok");
+                            let sr = state.quarantine_reason(pos.short_venue, &pos.symbol).unwrap_or("ok");
+                            warn!(
+                                pair_id = %pos.pair_id,
+                                symbol = %pos.symbol,
+                                long_venue = %pos.long_venue,
+                                short_venue = %pos.short_venue,
+                                long_quarantine = lr,
+                                short_quarantine = sr,
+                                "isolated anomalous orderbook; suppressing false BASIS_JUMP until recovery"
+                            );
                             let _ = self.ledger.record_risk_event(
                                 now_ms,
-                                "BASIS_JUMP",
-                                &format!("pair={} jump_bps={jump:.1}", pos.pair_id),
+                                "BOOK_ANOMALY_ISOLATED",
+                                &format!(
+                                    "pair={} sym={} long={}({}) short={}({})",
+                                    pos.pair_id, pos.symbol, pos.long_venue, lr, pos.short_venue, sr
+                                ),
                             );
+                        }
+                    } else if let Some((lb, sb)) = state.fresh_book_pair(
+                        pos.long_venue,
+                        pos.short_venue,
+                        &pos.symbol,
+                        now_ms,
+                        self.cfg.transport.stale_book_ms,
+                        self.cfg.transport.stale_book_ms.min(2_000),
+                    ) {
+                        if let Some(jump) = self.risk.check_basis_jump(&pos, lb.mid, sb.mid) {
+                            let bj_key = format!("basis_jump:{}", pos.pair_id);
+                            if self.should_emit_rate_limited(&bj_key, now_ms, EVENT_LOG_RATE_LIMIT_MS) {
+                                let skew_ms = lb.recv_ms - sb.recv_ms;
+                                warn!(
+                                    pair_id = %pos.pair_id,
+                                    symbol = %pos.symbol,
+                                    long_venue = %pos.long_venue,
+                                    short_venue = %pos.short_venue,
+                                    long_mid = lb.mid,
+                                    short_mid = sb.mid,
+                                    long_spread_bps = lb.spread_bps,
+                                    short_spread_bps = sb.spread_bps,
+                                    long_seq = lb.seq,
+                                    short_seq = sb.seq,
+                                    skew_ms,
+                                    jump_bps = format!("{jump:.1}"),
+                                    "basis jump alert"
+                                );
+                                let _ = self.ledger.record_risk_event(
+                                    now_ms,
+                                    "BASIS_JUMP",
+                                    &format!(
+                                        "pair={} sym={} long={}({:.6},seq={},spd={:.1}bp) short={}({:.6},seq={},spd={:.1}bp) skew_ms={} jump_bps={jump:.1}",
+                                        pos.pair_id, pos.symbol,
+                                        pos.long_venue, lb.mid, lb.seq, lb.spread_bps,
+                                        pos.short_venue, sb.mid, sb.seq, sb.spread_bps,
+                                        skew_ms
+                                    ),
+                                );
+                            }
                         }
                     }
 
@@ -2832,7 +4520,12 @@ impl Arb5Engine {
             hedged_qty: 0.0,
             avg_fill_px: 0.0,
             cum_fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             cancel_requested: false,
+            cancel_attempts: 0,
+            last_cancel_ms: 0,
+            next_cancel_ms: 0,
+            cancel_verify_clean_count: 0,
             strategy_owned: true,
             placed_ms: now_ms,
             updated_ms: now_ms,
@@ -2854,7 +4547,7 @@ impl Arb5Engine {
                 return Ok(true);
             }
         };
-        let _ = self.ledger.record_order(&req, &ack);
+        self.record_order_or_halt(&req, &ack, now_ms);
 
         tracked.exchange_order_id = ack.exchange_order_id.clone();
         tracked.status = ack.status;
@@ -2862,12 +4555,20 @@ impl Arb5Engine {
         tracked.cum_filled_notional = ack.filled_qty * ack.avg_fill_px;
         tracked.avg_fill_px = ack.avg_fill_px;
         tracked.cum_fee_usd = ack.fee_usd;
+        tracked.fee_status = ack.fee_status;
         tracked.updated_ms = now_ms;
+        let tracked_cid = tracked.client_order_id.clone();
 
         if ack.status == OrderStatus::Rejected || (ack.status == OrderStatus::Cancelled && ack.filled_qty <= 1e-12) {
             pos.active_maker_order = None;
             self.persist_atomic_or_halt(pos, Some(&tracked), now_ms);
             return Ok(false);
+        }
+
+        if ack.status.is_terminal() {
+            pos.active_maker_order = None;
+        } else {
+            pos.active_maker_order = Some(tracked.clone());
         }
 
         if ack.filled_qty > 1e-12 {
@@ -2898,17 +4599,26 @@ impl Arb5Engine {
                 } else {
                     pos.short_qty
                 };
-                tracked.hedged_qty += (opp_before - opp_after).max(0.0);
+                let closed_delta = (opp_before - opp_after).max(0.0);
+                if closed_delta > 1e-12 {
+                    tracked.hedged_qty += closed_delta;
+                    if let Some(cur_mk) = pos.active_maker_order.as_mut() {
+                        if cur_mk.client_order_id == tracked_cid {
+                            cur_mk.hedged_qty += closed_delta;
+                            cur_mk.updated_ms = now_ms;
+                        }
+                    }
+                }
             }
         }
 
-        if ack.status.is_terminal() {
-            pos.active_maker_order = None;
-        } else {
-            pos.active_maker_order = Some(tracked.clone());
-        }
         Self::recompute_pair_state(pos, now_ms);
-        self.persist_atomic_or_halt(pos, Some(&tracked), now_ms);
+        let persist_mk = if ack.status.is_terminal() {
+            Some(tracked.clone())
+        } else {
+            pos.active_maker_order.clone()
+        };
+        self.persist_atomic_or_halt(pos, persist_mk.as_ref(), now_ms);
         Ok(true)
     }
 
@@ -3153,7 +4863,12 @@ impl Arb5Engine {
             hedged_qty: 0.0,
             avg_fill_px: 0.0,
             cum_fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             cancel_requested: false,
+            cancel_attempts: 0,
+            last_cancel_ms: 0,
+            next_cancel_ms: 0,
+            cancel_verify_clean_count: 0,
             strategy_owned: true,
             placed_ms: now_ms,
             updated_ms: now_ms,
@@ -3199,7 +4914,7 @@ impl Arb5Engine {
                 return LegCloseOutcome::Ambiguous(format!("close_rpc_err: {e}"));
             }
         };
-        let _ = self.ledger.record_order(&req, &ack);
+        self.record_order_or_halt(&req, &ack, now_ms);
 
         tracked.exchange_order_id = ack.exchange_order_id.clone();
         tracked.status = ack.status;
@@ -3207,6 +4922,7 @@ impl Arb5Engine {
         tracked.cum_filled_notional = ack.filled_qty * ack.avg_fill_px;
         tracked.avg_fill_px = ack.avg_fill_px;
         tracked.cum_fee_usd = ack.fee_usd;
+        tracked.fee_status = ack.fee_status;
         tracked.updated_ms = now_ms;
 
         if ack.filled_qty > 0.0 {
@@ -3308,14 +5024,78 @@ impl Arb5Engine {
         }
     }
 
+    pub fn compute_equity_breakdown(&self, state: &MarketState, now_ms: i64) -> EquityBreakdown {
+        let mut total_unrealized = 0.0;
+        let mut fully_valued_unrealized = 0.0;
+        let mut untrusted = HashSet::new();
+        let max_book_age = self.cfg.transport.stale_book_ms;
+        let max_funding_age = self.cfg.transport.stale_funding_ms.max(60_000);
+        for p in self.positions.values().filter(|p| p.state != PairState::Flat) {
+            let mut pair_unrealized = 0.0;
+            let mut pair_fully_valued = true;
+            if p.long_qty > 1e-9 {
+                if let Some(lm) = state.clean_mtm_price_at(
+                    p.long_venue,
+                    &p.symbol,
+                    now_ms,
+                    max_book_age,
+                    max_funding_age,
+                ) {
+                    let u = (lm - p.long_entry_px) * p.long_qty;
+                    total_unrealized += u;
+                    pair_unrealized += u;
+                } else {
+                    untrusted.insert((p.long_venue, p.symbol.clone()));
+                    pair_fully_valued = false;
+                }
+            }
+            if p.short_qty > 1e-9 {
+                if let Some(sm) = state.clean_mtm_price_at(
+                    p.short_venue,
+                    &p.symbol,
+                    now_ms,
+                    max_book_age,
+                    max_funding_age,
+                ) {
+                    let u = (p.short_entry_px - sm) * p.short_qty;
+                    total_unrealized += u;
+                    pair_unrealized += u;
+                } else {
+                    untrusted.insert((p.short_venue, p.symbol.clone()));
+                    pair_fully_valued = false;
+                }
+            }
+            if pair_fully_valued {
+                fully_valued_unrealized += pair_unrealized;
+            }
+        }
+        let confirmed_realized = self.cfg.risk.total_capital_usd + self.realized_pnl_usd;
+        EquityBreakdown {
+            full_equity_usd: confirmed_realized + total_unrealized,
+            confirmed_realized_equity_usd: confirmed_realized,
+            fully_valued_pairs_equity_usd: confirmed_realized + fully_valued_unrealized,
+            untrusted_legs: untrusted,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn compute_equity_usd_checked(
+        &self,
+        state: &MarketState,
+        now_ms: i64,
+    ) -> (f64, HashSet<(Venue, String)>) {
+        let eq = self.compute_equity_breakdown(state, now_ms);
+        (eq.full_equity_usd, eq.untrusted_legs)
+    }
+
     pub fn compute_equity_usd(&self, state: &MarketState) -> f64 {
         let mut unrealized = 0.0;
         for p in self.positions.values().filter(|p| p.state != PairState::Flat) {
-            if let Some(b) = state.books.get(&(p.long_venue, p.symbol.clone())) {
-                unrealized += (b.mid - p.long_entry_px) * p.long_qty;
+            if let Some(lm) = state.clean_mtm_price(p.long_venue, &p.symbol) {
+                unrealized += (lm - p.long_entry_px) * p.long_qty;
             }
-            if let Some(b) = state.books.get(&(p.short_venue, p.symbol.clone())) {
-                unrealized += (p.short_entry_px - b.mid) * p.short_qty;
+            if let Some(sm) = state.clean_mtm_price(p.short_venue, &p.symbol) {
+                unrealized += (p.short_entry_px - sm) * p.short_qty;
             }
         }
         self.cfg.risk.total_capital_usd + self.realized_pnl_usd + unrealized

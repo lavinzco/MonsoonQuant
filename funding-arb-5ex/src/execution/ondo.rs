@@ -1,7 +1,7 @@
 use crate::execution::{normalize_symbol, VenueExecutor};
 use crate::types::{
-    CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
-    Venue, VenueSnapshot,
+    CancelAck, CancelRequest, FeeStatus, OrderAck, OrderQuery, OrderRequest, OrderStatus,
+    OrderType, Side, Venue, VenueSnapshot,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
@@ -136,6 +136,76 @@ impl OndoExecutor {
         Ok(snap)
     }
 
+    /// Strictly parses Ondo Perps `DELETE /v1/perps/orders/{id}` response:
+    /// - Rejects HTTP 200 business errors (`error`, non-zero `code`, `success: false`).
+    /// - Accepts ONLY an explicit terminal-status whitelist (`cancelled`/`canceled`/`expired` or
+    ///   `filled`/`fully_filled` WITH positive finite `filledSize`); non-terminal statuses like
+    ///   `pending_cancel` or `open` are NEVER confirmed even when `success: true` is present!
+    pub fn parse_cancel_response(http_ok: bool, http_code: u16, body: &Value) -> CancelAck {
+        let inner = body.get("result").unwrap_or(body);
+        let has_err = body.get("error").is_some_and(|v| !v.is_null())
+            || inner.get("error").is_some_and(|v| !v.is_null())
+            || body.get("success") == Some(&Value::Bool(false))
+            || body
+                .get("code")
+                .and_then(|c| {
+                    c.as_i64()
+                        .map(|n| n != 0 && n != 200)
+                        .or_else(|| c.as_str().map(|s| !s.is_empty() && s != "0" && s != "200"))
+                })
+                .unwrap_or(false);
+        let status_s = inner
+            .get("status")
+            .or_else(|| inner.get("state"))
+            .or_else(|| body.get("status"))
+            .or_else(|| body.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let cum_filled_qty =
+            ondo_val_f64(inner.get("filledSize").or_else(|| inner.get("filledBaseSize")))
+                .map(f64::abs);
+        let explicit_terminal = match status_s.as_str() {
+            "cancelled" | "canceled" | "expired" => Some(OrderStatus::Cancelled),
+            "filled" | "fully_filled" => {
+                if cum_filled_qty.is_some_and(|q| q > 0.0 && q.is_finite()) {
+                    Some(OrderStatus::Filled)
+                } else {
+                    None
+                }
+            }
+            "" => {
+                if body.get("cancelled") == Some(&Value::Bool(true))
+                    || inner.get("cancelled") == Some(&Value::Bool(true))
+                {
+                    Some(OrderStatus::Cancelled)
+                } else {
+                    None
+                }
+            }
+            // Any non-empty non-terminal status (e.g. `pending_cancel`, `open`, `partially_filled`, `rejected`)
+            _ => None,
+        };
+        let ok = http_ok && !has_err && explicit_terminal.is_some();
+        let (fee_val, fee_status) = FeeStatus::from_optional_fee(
+            ondo_val_f64(inner.get("fee").or_else(|| inner.get("totalFee"))),
+        );
+        CancelAck {
+            confirmed_cancelled: ok,
+            terminal_status: if ok { explicit_terminal } else { None },
+            cum_filled_qty,
+            avg_fill_px: ondo_val_f64(inner.get("avgFillPrice").or_else(|| inner.get("avgPrice"))),
+            cum_fee_usd: (fee_status != FeeStatus::Missing).then_some(fee_val),
+            fee_status,
+            reason: if ok {
+                None
+            } else {
+                Some(format!("ondo_cancel_http={} body={}", http_code, body))
+            },
+        }
+    }
+
     /// Parses an Ondo Perps order JSON object into `OrderAck`.
     pub fn parse_order_object(
         client_order_id: &str,
@@ -180,9 +250,9 @@ impl OndoExecutor {
                 .or_else(|| inner.get("price")),
         )
         .unwrap_or(0.0);
-        let fee_usd = ondo_val_f64(inner.get("fee").or_else(|| inner.get("totalFee")))
-            .map(f64::abs)
-            .unwrap_or(0.0);
+        let (fee_usd, fee_status) = FeeStatus::from_optional_fee(
+            ondo_val_f64(inner.get("fee").or_else(|| inner.get("totalFee"))),
+        );
         let status_raw = inner
             .get("status")
             .or_else(|| inner.get("state"))
@@ -241,6 +311,7 @@ impl OndoExecutor {
             filled_qty,
             avg_fill_px,
             fee_usd,
+            fee_status,
             reason,
             ts_ms: now_ms,
         }
@@ -287,6 +358,7 @@ impl VenueExecutor for OndoExecutor {
                     filled_qty: 0.0,
                     avg_fill_px: 0.0,
                     fee_usd: 0.0,
+                    fee_status: FeeStatus::Missing,
                     reason: Some(format!("transport_error: {e}")),
                     ts_ms: now_ms,
                 });
@@ -306,6 +378,7 @@ impl VenueExecutor for OndoExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::ConfirmedZero,
                 reason: Some(reason),
                 ts_ms: now_ms,
             });
@@ -326,20 +399,11 @@ impl VenueExecutor for OndoExecutor {
         let (sc, val) = self
             .signed_request(reqwest::Method::DELETE, &path, None)
             .await?;
-        let ok = sc.is_success() && val.get("success").and_then(Value::as_bool).unwrap_or(true);
-        let inner = val.get("result").unwrap_or(&val);
-        Ok(CancelAck {
-            confirmed_cancelled: ok,
-            terminal_status: if ok { Some(OrderStatus::Cancelled) } else { None },
-            cum_filled_qty: ondo_val_f64(inner.get("filledSize").or_else(|| inner.get("filledBaseSize"))),
-            avg_fill_px: ondo_val_f64(inner.get("avgFillPrice").or_else(|| inner.get("avgPrice"))),
-            cum_fee_usd: ondo_val_f64(inner.get("fee")).map(f64::abs),
-            reason: if ok {
-                None
-            } else {
-                Some(format!("ondo_cancel_http={} body={}", sc.as_u16(), val))
-            },
-        })
+        Ok(Self::parse_cancel_response(
+            sc.is_success(),
+            sc.as_u16(),
+            &val,
+        ))
     }
 
     async fn query_order(&self, req: &OrderQuery) -> Result<OrderAck> {
@@ -402,6 +466,7 @@ impl VenueExecutor for OndoExecutor {
             filled_qty: 0.0,
             avg_fill_px: 0.0,
             fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             reason: Some("ondo_order_not_found".into()),
             ts_ms: now_ms,
         })

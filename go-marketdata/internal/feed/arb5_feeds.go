@@ -1,6 +1,7 @@
 package feed
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,13 +23,27 @@ import (
 
 // Arb5VenueRunner manages live WS + REST polling for one venue's discovered overlapping symbols.
 type Arb5VenueRunner struct {
-	Venue      string
-	RestURL    string
-	WsURL      string
-	Hip3Dex    string
-	Specs      []protocol.Arb5MarketSpec
-	BookLevels int
-	Pub        publisher.Publisher
+	Venue                string
+	RestURL              string
+	WsURL                string
+	Hip3Dex              string
+	Specs                []protocol.Arb5MarketSpec
+	BookLevels           int
+	Pub                  publisher.Publisher
+	ResubSnapshotTimeout time.Duration
+}
+
+func (r *Arb5VenueRunner) resubSnapshotTimeout() time.Duration {
+	if r.ResubSnapshotTimeout > 0 {
+		return r.ResubSnapshotTimeout
+	}
+	return 10 * time.Second
+}
+
+func decodeJSONUseNumber(raw []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(out)
 }
 
 func (r *Arb5VenueRunner) Run(ctx context.Context) {
@@ -93,17 +108,39 @@ func (r *Arb5VenueRunner) publishStatus(connected bool, reason string) {
 	})
 }
 
+func (r *Arb5VenueRunner) publishSymbolStatus(symbol string, connected bool, reason string) {
+	_ = r.Pub.Publish(protocol.FeedStatusEvent{
+		Type:      protocol.TypeFeedStatus,
+		Venue:     r.Venue,
+		Connected: connected,
+		Symbol:    symbol,
+		Reason:    reason,
+		WsRecvMs:  uint64(time.Now().UnixMilli()),
+	})
+}
+
 func (r *Arb5VenueRunner) publishBook(spec protocol.Arb5MarketSpec, bids, asks [][2]float64) {
 	if len(bids) == 0 || len(asks) == 0 {
+		r.publishSymbolStatus(spec.Symbol, true, "book_empty_side")
 		return
 	}
-	bestBid := bids[0][0]
-	bestAsk := asks[0][0]
-	if bestBid <= 0 || bestAsk <= 0 || bestAsk < bestBid {
+	bestBid, bestBidSz := bids[0][0], bids[0][1]
+	bestAsk, bestAskSz := asks[0][0], asks[0][1]
+	if math.IsNaN(bestBid) || math.IsInf(bestBid, 0) ||
+		math.IsNaN(bestAsk) || math.IsInf(bestAsk, 0) ||
+		math.IsNaN(bestBidSz) || math.IsInf(bestBidSz, 0) ||
+		math.IsNaN(bestAskSz) || math.IsInf(bestAskSz, 0) ||
+		bestBid <= 0 || bestAsk <= 0 || bestBidSz <= 0 || bestAskSz <= 0 ||
+		bestAsk <= bestBid {
+		r.publishSymbolStatus(spec.Symbol, true, "book_invalid_or_crossed")
 		return
 	}
 	mid := 0.5 * (bestBid + bestAsk)
 	spreadBps := (bestAsk - bestBid) / mid * 10000.0
+	if math.IsNaN(mid) || math.IsInf(mid, 0) || math.IsNaN(spreadBps) || math.IsInf(spreadBps, 0) {
+		r.publishSymbolStatus(spec.Symbol, true, "book_non_finite")
+		return
+	}
 	if len(bids) > r.BookLevels {
 		bids = bids[:r.BookLevels]
 	}
@@ -311,9 +348,16 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 
 	byID := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
 	books := make(map[string]*orderbook.LocalBook, len(r.Specs))
+	waitingSnapshot := make(map[string]bool, len(r.Specs))
+	resubSince := make(map[string]time.Time, len(r.Specs))
+	missingNonceRetries := make(map[string]int, len(r.Specs))
+	const maxMissingNonceRetries = 2
+	subStart := time.Now()
 	for _, s := range r.Specs {
 		byID[s.MarketID] = s
 		books[s.MarketID] = orderbook.NewLocalBook(s.Symbol)
+		waitingSnapshot[s.MarketID] = true
+		resubSince[s.MarketID] = subStart
 		if err := writeJSON(map[string]any{"type": "subscribe", "channel": "order_book/" + s.MarketID}); err != nil {
 			return fmt.Errorf("lighter subscribe order_book/%s: %w", s.MarketID, err)
 		}
@@ -322,6 +366,53 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 		}
 	}
 	r.publishStatus(true, "ws_connected")
+
+	resubTimeout := r.resubSnapshotTimeout()
+	checkPendingSnapshots := func() error {
+		now := time.Now()
+		for mid, waiting := range waitingSnapshot {
+			if !waiting {
+				continue
+			}
+			if since, ok := resubSince[mid]; ok && now.Sub(since) >= resubTimeout {
+				spec := byID[mid]
+				return fmt.Errorf("lighter snapshot timeout waiting for %s (market_id=%s) after %v", spec.Symbol, mid, now.Sub(since))
+			}
+		}
+		return nil
+	}
+	nextReadDeadline := func() time.Time {
+		dl := time.Now().Add(lighterReadTimeout)
+		for mid, waiting := range waitingSnapshot {
+			if !waiting {
+				continue
+			}
+			if since, ok := resubSince[mid]; ok {
+				cand := since.Add(resubTimeout)
+				if cand.Before(dl) {
+					dl = cand
+				}
+			}
+		}
+		return dl
+	}
+	triggerLighterResub := func(mid string, spec protocol.Arb5MarketSpec, reason string, forceSend bool) error {
+		books[mid].Reset()
+		if waitingSnapshot[mid] && !forceSend {
+			return nil
+		}
+		waitingSnapshot[mid] = true
+		if _, alreadyWaiting := resubSince[mid]; !alreadyWaiting {
+			resubSince[mid] = time.Now()
+		}
+		r.publishSymbolStatus(spec.Symbol, true, reason)
+		ch := "order_book/" + mid
+		_ = writeJSON(map[string]any{"type": "unsubscribe", "channel": ch})
+		if err := writeJSON(map[string]any{"type": "subscribe", "channel": ch}); err != nil {
+			return fmt.Errorf("lighter resubscribe %s: %w", ch, err)
+		}
+		return nil
+	}
 
 	// Lighter WS closes idle clients after ~2-3m without outbound frames; send app-level ping every 10s.
 	pingErrCh := make(chan error, 1)
@@ -346,9 +437,15 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 	}()
 
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(lighterReadTimeout))
+		if err := checkPendingSnapshots(); err != nil {
+			return err
+		}
+		_ = conn.SetReadDeadline(nextReadDeadline())
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
+			if snapErr := checkPendingSnapshots(); snapErr != nil {
+				return snapErr
+			}
 			select {
 			case pErr := <-pingErrCh:
 				return pErr
@@ -357,7 +454,7 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 			}
 		}
 		var env map[string]any
-		if json.Unmarshal(msg, &env) != nil {
+		if decodeJSONUseNumber(msg, &env) != nil {
 			continue
 		}
 		typ := arb5FirstString(env, "type")
@@ -390,10 +487,51 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 			}
 			book := books[mid]
 			nowMs := uint64(time.Now().UnixMilli())
+			bidsIn := arb5ParseLighterLevels(ob["bids"])
+			asksIn := arb5ParseLighterLevels(ob["asks"])
+			nonce := parseInt64Ptr(ob["nonce"])
+			beginNonce := parseInt64Ptr(ob["begin_nonce"])
 			if strings.HasPrefix(typ, "subscribed") {
-				book.ApplySnapshot(arb5ParseLighterLevels(ob["bids"]), arb5ParseLighterLevels(ob["asks"]), nil, nowMs)
+				if nonce == nil {
+					missingNonceRetries[mid]++
+					slog.Warn("arb5 lighter orderbook snapshot missing nonce; rejecting and resubscribing",
+						"symbol", spec.Symbol, "market_id", mid, "attempt", missingNonceRetries[mid])
+					if missingNonceRetries[mid] > maxMissingNonceRetries {
+						r.publishSymbolStatus(spec.Symbol, true, "snapshot_missing_nonce_reconnect")
+						return fmt.Errorf(
+							"lighter repeated snapshots missing nonce for %s (market_id=%s) after %d attempts",
+							spec.Symbol, mid, missingNonceRetries[mid],
+						)
+					}
+					if err := triggerLighterResub(mid, spec, "snapshot_missing_nonce", true); err != nil {
+						return err
+					}
+					continue
+				}
+				if !book.ApplySnapshot(bidsIn, asksIn, nonce, nowMs) {
+					r.publishSymbolStatus(spec.Symbol, true, "book_invalid")
+					continue
+				}
+				waitingSnapshot[mid] = false
+				delete(resubSince, mid)
+				delete(missingNonceRetries, mid)
 			} else {
-				book.ApplyDelta(arb5ParseLighterLevels(ob["bids"]), arb5ParseLighterLevels(ob["asks"]), nil, nil, nowMs)
+				if waitingSnapshot[mid] {
+					// Ignore in-flight stale deltas while waiting for the resubscribed snapshot.
+					continue
+				}
+				if !book.ApplyDelta(bidsIn, asksIn, beginNonce, nonce, nowMs) {
+					slog.Warn("arb5 lighter orderbook nonce gap or uninitialized delta; resetting and resubscribing",
+						"symbol", spec.Symbol, "market_id", mid, "begin_nonce", beginNonce, "nonce", nonce)
+					if err := triggerLighterResub(mid, spec, "nonce_gap_resub", false); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			if _, _, _, _, _, _, valid := book.TopOfBook(); !valid {
+				r.publishSymbolStatus(spec.Symbol, true, "book_invalid")
+				continue
 			}
 			bids, asks := arb5TopNFromOrderbook(book, r.BookLevels)
 			r.publishBook(spec, bids, asks)
@@ -625,10 +763,17 @@ func (r *Arb5VenueRunner) runRisexWS(ctx context.Context) error {
 
 	byID := make(map[string]protocol.Arb5MarketSpec, len(r.Specs))
 	books := make(map[string]*orderbook.LocalBook, len(r.Specs))
+	lastSeq := make(map[string]int64, len(r.Specs))
+	hasSeq := make(map[string]bool, len(r.Specs))
+	waitingSnapshot := make(map[string]bool, len(r.Specs))
+	resubSince := make(map[string]time.Time, len(r.Specs))
 	marketIDsInt := make([]int, 0, len(r.Specs))
+	subStart := time.Now()
 	for _, s := range r.Specs {
 		byID[s.MarketID] = s
 		books[s.MarketID] = orderbook.NewLocalBook(s.Symbol)
+		waitingSnapshot[s.MarketID] = true
+		resubSince[s.MarketID] = subStart
 		if idInt, err := strconv.Atoi(s.MarketID); err == nil {
 			marketIDsInt = append(marketIDsInt, idInt)
 		}
@@ -647,18 +792,81 @@ func (r *Arb5VenueRunner) runRisexWS(ctx context.Context) error {
 	}
 	r.publishStatus(true, "ws_connected")
 
+	const risexReadTimeout = 45 * time.Second
+	resubTimeout := r.resubSnapshotTimeout()
+	checkPendingSnapshots := func() error {
+		now := time.Now()
+		for mid, waiting := range waitingSnapshot {
+			if !waiting {
+				continue
+			}
+			if since, ok := resubSince[mid]; ok && now.Sub(since) >= resubTimeout {
+				spec := byID[mid]
+				return fmt.Errorf("risex snapshot timeout waiting for %s (market_id=%s) after %v", spec.Symbol, mid, now.Sub(since))
+			}
+		}
+		return nil
+	}
+	nextReadDeadline := func() time.Time {
+		dl := time.Now().Add(risexReadTimeout)
+		for mid, waiting := range waitingSnapshot {
+			if !waiting {
+				continue
+			}
+			if since, ok := resubSince[mid]; ok {
+				cand := since.Add(resubTimeout)
+				if cand.Before(dl) {
+					dl = cand
+				}
+			}
+		}
+		return dl
+	}
+	triggerRisexResub := func(mid string, spec protocol.Arb5MarketSpec, reason string) error {
+		books[mid].Reset()
+		delete(lastSeq, mid)
+		delete(hasSeq, mid)
+		if waitingSnapshot[mid] {
+			return nil
+		}
+		waitingSnapshot[mid] = true
+		resubSince[mid] = time.Now()
+		r.publishSymbolStatus(spec.Symbol, true, reason)
+		if idInt, errConv := strconv.Atoi(mid); errConv == nil {
+			_ = conn.WriteJSON(map[string]any{
+				"method": "unsubscribe",
+				"params": map[string]any{"channel": "orderbook", "market_ids": []int{idInt}},
+			})
+			if errSub := conn.WriteJSON(map[string]any{
+				"method": "subscribe",
+				"params": map[string]any{"channel": "orderbook", "market_ids": []int{idInt}},
+			}); errSub != nil {
+				return fmt.Errorf("risex resubscribe %s: %w", mid, errSub)
+			}
+		}
+		return nil
+	}
+
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
-	go r.pollRisexFunding(pollCtx)
+	if strings.TrimSpace(r.RestURL) != "" {
+		go r.pollRisexFunding(pollCtx)
+	}
 
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+		if err := checkPendingSnapshots(); err != nil {
+			return err
+		}
+		_ = conn.SetReadDeadline(nextReadDeadline())
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
+			if snapErr := checkPendingSnapshots(); snapErr != nil {
+				return snapErr
+			}
 			return err
 		}
 		var env map[string]any
-		if json.Unmarshal(msg, &env) != nil {
+		if decodeJSONUseNumber(msg, &env) != nil {
 			continue
 		}
 		if arb5FirstString(env, "channel") != "orderbook" {
@@ -680,10 +888,67 @@ func (r *Arb5VenueRunner) runRisexWS(ctx context.Context) error {
 		nowMs := uint64(time.Now().UnixMilli())
 		mtype := strings.ToLower(arb5FirstString(env, "type"))
 		method := strings.ToLower(arb5FirstString(env, "method"))
+		seqPtr := parseInt64Ptr(data["sequence"])
+		if seqPtr == nil {
+			seqPtr = parseInt64Ptr(data["seq"])
+		}
+		if seqPtr == nil {
+			seqPtr = parseInt64Ptr(env["sequence"])
+		}
 		if mtype == "snapshot" || method == "snapshot" {
-			book.ApplySnapshot(arb5ParseRisexLevels(data["bids"]), arb5ParseRisexLevels(data["asks"]), nil, nowMs)
+			if !book.ApplySnapshot(arb5ParseRisexLevels(data["bids"]), arb5ParseRisexLevels(data["asks"]), nil, nowMs) {
+				r.publishSymbolStatus(spec.Symbol, true, "book_invalid")
+				continue
+			}
+			waitingSnapshot[mid] = false
+			delete(resubSince, mid)
+			if seqPtr != nil {
+				lastSeq[mid] = *seqPtr
+				hasSeq[mid] = true
+			} else {
+				delete(lastSeq, mid)
+				delete(hasSeq, mid)
+			}
 		} else {
-			book.ApplyDelta(arb5ParseRisexLevels(data["bids"]), arb5ParseRisexLevels(data["asks"]), nil, nil, nowMs)
+			if waitingSnapshot[mid] || !book.Initialized {
+				continue
+			}
+			if hasSeq[mid] && seqPtr == nil {
+				slog.Warn("arb5 risex orderbook delta missing sequence on sequenced book; resetting and resubscribing",
+					"symbol", spec.Symbol, "market_id", mid, "prev_seq", lastSeq[mid])
+				if err := triggerRisexResub(mid, spec, "missing_sequence_resub"); err != nil {
+					return err
+				}
+				continue
+			}
+			if seqPtr != nil {
+				if hasSeq[mid] {
+					prev := lastSeq[mid]
+					if *seqPtr <= prev {
+						continue
+					}
+					if *seqPtr > prev+1 {
+						slog.Warn("arb5 risex orderbook sequence gap; resetting and resubscribing",
+							"symbol", spec.Symbol, "market_id", mid, "prev_seq", prev, "got_seq", *seqPtr)
+						if err := triggerRisexResub(mid, spec, "sequence_gap_resub"); err != nil {
+							return err
+						}
+						continue
+					}
+				}
+				lastSeq[mid] = *seqPtr
+				hasSeq[mid] = true
+			}
+			if !book.ApplyDelta(arb5ParseRisexLevels(data["bids"]), arb5ParseRisexLevels(data["asks"]), nil, nil, nowMs) {
+				if err := triggerRisexResub(mid, spec, "book_delta_rejected"); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if _, _, _, _, _, _, valid := book.TopOfBook(); !valid {
+			r.publishSymbolStatus(spec.Symbol, true, "book_invalid")
+			continue
 		}
 		bids, asks := arb5TopNFromOrderbook(book, r.BookLevels)
 		r.publishBook(spec, bids, asks)
@@ -869,6 +1134,9 @@ func arb5AnyFloat(v any) float64 {
 	switch t := v.(type) {
 	case float64:
 		return t
+	case json.Number:
+		f, _ := t.Float64()
+		return f
 	case string:
 		f, _ := strconv.ParseFloat(strings.TrimSpace(t), 64)
 		return f

@@ -1,7 +1,7 @@
 use crate::execution::{normalize_symbol, VenueExecutor};
 use crate::types::{
-    CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
-    Venue, VenueSnapshot,
+    CancelAck, CancelRequest, ExecutionFill, FeeStatus, OrderAck, OrderQuery, OrderRequest,
+    OrderStatus, OrderType, Side, Venue, VenueSnapshot,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
@@ -22,16 +22,64 @@ pub struct BulkExecutor {
     http: Client,
 }
 
-fn fill_id(v: &Value) -> Option<String> {
-    if let (Some(slot), Some(seq)) = (v.get("slot"), v.get("sequence")) {
-        if slot.is_u64() && seq.is_u64() { return Some(format!("slot:{slot}:{seq}")); }
-    }
-    let id = v.get("fillId").or_else(|| v.get("tradeId")).or_else(|| v.get("executionId"))?;
-    match id {
+fn scalar_id(v: Option<&Value>) -> Option<String> {
+    match v? {
         Value::Number(n) => Some(n.to_string()),
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
         _ => None,
     }
+}
+
+fn fill_id(v: &Value) -> Option<String> {
+    if let (Some(slot), Some(seq)) = (scalar_id(v.get("slot")), scalar_id(v.get("sequence"))) {
+        return Some(format!("slot:{slot}:{seq}"));
+    }
+    for key in [
+        "fillId",
+        "fill_id",
+        "tradeId",
+        "trade_id",
+        "executionId",
+        "execution_id",
+        "tid",
+        "matchId",
+        "id",
+    ] {
+        if let Some(id) = scalar_id(v.get(key)) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn parse_fee_fields(v: &Value, keys: &[&str]) -> (f64, FeeStatus) {
+    for k in keys {
+        if let Some(val) = value_to_f64(v.get(*k)) {
+            return FeeStatus::from_optional_fee(Some(val));
+        }
+    }
+    (0.0, FeeStatus::Missing)
+}
+
+#[allow(dead_code)]
+fn parse_ts_ms(v: &Value) -> i64 {
+    for key in ["timestamp", "time", "ts", "executedAt", "createdAt"] {
+        if let Some(raw) = v.get(key) {
+            let n = raw
+                .as_i64()
+                .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+            if let Some(t) = n {
+                return match t {
+                    1_000_000_000..=9_999_999_999 => t * 1000,
+                    1_000_000_000_000..=9_999_999_999_999 => t,
+                    1_000_000_000_000_000..=9_999_999_999_999_999 => t / 1000,
+                    1_000_000_000_000_000_000..=i64::MAX => t / 1_000_000,
+                    _ => 0,
+                };
+            }
+        }
+    }
+    0
 }
 
 impl BulkExecutor {
@@ -112,10 +160,15 @@ impl BulkExecutor {
         snap.equity_usd = equity;
         snap.available_margin_usd = avail;
         for p in positions {
-            let Some(sym) = p.get("symbol").and_then(Value::as_str) else {
-                continue;
-            };
-            let sz = value_to_f64(p.get("size")).unwrap_or(0.0);
+            let sym = p
+                .get("symbol")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("malformed BULK position entry (missing symbol): {p}"))?;
+            let sz = value_to_f64(p.get("size"))
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| anyhow!("malformed BULK position entry (missing/invalid size) for {sym}: {p}"))?;
             if sz.abs() > 1e-12 {
                 *snap.positions.entry(normalize_symbol(sym)).or_insert(0.0) += sz;
             }
@@ -185,6 +238,7 @@ impl BulkExecutor {
             } else {
                 OrderStatus::Resting
             };
+            let (fee_usd, fee_status) = parse_fee_fields(o, &["fee", "takerFee", "makerFee"]);
             return Some(OrderAck {
                 client_order_id: req.client_order_id.clone(),
                 exchange_order_id: oid.to_string(),
@@ -194,7 +248,8 @@ impl BulkExecutor {
                 status,
                 filled_qty,
                 avg_fill_px,
-                fee_usd: 0.0,
+                fee_usd,
+                fee_status,
                 reason: None,
                 ts_ms: now_ms,
             });
@@ -251,7 +306,7 @@ impl BulkExecutor {
                     .or_else(|| o.get("px")),
             )
             .unwrap_or(0.0);
-            let fee_usd = value_to_f64(o.get("fee")).map(f64::abs).unwrap_or(0.0);
+            let (fee_usd, fee_status) = parse_fee_fields(o, &["fee", "takerFee", "makerFee"]);
             let status_raw = o
                 .get("status")
                 .and_then(Value::as_str)
@@ -306,6 +361,7 @@ impl BulkExecutor {
                 filled_qty,
                 avg_fill_px,
                 fee_usd,
+                fee_status,
                 reason,
                 ts_ms: now_ms,
             });
@@ -323,6 +379,8 @@ impl BulkExecutor {
         let mut total_qty = 0.0;
         let mut total_notional = 0.0;
         let mut total_fee = 0.0;
+        let mut any_fee_missing = false;
+        let mut any_fee_reported = false;
         let mut side = Side::Buy;
         let mut matched = false;
         let mut seen = std::collections::HashSet::new();
@@ -352,6 +410,8 @@ impl BulkExecutor {
             matched = true;
             if let Some(is_buy) = f.get("isBuy").and_then(Value::as_bool) {
                 side = if is_buy { Side::Buy } else { Side::Sell };
+            } else if let Some(s) = f.get("side").and_then(Value::as_str) {
+                side = if s.eq_ignore_ascii_case("sell") { Side::Sell } else { Side::Buy };
             }
             let sz = value_to_f64(
                 f.get("amount")
@@ -361,15 +421,18 @@ impl BulkExecutor {
             .map(f64::abs)
             .unwrap_or(0.0);
             let px = value_to_f64(f.get("price").or_else(|| f.get("px"))).unwrap_or(0.0);
-            let fee = if is_maker_match {
-                value_to_f64(f.get("makerFee").or_else(|| f.get("fee")))
+            let (fee, f_status) = if is_maker_match {
+                parse_fee_fields(f, &["makerFee", "fee"])
             } else if is_taker_match {
-                value_to_f64(f.get("takerFee").or_else(|| f.get("fee")))
+                parse_fee_fields(f, &["takerFee", "fee"])
             } else {
-                value_to_f64(f.get("fee"))
+                parse_fee_fields(f, &["fee", "takerFee", "makerFee"])
+            };
+            match f_status {
+                FeeStatus::Missing => any_fee_missing = true,
+                FeeStatus::Reported => any_fee_reported = true,
+                FeeStatus::ConfirmedZero => {}
             }
-            .map(f64::abs)
-            .unwrap_or(0.0);
             total_qty += sz;
             total_notional += sz * px;
             total_fee += fee;
@@ -383,13 +446,21 @@ impl BulkExecutor {
         } else {
             0.0
         };
-        let status = if req.expected_qty > 0.0 && total_qty >= req.expected_qty * 0.999 {
+        let status = if req.expected_qty > 0.0 && total_qty >= req.expected_qty - 1e-9 {
             OrderStatus::Filled
         } else if total_qty > 1e-12 {
-            // Order is not in openOrders, so partial fill + remainder cancelled is terminal Cancelled
-            OrderStatus::Cancelled
+            // `fills` alone cannot prove the resting remainder was cancelled (e.g. if `fullAccount` failed);
+            // return PartiallyFilled so the engine keeps tracking the remainder until terminal confirmation.
+            OrderStatus::PartiallyFilled
         } else {
             OrderStatus::Unknown
+        };
+        let fee_status = if any_fee_missing {
+            FeeStatus::Missing
+        } else if any_fee_reported || total_fee > 1e-12 {
+            FeeStatus::Reported
+        } else {
+            FeeStatus::ConfirmedZero
         };
         Some(OrderAck {
             client_order_id: req.client_order_id.clone(),
@@ -401,9 +472,135 @@ impl BulkExecutor {
             filled_qty: total_qty,
             avg_fill_px,
             fee_usd: total_fee,
+            fee_status,
             reason: None,
             ts_ms: now_ms,
         })
+    }
+
+    /// Parses BULK `POST /api/v1/account` (`type: "fills"`) into deduplicated `ExecutionFill` records,
+    /// explicitly distinguishing missing fees from confirmed zero fees and separating exchange execution
+    /// timestamps (`executed_ts_ms`) from local backfill timestamps (`backfilled_ts_ms`).
+    #[allow(dead_code)]
+    pub fn parse_execution_fills(
+        raw: &Value,
+        filter_symbol: Option<&str>,
+        backfilled_ts_ms: i64,
+    ) -> Vec<ExecutionFill> {
+        let Some(list) = raw
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| raw.as_array())
+        else {
+            return Vec::new();
+        };
+        let mut out: Vec<ExecutionFill> = Vec::new();
+        let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for f in list {
+            let Some(sym_raw) = f.get("symbol").and_then(Value::as_str) else {
+                continue;
+            };
+            let sym = normalize_symbol(sym_raw);
+            if let Some(target) = filter_symbol {
+                if sym != target {
+                    continue;
+                }
+            }
+            let Some(fid) = fill_id(f) else {
+                continue;
+            };
+            let qty = value_to_f64(
+                f.get("amount")
+                    .or_else(|| f.get("size"))
+                    .or_else(|| f.get("sz")),
+            )
+            .map(f64::abs)
+            .unwrap_or(0.0);
+            let price = value_to_f64(f.get("price").or_else(|| f.get("px"))).unwrap_or(0.0);
+            if !qty.is_finite() || qty <= 0.0 || !price.is_finite() || price <= 0.0 {
+                continue;
+            }
+            let side = if let Some(is_buy) = f.get("isBuy").and_then(Value::as_bool) {
+                if is_buy { Side::Buy } else { Side::Sell }
+            } else if let Some(s) = f.get("side").and_then(Value::as_str) {
+                if s.eq_ignore_ascii_case("sell") { Side::Sell } else { Side::Buy }
+            } else {
+                continue;
+            };
+            let oid = match f.get("isMaker").and_then(Value::as_bool) {
+                Some(true) => f
+                    .get("orderIdMaker")
+                    .or_else(|| f.get("orderId"))
+                    .or_else(|| f.get("oid"))
+                    .or_else(|| f.get("orderIdTaker")),
+                Some(false) => f
+                    .get("orderIdTaker")
+                    .or_else(|| f.get("orderId"))
+                    .or_else(|| f.get("oid"))
+                    .or_else(|| f.get("orderIdMaker")),
+                None => {
+                    if let Some(direct) = f.get("orderId").or_else(|| f.get("oid")) {
+                        Some(direct)
+                    } else {
+                        let maker_oid = f.get("orderIdMaker").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+                        let taker_oid = f.get("orderIdTaker").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+                        match (maker_oid, taker_oid) {
+                            (Some(_), None) => f.get("orderIdMaker"),
+                            (None, Some(_)) => f.get("orderIdTaker"),
+                            // Both present without `isMaker`: do not arbitrarily guess taker over maker
+                            _ => None,
+                        }
+                    }
+                }
+            }
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+            let fee_keys: &[&str] = if f.get("isMaker").and_then(Value::as_bool) == Some(true) {
+                &["makerFee", "fee"]
+            } else if f.get("isMaker").and_then(Value::as_bool) == Some(false) {
+                &["takerFee", "fee"]
+            } else {
+                &["fee", "takerFee", "makerFee"]
+            };
+            let (fee_val, fee_status) = parse_fee_fields(f, fee_keys);
+            let fee_usd = match fee_status {
+                FeeStatus::Missing => None,
+                FeeStatus::ConfirmedZero | FeeStatus::Reported => Some(fee_val),
+            };
+            let candidate = ExecutionFill {
+                fill_id: fid.clone(),
+                venue: Venue::Bulk,
+                symbol: sym,
+                order_id: oid,
+                side,
+                qty,
+                price,
+                fee_usd,
+                fee_status,
+                executed_ts_ms: parse_ts_ms(f),
+                backfilled_ts_ms,
+            };
+            if let Some(&idx) = by_id.get(&fid) {
+                // Merge richer fee/order_id/timestamp information instead of letting an earlier
+                // Missing-fee duplicate suppress a later Reported-fee row on the same page!
+                let existing = &mut out[idx];
+                if existing.order_id.is_empty() && !candidate.order_id.is_empty() {
+                    existing.order_id = candidate.order_id;
+                }
+                if existing.executed_ts_ms <= 0 && candidate.executed_ts_ms > 0 {
+                    existing.executed_ts_ms = candidate.executed_ts_ms;
+                }
+                if existing.fee_status == FeeStatus::Missing && candidate.fee_status != FeeStatus::Missing {
+                    existing.fee_status = candidate.fee_status;
+                    existing.fee_usd = candidate.fee_usd;
+                }
+            } else {
+                by_id.insert(fid, out.len());
+                out.push(candidate);
+            }
+        }
+        out
     }
 
     async fn post_account_query(&self, payload: Value) -> Result<Value> {
@@ -476,6 +673,7 @@ impl BulkExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::ConfirmedZero,
                 reason: Some(format!("http {http_code}: {body}")),
                 ts_ms: now_ms,
             };
@@ -510,6 +708,7 @@ impl BulkExecutor {
                     filled_qty: 0.0,
                     avg_fill_px: 0.0,
                     fee_usd: 0.0,
+                    fee_status: FeeStatus::ConfirmedZero,
                     reason: Some(format!("bulk_order_rejected: {body}")),
                     ts_ms: now_ms,
                 };
@@ -524,6 +723,7 @@ impl BulkExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::Missing,
                 reason: Some(format!("missing_oid: {body}")),
                 ts_ms: now_ms,
             };
@@ -531,14 +731,20 @@ impl BulkExecutor {
 
         // Aggregate across ALL entries in `/response/data/statuses` (an IOC order sweeping multiple
         // maker levels returns multiple `filled` entries in `statuses[]`).
+        // Carefully separates full-aggregate summary rows from component fill rows so quantity is
+        // never doubled (CL 6.19 -> 12.38 bug) AND component fees are preserved if summary omits fee.
         let statuses_arr = body
             .pointer("/response/data/statuses")
             .and_then(Value::as_array);
-        let (status_tag, status_inner, filled_qty, avg_px, fee_usd) =
+        let (status_tag, status_inner, filled_qty, avg_px, fee_usd, fee_status) =
             if let Some(arr) = statuses_arr.filter(|a| a.len() > 1) {
                 let mut sum_qty = 0.0;
                 let mut sum_notional = 0.0;
                 let mut sum_fee = 0.0;
+                let mut comp_any_fee_missing = false;
+                let mut comp_any_fee_reported = false;
+                let mut comp_count = 0usize;
+                let mut full_summary: Option<(f64, f64, f64, FeeStatus, String, &Value)> = None;
                 let mut last_tag = String::new();
                 let mut last_inner = body;
                 let mut has_resting = false;
@@ -577,54 +783,95 @@ impl BulkExecutor {
                             .or_else(|| v.get("px")),
                     )
                     .unwrap_or(req.price);
-                    let f = value_to_f64(v.get("fee").or_else(|| v.get("takerFee")))
-                        .map(f64::abs)
-                        .unwrap_or(0.0);
+                    let (f, f_st) = parse_fee_fields(v, &["fee", "takerFee", "makerFee"]);
                     if let Some(id) = fill_id(v) {
-                        if !seen.insert(id) { continue; }
+                        if !seen.insert(id) {
+                            continue;
+                        }
                     }
-                    // A complete aggregate and its component fills can coexist.
-                    // Prefer a single full execution, including its fee and VWAP.
                     if req.qty > 0.0 && (q - req.qty).abs() <= 1e-12 {
-                        sum_qty = q;
-                        sum_notional = q * px;
-                        sum_fee = f;
+                        let take_new = match full_summary {
+                            None => true,
+                            Some((_, _, _, prev_st, _, _)) => {
+                                prev_st == FeeStatus::Missing && f_st != FeeStatus::Missing
+                            }
+                        };
+                        if take_new {
+                            full_summary = Some((q, px, f, f_st, tag.clone(), v));
+                        }
                         last_tag = tag;
                         last_inner = v;
-                        break;
+                        continue;
                     }
-                    sum_qty += q;
-                    sum_notional += q * px;
-                    sum_fee += f;
+                    if q > 1e-12 {
+                        comp_count += 1;
+                        match f_st {
+                            FeeStatus::Missing => comp_any_fee_missing = true,
+                            FeeStatus::Reported => comp_any_fee_reported = true,
+                            FeeStatus::ConfirmedZero => {}
+                        }
+                        sum_qty += q;
+                        sum_notional += q * px;
+                        sum_fee += f;
+                    }
                     last_tag = tag;
                     last_inner = v;
                 }
-                let vwap = if sum_qty > 1e-12 {
-                    sum_notional / sum_qty
-                } else {
-                    req.price
-                };
-                // BULK may return both per-fill and cumulative summary entries in `statuses[]`
-                // (e.g. two 6.19 entries for a 6.19 order); never report filled_qty > req.qty.
-                let clamped_qty = if req.qty > 0.0 {
-                    sum_qty.min(req.qty)
-                } else {
-                    sum_qty
-                };
-                let agg_tag = if clamped_qty >= req.qty - 1e-9 && req.qty > 0.0 {
-                    "filled".to_string()
-                } else if has_resting {
-                    "resting".to_string()
-                } else if has_cancelled {
-                    "cancelled".to_string()
-                } else if has_rejected && clamped_qty <= 1e-12 {
-                    "rejected".to_string()
-                } else if clamped_qty > 1e-12 {
-                    "partiallyfilled".to_string()
-                } else {
-                    last_tag
-                };
-                (agg_tag, last_inner, clamped_qty, vwap, sum_fee)
+                let (final_qty, final_vwap, final_fee, final_fee_status, final_tag, final_inner) =
+                    if let Some((fq, fpx, ffee, ffst, ftag, finner)) = full_summary {
+                        // Prefer component fees ONLY if components cover 100% of `fq` with zero missing fees.
+                        let components_cover_full = comp_count > 0
+                            && !comp_any_fee_missing
+                            && (sum_qty - fq).abs() <= 1e-6;
+                        let (use_fee, use_st) = if ffst != FeeStatus::Missing {
+                            (ffee, ffst)
+                        } else if components_cover_full {
+                            let st = if comp_any_fee_reported || sum_fee > 1e-12 {
+                                FeeStatus::Reported
+                            } else {
+                                FeeStatus::ConfirmedZero
+                            };
+                            (sum_fee, st)
+                        } else {
+                            (0.0, FeeStatus::Missing)
+                        };
+                        (fq, fpx, use_fee, use_st, ftag, finner)
+                    } else {
+                        let vwap = if sum_qty > 1e-12 {
+                            sum_notional / sum_qty
+                        } else {
+                            req.price
+                        };
+                        let clamped_qty = if req.qty > 0.0 {
+                            sum_qty.min(req.qty)
+                        } else {
+                            sum_qty
+                        };
+                        let agg_tag = if clamped_qty >= req.qty - 1e-9 && req.qty > 0.0 {
+                            "filled".to_string()
+                        } else if has_resting {
+                            "resting".to_string()
+                        } else if has_cancelled {
+                            "cancelled".to_string()
+                        } else if has_rejected && clamped_qty <= 1e-12 {
+                            "rejected".to_string()
+                        } else if clamped_qty > 1e-12 {
+                            "partiallyfilled".to_string()
+                        } else {
+                            last_tag
+                        };
+                        let fst = if comp_count == 0 {
+                            FeeStatus::ConfirmedZero
+                        } else if comp_any_fee_missing {
+                            FeeStatus::Missing
+                        } else if comp_any_fee_reported || sum_fee > 1e-12 {
+                            FeeStatus::Reported
+                        } else {
+                            FeeStatus::ConfirmedZero
+                        };
+                        (clamped_qty, vwap, sum_fee, fst, agg_tag, last_inner)
+                    };
+                (final_tag, final_inner, final_qty, final_vwap, final_fee, final_fee_status)
             } else {
                 let status_obj = body
                     .pointer("/response/data/statuses/0")
@@ -655,15 +902,21 @@ impl BulkExecutor {
                         .or_else(|| body.get("avgPrice")),
                 )
                 .unwrap_or(req.price);
-                let fee = value_to_f64(
-                    inner
-                        .get("fee")
-                        .or_else(|| inner.get("takerFee"))
-                        .or_else(|| body.get("fee")),
-                )
-                .map(f64::abs)
-                .unwrap_or(0.0);
-                (tag, inner, fq, px, fee)
+                let (fee, mut fst) = parse_fee_fields(inner, &["fee", "takerFee", "makerFee"]);
+                let (fee, fst) = if fst == FeeStatus::Missing {
+                    let (bf, bfst) = parse_fee_fields(body, &["fee", "takerFee", "makerFee"]);
+                    if bfst != FeeStatus::Missing {
+                        (bf, bfst)
+                    } else {
+                        if fq <= 1e-12 {
+                            fst = FeeStatus::ConfirmedZero;
+                        }
+                        (fee, fst)
+                    }
+                } else {
+                    (fee, fst)
+                };
+                (tag, inner, fq, px, fee, fst)
             };
 
         let is_fully_filled = req.qty > 0.0 && filled_qty >= req.qty - 1e-9;
@@ -735,6 +988,7 @@ impl BulkExecutor {
             filled_qty,
             avg_fill_px: avg_px,
             fee_usd,
+            fee_status,
             reason,
             ts_ms: now_ms,
         }
@@ -742,6 +996,7 @@ impl BulkExecutor {
     /// Parses BULK `POST /api/v1/order` cancel response.
     /// On BULK, cancelling a partially-filled resting order returns `statuses[0] = {"partiallyFilled": {totalSz, avgPx, oid}}`
     /// and immediately removes the resting remainder from the book (subsequent cancels return `cancelOneRejected: order not found`).
+    /// NEVER confirms cancel on `not found` or missing `statuses[0]`!
     pub fn parse_cancel_order_response(http_ok: bool, http_code: u16, body: &Value) -> CancelAck {
         let top_ok = http_ok
             && body.get("error").is_none()
@@ -768,7 +1023,9 @@ impl BulkExecutor {
                 }
                 Some("filled") => (true, Some(OrderStatus::Filled)),
                 Some(_) => (false, None),
-                None => (true, Some(OrderStatus::Cancelled)),
+                // Missing status entry (e.g. empty statuses[] or plain message="order not found")
+                // MUST NEVER be treated as a confirmed cancellation!
+                None => (false, None),
             }
         };
         let cum_filled_qty = value_to_f64(
@@ -790,8 +1047,13 @@ impl BulkExecutor {
                 .or_else(|| body.get("vwap"))
                 .or_else(|| body.get("avgPx")),
         );
-        let cum_fee_usd = value_to_f64(status_inner.get("fee").or_else(|| body.get("fee")))
-            .map(f64::abs);
+        let (cum_fee_val, fee_status) = parse_fee_fields(status_inner, &["fee", "takerFee", "makerFee"]);
+        let (cum_fee_val, fee_status) = if fee_status == FeeStatus::Missing {
+            parse_fee_fields(body, &["fee", "takerFee", "makerFee"])
+        } else {
+            (cum_fee_val, fee_status)
+        };
+        let cum_fee_usd = (fee_status != FeeStatus::Missing).then_some(cum_fee_val);
         // A fill racing cancellation must be looked up before detaching the maker.
         let ok = ok && match status_tag.as_deref() {
             Some("filled" | "partiallyfilled" | "partially_filled") =>
@@ -804,6 +1066,7 @@ impl BulkExecutor {
             cum_filled_qty,
             avg_fill_px,
             cum_fee_usd,
+            fee_status,
             reason: if ok {
                 None
             } else {
@@ -836,6 +1099,7 @@ impl VenueExecutor for BulkExecutor {
                     filled_qty: 0.0,
                     avg_fill_px: 0.0,
                     fee_usd: 0.0,
+                    fee_status: FeeStatus::Missing,
                     reason: Some(format!("transport_error: {e}")),
                     ts_ms: now_ms,
                 });
@@ -924,7 +1188,27 @@ impl VenueExecutor for BulkExecutor {
             }))
             .await
         {
-            if let Some(ack) = Self::parse_order_from_history(req, &hist_raw, now_ms) {
+            if let Some(mut ack) = Self::parse_order_from_history(req, &hist_raw, now_ms) {
+                // BULK orderHistory often omits fee; enrich from fills when filled_qty > 0 and fee is Missing.
+                if ack.filled_qty > 1e-12 && ack.fee_status == FeeStatus::Missing {
+                    if let Ok(fills_raw) = self
+                        .post_account_query(json!({
+                            "type": "fills",
+                            "user": self.account_pubkey,
+                            "limit": 100,
+                        }))
+                        .await
+                    {
+                        if let Some(fack) = Self::parse_order_from_fills(req, &fills_raw, now_ms) {
+                            if fack.fee_status != FeeStatus::Missing
+                                && (fack.filled_qty - ack.filled_qty).abs() <= 1e-6
+                            {
+                                ack.fee_usd = fack.fee_usd;
+                                ack.fee_status = fack.fee_status;
+                            }
+                        }
+                    }
+                }
                 return Ok(ack);
             }
         }
@@ -953,6 +1237,7 @@ impl VenueExecutor for BulkExecutor {
             filled_qty: 0.0,
             avg_fill_px: 0.0,
             fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             reason: Some("bulk_order_not_found_in_open_history_or_fills".into()),
             ts_ms: now_ms,
         })
@@ -963,6 +1248,10 @@ impl VenueExecutor for BulkExecutor {
         super::funding::parse(Venue::Bulk, &rows, since_ms)
     }
 
+    async fn execution_fills_history(&self, since_ms: i64) -> Result<Vec<ExecutionFill>> {
+        Self::fetch_execution_fills_pages(&self.http, &self.rest_url, &self.account_pubkey, since_ms, 25).await
+    }
+
     async fn query_account_snapshot(&self) -> Result<VenueSnapshot> {
         let raw = self
             .post_account_query(json!({
@@ -971,6 +1260,103 @@ impl VenueExecutor for BulkExecutor {
             }))
             .await?;
         Self::parse_full_account_snapshot(&raw)
+    }
+}
+
+impl BulkExecutor {
+    /// Paginates BULK `/api/v1/account` (`type: "fills"`) up to `max_pages` without silent truncation:
+    /// - Merges duplicate `fill_id`s across pages (upgrading `Missing -> Reported/ConfirmedZero`).
+    /// - Fails loudly on missing cursor, repeated cursor loop, or exceeding `max_pages` while
+    ///   still inside `[since_ms - 300_000, now]` so the caller retains its watermark and alerts!
+    pub async fn fetch_execution_fills_pages(
+        http: &Client,
+        rest_url: &str,
+        account_pubkey: &str,
+        since_ms: i64,
+        max_pages: usize,
+    ) -> Result<Vec<ExecutionFill>> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cutoff_ms = since_ms.saturating_sub(300_000);
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut out: Vec<ExecutionFill> = Vec::new();
+        let url = format!("{}/api/v1/account", rest_url.trim_end_matches('/'));
+
+        for _ in 0..max_pages {
+            let mut req = json!({
+                "type": "fills",
+                "user": account_pubkey,
+                "limit": 100,
+            });
+            if let Some(ref c) = cursor {
+                req["cursor"] = Value::String(c.clone());
+            }
+            let resp = http
+                .post(&url)
+                .json(&req)
+                .send()
+                .await
+                .context("POST bulk /api/v1/account fills")?;
+            let sc = resp.status();
+            ensure!(
+                sc.is_success(),
+                "BULK /api/v1/account fills HTTP {}",
+                sc.as_u16()
+            );
+            let raw: Value = resp.json().await.context("decode BULK fills JSON")?;
+            let page_fills = Self::parse_execution_fills(&raw, None, now_ms);
+            let mut oldest_ts: Option<i64> = None;
+            for f in page_fills {
+                if f.executed_ts_ms > 0 {
+                    oldest_ts = Some(oldest_ts.map_or(f.executed_ts_ms, |m| m.min(f.executed_ts_ms)));
+                }
+                if f.executed_ts_ms == 0 || f.executed_ts_ms >= since_ms {
+                    if let Some(&idx) = by_id.get(&f.fill_id) {
+                        let existing = &mut out[idx];
+                        if existing.order_id.is_empty() && !f.order_id.is_empty() {
+                            existing.order_id = f.order_id;
+                        }
+                        if existing.executed_ts_ms <= 0 && f.executed_ts_ms > 0 {
+                            existing.executed_ts_ms = f.executed_ts_ms;
+                        }
+                        if existing.fee_status == FeeStatus::Missing && f.fee_status != FeeStatus::Missing {
+                            existing.fee_status = f.fee_status;
+                            existing.fee_usd = f.fee_usd;
+                        }
+                    } else {
+                        by_id.insert(f.fill_id.clone(), out.len());
+                        out.push(f);
+                    }
+                }
+            }
+            let has_more = raw
+                .pointer("/page/hasMore")
+                .or_else(|| raw.get("hasMore"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let reached_cutoff = oldest_ts.is_some_and(|t| t <= cutoff_ms);
+            if !has_more || reached_cutoff {
+                return Ok(out);
+            }
+            let next_cursor = raw
+                .pointer("/page/nextCursor")
+                .or_else(|| raw.get("nextCursor"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| anyhow!("BULK fills pagination truncated: hasMore=true but missing nextCursor"))?;
+            if !seen_cursors.insert(next_cursor.clone()) {
+                return Err(anyhow!(
+                    "BULK fills pagination cursor loop detected (cursor={next_cursor})"
+                ));
+            }
+            cursor = Some(next_cursor);
+        }
+        Err(anyhow!(
+            "BULK fills pagination exceeded max_pages={max_pages} before reaching cutoff_ms={cutoff_ms}"
+        ))
     }
 }
 

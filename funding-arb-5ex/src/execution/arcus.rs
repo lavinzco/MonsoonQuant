@@ -1,7 +1,7 @@
 use crate::execution::VenueExecutor;
 use crate::types::{
-    CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
-    Venue, VenueSnapshot,
+    CancelAck, CancelRequest, FeeStatus, OrderAck, OrderQuery, OrderRequest, OrderStatus,
+    OrderType, Side, Venue, VenueSnapshot,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -93,6 +93,72 @@ impl ArcusExecutor {
         let sig = self.signing_key.sign(msg.as_bytes());
         B64.encode(sig.to_bytes())
     }
+
+    /// Strictly parses ARCUS `DELETE /v1/orders/{id}` response:
+    /// - Rejects HTTP 200 business errors (`error`, non-zero `code`, `success: false`).
+    /// - Accepts ONLY an explicit terminal-status whitelist (`cancelled`/`canceled`/`expired` or
+    ///   `filled` WITH positive finite `filledQuantity`); non-terminal statuses like `pending_cancel`
+    ///   or `open` are NEVER confirmed even when `success: true` is present!
+    pub fn parse_cancel_response(http_ok: bool, http_code: u16, body: &Value) -> CancelAck {
+        let has_err = body.get("error").is_some_and(|v| !v.is_null())
+            || body.get("success") == Some(&Value::Bool(false))
+            || body
+                .get("code")
+                .and_then(|c| {
+                    c.as_i64()
+                        .map(|n| n != 0 && n != 200)
+                        .or_else(|| c.as_str().map(|s| !s.is_empty() && s != "0" && s != "200"))
+                })
+                .unwrap_or(false);
+        let status_s = body
+            .get("status")
+            .or_else(|| body.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let cum_filled_qty = body
+            .get("filledQuantity")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .map(f64::abs);
+        let explicit_terminal = match status_s.as_str() {
+            "cancelled" | "canceled" | "expired" => Some(OrderStatus::Cancelled),
+            "filled" => {
+                if cum_filled_qty.is_some_and(|q| q > 0.0 && q.is_finite()) {
+                    Some(OrderStatus::Filled)
+                } else {
+                    None
+                }
+            }
+            "" => {
+                if body.get("cancelled") == Some(&Value::Bool(true)) {
+                    Some(OrderStatus::Cancelled)
+                } else {
+                    None
+                }
+            }
+            // Any non-empty non-terminal status (`pending_cancel`, `open`, `partially_filled`, etc.)
+            _ => None,
+        };
+        let ok = http_ok && !has_err && explicit_terminal.is_some();
+        let (fee_val, fee_status) = FeeStatus::from_optional_fee(
+            body.get("fee")
+                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+        );
+        CancelAck {
+            confirmed_cancelled: ok,
+            terminal_status: if ok { explicit_terminal } else { None },
+            cum_filled_qty,
+            avg_fill_px: body.get("avgPrice").and_then(|v| v.as_f64()),
+            cum_fee_usd: (fee_status != FeeStatus::Missing).then_some(fee_val),
+            fee_status,
+            reason: if ok {
+                None
+            } else {
+                Some(format!("arcus_cancel_http={} body={}", http_code, body))
+            },
+        }
+    }
 }
 
 #[async_trait]
@@ -132,6 +198,7 @@ impl VenueExecutor for ArcusExecutor {
                     filled_qty: 0.0,
                     avg_fill_px: 0.0,
                     fee_usd: 0.0,
+                    fee_status: FeeStatus::Missing,
                     reason: Some(format!("transport_error: {e}")),
                     ts_ms: now_ms,
                 });
@@ -151,6 +218,7 @@ impl VenueExecutor for ArcusExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::ConfirmedZero,
                 reason: Some(format!("http {}: {}", sc.as_u16(), val)),
                 ts_ms: now_ms,
             });
@@ -173,6 +241,7 @@ impl VenueExecutor for ArcusExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::Missing,
                 reason: Some(format!("missing_order_id: {val}")),
                 ts_ms: now_ms,
             });
@@ -186,7 +255,7 @@ impl VenueExecutor for ArcusExecutor {
             .get("avgPrice")
             .and_then(|v| v.as_f64())
             .unwrap_or(req.price);
-        let fee_usd = val.get("fee").and_then(|v| v.as_f64()).unwrap_or(0.0).abs();
+        let (fee_usd, fee_status) = FeeStatus::from_optional_fee(val.get("fee").and_then(|v| v.as_f64()));
         let status = if filled_qty >= req.qty * 0.999 {
             OrderStatus::Filled
         } else if filled_qty > 0.0 {
@@ -207,6 +276,7 @@ impl VenueExecutor for ArcusExecutor {
             filled_qty,
             avg_fill_px: avg_px,
             fee_usd,
+            fee_status,
             reason: None,
             ts_ms: now_ms,
         })
@@ -227,23 +297,11 @@ impl VenueExecutor for ArcusExecutor {
             .await?;
         let sc = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
-        let ok = sc.is_success();
-        Ok(CancelAck {
-            confirmed_cancelled: ok,
-            terminal_status: if ok {
-                Some(OrderStatus::Cancelled)
-            } else {
-                None
-            },
-            cum_filled_qty: body.get("filledQuantity").and_then(|v| v.as_f64()),
-            avg_fill_px: body.get("avgPrice").and_then(|v| v.as_f64()),
-            cum_fee_usd: body.get("fee").and_then(|v| v.as_f64()).map(f64::abs),
-            reason: if ok {
-                None
-            } else {
-                Some(format!("arcus_cancel_http={} body={}", sc.as_u16(), body))
-            },
-        })
+        Ok(Self::parse_cancel_response(
+            sc.is_success(),
+            sc.as_u16(),
+            &body,
+        ))
     }
 
     async fn query_order(&self, req: &OrderQuery) -> Result<OrderAck> {
@@ -270,6 +328,7 @@ impl VenueExecutor for ArcusExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::Missing,
                 reason: Some(format!("query_http_{}", resp.status().as_u16())),
                 ts_ms: now_ms,
             });
@@ -280,7 +339,7 @@ impl VenueExecutor for ArcusExecutor {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         let avg_px = val.get("avgPrice").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let fee = val.get("fee").and_then(|v| v.as_f64()).unwrap_or(0.0).abs();
+        let (fee, fee_status) = FeeStatus::from_optional_fee(val.get("fee").and_then(|v| v.as_f64()));
         let st = match val
             .get("status")
             .and_then(|v| v.as_str())
@@ -305,6 +364,7 @@ impl VenueExecutor for ArcusExecutor {
             filled_qty: filled,
             avg_fill_px: avg_px,
             fee_usd: fee,
+            fee_status,
             reason: None,
             ts_ms: now_ms,
         })

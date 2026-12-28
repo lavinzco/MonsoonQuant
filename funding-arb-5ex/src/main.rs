@@ -184,6 +184,9 @@ async fn main() -> Result<()> {
 
     // Dedicated bounded workers keep account HTTP latency out of the execution loop.
     let (funding_tx, mut funding_rx) = tokio::sync::mpsc::channel(8);
+    let (fills_tx, mut fills_rx) = tokio::sync::mpsc::channel(8);
+    let mut fill_watermarks: std::collections::HashMap<types::Venue, std::sync::Arc<std::sync::atomic::AtomicI64>> =
+        std::collections::HashMap::new();
     if live_mode {
         for (venue, ex) in engine.router.funding_sources() {
             let tx = funding_tx.clone();
@@ -197,8 +200,36 @@ async fn main() -> Result<()> {
                 }
             });
         }
+        for (venue, ex) in engine.router.fill_history_sources() {
+            let init_wm = engine
+                .ledger
+                .load_fill_watermark_ms(venue)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() - 86_400_000);
+            let wm_atomic = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(init_wm));
+            fill_watermarks.insert(venue, wm_atomic.clone());
+            let tx = fills_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    let wm = wm_atomic.load(std::sync::atomic::Ordering::SeqCst);
+                    let since = wm.saturating_sub(300_000).max(0);
+                    let batch = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        ex.execution_fills_history(since),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("execution fills timeout")));
+                    if tx.send((venue, batch)).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            });
+        }
     }
     drop(funding_tx);
+    drop(fills_tx);
     let mut eval_interval =
         tokio::time::interval(Duration::from_millis(cfg.strategy.eval_interval_ms));
     let deadline = if cli.duration_secs > 0 {
@@ -258,6 +289,7 @@ async fn main() -> Result<()> {
                                     symbol: symbol.clone(),
                                     amount_usd: *amount_usd,
                                     ts_ms: *ts_ms,
+                                    recorded_ms: Some(now_ms),
                                 }) {
                                     warn!(
                                         settlement_id = %settlement_id,
@@ -271,8 +303,25 @@ async fn main() -> Result<()> {
                                     );
                                 }
                             }
-                        } else if let Some(disconnected_venue) = market.apply_event(wev) {
-                            engine.on_venue_disconnect(Some(disconnected_venue), "venue_feed_down", now_ms).await;
+                        } else {
+                            let sym_invalidation = match &wev {
+                                marketdata::WireEvent::FeedStatus {
+                                    venue,
+                                    connected: true,
+                                    symbol: Some(sym),
+                                    reason,
+                                    ..
+                                } if !sym.trim().is_empty() => types::Venue::from_str_opt(venue)
+                                    .map(|v| (v, sym.trim().to_string(), reason.clone())),
+                                _ => None,
+                            };
+                            if let Some(disconnected_venue) = market.apply_event(wev) {
+                                engine.on_venue_disconnect(Some(disconnected_venue), "venue_feed_down", now_ms).await;
+                            } else if let Some((inv_venue, inv_sym, inv_reason)) = sym_invalidation {
+                                engine
+                                    .on_symbol_book_invalidated(inv_venue, &inv_sym, &inv_reason, &market, now_ms)
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -306,6 +355,54 @@ async fn main() -> Result<()> {
                         let _ = engine.ledger.record_risk_event(
                             now,
                             "FUNDING_HISTORY_ERROR",
+                            &format!("venue={venue} err={err}"),
+                        );
+                    }
+                }
+            }
+            Some((venue, batch)) = fills_rx.recv() => {
+                let now = chrono::Utc::now().timestamp_millis();
+                match batch {
+                    Ok(rows) => {
+                        let max_ts = rows
+                            .iter()
+                            .map(|f| f.executed_ts_ms)
+                            .filter(|t| *t > 0)
+                            .max()
+                            .unwrap_or(now);
+                        match engine.ingest_execution_fills(venue, rows, now) {
+                            Ok(report) => {
+                                if let Some(wm) = fill_watermarks.get(&venue) {
+                                    wm.fetch_max(max_ts, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                let _ = engine.ledger.save_fill_watermark_ms(venue, max_ts);
+                                if report.order_fees_backfilled > 0 || report.conflicts > 0 {
+                                    info!(
+                                        %venue,
+                                        inserted = report.inserted,
+                                        fee_upgraded = report.fee_upgraded,
+                                        order_fees_backfilled = report.order_fees_backfilled,
+                                        fee_delta_usd = report.fee_delta_usd,
+                                        conflicts = report.conflicts,
+                                        "execution fills reconciliation batch processed"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                warn!(%venue, %err, "execution fills reconciliation batch failed — retaining watermark for retry");
+                                let _ = engine.ledger.record_risk_event(
+                                    now,
+                                    "EXECUTION_FILLS_ERROR",
+                                    &format!("venue={venue} err={err}"),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%venue, %err, "execution fills history fetch failed or truncated — retaining watermark for retry");
+                        let _ = engine.ledger.record_risk_event(
+                            now,
+                            "EXECUTION_FILLS_GAP_OR_ERROR",
                             &format!("venue={venue} err={err}"),
                         );
                     }

@@ -179,6 +179,7 @@ impl Payment {
             venue,
             amount_usd: self.amount,
             ts_ms: self.ts_ms,
+            recorded_ms: Some(now),
         }))
     }
 }

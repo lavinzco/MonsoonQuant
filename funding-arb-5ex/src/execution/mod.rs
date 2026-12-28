@@ -4,13 +4,14 @@ pub mod entropy;
 pub mod funding;
 pub mod lighter;
 pub mod ondo;
+pub mod reconcile;
 pub mod risex;
 
 use crate::config::{Arb5Config, LiveCredentials};
 use crate::marketdata::MarketState;
 use crate::types::{
-    AssetCategory, CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus,
-    OrderType, TrackedOrder, Venue, VenueSnapshot,
+    AssetCategory, CancelAck, CancelRequest, ExecutionFill, FeeStatus, OrderAck, OrderQuery,
+    OrderRequest, OrderStatus, OrderType, TrackedOrder, Venue, VenueSnapshot,
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -74,6 +75,9 @@ pub trait VenueExecutor: Send + Sync {
     async fn query_account_snapshot(&self) -> Result<VenueSnapshot>;
     async fn funding_history(&self, _since_ms: i64) -> Result<Vec<funding::Payment>> {
         bail!("account funding unavailable")
+    }
+    async fn execution_fills_history(&self, _since_ms: i64) -> Result<Vec<ExecutionFill>> {
+        bail!("execution fills history unavailable")
     }
 }
 
@@ -335,6 +339,14 @@ impl ExecutionRouter {
             .map(|(&v, ex)| (v, ex.clone())).collect()
     }
 
+    pub fn fill_history_sources(&self) -> Vec<(Venue, Arc<dyn VenueExecutor>)> {
+        self.executors
+            .iter()
+            .filter(|(v, _)| matches!(**v, Venue::Bulk) && self.cfg.is_venue_enabled(**v))
+            .map(|(&v, ex)| (v, ex.clone()))
+            .collect()
+    }
+
     pub fn has_venue(&self, venue: Venue) -> bool {
         self.available_venues().contains(&venue)
     }
@@ -360,6 +372,7 @@ impl ExecutionRouter {
         if !self.live {
             let mut guard = self.paper.resting_orders.lock().unwrap();
             let removed = guard.remove(&req.exchange_order_id);
+            let (_, fee_status) = FeeStatus::from_optional_fee(removed.as_ref().map(|o| o.fee_usd));
             return Ok(CancelAck {
                 confirmed_cancelled: true,
                 terminal_status: Some(
@@ -372,6 +385,7 @@ impl ExecutionRouter {
                 cum_filled_qty: removed.as_ref().map(|o| o.filled_qty),
                 avg_fill_px: removed.as_ref().map(|o| o.avg_fill_px),
                 cum_fee_usd: removed.as_ref().map(|o| o.fee_usd),
+                fee_status,
                 reason: if removed.is_some() {
                     None
                 } else {
@@ -391,6 +405,7 @@ impl ExecutionRouter {
             let guard = self.paper.resting_orders.lock().unwrap();
             let now_ms = chrono::Utc::now().timestamp_millis();
             if let Some(o) = guard.get(&req.exchange_order_id) {
+                let (_, fee_status) = FeeStatus::from_optional_fee(Some(o.fee_usd));
                 return Ok(OrderAck {
                     client_order_id: o.req.client_order_id.clone(),
                     exchange_order_id: req.exchange_order_id.clone(),
@@ -401,6 +416,7 @@ impl ExecutionRouter {
                     filled_qty: o.filled_qty,
                     avg_fill_px: o.avg_fill_px,
                     fee_usd: o.fee_usd,
+                    fee_status,
                     reason: None,
                     ts_ms: now_ms,
                 });
@@ -415,6 +431,7 @@ impl ExecutionRouter {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::ConfirmedZero,
                 reason: Some("not_resting_in_paper".into()),
                 ts_ms: now_ms,
             });
@@ -529,6 +546,7 @@ impl ExecutionRouter {
                     filled_qty: 0.0,
                     avg_fill_px: 0.0,
                     fee_usd: 0.0,
+                    fee_status: FeeStatus::ConfirmedZero,
                     reason: Some("no_book".into()),
                     ts_ms: now_ms,
                 };
@@ -564,6 +582,7 @@ impl ExecutionRouter {
                         filled_qty: 0.0,
                         avg_fill_px: 0.0,
                         fee_usd: 0.0,
+                        fee_status: FeeStatus::ConfirmedZero,
                         reason: Some("alo_would_cross".into()),
                         ts_ms: now_ms,
                     };
@@ -571,6 +590,7 @@ impl ExecutionRouter {
                 let oid = format!("paper-mk-{}", &Uuid::new_v4().to_string()[..8]);
                 if self.paper.auto_fill_maker {
                     let fee_usd = (req.price * req.qty) * (maker_bps / 10_000.0);
+                    let (_, fee_status) = FeeStatus::from_optional_fee(Some(fee_usd));
                     OrderAck {
                         client_order_id: req.client_order_id.clone(),
                         exchange_order_id: oid,
@@ -581,6 +601,7 @@ impl ExecutionRouter {
                         filled_qty: req.qty,
                         avg_fill_px: req.price,
                         fee_usd,
+                        fee_status,
                         reason: None,
                         ts_ms: now_ms,
                     }
@@ -606,6 +627,7 @@ impl ExecutionRouter {
                         filled_qty: 0.0,
                         avg_fill_px: 0.0,
                         fee_usd: 0.0,
+                        fee_status: FeeStatus::ConfirmedZero,
                         reason: None,
                         ts_ms: now_ms,
                     }
@@ -619,6 +641,7 @@ impl ExecutionRouter {
                 } else {
                     0.0
                 };
+                let (_, fee_status) = FeeStatus::from_optional_fee(Some(fee_usd));
                 let status = if filled_qty >= req.qty - 1e-9 {
                     OrderStatus::Filled
                 } else if filled_qty > 0.0 {
@@ -637,6 +660,7 @@ impl ExecutionRouter {
                     filled_qty,
                     avg_fill_px: avg_px,
                     fee_usd,
+                    fee_status,
                     reason: if filled_qty < req.qty - 1e-9 {
                         Some("insufficient_depth_within_limit".into())
                     } else {

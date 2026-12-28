@@ -1,7 +1,7 @@
 use crate::execution::{normalize_symbol, VenueExecutor};
 use crate::types::{
-    CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
-    Venue, VenueSnapshot,
+    CancelAck, CancelRequest, FeeStatus, OrderAck, OrderQuery, OrderRequest, OrderStatus,
+    OrderType, Side, Venue, VenueSnapshot,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -305,6 +305,7 @@ pub fn parse_lighter_send_tx_ack(
             filled_qty: 0.0,
             avg_fill_px: 0.0,
             fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             reason: Some(format!("http_error: {body}")),
             ts_ms: now_ms,
         };
@@ -327,6 +328,7 @@ pub fn parse_lighter_send_tx_ack(
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::Missing,
                 reason: None,
                 ts_ms: now_ms,
             }
@@ -341,6 +343,7 @@ pub fn parse_lighter_send_tx_ack(
             filled_qty: 0.0,
             avg_fill_px: 0.0,
             fee_usd: 0.0,
+            fee_status: FeeStatus::ConfirmedZero,
             reason: Some(format!("lighter_code_{code}: {body}")),
             ts_ms: now_ms,
         },
@@ -354,6 +357,7 @@ pub fn parse_lighter_send_tx_ack(
             filled_qty: 0.0,
             avg_fill_px: 0.0,
             fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             reason: Some(format!("missing_code_in_response: {body}")),
             ts_ms: now_ms,
         },
@@ -481,6 +485,12 @@ pub fn parse_lighter_order_lookup(
         } else {
             req.exchange_order_id.clone()
         };
+        let (fee_usd, fee_status) = FeeStatus::from_optional_fee(
+            o.get("fee")
+                .or_else(|| o.get("taker_fee"))
+                .or_else(|| o.get("maker_fee"))
+                .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok())),
+        );
         return Some(OrderAck {
             client_order_id: req.client_order_id.clone(),
             exchange_order_id: resolved_oid,
@@ -490,7 +500,8 @@ pub fn parse_lighter_order_lookup(
             status,
             filled_qty: filled,
             avg_fill_px: avg_px,
-            fee_usd: 0.0,
+            fee_usd,
+            fee_status,
             reason: None,
             ts_ms: now_ms,
         });
@@ -570,7 +581,8 @@ impl VenueExecutor for LighterExecutor {
                     terminal_status: Some(ack.status),
                     cum_filled_qty: Some(ack.filled_qty),
                     avg_fill_px: Some(ack.avg_fill_px),
-                    cum_fee_usd: Some(ack.fee_usd),
+                    cum_fee_usd: (ack.fee_status != FeeStatus::Missing).then_some(ack.fee_usd),
+                    fee_status: ack.fee_status,
                     reason: ack.reason,
                 });
             }
@@ -581,6 +593,7 @@ impl VenueExecutor for LighterExecutor {
                     cum_filled_qty: None,
                     avg_fill_px: None,
                     cum_fee_usd: None,
+                    fee_status: FeeStatus::Missing,
                     reason: Some(format!(
                         "lighter_cid_not_indexed_yet: {}",
                         req.exchange_order_id
@@ -617,6 +630,7 @@ impl VenueExecutor for LighterExecutor {
             cum_filled_qty: None,
             avg_fill_px: None,
             cum_fee_usd: None,
+            fee_status: FeeStatus::Missing,
             reason: if ok {
                 Some("cancel_tx_submitted_pending_confirmation".into())
             } else {
@@ -671,6 +685,7 @@ impl VenueExecutor for LighterExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::Missing,
                 reason: Some(format!("query_http_{}", resp.status().as_u16())),
                 ts_ms: now_ms,
             });
@@ -689,6 +704,7 @@ impl VenueExecutor for LighterExecutor {
             filled_qty: 0.0,
             avg_fill_px: 0.0,
             fee_usd: 0.0,
+            fee_status: FeeStatus::Missing,
             reason: Some("order_not_found_in_active_or_inactive".into()),
             ts_ms: now_ms,
         })
@@ -708,10 +724,6 @@ impl VenueExecutor for LighterExecutor {
     }
 
     async fn query_account_snapshot(&self) -> Result<VenueSnapshot> {
-        let mut snap = VenueSnapshot {
-            venue: Some(Venue::Lighter),
-            ..Default::default()
-        };
         let url = format!(
             "{}/api/v1/account?by=index&value={}",
             self.rest_url, self.account_index
@@ -724,34 +736,6 @@ impl VenueExecutor for LighterExecutor {
             ));
         }
         let val: Value = resp.json().await.context("decode lighter account snapshot")?;
-        let acct = val
-            .pointer("/accounts/0")
-            .ok_or_else(|| anyhow!("malformed lighter account snapshot (missing accounts[0]): {val}"))?;
-        let parse_num = |v: Option<&Value>| -> Option<f64> {
-            let v = v?;
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-        };
-        snap.equity_usd = parse_num(acct.get("total_asset_value"))
-            .or_else(|| parse_num(acct.get("collateral")));
-        snap.available_margin_usd = parse_num(acct.get("available_balance"))
-            .or(snap.equity_usd);
-        if let Some(positions) = acct.get("positions").and_then(|v| v.as_array()) {
-            for p in positions {
-                if let (Some(sym), Some(sz_s)) = (
-                    p.get("symbol").and_then(|v| v.as_str()),
-                    p.get("position").and_then(|v| v.as_str()),
-                ) {
-                    if let Ok(sz) = sz_s.parse::<f64>() {
-                        let sign = p.get("sign").and_then(|v| v.as_i64()).unwrap_or(1) as f64;
-                        if sz.abs() > 1e-12 {
-                            *snap.positions.entry(normalize_symbol(sym)).or_insert(0.0) +=
-                                sz * sign;
-                        }
-                    }
-                }
-            }
-        }
         // Populate active open order IDs as well (with mandatory auth token)
         let auth_tok = self.create_auth_token()?;
         let active_url = format!(
@@ -774,17 +758,79 @@ impl VenueExecutor for LighterExecutor {
             .json()
             .await
             .context("decode lighter active orders snapshot")?;
-        let orders = active_val
-            .get("orders")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow!("malformed lighter active orders response: {active_val}"))?;
-        for o in orders {
-            let id = o["order_index"].as_u64().or_else(|| o["order_index"].as_str()?.parse().ok())
-                .ok_or_else(|| anyhow!("unidentified Lighter open order"))?;
-            snap.open_order_ids.push(id.to_string());
-        }
-        Ok(snap)
+        parse_lighter_account_snapshot(&val, &active_val)
     }
+}
+
+/// Pure testable parser for Lighter `/api/v1/account` + `/api/v1/accountActiveOrders` snapshots.
+/// Captures both `order_index` (`open_order_ids`) and `client_order_index` (`open_order_client_ids`)
+/// so pending `cid:<client_order_index>` orders reconcile accurately while genuine untracked orders
+/// are still flagged.
+pub fn parse_lighter_account_snapshot(val: &Value, active_val: &Value) -> Result<VenueSnapshot> {
+    let mut snap = VenueSnapshot {
+        venue: Some(Venue::Lighter),
+        ..Default::default()
+    };
+    let acct = val
+        .pointer("/accounts/0")
+        .ok_or_else(|| anyhow!("malformed lighter account snapshot (missing accounts[0]): {val}"))?;
+    let parse_num = |v: Option<&Value>| -> Option<f64> {
+        let v = v?;
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    };
+    snap.equity_usd = parse_num(acct.get("total_asset_value"))
+        .or_else(|| parse_num(acct.get("collateral")));
+    snap.available_margin_usd = parse_num(acct.get("available_balance"))
+        .or(snap.equity_usd);
+    let positions = acct
+        .get("positions")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("malformed lighter account snapshot (missing positions array): {val}"))?;
+    for p in positions {
+        let sym = p
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("malformed lighter position entry (missing symbol): {p}"))?;
+        let sz = parse_num(p.get("position"))
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| anyhow!("malformed lighter position entry (invalid position) for {sym}: {p}"))?;
+        if sz.abs() > 1e-12 {
+            let sign = p
+                .get("sign")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .filter(|s| *s == 1 || *s == -1)
+                .ok_or_else(|| anyhow!("malformed lighter position entry (missing/invalid sign) for {sym}: {p}"))?;
+            *snap.positions.entry(normalize_symbol(sym)).or_insert(0.0) += sz * (sign as f64);
+        }
+    }
+    let orders = active_val
+        .get("orders")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("malformed lighter active orders response: {active_val}"))?;
+    for o in orders {
+        let id = o["order_index"]
+            .as_u64()
+            .or_else(|| o["order_index"].as_str()?.parse().ok())
+            .ok_or_else(|| anyhow!("unidentified Lighter open order"))?;
+        let oid_str = id.to_string();
+        if let Some(cidx) = o.get("client_order_index").and_then(|v| {
+            v.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(|s| s.trim().to_string()))
+        }) {
+            if !cidx.is_empty() {
+                snap.open_order_client_ids.insert(oid_str.clone(), cidx);
+            }
+        }
+        snap.open_order_ids.push(oid_str);
+    }
+    Ok(snap)
 }
 
 async fn fetch_position_funding_pages(
