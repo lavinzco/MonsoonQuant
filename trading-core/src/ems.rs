@@ -1,0 +1,1956 @@
+//! Execution Management System (EMS).
+//!
+//! Hardened against all P0/P1 review findings:
+//! - Hard reconcile locks (`AccountPositionMismatch`, `Overfill`, `OrderIdMismatch`, etc.)
+//!   STRICTLY block automated non-reduce hedging (never double-hedges!).
+//! - Exit-epoch late fills NEVER re-open opposite legs; disposed strictly via `reduce_only`.
+//! - Pair-dependency risk cancel sweeps cancel resting entry quotes when EITHER leg disconnects.
+//! - DualTaker respects Leg-1 `maker_limit_px` and Leg-2 `taker_limit_px` accurately.
+//! - `ReduceLeg` executes targeted single-leg `reduce_only` reduction without collapsing whole pair.
+//! - `maker_exit_enabled` wires passive ALO `CloseMaker` -> opposite IOC `CloseTaker` when non-urgent.
+//! - Every confirmed execution fill & delayed fee upgrade is emitted into `pending_ledger_fills`
+//!   for immediate unified Ledger ingestion.
+
+use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
+use crate::market::MarketState;
+use crate::model::{
+    CancelOrderReceipt, CancelOrderRequest, CoreError, FeeStatus, FillRecord, GatewayError,
+    OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderRole, OrderStatus, OrderType,
+    PairExecutionMode, PlaceOrderRequest, Side, StrategyIntent, TrackedOrder, Venue, VenueGateway,
+};
+use crate::oms::{OmsReportResult, PairPosition, PairState, SingleWriterOms};
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct EmsConfig {
+    pub cancel_backoff_base_ms: i64,
+    pub cancel_backoff_max_ms: i64,
+    pub not_found_clean_rounds_required: u8,
+    pub taker_max_slippage_bps: Bps,
+    pub maker_quote_timeout_ms: i64,
+    pub unhedged_timeout_ms: i64,
+    pub maker_exit_enabled: bool,
+    pub max_unhedged_usd: Usd,
+}
+
+impl Default for EmsConfig {
+    fn default() -> Self {
+        Self {
+            cancel_backoff_base_ms: 500,
+            cancel_backoff_max_ms: 16_000,
+            not_found_clean_rounds_required: 2,
+            taker_max_slippage_bps: Bps::from_int(20),
+            maker_quote_timeout_ms: 8_000,
+            unhedged_timeout_ms: 5_000,
+            maker_exit_enabled: true,
+            max_unhedged_usd: Usd::from_dollars(500),
+        }
+    }
+}
+
+/// Execution Management System coordinating gateways with single-writer OMS.
+pub struct Ems {
+    pub(crate) defer_hedges: bool,
+    pub(crate) entry_risk: crate::risk::RiskManager,
+    pub cfg: EmsConfig,
+    gateways: FxHashMap<Venue, Arc<dyn VenueGateway>>,
+    venue_place_backoff_until_ms: FxHashMap<Venue, i64>,
+    /// Execution fills & fee upgrades synthesized from confirmed order reports for immediate Ledger sync.
+    pending_ledger_fills: Vec<FillRecord>,
+    /// Prevents accumulating two `not_found` clean rounds on the same order within the same timestamp.
+    last_not_found_verify_ms: FxHashMap<String, i64>,
+}
+
+impl Ems {
+    pub fn new(cfg: EmsConfig) -> Self {
+        Self {
+            entry_risk: crate::risk::RiskManager::new(
+                crate::risk::RiskConfig {
+                    max_unhedged_usd: cfg.max_unhedged_usd,
+                    ..Default::default()
+                },
+                None,
+            ),
+            cfg,
+            defer_hedges: false,
+            gateways: FxHashMap::default(),
+            venue_place_backoff_until_ms: FxHashMap::default(),
+            pending_ledger_fills: Vec::with_capacity(16),
+            last_not_found_verify_ms: FxHashMap::default(),
+        }
+    }
+
+    pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) {
+        if gw.is_simulated() {
+            self.gateways.insert(gw.venue(), gw);
+        }
+    }
+
+    fn executable(&self, p: &PairPosition, m: &MarketState, t: i64) -> bool {
+        self.pair_ready(p)
+            && [p.long_venue, p.short_venue]
+                .iter()
+                .all(|&v| m.check_book_usable(v, &p.symbol, t).is_ok())
+    }
+    fn passive_ready(&self, p: &PairPosition, m: &MarketState, t: i64) -> bool {
+        self.executable(p, m, t)
+            && [p.long_venue, p.short_venue]
+                .iter()
+                .all(|&v| m.funding_fresh(v, &p.symbol, t).is_some())
+    }
+    // A global latch or an urgent strategy reason is not evidence of a loss
+    // on this leg. Reprice the specific leg at both sizing and submission.
+    fn protective_leg(
+        &self,
+        p: &PairPosition,
+        m: &MarketState,
+        t: i64,
+    ) -> Option<(Venue, Side, Qty)> {
+        if !p.close_urgent_ioc {
+            return None;
+        }
+        for (v, other, side, q, cost) in [
+            (
+                p.long_venue,
+                p.short_venue,
+                Side::Sell,
+                p.long_qty,
+                p.long_notional,
+            ),
+            (
+                p.short_venue,
+                p.long_venue,
+                Side::Buy,
+                p.short_qty,
+                p.short_notional,
+            ),
+        ] {
+            if q.is_zero()
+                || !self.gateway(v).is_some_and(|g| g.ready())
+                || m.valuation_price(other, &p.symbol, t).is_some()
+            {
+                continue;
+            }
+            let Some(px) = m
+                .check_book_usable(v, &p.symbol, t)
+                .ok()
+                .and_then(|b| b.mid())
+            else {
+                continue;
+            };
+            let mark = px.mul_qty(q);
+            let loss = if side == Side::Sell {
+                cost - mark
+            } else {
+                mark - cost
+            };
+            if loss.is_positive() && loss >= self.entry_risk.cfg.max_known_leg_loss_usd {
+                return Some((v, side, q));
+            }
+        }
+        None
+    }
+    // Opposite entries can still consume the gap, even during cancellation.
+    fn outage_budget(oms: &SingleWriterOms, p: &PairPosition, v: Venue, side: Side) -> Qty {
+        let correct = (v == p.long_venue && side == Side::Sell && p.long_qty > p.short_qty)
+            || (v == p.short_venue && side == Side::Buy && p.short_qty > p.long_qty);
+        if !correct
+            || oms
+                .active_orders_for_pair(&p.pair_id)
+                .iter()
+                .any(|o| !o.reduce_only && o.venue != v)
+        {
+            return Qty::ZERO;
+        }
+        p.imbalance_qty()
+            .saturating_sub(oms.inflight_reduce_qty(&p.pair_id, v, side))
+    }
+    fn pair_ready(&self, p: &PairPosition) -> bool {
+        [p.long_venue, p.short_venue]
+            .iter()
+            .all(|v| self.gateways.get(v).is_some_and(|gw| gw.ready()))
+    }
+
+    pub fn gateway(&self, venue: Venue) -> Option<&Arc<dyn VenueGateway>> {
+        self.gateways.get(&venue)
+    }
+
+    pub fn gateways(&self) -> &FxHashMap<Venue, Arc<dyn VenueGateway>> {
+        &self.gateways
+    }
+
+    /// Drain execution fills queued by confirmed order reports for immediate `Ledger` ingestion.
+    pub fn drain_execution_fills(&mut self) -> Vec<FillRecord> {
+        std::mem::take(&mut self.pending_ledger_fills)
+    }
+
+    #[inline]
+    fn compute_backoff_ms(&self, attempts: u32, hint_ms: Option<i64>) -> i64 {
+        let exp = 1i64.checked_shl(attempts.min(10)).unwrap_or(1024);
+        let calc = self.cfg.cancel_backoff_base_ms.saturating_mul(exp);
+        let base = calc.min(self.cfg.cancel_backoff_max_ms);
+        match hint_ms {
+            Some(h) if h > base => h.min(self.cfg.cancel_backoff_max_ms),
+            _ => base,
+        }
+    }
+
+    /// Execute a validated `OpenPair` intent (Maker-Taker or Dual-Taker).
+    ///
+    /// Convention (P1-9 fixed):
+    /// - `maker_limit_px` is ALWAYS Leg 1's (`maker_venue`, `maker_side`) limit price.
+    /// - `taker_limit_px` is ALWAYS Leg 2's (`taker_venue`, `taker_side`) limit price, stored
+    ///   on `PairPosition::pending_hedge_limit_px` so Leg 2 honors it!
+    pub fn execute_open_pair(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        intent: StrategyIntent,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        if !matches!(
+            self.entry_risk.check_intent(&intent, oms, market, now_ms),
+            crate::risk::RiskDecision::Allow
+        ) {
+            return Ok(());
+        }
+        let StrategyIntent::OpenPair {
+            pair_id,
+            symbol,
+            category,
+            long_venue,
+            short_venue,
+            maker_venue,
+            maker_side,
+            mode,
+            qty,
+            maker_limit_px,
+            taker_limit_px,
+            target_notional,
+            entry_basis_bps,
+            ..
+        } = intent
+        else {
+            return Ok(());
+        };
+
+        if risk_halted || oms.has_reconcile_locks() {
+            return Ok(());
+        }
+        if let Some(&until) = self.venue_place_backoff_until_ms.get(&maker_venue) {
+            if now_ms < until {
+                return Ok(());
+            }
+        }
+
+        let (order_type, role) = match mode {
+            PairExecutionMode::MakerTaker => (OrderType::Alo, OrderRole::EntryMaker),
+            PairExecutionMode::DualTaker => (OrderType::Ioc, OrderRole::EntryTaker),
+        };
+
+        let mut pos = PairPosition::new(
+            pair_id.clone(),
+            symbol.clone(),
+            category,
+            long_venue,
+            short_venue,
+            target_notional,
+            entry_basis_bps,
+            now_ms,
+        );
+        pos.pending_hedge_limit_px = Some(taker_limit_px);
+
+        let cid = oms.next_client_order_id("ord", now_ms);
+        let ord = TrackedOrder::new_pending(
+            cid,
+            pair_id,
+            maker_venue,
+            symbol,
+            maker_side,
+            order_type,
+            role,
+            false,
+            maker_limit_px, // Leg 1 limit price for BOTH MakerTaker & DualTaker!
+            qty,
+            now_ms,
+        )?;
+
+        self.submit_tracked_order(oms, market, Some(pos), ord, risk_halted, now_ms)
+    }
+
+    /// Execute a `ScaleIn` intent on an existing paired position.
+    pub fn execute_scale_in(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        pair_id: String,
+        venue: Venue,
+        symbol: String,
+        side: Side,
+        qty: Qty,
+        limit_px: Price,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        if risk_halted || oms.has_reconcile_locks() {
+            return Ok(());
+        }
+        let intent = StrategyIntent::ScaleIn {
+            pair_id: pair_id.clone(),
+            symbol: symbol.clone(),
+            venue,
+            side,
+            qty,
+            limit_px,
+            reason: String::new(),
+        };
+        if !matches!(
+            self.entry_risk.check_intent(&intent, oms, market, now_ms),
+            crate::risk::RiskDecision::Allow
+        ) {
+            return Ok(());
+        }
+        let cid = oms.next_client_order_id("scale", now_ms);
+        let ord = TrackedOrder::new_pending(
+            cid,
+            pair_id,
+            venue,
+            symbol,
+            side,
+            OrderType::Alo,
+            OrderRole::EntryMaker,
+            false,
+            limit_px,
+            qty,
+            now_ms,
+        )?;
+        self.submit_tracked_order(oms, market, None, ord, risk_halted, now_ms)
+    }
+
+    /// Execute a targeted single-leg `reduce_only` reduction without collapsing the opposite leg (P1-9).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_reduce_leg(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        pair_id: &str,
+        venue: Venue,
+        symbol: &str,
+        side: Side,
+        qty: Qty,
+        urgent_ioc: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        if qty.is_zero() {
+            return Ok(());
+        }
+        let Some(pos) = oms.position(pair_id).cloned() else {
+            return Err(CoreError::NotFound(format!("pair {pair_id}")));
+        };
+
+        if pos.symbol != symbol {
+            return Err(CoreError::InvariantViolation(
+                "wrong reduction symbol".into(),
+            ));
+        }
+        let leg_qty = if venue == pos.long_venue && side == Side::Sell {
+            pos.long_qty
+        } else if venue == pos.short_venue && side == Side::Buy {
+            pos.short_qty
+        } else {
+            return Err(CoreError::InvariantViolation(format!(
+                "ReduceLeg {venue} {side:?} does not reduce pair {pair_id}"
+            )));
+        };
+
+        let inflight = oms.inflight_reduce_qty(pair_id, venue, side);
+        let max_reducible = leg_qty.saturating_sub(inflight);
+        let target_qty = qty.min(max_reducible);
+        if target_qty.is_zero() {
+            return Ok(());
+        }
+
+        let Ok(book) = market.check_book_usable(venue, symbol, now_ms) else {
+            return Ok(());
+        };
+        let step = market.step_size(venue, symbol);
+        let submit_qty = if target_qty < step {
+            target_qty
+        } else {
+            target_qty.quantize_floor(step).max(step)
+        };
+
+        let (order_type, limit_px) = if urgent_ioc {
+            let px = match side {
+                Side::Buy => match book.best_ask() {
+                    Some(ask) => ask.shift_bps(self.cfg.taker_max_slippage_bps),
+                    None => return Ok(()),
+                },
+                Side::Sell => match book.best_bid() {
+                    Some(bid) => bid.shift_bps(-self.cfg.taker_max_slippage_bps),
+                    None => return Ok(()),
+                },
+            };
+            (OrderType::Ioc, px)
+        } else {
+            let px = match side {
+                Side::Buy => match book.best_bid() {
+                    Some(bid) => bid,
+                    None => return Ok(()),
+                },
+                Side::Sell => match book.best_ask() {
+                    Some(ask) => ask,
+                    None => return Ok(()),
+                },
+            };
+            (OrderType::Alo, px)
+        };
+
+        let cid = oms.next_client_order_id("reduce", now_ms);
+        let reduce_ord = TrackedOrder::new_pending(
+            cid,
+            pair_id.to_string(),
+            venue,
+            symbol.to_string(),
+            side,
+            order_type,
+            OrderRole::ReduceOnly,
+            true,
+            limit_px,
+            submit_qty,
+            now_ms,
+        )?;
+        self.submit_tracked_order(oms, market, None, reduce_ord, true, now_ms)
+    }
+
+    /// Persist a close intent and initiate reduction immediately.
+    pub fn execute_close_pair(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        pair_id: &str,
+        urgent_ioc: bool,
+        reason: String,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        oms.persist_close_intent(pair_id, urgent_ioc, reason.clone(), now_ms)?;
+        let to_cancel: Vec<String> = oms
+            .active_orders_for_pair(pair_id)
+            .into_iter()
+            .filter(|o| !o.reduce_only)
+            .map(|o| o.client_order_id.clone())
+            .collect();
+        for cid in to_cancel {
+            let _ = self.request_cancel(oms, market, &cid, &reason, true, now_ms)?;
+        }
+        self.drive_closing_pairs(oms, market, now_ms)
+    }
+
+    /// Submit an order via the crash-safe Pre-Submit -> Gateway -> Unified Report pipeline.
+    pub fn submit_tracked_order(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        new_position: Option<PairPosition>,
+        order: TrackedOrder,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        if let Some(p) = new_position
+            .as_ref()
+            .or_else(|| oms.position(&order.pair_id))
+        {
+            if order.reduce_only
+                && order.order_type == OrderType::Alo
+                && !self.passive_ready(p, market, now_ms)
+            {
+                return Ok(());
+            }
+            if !self.executable(p, market, now_ms)
+                && (!order.reduce_only
+                    || order.order_type != OrderType::Ioc
+                    || market
+                        .check_book_usable(order.venue, &p.symbol, now_ms)
+                        .is_err()
+                    || (order.qty > Self::outage_budget(oms, p, order.venue, order.side)
+                        && !self
+                            .protective_leg(p, market, now_ms)
+                            .is_some_and(|(v, side, q)| {
+                                v == order.venue
+                                    && side == order.side
+                                    && order.qty
+                                        <= q.saturating_sub(
+                                            oms.inflight_reduce_qty(&p.pair_id, v, side),
+                                        )
+                            })))
+            {
+                return Ok(());
+            }
+            if !order.reduce_only
+                && [p.long_venue, p.short_venue].iter().any(|&v| {
+                    market.check_book_usable(v, &p.symbol, now_ms).is_err()
+                        || market.funding_fresh(v, &p.symbol, now_ms).is_none()
+                })
+            {
+                return Ok(());
+            }
+        }
+        if !order.reduce_only
+            && (risk_halted
+                || oms.has_hard_reconcile_locks()
+                || market
+                    .check_book_usable(order.venue, &order.symbol, now_ms)
+                    .is_err())
+        {
+            return Ok(());
+        }
+        let Some(gw) = self.gateways.get(&order.venue).cloned() else {
+            return Err(CoreError::NotFound(format!("gateway {}", order.venue)));
+        };
+
+        if !gw.ready() {
+            return Ok(());
+        }
+        let req = PlaceOrderRequest {
+            client_order_id: order.client_order_id.clone(),
+            venue: order.venue,
+            symbol: order.symbol.clone(),
+            side: order.side,
+            order_type: order.order_type,
+            role: order.role,
+            price: order.price,
+            qty: order.qty,
+            reduce_only: order.reduce_only,
+        };
+
+        // 1. Pre-submit atomic WAL persist BEFORE touching network/gateway!
+        oms.register_presubmit_order(new_position, order, now_ms)?;
+
+        gw.advance_sim_clock(now_ms);
+        // 2. Dispatch to gateway.
+        match gw.place_order(&req) {
+            Ok(receipt) => {
+                let report = OrderReport {
+                    venue: req.venue,
+                    client_order_id: receipt.client_order_id,
+                    exchange_order_id: receipt.exchange_order_id,
+                    status: receipt.status,
+                    cum_filled_qty: receipt.cum_filled_qty,
+                    avg_fill_px: receipt.avg_fill_px,
+                    fee_status: receipt.fee_status,
+                    ts_ms: receipt.ts_ms.max(now_ms),
+                    reason: receipt.reason,
+                };
+                self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+            }
+            Err(GatewayError::RateLimited {
+                retry_after_ms,
+                message,
+            }) => {
+                let wait = self.compute_backoff_ms(1, retry_after_ms);
+                self.venue_place_backoff_until_ms
+                    .insert(req.venue, now_ms.saturating_add(wait));
+                let report = OrderReport {
+                    venue: req.venue,
+                    client_order_id: req.client_order_id,
+                    exchange_order_id: None,
+                    status: OrderStatus::Rejected,
+                    cum_filled_qty: Qty::ZERO,
+                    avg_fill_px: Price::ZERO,
+                    fee_status: FeeStatus::ConfirmedZero,
+                    ts_ms: now_ms,
+                    reason: Some(message),
+                };
+                self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+            }
+            Err(GatewayError::BusinessError(msg)) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("timeout")
+                    || lower.contains("unknown")
+                    || lower.contains("pending")
+                {
+                    oms.mark_order_unknown(&req.client_order_id, &msg, now_ms)?;
+                } else {
+                    let report = OrderReport {
+                        venue: req.venue,
+                        client_order_id: req.client_order_id,
+                        exchange_order_id: None,
+                        status: OrderStatus::Rejected,
+                        cum_filled_qty: Qty::ZERO,
+                        avg_fill_px: Price::ZERO,
+                        fee_status: FeeStatus::ConfirmedZero,
+                        ts_ms: now_ms,
+                        reason: Some(msg),
+                    };
+                    self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+                }
+            }
+            Err(GatewayError::TimeoutUnknown(msg))
+            | Err(GatewayError::Transport(msg))
+            | Err(GatewayError::Malformed(msg)) => {
+                oms.mark_order_unknown(&req.client_order_id, &msg, now_ms)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unified report entry point (Place ACK, Cancel ACK, Poll, WS push).
+    pub fn process_order_report(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        report: &OrderReport,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<Option<OmsReportResult>, CoreError> {
+        self.process_observation(oms, market, report, risk_halted, now_ms, None)
+    }
+
+    pub(crate) fn process_observation(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        report: &OrderReport,
+        risk_halted: bool,
+        now_ms: i64,
+        observations: Option<(Vec<FillRecord>, String, bool)>,
+    ) -> Result<Option<OmsReportResult>, CoreError> {
+        let Some(res) = oms.apply_observation(report, now_ms, observations)? else {
+            return Ok(None);
+        };
+        if let Some(ref execution) = res.execution {
+            self.pending_ledger_fills.push(execution.clone());
+        }
+
+        // If a HARD anomaly occurred (e.g. Overfill, OrderIdMismatch, FillQtyRegression, ZeroQtyFilled),
+        // cancel any remaining risk-increasing orders on this pair and NEVER auto-hedge!
+        let has_hard_anomaly = res
+            .outcome
+            .anomalies
+            .iter()
+            .any(|a| a.is_hard_reconcile_blocker());
+        if has_hard_anomaly {
+            let to_cancel: Vec<String> = oms
+                .active_orders_for_pair(&res.pair_id)
+                .into_iter()
+                .filter(|o| {
+                    o.role.is_risk_increasing()
+                        && !o.reduce_only
+                        && o.client_order_id != res.client_order_id
+                })
+                .map(|o| o.client_order_id.clone())
+                .collect();
+            for cid in to_cancel {
+                let _ = self.request_cancel(
+                    oms,
+                    market,
+                    &cid,
+                    "hard_order_anomaly_cancel_remainder",
+                    risk_halted,
+                    now_ms,
+                )?;
+            }
+            return Ok(Some(res));
+        }
+
+        // If HedgeTaker was explicitly rejected, log risk event and cancel any remaining EntryMaker.
+        if res.role == OrderRole::HedgeTaker && report.status == OrderStatus::Rejected {
+            let _ = oms.storage_mut().record_risk_event(
+                "HEDGE_REJECTED",
+                &format!("pair={} cid={}", res.pair_id, res.client_order_id),
+                now_ms,
+            );
+            let makers: Vec<String> = oms
+                .active_orders_for_pair(&res.pair_id)
+                .into_iter()
+                .filter(|o| o.role == OrderRole::EntryMaker)
+                .map(|o| o.client_order_id.clone())
+                .collect();
+            for mk_cid in makers {
+                let _ = self.request_cancel(
+                    oms,
+                    market,
+                    &mk_cid,
+                    "hedge_rejected_cancel_maker",
+                    risk_halted,
+                    now_ms,
+                )?;
+            }
+        }
+
+        // Whenever a confirmed fill increment occurred:
+        if res.outcome.delta_fill_qty.is_positive() {
+            if res.late_exit_fill {
+                // CRITICAL P0-2: Late fill on an order superseded by close/exit -> ONLY reduce_only!
+                self.drive_closing_pairs(oms, market, now_ms)?;
+            } else if res.role.is_risk_increasing() {
+                if risk_halted {
+                    oms.persist_close_intent(
+                        &res.pair_id,
+                        true,
+                        "stop_loss_late_fill_reduce_only".into(),
+                        now_ms,
+                    )?;
+                    self.drive_closing_pairs(oms, market, now_ms)?;
+                } else if !self.defer_hedges && res.pending_hedge_qty.is_positive() {
+                    self.drive_pending_hedges(oms, market, risk_halted, now_ms)?;
+                }
+            } else if res.role == OrderRole::CloseMaker {
+                self.drive_closing_pairs(oms, market, now_ms)?;
+            }
+        }
+
+        Ok(Some(res))
+    }
+
+    /// Cancel an order with exponential backoff and strict `PendingCancel` / `NotFound` dual-source verification.
+    pub fn request_cancel(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        client_order_id: &str,
+        reason: &str,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let Some(ord) = oms.order(client_order_id).cloned() else {
+            return Ok(false);
+        };
+        if ord.status.is_terminal() {
+            return Ok(true);
+        }
+        if now_ms < ord.cancel_backoff_until_ms {
+            return Ok(false);
+        }
+        let Some(gw) = self.gateways.get(&ord.venue).cloned() else {
+            return Ok(false);
+        };
+
+        let req = CancelOrderRequest {
+            venue: ord.venue,
+            symbol: ord.symbol.clone(),
+            client_order_id: ord.client_order_id.clone(),
+            exchange_order_id: ord.exchange_order_id.clone(),
+        };
+
+        let next_attempts = ord.cancel_attempts.saturating_add(1);
+        match gw.cancel_order(&req) {
+            Ok(receipt) => self.handle_cancel_receipt(
+                oms,
+                market,
+                &ord,
+                receipt,
+                next_attempts,
+                reason,
+                risk_halted,
+                now_ms,
+            ),
+            Err(GatewayError::RateLimited { retry_after_ms, .. }) => {
+                let backoff =
+                    now_ms.saturating_add(self.compute_backoff_ms(next_attempts, retry_after_ms));
+                oms.update_cancel_state(
+                    &ord.client_order_id,
+                    true,
+                    false,
+                    next_attempts,
+                    backoff,
+                    0,
+                    now_ms,
+                )?;
+                Ok(false)
+            }
+            Err(GatewayError::TimeoutUnknown(_))
+            | Err(GatewayError::Transport(_))
+            | Err(GatewayError::BusinessError(_))
+            | Err(GatewayError::Malformed(_)) => {
+                let backoff = now_ms.saturating_add(self.compute_backoff_ms(next_attempts, None));
+                oms.update_cancel_state(
+                    &ord.client_order_id,
+                    true,
+                    false,
+                    next_attempts,
+                    backoff,
+                    0,
+                    now_ms,
+                )?;
+                Ok(false)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_cancel_receipt(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        ord: &TrackedOrder,
+        receipt: CancelOrderReceipt,
+        attempts: u32,
+        reason: &str,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        match receipt {
+            CancelOrderReceipt::ConfirmedCancelled {
+                cum_filled_qty,
+                avg_fill_px,
+                fee_status,
+            } => {
+                let final_qty = cum_filled_qty.unwrap_or(ord.cum_filled_qty);
+                let final_px = avg_fill_px.unwrap_or(ord.price);
+                let report = OrderReport {
+                    venue: ord.venue,
+                    client_order_id: ord.client_order_id.clone(),
+                    exchange_order_id: ord.exchange_order_id.clone(),
+                    status: OrderStatus::Cancelled,
+                    cum_filled_qty: final_qty,
+                    avg_fill_px: final_px,
+                    fee_status,
+                    ts_ms: now_ms,
+                    reason: Some(reason.to_string()),
+                };
+                let res = self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+                let actually_terminal = res
+                    .map(|r| {
+                        !r.outcome.still_active
+                            && !r
+                                .outcome
+                                .anomalies
+                                .iter()
+                                .any(|a| a.is_hard_reconcile_blocker())
+                    })
+                    .unwrap_or(false);
+                Ok(actually_terminal)
+            }
+            CancelOrderReceipt::AlreadyFilled {
+                cum_filled_qty,
+                avg_fill_px,
+                fee_status,
+            } => {
+                let report = OrderReport {
+                    venue: ord.venue,
+                    client_order_id: ord.client_order_id.clone(),
+                    exchange_order_id: ord.exchange_order_id.clone(),
+                    status: OrderStatus::Filled,
+                    cum_filled_qty,
+                    avg_fill_px,
+                    fee_status,
+                    ts_ms: now_ms,
+                    reason: Some("cancel_already_filled".into()),
+                };
+                let res = self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+                let actually_terminal = res
+                    .map(|r| {
+                        !r.outcome.still_active
+                            && !r
+                                .outcome
+                                .anomalies
+                                .iter()
+                                .any(|a| a.is_hard_reconcile_blocker())
+                    })
+                    .unwrap_or(false);
+                Ok(actually_terminal)
+            }
+            CancelOrderReceipt::PendingCancel { .. } => {
+                let backoff = now_ms.saturating_add(self.compute_backoff_ms(attempts, None));
+                oms.update_cancel_state(
+                    &ord.client_order_id,
+                    true,
+                    true,
+                    attempts,
+                    backoff,
+                    0,
+                    now_ms,
+                )?;
+                Ok(false)
+            }
+            CancelOrderReceipt::NotFound { .. } => {
+                let backoff = now_ms.saturating_add(self.compute_backoff_ms(attempts, None));
+                oms.update_cancel_state(
+                    &ord.client_order_id,
+                    true,
+                    false,
+                    attempts,
+                    backoff,
+                    ord.cancel_not_found_clean_rounds,
+                    now_ms,
+                )?;
+                self.verify_not_found_dual_source(
+                    oms,
+                    market,
+                    &ord.client_order_id,
+                    risk_halted,
+                    now_ms,
+                )
+            }
+            CancelOrderReceipt::Rejected { .. } => {
+                let backoff = now_ms.saturating_add(self.compute_backoff_ms(attempts, None));
+                oms.update_cancel_state(
+                    &ord.client_order_id,
+                    true,
+                    false,
+                    attempts,
+                    backoff,
+                    0,
+                    now_ms,
+                )?;
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn verify_not_found_dual_source(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        client_order_id: &str,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let Some(ord) = oms.order(client_order_id).cloned() else {
+            return Ok(false);
+        };
+        if ord.status.is_terminal() {
+            return Ok(true);
+        }
+        // Prevent accumulating two clean rounds inside the same tick/timestamp!
+        if self.last_not_found_verify_ms.get(client_order_id).copied() == Some(now_ms) {
+            return Ok(false);
+        }
+        self.last_not_found_verify_ms
+            .insert(client_order_id.to_string(), now_ms);
+
+        let Some(gw) = self.gateways.get(&ord.venue).cloned() else {
+            return Ok(false);
+        };
+
+        let qreq = OrderQueryRequest {
+            venue: ord.venue,
+            symbol: ord.symbol.clone(),
+            client_order_id: ord.client_order_id.clone(),
+            exchange_order_id: ord.exchange_order_id.clone(),
+        };
+        match gw.query_order(&qreq) {
+            Ok(OrderQueryReceipt::Found(report)) => {
+                let is_live = report.status.is_active();
+                let res = self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+                if is_live {
+                    oms.update_cancel_state(
+                        &ord.client_order_id,
+                        ord.cancel_requested,
+                        report.status == OrderStatus::PendingCancel,
+                        ord.cancel_attempts,
+                        ord.cancel_backoff_until_ms,
+                        0,
+                        now_ms,
+                    )?;
+                    return Ok(false);
+                }
+                return Ok(res
+                    .map(|r| {
+                        !r.outcome.still_active
+                            && !r
+                                .outcome
+                                .anomalies
+                                .iter()
+                                .any(|a| a.is_hard_reconcile_blocker())
+                    })
+                    .unwrap_or(false));
+            }
+            Ok(OrderQueryReceipt::Unknown(_)) | Err(_) => {
+                oms.update_cancel_state(
+                    &ord.client_order_id,
+                    true,
+                    false,
+                    ord.cancel_attempts,
+                    ord.cancel_backoff_until_ms,
+                    0,
+                    now_ms,
+                )?;
+                return Ok(false);
+            }
+            Ok(OrderQueryReceipt::NotFound) => {}
+        }
+
+        gw.advance_sim_clock(now_ms);
+        let snap = match gw.query_account_snapshot() {
+            Ok(s)
+                if s.venue == ord.venue && (0..=5000).contains(&now_ms.saturating_sub(s.ts_ms)) =>
+            {
+                s
+            }
+            Ok(_) => {
+                oms.record_snapshot_failure(ord.venue, "stale snapshot", now_ms)?;
+                return Ok(false);
+            }
+            Err(e) => {
+                oms.record_snapshot_failure(ord.venue, &e.to_string(), now_ms)?;
+                oms.update_cancel_state(
+                    &ord.client_order_id,
+                    true,
+                    false,
+                    ord.cancel_attempts,
+                    ord.cancel_backoff_until_ms,
+                    0,
+                    now_ms,
+                )?;
+                return Ok(false);
+            }
+        };
+
+        let seen_open = snap.open_orders.iter().any(|o| {
+            o.client_order_id.as_deref() == Some(ord.client_order_id.as_str())
+                || ord
+                    .exchange_order_id
+                    .as_deref()
+                    .map(|oid| !oid.trim().is_empty() && oid == o.exchange_order_id)
+                    .unwrap_or(false)
+        });
+        if seen_open {
+            oms.update_cancel_state(
+                &ord.client_order_id,
+                true,
+                false,
+                ord.cancel_attempts,
+                ord.cancel_backoff_until_ms,
+                0,
+                now_ms,
+            )?;
+            return Ok(false);
+        }
+
+        let mut expected_sym_pos = SignedQty::ZERO;
+        for pos in oms.positions().values() {
+            if pos.symbol == ord.symbol {
+                if pos.long_venue == ord.venue {
+                    expected_sym_pos = expected_sym_pos + pos.long_qty.to_signed();
+                }
+                if pos.short_venue == ord.venue {
+                    expected_sym_pos = expected_sym_pos - pos.short_qty.to_signed();
+                }
+            }
+        }
+        let actual_sym_pos = snap
+            .positions
+            .iter()
+            .find(|(s, _)| s == &ord.symbol)
+            .map(|(_, q)| *q)
+            .unwrap_or(SignedQty::ZERO);
+
+        if actual_sym_pos != expected_sym_pos {
+            oms.reconcile_venue_snapshot(&snap, now_ms)?;
+            oms.update_cancel_state(
+                &ord.client_order_id,
+                true,
+                false,
+                ord.cancel_attempts,
+                ord.cancel_backoff_until_ms,
+                0,
+                now_ms,
+            )?;
+            return Ok(false);
+        }
+
+        let new_clean_rounds = ord.cancel_not_found_clean_rounds.saturating_add(1);
+        if new_clean_rounds >= self.cfg.not_found_clean_rounds_required {
+            let report = OrderReport {
+                venue: ord.venue,
+                client_order_id: ord.client_order_id.clone(),
+                exchange_order_id: ord.exchange_order_id.clone(),
+                status: OrderStatus::Cancelled,
+                cum_filled_qty: ord.cum_filled_qty,
+                avg_fill_px: ord.price,
+                fee_status: ord.fee_status,
+                ts_ms: now_ms,
+                reason: Some("not_found_dual_source_verified".into()),
+            };
+            self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+            Ok(true)
+        } else {
+            oms.update_cancel_state(
+                &ord.client_order_id,
+                true,
+                false,
+                ord.cancel_attempts,
+                ord.cancel_backoff_until_ms,
+                new_clean_rounds,
+                now_ms,
+            )?;
+            Ok(false)
+        }
+    }
+
+    /// Actively poll all non-terminal orders and enforce timeouts / pending cancel retries.
+    pub fn poll_active_orders(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let active_cids: Vec<String> = oms
+            .active_orders()
+            .into_iter()
+            .map(|o| o.client_order_id.clone())
+            .collect();
+
+        for cid in active_cids {
+            let Some(ord) = oms.order(&cid).cloned() else {
+                continue;
+            };
+            if ord.status.is_terminal() {
+                continue;
+            }
+            let Some(gw) = self.gateways.get(&ord.venue).cloned() else {
+                continue;
+            };
+
+            let qreq = OrderQueryRequest {
+                venue: ord.venue,
+                symbol: ord.symbol.clone(),
+                client_order_id: ord.client_order_id.clone(),
+                exchange_order_id: ord.exchange_order_id.clone(),
+            };
+
+            let mut ran_not_found_verify = false;
+            match gw.query_order(&qreq) {
+                Ok(OrderQueryReceipt::Found(report)) => {
+                    self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+                }
+                Ok(OrderQueryReceipt::NotFound) => {
+                    if ord.cancel_requested || ord.is_receiptless() || ord.status.is_uncertain() {
+                        ran_not_found_verify = true;
+                        let _ = self.verify_not_found_dual_source(
+                            oms,
+                            market,
+                            &cid,
+                            risk_halted,
+                            now_ms,
+                        )?;
+                    }
+                }
+                Ok(OrderQueryReceipt::Unknown(_)) | Err(_) => {
+                    if ord.cancel_not_found_clean_rounds > 0 {
+                        let _ = oms.update_cancel_state(
+                            &cid,
+                            ord.cancel_requested,
+                            ord.status == OrderStatus::PendingCancel,
+                            ord.cancel_attempts,
+                            ord.cancel_backoff_until_ms,
+                            0,
+                            now_ms,
+                        );
+                    }
+                }
+            }
+
+            if ran_not_found_verify {
+                continue;
+            }
+
+            let Some(ord_after) = oms.order(&cid).cloned() else {
+                continue;
+            };
+            if ord_after.status.is_terminal() {
+                continue;
+            }
+
+            if ord_after.role == OrderRole::CloseMaker
+                && now_ms.saturating_sub(ord_after.created_ms) >= self.cfg.maker_quote_timeout_ms
+            {
+                oms.persist_close_intent(
+                    &ord_after.pair_id,
+                    true,
+                    "maker_exit_timeout".into(),
+                    now_ms,
+                )?;
+                self.request_cancel(oms, market, &cid, "maker_exit_timeout", true, now_ms)?;
+                continue;
+            }
+            let timed_out_maker = ord_after.role == OrderRole::EntryMaker
+                && now_ms.saturating_sub(ord_after.created_ms) >= self.cfg.maker_quote_timeout_ms;
+
+            if ord_after.cancel_requested || timed_out_maker {
+                let reason = if timed_out_maker {
+                    "maker_quote_timeout"
+                } else {
+                    "retry_pending_cancel"
+                };
+                let _ = self.request_cancel(oms, market, &cid, reason, risk_halted, now_ms)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drive incremental hedging for any pair with `pending_hedge_qty > 0`.
+    ///
+    /// Hard safety gates (P0-1, P0-4, P1-9):
+    /// - NEVER hedges when `oms.has_hard_reconcile_locks()` is true (e.g. `AccountPositionMismatch`,
+    ///   `OrderAnomaly`, `UntrackedOpenOrder`, `SnapshotFailed`, `UnknownOrder`)!
+    /// - NEVER double-hedges if an active/unknown hedge order is already in flight!
+    /// - NEVER opens a new risk leg when `risk_halted` — converts to `reduce_only` close!
+    /// - NEVER sends a hedge on a stale/disconnected/quarantined book!
+    /// - Respects strategy `pending_hedge_limit_px` and `cfg.max_unhedged_usd` cap!
+    pub fn drive_pending_hedges(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let pair_ids: Vec<String> = oms
+            .positions()
+            .values()
+            .filter(|p| p.pending_hedge_qty.is_positive() && !p.close_intent_active)
+            .map(|p| p.pair_id.clone())
+            .collect();
+
+        for pid in pair_ids {
+            let Some(pos) = oms.position(&pid).cloned() else {
+                continue;
+            };
+            if pos.pending_hedge_qty.is_zero() || pos.close_intent_active {
+                continue;
+            }
+
+            if !self.pair_ready(&pos) {
+                continue;
+            }
+            // Guard 1: In-flight or Unknown hedge exists -> reconcile first, NEVER double-hedge!
+            if oms.has_inflight_hedge(&pid) {
+                continue;
+            }
+
+            // Guard 2: Risk halted -> convert to reduce_only close instead of opening hedge leg!
+            if risk_halted {
+                oms.persist_close_intent(&pid, true, "risk_halted_reduce_unhedged".into(), now_ms)?;
+                continue;
+            }
+
+            // Guard 3 (CRITICAL P0-1): ANY hard reconcile lock (e.g. AccountPositionMismatch on hedge venue!)
+            // MUST block automated non-reduce hedging until snapshot reconciliation clears the discrepancy!
+            if oms.has_hard_reconcile_locks() {
+                let _ = oms.storage_mut().record_risk_event(
+                    "HEDGE_BLOCKED_BY_RECONCILE_LOCK",
+                    &format!("pair={} pending_qty={}", pid, pos.pending_hedge_qty),
+                    now_ms,
+                );
+                continue;
+            }
+
+            let (Some(hedge_venue), Some(hedge_side)) =
+                (pos.pending_hedge_venue, pos.pending_hedge_side)
+            else {
+                continue;
+            };
+
+            // Verify the actual hedge account even on immediate callback and cancel paths.
+            let Some(gw) = self.gateways.get(&hedge_venue) else {
+                continue;
+            };
+            gw.advance_sim_clock(now_ms);
+            match gw.query_account_snapshot() {
+                Ok(snap)
+                    if snap.venue == hedge_venue
+                        && (0..=5000).contains(&now_ms.saturating_sub(snap.ts_ms)) =>
+                {
+                    if !oms.reconcile_venue_snapshot(&snap, now_ms)? {
+                        continue;
+                    }
+                }
+                _ => {
+                    oms.record_snapshot_failure(hedge_venue, "invalid hedge snapshot", now_ms)?;
+                    continue;
+                }
+            }
+            if [pos.long_venue, pos.short_venue]
+                .iter()
+                .any(|v| market.check_book_usable(*v, &pos.symbol, now_ms).is_err())
+            {
+                continue;
+            }
+            // Guard 4: Require fresh, connected, non-quarantined book on hedge venue!
+            let Ok(book) = market.check_book_usable(hedge_venue, &pos.symbol, now_ms) else {
+                let _ = oms.storage_mut().record_risk_event(
+                    "STALE_OR_DISCONNECTED_BOOK_HEDGE_DEFERRED",
+                    &format!(
+                        "pair={} venue={} sym={} pending_qty={}",
+                        pid, hedge_venue, pos.symbol, pos.pending_hedge_qty
+                    ),
+                    now_ms,
+                );
+                continue;
+            };
+
+            let slip_limit_px = match hedge_side {
+                Side::Buy => match book.best_ask() {
+                    Some(ask) => ask.shift_bps(self.cfg.taker_max_slippage_bps),
+                    None => continue,
+                },
+                Side::Sell => match book.best_bid() {
+                    Some(bid) => bid.shift_bps(-self.cfg.taker_max_slippage_bps),
+                    None => continue,
+                },
+            };
+
+            // Honor strategy's `pending_hedge_limit_px` if stricter than default slippage cap!
+            let limit_px = match pos.pending_hedge_limit_px {
+                Some(strat_px) if strat_px.is_positive() => match hedge_side {
+                    Side::Buy => strat_px.min(slip_limit_px),
+                    Side::Sell => strat_px.max(slip_limit_px),
+                },
+                _ => slip_limit_px,
+            };
+
+            // Guard 5 (P0-4): Enforce max_unhedged_usd sanity cap on hedge notional!
+            let hedge_notional = limit_px
+                .max(book.mid().unwrap_or(limit_px))
+                .mul_qty(pos.pending_hedge_qty);
+            if hedge_notional > self.cfg.max_unhedged_usd {
+                let _ = oms.storage_mut().record_risk_event(
+                    "HEDGE_NOTIONAL_EXCEEDS_CAP",
+                    &format!(
+                        "pair={} notional={} cap={}",
+                        pid, hedge_notional, self.cfg.max_unhedged_usd
+                    ),
+                    now_ms,
+                );
+                continue;
+            }
+
+            let cid = oms.next_client_order_id("hedge", now_ms);
+            let hedge_ord = TrackedOrder::new_pending(
+                cid,
+                pid.clone(),
+                hedge_venue,
+                pos.symbol.clone(),
+                hedge_side,
+                OrderType::Ioc,
+                OrderRole::HedgeTaker,
+                false,
+                limit_px,
+                pos.pending_hedge_qty,
+                now_ms,
+            )?;
+
+            self.submit_tracked_order(oms, market, None, hedge_ord, risk_halted, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Drive `reduce_only` closing orders for all pairs with `close_intent_active == true`.
+    /// Supports both urgent concurrent IOC `CloseTaker` and passive `CloseMaker` (when `maker_exit_enabled` and non-urgent).
+    pub fn drive_closing_pairs(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let closing_ids: Vec<String> = oms
+            .positions()
+            .values()
+            .filter(|p| p.close_intent_active && !p.is_confirmed_flat())
+            .map(|p| p.pair_id.clone())
+            .collect();
+
+        for pid in closing_ids {
+            let Some(pos) = oms.position(&pid).cloned() else {
+                continue;
+            };
+
+            // 1. Cancel any active non-reduce orders for this closing pair.
+            let non_reduce: Vec<String> = oms
+                .active_orders_for_pair(&pid)
+                .into_iter()
+                .filter(|o| !o.reduce_only)
+                .map(|o| o.client_order_id.clone())
+                .collect();
+            for cid in non_reduce {
+                let _ = self.request_cancel(
+                    oms,
+                    market,
+                    &cid,
+                    "closing_pair_cancel_risk_order",
+                    true,
+                    now_ms,
+                )?;
+            }
+
+            // Emergency takeover must wait for terminal cancel evidence. A cancel may itself
+            // deliver fills and recursively drain the residual, so reload before sizing.
+            if pos.close_urgent_ioc || !self.passive_ready(&pos, market, now_ms) {
+                let makers: Vec<_> = oms
+                    .active_orders_for_pair(&pid)
+                    .into_iter()
+                    .filter(|o| o.reduce_only && o.order_type == OrderType::Alo)
+                    .map(|o| o.client_order_id.clone())
+                    .collect();
+                for cid in makers {
+                    self.request_cancel(oms, market, &cid, "urgent_exit_takeover", true, now_ms)?;
+                }
+            }
+            let Some(pos) = oms.position(&pid).cloned() else {
+                continue;
+            };
+            if !pos.close_intent_active {
+                continue;
+            }
+            if pos.close_urgent_ioc
+                && oms
+                    .active_orders_for_pair(&pid)
+                    .iter()
+                    .any(|o| o.reduce_only && o.order_type == OrderType::Alo)
+            {
+                continue;
+            }
+            if !self.executable(&pos, market, now_ms)
+                || (!pos.close_urgent_ioc && !self.passive_ready(&pos, market, now_ms))
+            {
+                if let Some((v, side, qty)) = self.protective_leg(&pos, market, now_ms) {
+                    self.execute_reduce_leg(
+                        oms,
+                        market,
+                        &pid,
+                        v,
+                        &pos.symbol,
+                        side,
+                        qty,
+                        true,
+                        now_ms,
+                    )?;
+                    continue;
+                }
+                let (v, side) = if pos.long_qty > pos.short_qty {
+                    (pos.long_venue, Side::Sell)
+                } else {
+                    (pos.short_venue, Side::Buy)
+                };
+                if !self.gateway(v).is_some_and(|g| g.ready()) {
+                    continue;
+                }
+                let qty = Self::outage_budget(oms, &pos, v, side);
+                self.execute_reduce_leg(
+                    oms,
+                    market,
+                    &pid,
+                    v,
+                    &pos.symbol,
+                    side,
+                    qty,
+                    true,
+                    now_ms,
+                )?;
+                continue;
+            }
+            // A partial passive execution authorizes only the confirmed net difference.
+            if !pos.close_urgent_ioc && self.cfg.maker_exit_enabled && pos.long_qty != pos.short_qty
+            {
+                let (venue, side) = if pos.long_qty > pos.short_qty {
+                    (pos.long_venue, Side::Sell)
+                } else {
+                    (pos.short_venue, Side::Buy)
+                };
+                let gap = pos
+                    .imbalance_qty()
+                    .saturating_sub(oms.inflight_reduce_qty(&pid, venue, side));
+                self.execute_reduce_leg(
+                    oms,
+                    market,
+                    &pid,
+                    venue,
+                    &pos.symbol,
+                    side,
+                    gap,
+                    true,
+                    now_ms,
+                )?;
+                continue;
+            }
+            // 2. Passive Maker-Taker exit path when non-urgent & `maker_exit_enabled` & paired!
+            if !pos.close_urgent_ioc
+                && self.cfg.maker_exit_enabled
+                && pos.long_qty.is_positive()
+                && pos.short_qty.is_positive()
+                && pos.long_qty == pos.short_qty
+            {
+                let inflight_long = oms.inflight_reduce_qty(&pid, pos.long_venue, Side::Sell);
+                if inflight_long.is_zero() {
+                    if let Ok(book) = market.check_book_usable(pos.long_venue, &pos.symbol, now_ms)
+                    {
+                        if let Some(ask) = book.best_ask() {
+                            let step = market.step_size(pos.long_venue, &pos.symbol);
+                            let submit_qty = if pos.long_qty < step {
+                                pos.long_qty
+                            } else {
+                                pos.long_qty.quantize_floor(step).max(step)
+                            };
+                            let cid = oms.next_client_order_id("closemk", now_ms);
+                            let mk_close = TrackedOrder::new_pending(
+                                cid,
+                                pid.clone(),
+                                pos.long_venue,
+                                pos.symbol.clone(),
+                                Side::Sell,
+                                OrderType::Alo,
+                                OrderRole::CloseMaker,
+                                true,
+                                ask,
+                                submit_qty,
+                                now_ms,
+                            )?;
+                            self.submit_tracked_order(oms, market, None, mk_close, true, now_ms)?;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 3. Urgent IOC or imbalanced residual close: reduce each non-zero leg via reduce_only IOC!
+            for (venue, side, leg_qty) in [
+                (pos.long_venue, Side::Sell, pos.long_qty),
+                (pos.short_venue, Side::Buy, pos.short_qty),
+            ] {
+                if leg_qty.is_zero() {
+                    continue;
+                }
+                let inflight = oms.inflight_reduce_qty(&pid, venue, side);
+                let remaining_to_close = leg_qty.saturating_sub(inflight);
+                if remaining_to_close.is_zero() {
+                    continue;
+                }
+
+                let Ok(book) = market.check_book_usable(venue, &pos.symbol, now_ms) else {
+                    continue;
+                };
+
+                let step = market.step_size(venue, &pos.symbol);
+                let submit_qty = if remaining_to_close < step {
+                    remaining_to_close
+                } else {
+                    remaining_to_close.quantize_floor(step).max(step)
+                };
+
+                let limit_px = match side {
+                    Side::Buy => match book.best_ask() {
+                        Some(ask) => ask.shift_bps(self.cfg.taker_max_slippage_bps),
+                        None => continue,
+                    },
+                    Side::Sell => match book.best_bid() {
+                        Some(bid) => bid.shift_bps(-self.cfg.taker_max_slippage_bps),
+                        None => continue,
+                    },
+                };
+
+                let cid = oms.next_client_order_id("close", now_ms);
+                let close_ord = TrackedOrder::new_pending(
+                    cid,
+                    pid.clone(),
+                    venue,
+                    pos.symbol.clone(),
+                    side,
+                    OrderType::Ioc,
+                    OrderRole::CloseTaker,
+                    true,
+                    limit_px,
+                    submit_qty,
+                    now_ms,
+                )?;
+                self.submit_tracked_order(oms, market, None, close_ord, true, now_ms)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancel ALL active risk-increasing (`!reduce_only && role.is_risk_increasing()`) orders
+    /// where EITHER the order's own venue OR its pair's hedge venue matches `venue_filter` (P0-3)!
+    /// Resting reductions also carry pair risk when the other leg is unavailable.
+    pub fn cancel_risk_orders(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        venue_filter: Option<Venue>,
+        symbol_filter: Option<&str>,
+        reason: &str,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<usize, CoreError> {
+        let targets: Vec<String> = oms
+            .active_orders()
+            .into_iter()
+            .filter(|o| {
+                (!o.reduce_only && o.role.is_risk_increasing())
+                    || (o.reduce_only
+                        && o.order_type == OrderType::Alo
+                        && oms
+                            .position(&o.pair_id)
+                            .is_some_and(|p| !self.passive_ready(p, market, now_ms)))
+            })
+            .filter(|o| match venue_filter {
+                None => true,
+                Some(v) => {
+                    o.venue == v
+                        || oms
+                            .position(&o.pair_id)
+                            .map(|p| p.long_venue == v || p.short_venue == v)
+                            .unwrap_or(false)
+                }
+            })
+            .filter(|o| symbol_filter.map(|s| o.symbol == s).unwrap_or(true))
+            .map(|o| o.client_order_id.clone())
+            .collect();
+
+        let count = targets.len();
+        let mut first_error = None;
+        for cid in targets {
+            if let Err(e) = self.request_cancel(oms, market, &cid, reason, risk_halted, now_ms) {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(count), Err)
+    }
+
+    /// Check unhedged timeout alerts / emergency flatten for pairs stuck unhedged.
+    pub fn check_unhedged_timeouts(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let pairs: Vec<PairPosition> = oms
+            .positions()
+            .values()
+            .filter(|p| p.imbalance_qty().is_positive() && p.unhedged_since_ms.is_some())
+            .cloned()
+            .collect();
+
+        for pos in pairs {
+            let since = pos.unhedged_since_ms.unwrap();
+            if now_ms.saturating_sub(since) < self.cfg.unhedged_timeout_ms {
+                continue;
+            }
+            if pos.state == PairState::ReconcileRequired
+                || oms.has_inflight_hedge(&pos.pair_id)
+                || oms.has_hard_reconcile_locks()
+            {
+                let _ = oms.storage_mut().record_risk_event(
+                    "UNHEDGED_TIMEOUT_WHILE_RECONCILING",
+                    &format!("pair={} imbalance={}", pos.pair_id, pos.imbalance_qty()),
+                    now_ms,
+                );
+            } else {
+                let _ = oms.storage_mut().record_risk_event(
+                    "UNHEDGED_EMERGENCY_FLATTEN",
+                    &format!("pair={} imbalance={}", pos.pair_id, pos.imbalance_qty()),
+                    now_ms,
+                );
+                let _ = self.execute_close_pair(
+                    oms,
+                    market,
+                    &pos.pair_id,
+                    true,
+                    "unhedged_emergency_flatten".into(),
+                    now_ms,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reconcile_all_snapshots(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let venues: Vec<Venue> = self.gateways.keys().copied().collect();
+        for venue in venues {
+            let gw = Arc::clone(&self.gateways[&venue]);
+            match gw.query_account_snapshot() {
+                Ok(snap) => {
+                    oms.reconcile_venue_snapshot(&snap, now_ms)?;
+                }
+                Err(e) => {
+                    oms.record_snapshot_failure(venue, &e.to_string(), now_ms)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market::MarketConfig;
+    use crate::model::{AssetCategory, BookLevel, BookSnapshot};
+    use crate::sim::{CancelFault, PlaceFault, SimExchange};
+    use crate::storage::Storage;
+    use smallvec::smallvec;
+
+    fn seed_rate(mkt: &mut MarketState, venue: Venue, recv_ms: i64) {
+        mkt.on_funding(crate::model::FundingSnapshot {
+            venue,
+            symbol: "SOL".into(),
+            category: AssetCategory::Crypto,
+            rate_1h: crate::fixed::Rate::ZERO,
+            mark_px: Price::from_int(185).unwrap(),
+            index_px: Price::from_int(185).unwrap(),
+            tick_size: Price::from_f64_lossy(0.01).unwrap(),
+            step_size: Qty::from_f64_lossy(0.1).unwrap(),
+            min_qty: Qty::from_f64_lossy(0.1).unwrap(),
+            min_notional: Usd::from_dollars(10),
+            recv_ms,
+            seq: 1,
+        });
+    }
+    fn setup_market(now_ms: i64) -> MarketState {
+        let mut mkt = MarketState::new(MarketConfig::default());
+        for v in [Venue::Bulk, Venue::Lighter] {
+            seed_rate(&mut mkt, v, now_ms);
+            mkt.on_book(BookSnapshot {
+                venue: v,
+                symbol: "SOL".into(),
+                bids: smallvec![BookLevel {
+                    price: Price::from_f64_lossy(184.95).unwrap(),
+                    qty: Qty::from_int(100).unwrap()
+                }],
+                asks: smallvec![BookLevel {
+                    price: Price::from_f64_lossy(185.05).unwrap(),
+                    qty: Qty::from_int(100).unwrap()
+                }],
+                recv_ms: now_ms,
+                seq: 1,
+            });
+        }
+        mkt
+    }
+
+    #[test]
+    fn not_found_cancel_requires_dual_source_and_live_evidence_resets_clean_counter() {
+        let now_ms = 1_700_000_000_000i64;
+        let bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
+        let lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+        for ex in [&bulk, &lighter] {
+            ex.set_book(
+                "SOL",
+                Price::from_f64_lossy(184.95).unwrap(),
+                Price::from_f64_lossy(185.05).unwrap(),
+                Qty::from_int(100).unwrap(),
+            );
+        }
+
+        let mut ems = Ems::new(EmsConfig::default());
+        ems.register_gateway(Arc::new(bulk.clone()));
+        ems.register_gateway(Arc::new(lighter.clone()));
+
+        let mut oms = SingleWriterOms::recover(Storage::open_in_memory().unwrap(), now_ms).unwrap();
+        let mkt = setup_market(now_ms);
+
+        ems.execute_open_pair(
+            &mut oms,
+            &mkt,
+            StrategyIntent::OpenPair {
+                pair_id: "p1".into(),
+                symbol: "SOL".into(),
+                category: AssetCategory::Crypto,
+                long_venue: Venue::Bulk,
+                short_venue: Venue::Lighter,
+                maker_venue: Venue::Bulk,
+                maker_side: Side::Buy,
+                taker_venue: Venue::Lighter,
+                taker_side: Side::Sell,
+                mode: PairExecutionMode::MakerTaker,
+                qty: Qty::from_int(1).unwrap(),
+                maker_limit_px: Price::from_f64_lossy(184.95).unwrap(),
+                taker_limit_px: Price::from_f64_lossy(184.90).unwrap(),
+                target_notional: Usd::from_dollars(185),
+                entry_basis_bps: Bps::ZERO,
+                reason: "test".into(),
+            },
+            false,
+            now_ms,
+        )
+        .unwrap();
+
+        let cid = oms.active_orders()[0].client_order_id.clone();
+
+        bulk.with_faults(|f| f.push_cancel(CancelFault::NotFoundWhileLive));
+        let cancelled = ems
+            .request_cancel(&mut oms, &mkt, &cid, "test_cancel", false, now_ms + 100)
+            .unwrap();
+        assert!(!cancelled);
+        let ord = oms.order(&cid).unwrap();
+        assert!(ord.status.is_active());
+        assert_eq!(ord.cancel_not_found_clean_rounds, 0);
+
+        bulk.with_faults(|f| f.push_cancel(CancelFault::PendingCancel));
+        let cancelled2 = ems
+            .request_cancel(&mut oms, &mkt, &cid, "retry", false, now_ms + 2_000)
+            .unwrap();
+        assert!(!cancelled2);
+        assert_eq!(oms.order(&cid).unwrap().status, OrderStatus::PendingCancel);
+    }
+
+    #[test]
+    fn incremental_fill_during_cancel_drives_exact_hedge_and_recovers_after_disconnect() {
+        let now_ms = 1_700_000_000_000i64;
+        let bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
+        let lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+        for ex in [&bulk, &lighter] {
+            ex.set_book(
+                "SOL",
+                Price::from_f64_lossy(184.95).unwrap(),
+                Price::from_f64_lossy(185.05).unwrap(),
+                Qty::from_int(100).unwrap(),
+            );
+        }
+
+        let mut ems = Ems::new(EmsConfig::default());
+        ems.register_gateway(Arc::new(bulk.clone()));
+        ems.register_gateway(Arc::new(lighter.clone()));
+
+        let mut oms = SingleWriterOms::recover(Storage::open_in_memory().unwrap(), now_ms).unwrap();
+        let mut mkt = setup_market(now_ms);
+
+        ems.execute_open_pair(
+            &mut oms,
+            &mkt,
+            StrategyIntent::OpenPair {
+                pair_id: "p2".into(),
+                symbol: "SOL".into(),
+                category: AssetCategory::Crypto,
+                long_venue: Venue::Bulk,
+                short_venue: Venue::Lighter,
+                maker_venue: Venue::Bulk,
+                maker_side: Side::Buy,
+                taker_venue: Venue::Lighter,
+                taker_side: Side::Sell,
+                mode: PairExecutionMode::MakerTaker,
+                qty: Qty::from_int(2).unwrap(),
+                maker_limit_px: Price::from_f64_lossy(184.95).unwrap(),
+                taker_limit_px: Price::from_f64_lossy(184.90).unwrap(),
+                target_notional: Usd::from_dollars(370),
+                entry_basis_bps: Bps::ZERO,
+                reason: "test".into(),
+            },
+            false,
+            now_ms,
+        )
+        .unwrap();
+        let cid = oms.active_orders()[0].client_order_id.clone();
+
+        mkt.on_venue_disconnect(Venue::Lighter);
+        bulk.with_faults(|f| {
+            f.push_cancel(CancelFault::RaceFill {
+                fill_qty: Qty::from_f64_lossy(0.7).unwrap(),
+                fill_px: Price::from_f64_lossy(184.95).unwrap(),
+            })
+        });
+        ems.request_cancel(
+            &mut oms,
+            &mkt,
+            &cid,
+            "disconnect_cancel",
+            false,
+            now_ms + 200,
+        )
+        .unwrap();
+
+        assert_eq!(lighter.placed_requests().len(), 0);
+        let pos = oms.position("p2").unwrap();
+        assert_eq!(pos.long_qty, Qty::from_f64_lossy(0.7).unwrap());
+        assert_eq!(pos.pending_hedge_qty, Qty::from_f64_lossy(0.7).unwrap());
+
+        mkt.on_book(BookSnapshot {
+            venue: Venue::Lighter,
+            symbol: "SOL".into(),
+            bids: smallvec![BookLevel {
+                price: Price::from_f64_lossy(184.95).unwrap(),
+                qty: Qty::from_int(100).unwrap()
+            }],
+            asks: smallvec![BookLevel {
+                price: Price::from_f64_lossy(185.05).unwrap(),
+                qty: Qty::from_int(100).unwrap()
+            }],
+            recv_ms: now_ms + 1_000,
+            seq: 2,
+        });
+        seed_rate(&mut mkt, Venue::Lighter, now_ms + 1000);
+        ems.drive_pending_hedges(&mut oms, &mkt, false, now_ms + 1_000)
+            .unwrap();
+        assert_eq!(lighter.placed_requests().len(), 1);
+        assert_eq!(
+            lighter.placed_requests()[0].qty,
+            Qty::from_f64_lossy(0.7).unwrap()
+        );
+        let pos_done = oms.position("p2").unwrap();
+        assert_eq!(pos_done.state, PairState::PairedActive);
+        assert_eq!(pos_done.short_qty, Qty::from_f64_lossy(0.7).unwrap());
+        assert!(pos_done.pending_hedge_qty.is_zero());
+    }
+
+    #[test]
+    fn timeout_landed_place_marks_unknown_and_poll_discovers_fill_and_hedges() {
+        let now_ms = 1_700_000_000_000i64;
+        let bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
+        let lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+        for ex in [&bulk, &lighter] {
+            ex.set_book(
+                "SOL",
+                Price::from_f64_lossy(184.95).unwrap(),
+                Price::from_f64_lossy(185.05).unwrap(),
+                Qty::from_int(100).unwrap(),
+            );
+        }
+        bulk.set_auto_fill_maker(true);
+        bulk.with_faults(|f| f.push_place(PlaceFault::TimeoutLanded));
+
+        let mut ems = Ems::new(EmsConfig::default());
+        ems.register_gateway(Arc::new(bulk.clone()));
+        ems.register_gateway(Arc::new(lighter.clone()));
+
+        let mut oms = SingleWriterOms::recover(Storage::open_in_memory().unwrap(), now_ms).unwrap();
+        let mkt = setup_market(now_ms);
+
+        ems.execute_open_pair(
+            &mut oms,
+            &mkt,
+            StrategyIntent::OpenPair {
+                pair_id: "p3".into(),
+                symbol: "SOL".into(),
+                category: AssetCategory::Crypto,
+                long_venue: Venue::Bulk,
+                short_venue: Venue::Lighter,
+                maker_venue: Venue::Bulk,
+                maker_side: Side::Buy,
+                taker_venue: Venue::Lighter,
+                taker_side: Side::Sell,
+                mode: PairExecutionMode::MakerTaker,
+                qty: Qty::from_int(1).unwrap(),
+                maker_limit_px: Price::from_f64_lossy(184.95).unwrap(),
+                taker_limit_px: Price::from_f64_lossy(184.90).unwrap(),
+                target_notional: Usd::from_dollars(185),
+                entry_basis_bps: Bps::ZERO,
+                reason: "test".into(),
+            },
+            false,
+            now_ms,
+        )
+        .unwrap();
+
+        assert!(oms.has_reconcile_locks());
+        assert_eq!(
+            oms.position("p3").unwrap().state,
+            PairState::ReconcileRequired
+        );
+
+        ems.poll_active_orders(&mut oms, &mkt, false, now_ms + 1_000)
+            .unwrap();
+        assert!(!oms.has_reconcile_locks());
+        let p = oms.position("p3").unwrap();
+        assert_eq!(p.state, PairState::PairedActive);
+        assert_eq!(p.long_qty, Qty::from_int(1).unwrap());
+        assert_eq!(p.short_qty, Qty::from_int(1).unwrap());
+    }
+}

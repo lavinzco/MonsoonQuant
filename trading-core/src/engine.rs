@@ -1,0 +1,980 @@
+//! Unified Single-Writer Core Trading Engine.
+//!
+//! Coordinates `MarketState`, `SingleWriterOms`, `RiskManager`, `Ledger`, `Ems`, and any `Strategy`
+//! implementing the Strategy Adapter Contract inside one deterministic single-writer event loop:
+//! - Enforces `check_execution_env_gate` at startup AND before executing risk-increasing intents.
+//! - Evaluates Risk BEFORE polling/hedging so pre-existing losses latch StopLoss before any new hedge.
+//! - Synchronizes confirmed execution fills from `Ems` into `Ledger` immediately.
+//! - Commits `FundingSettlement` + `PairPosition::accrued_funding_usd` in ONE SQLite transaction
+//!   and reconciles funding on startup recovery.
+//! - Executes protective `CancelRiskOrders`/`ClosePair` even if stop-loss persistence fails.
+
+use crate::ems::{Ems, EmsConfig};
+use crate::fixed::{Qty, Usd};
+use crate::ledger::{FillPageIngestOutcome, Ledger};
+use crate::market::{MarketConfig, MarketState};
+use crate::model::{CoreError, CoreEvent, StrategyIntent, Venue, VenueGateway};
+use crate::model::{FeeStatus, FillRecord, OrderReport, OrderStatus};
+use crate::oms::SingleWriterOms;
+use crate::risk::{RiskAction, RiskConfig, RiskDecision, RiskManager};
+use crate::storage::Storage;
+use crate::strategies::{
+    check_execution_env_gate, ExecutionEnvironment, Strategy, StrategyContext,
+};
+use std::sync::Arc;
+
+/// Configuration bundle for `TradingEngine`.
+#[derive(Debug, Clone, Default)]
+pub struct EngineConfig {
+    pub execution_env: ExecutionEnvironment,
+    pub market: MarketConfig,
+    pub ems: EmsConfig,
+    pub risk: RiskConfig,
+}
+
+/// Deterministic single-writer core engine.
+pub struct TradingEngine {
+    execution_env: ExecutionEnvironment,
+    clock_ms: i64,
+    incomplete_history: [bool; 6],
+    pub market: MarketState,
+    pub oms: SingleWriterOms,
+    pub risk: RiskManager,
+    pub ledger: Ledger,
+    pub ems: Ems,
+    strategy: Box<dyn Strategy>,
+    intent_buf: Vec<StrategyIntent>,
+}
+
+impl TradingEngine {
+    /// Open or deterministically recover a `TradingEngine` from SQLite WAL storage.
+    ///
+    /// Enforces `check_execution_env_gate` immediately on startup (refuses `MainnetLive`
+    /// without `confirm_mainnet == true` AND verified `LiveValidated` strategy evidence!).
+    pub fn recover(
+        cfg: EngineConfig,
+        storage: Storage,
+        strategy: Box<dyn Strategy>,
+        now_ms: i64,
+    ) -> Result<Self, CoreError> {
+        let meta = strategy.metadata();
+        if let Err(reason) = check_execution_env_gate(&meta, cfg.execution_env) {
+            return Err(CoreError::InvariantViolation(reason));
+        }
+
+        let loaded = storage.load_all()?;
+        let mut incomplete_history = [false; 6];
+        for v in Venue::ALL {
+            incomplete_history[v.idx()] = storage.history_incomplete(v)?;
+        }
+        let ledger = Ledger::rebuild_from_storage(&loaded);
+        let risk = RiskManager::new(cfg.risk.clone(), loaded.stop_loss);
+        let mut oms = SingleWriterOms::recover(storage, now_ms)?;
+        // Deterministically heal any split-transaction funding crash from authoritative Ledger!
+        oms.reconcile_funding_from_ledger(&ledger, now_ms)?;
+        let market = MarketState::new(cfg.market);
+        let mut ems_cfg = cfg.ems;
+        ems_cfg.max_unhedged_usd = cfg.risk.max_unhedged_usd;
+        let mut ems = Ems::new(ems_cfg);
+        ems.entry_risk = risk.clone();
+
+        Ok(Self {
+            execution_env: cfg.execution_env,
+            clock_ms: now_ms,
+            incomplete_history,
+            market,
+            oms,
+            risk,
+            ledger,
+            ems,
+            strategy,
+            intent_buf: Vec::with_capacity(16),
+        })
+    }
+
+    pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) {
+        if check_execution_env_gate(&self.strategy.metadata(), self.execution_env).is_ok()
+            && gw.is_simulated()
+        {
+            self.ems.register_gateway(gw);
+        }
+    }
+
+    pub fn strategy_metadata(&self) -> crate::strategies::StrategyMetadata {
+        self.strategy.metadata()
+    }
+
+    /// Flush any newly confirmed execution fills from EMS into `Ledger` immediately.
+    pub fn flush_execution_fills(&mut self) -> Result<(), CoreError> {
+        let fills = self.ems.drain_execution_fills();
+        for fill in fills {
+            self.ledger.publish_execution(fill);
+        }
+        Ok(())
+    }
+
+    /// Aggregate unique venue trades into a cumulative order observation. Persist trade IDs
+    /// alongside the order so a replay after a crash cannot create a second execution lot.
+    fn observe_trade(&mut self, fill: &FillRecord, now: i64) -> Result<bool, CoreError> {
+        let mut fill = fill.clone();
+        fill.normalize_ids();
+        let result = self.merge_trade(&fill, now);
+        if matches!(result, Err(CoreError::InvariantViolation(_)))
+            && Ledger::is_valid_fill_record(&fill)
+        {
+            self.oms.dispute_trade(&fill, now)?;
+        }
+        result
+    }
+    fn merge_trade(&mut self, fill: &FillRecord, now: i64) -> Result<bool, CoreError> {
+        if !Ledger::is_valid_fill_record(fill) || fill.fill_id.starts_with("exec:") {
+            return Err(CoreError::InvariantViolation("invalid trade".into()));
+        }
+        let known = self.oms.trade_owner(fill.venue, &fill.fill_id);
+        let resolved = self.oms.resolve_client_order_id(
+            fill.venue,
+            fill.client_order_id.as_deref().unwrap_or(""),
+            fill.exchange_order_id.as_deref(),
+        );
+        if known.is_some_and(|o| resolved.as_ref().is_some_and(|id| id != o)) {
+            return Err(CoreError::InvariantViolation(
+                "trade ID reused across orders".into(),
+            ));
+        }
+        let Some(cid) = resolved.or_else(|| known.cloned()) else {
+            // Do not guess identity by price or quantity. An anonymous trade
+            // can precede or follow the cumulative execution observation.
+            if self.ledger.is_pending(fill.venue, &fill.fill_id)
+                || (self.ledger.get_fill(fill.venue, &fill.fill_id).is_none()
+                    && self.oms.orders().values().any(|o| {
+                        o.venue == fill.venue
+                            && o.symbol == fill.symbol
+                            && o.side == fill.side
+                            && fill
+                                .client_order_id
+                                .as_ref()
+                                .is_none_or(|id| id == &o.client_order_id)
+                            && (fill.exchange_order_id.is_none()
+                                || o.is_receiptless()
+                                || o.exchange_order_id == fill.exchange_order_id)
+                    }))
+            {
+                let mut pending = fill.clone();
+                if let Some(prev) = self.ledger.get_fill(fill.venue, &fill.fill_id) {
+                    let (fee, _, conflict) =
+                        Ledger::merge_fill_fee(prev.fee_status, fill.fee_status);
+                    if conflict || !Ledger::compatible(prev, fill) {
+                        return Err(CoreError::InvariantViolation(
+                            "pending trade conflict".into(),
+                        ));
+                    }
+                    pending.fee_status = fee;
+                    if pending.client_order_id.is_none() {
+                        pending.client_order_id = prev.client_order_id.clone();
+                    }
+                    if pending.exchange_order_id.is_none() {
+                        pending.exchange_order_id = prev.exchange_order_id.clone();
+                    }
+                    if pending.pair_id.is_none() {
+                        pending.pair_id = prev.pair_id.clone();
+                    }
+                    pending.backfill_ts_ms = pending.backfill_ts_ms.max(prev.backfill_ts_ms);
+                }
+                self.oms.hold_trade(&pending, now)?;
+                self.ledger.publish_pending(pending);
+                // The persisted lock vetoes opens immediately. Poll and cancel
+                // outstanding quotes at the next tick if history remains incomplete.
+                return Ok(true);
+            }
+            return Ok(false);
+        };
+        let o = self.oms.order(&cid).unwrap();
+        let raw = self.ledger.get_fill(fill.venue, &fill.fill_id);
+        let merge_raw = raw.is_some();
+        let mut normalized = fill.clone();
+        if let Some(prev) = raw {
+            if !Ledger::compatible(prev, fill) {
+                return Err(CoreError::InvariantViolation(
+                    "unmatched trade changed".into(),
+                ));
+            }
+            let (fee, _, conflict) = Ledger::merge_fill_fee(prev.fee_status, fill.fee_status);
+            if conflict {
+                return Err(CoreError::InvariantViolation(
+                    "conflicting orphan fee".into(),
+                ));
+            }
+            normalized.fee_status = fee;
+        }
+        let fill = &normalized;
+        if o.symbol != fill.symbol
+            || o.side != fill.side
+            || fill.client_order_id.as_ref().is_some_and(|x| x != &cid)
+            || fill.pair_id.as_ref().is_some_and(|x| {
+                x != &o.pair_id
+                    && !self
+                        .oms
+                        .position(&o.pair_id)
+                        .is_some_and(|p| x == &p.strategy_pair || x == &p.economic_id)
+            })
+            || (!o.is_receiptless()
+                && fill.exchange_order_id.is_some()
+                && fill.exchange_order_id != o.exchange_order_id)
+        {
+            return Err(CoreError::InvariantViolation(
+                "trade/order identity conflict".into(),
+            ));
+        }
+        let mut trades = o.trade_observations.clone();
+        if let Some(prev) = trades.iter_mut().find(|x| x.fill_id == fill.fill_id) {
+            if !Ledger::compatible(prev, fill) {
+                return Err(CoreError::InvariantViolation(
+                    "trade identity changed".into(),
+                ));
+            }
+            let (fee, _, conflict) = Ledger::merge_fill_fee(prev.fee_status, fill.fee_status);
+            if conflict {
+                return Err(CoreError::InvariantViolation("trade fee conflict".into()));
+            }
+            if prev.fee_status == fee {
+                return Ok(true);
+            }
+            prev.fee_status = fee;
+        } else {
+            trades.push(fill.clone());
+        }
+        let mut qty = Qty::ZERO;
+        let mut notional = Usd::ZERO;
+        let mut fees = Usd::ZERO;
+        for t in &trades {
+            qty = qty.saturating_add(t.qty);
+            notional += t.price.mul_qty(t.qty);
+            fees += t.fee_status.fee_usd_or_zero();
+        }
+        let fee_status =
+            if qty < o.cum_filled_qty || trades.iter().any(|t| !t.fee_status.is_known()) {
+                FeeStatus::Missing
+            } else if fees.is_zero() {
+                FeeStatus::ConfirmedZero
+            } else {
+                FeeStatus::Reported(fees)
+            };
+        let report = OrderReport {
+            venue: o.venue,
+            client_order_id: cid.clone(),
+            exchange_order_id: fill.exchange_order_id.clone(),
+            status: if o.status.is_terminal() {
+                o.status
+            } else if qty == o.qty {
+                OrderStatus::Filled
+            } else if qty > o.cum_filled_qty {
+                OrderStatus::PartiallyFilled
+            } else {
+                o.status
+            },
+            cum_filled_qty: qty.max(o.cum_filled_qty),
+            avg_fill_px: notional
+                .div_qty_to_price(qty)
+                .ok_or_else(|| CoreError::InvariantViolation("invalid trade price".into()))?,
+            fee_status,
+            ts_ms: fill.settle_ts_ms,
+            reason: None,
+        };
+        let result = self.ems.process_observation(
+            &mut self.oms,
+            &self.market,
+            &report,
+            self.risk.is_halted(),
+            now,
+            Some((trades, fill.fill_id.clone(), merge_raw)),
+        )?;
+        self.flush_execution_fills()?;
+        if merge_raw {
+            self.ledger = Ledger::rebuild_from_storage(&self.oms.storage().load_all()?);
+        }
+        if result.is_some_and(|r| !r.outcome.anomalies.is_empty()) {
+            return Err(CoreError::InvariantViolation(
+                "trade needs reconciliation".into(),
+            ));
+        }
+        Ok(true)
+    }
+
+    fn guarded_hedges(&mut self, now: i64) -> Result<(), CoreError> {
+        self.flush_execution_fills()?;
+        self.evaluate_and_apply_risk(now)?;
+        self.cancel_unavailable_pairs(now)?;
+        if self.incomplete_history.contains(&true) {
+            return Ok(());
+        }
+        self.ems
+            .drive_pending_hedges(&mut self.oms, &self.market, self.risk.is_halted(), now)?;
+        self.flush_execution_fills()
+    }
+
+    /// Evaluate independent Risk actions and ALWAYS execute protective cancels/closes even if
+    /// stop-loss DB persistence fails (P0-6)!
+    fn evaluate_and_apply_risk(&mut self, now_ms: i64) -> Result<(), CoreError> {
+        let (actions, sl_dirty) = self.risk.evaluate_tick(
+            self.ledger.realized_net_pnl(),
+            &self.oms,
+            &self.market,
+            now_ms,
+        );
+
+        let mut persist_err: Option<CoreError> = None;
+        if sl_dirty {
+            if let Err(e) = self.oms.persist_stop_loss(self.risk.stop_loss_state()) {
+                self.oms
+                    .add_in_memory_db_lock("persist_stop_loss", format!("db write failed: {e}"));
+                persist_err = Some(e);
+            }
+        }
+
+        for action in actions {
+            match action {
+                RiskAction::StopLossTripped { reason } => {
+                    let _ = self.oms.storage_mut().record_risk_event(
+                        "STOP_LOSS_TRIPPED",
+                        &reason,
+                        now_ms,
+                    );
+                }
+                RiskAction::CancelRiskOrders {
+                    venue,
+                    symbol,
+                    reason,
+                } => {
+                    if let Err(err) = self.ems.cancel_risk_orders(
+                        &mut self.oms,
+                        &self.market,
+                        venue,
+                        symbol.as_deref(),
+                        &reason,
+                        self.risk.is_halted(),
+                        now_ms,
+                    ) {
+                        persist_err.get_or_insert(err);
+                    }
+                }
+                RiskAction::ClosePair {
+                    pair_id,
+                    urgent_ioc,
+                    reason,
+                } => {
+                    if let Err(err) = self.ems.execute_close_pair(
+                        &mut self.oms,
+                        &self.market,
+                        &pair_id,
+                        urgent_ioc,
+                        reason,
+                        now_ms,
+                    ) {
+                        persist_err.get_or_insert(err);
+                    }
+                }
+            }
+        }
+        self.flush_execution_fills()?;
+
+        if let Some(err) = persist_err {
+            // Preserve the original failure for the caller, but retry a transient latch write
+            // after protective actions to avoid losing the stop across immediate restart.
+            if self.risk.is_halted() {
+                self.oms.persist_stop_loss(self.risk.stop_loss_state())?;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Single-writer deterministic event ingestion.
+    pub fn on_event(&mut self, event: CoreEvent) -> Result<(), CoreError> {
+        self.ems.defer_hedges = true;
+        let observed = match &event {
+            CoreEvent::Book(x) => x.recv_ms,
+            CoreEvent::Funding(x) => x.recv_ms,
+            CoreEvent::VenueFeedReconnected { ts_ms, .. }
+            | CoreEvent::SymbolFeedDisconnected { ts_ms, .. }
+            | CoreEvent::VenueFeedDisconnected { ts_ms, .. }
+            | CoreEvent::CancelReceipt { ts_ms, .. } => *ts_ms,
+            CoreEvent::OrderUpdate(x) => x.ts_ms,
+            CoreEvent::FundingSettlement(x) => x.settle_ts_ms,
+            CoreEvent::TradeFill(x) => x.settle_ts_ms.max(x.backfill_ts_ms),
+            CoreEvent::TimerTick { now_ms } => *now_ms,
+        };
+        self.clock_ms = self.clock_ms.max(observed);
+        let result = self.handle_event(event);
+        self.ems.defer_hedges = false;
+        result
+    }
+    fn handle_event(&mut self, event: CoreEvent) -> Result<(), CoreError> {
+        match event {
+            CoreEvent::Book(book) => {
+                let venue = book.venue;
+                let symbol = book.symbol.clone();
+                let ts_ms = book.recv_ms;
+                if let Some(reason) = self.market.on_book(book) {
+                    let _ = self.oms.storage_mut().record_risk_event(
+                        "BOOK_ANOMALY_QUARANTINED",
+                        &format!("{venue}:{symbol} {reason}"),
+                        ts_ms,
+                    );
+                    self.ems.cancel_risk_orders(
+                        &mut self.oms,
+                        &self.market,
+                        Some(venue),
+                        Some(&symbol),
+                        &reason,
+                        self.risk.is_halted(),
+                        ts_ms,
+                    )?;
+                    self.flush_execution_fills()?;
+                }
+            }
+            CoreEvent::Funding(funding) => {
+                let venue = funding.venue;
+                let symbol = funding.symbol.clone();
+                let ts_ms = funding.recv_ms;
+                if let Some(reason) = self.market.on_funding(funding) {
+                    let _ = self.oms.storage_mut().record_risk_event(
+                        "MARK_DIVERGENCE_QUARANTINED",
+                        &format!("{venue}:{symbol} {reason}"),
+                        ts_ms,
+                    );
+                    self.ems.cancel_risk_orders(
+                        &mut self.oms,
+                        &self.market,
+                        Some(venue),
+                        Some(&symbol),
+                        &reason,
+                        self.risk.is_halted(),
+                        ts_ms,
+                    )?;
+                    self.flush_execution_fills()?;
+                }
+            }
+            CoreEvent::SymbolFeedDisconnected {
+                venue,
+                symbol,
+                reason,
+                ts_ms,
+            } => {
+                self.market.disconnect_at(venue, Some(&symbol), ts_ms);
+                let _ = self.oms.storage_mut().record_risk_event(
+                    "SYMBOL_FEED_DISCONNECTED",
+                    &format!("{venue}:{symbol} {reason}"),
+                    ts_ms,
+                );
+                self.ems.cancel_risk_orders(
+                    &mut self.oms,
+                    &self.market,
+                    Some(venue),
+                    Some(&symbol),
+                    &reason,
+                    self.risk.is_halted(),
+                    ts_ms,
+                )?;
+                self.flush_execution_fills()?;
+            }
+            CoreEvent::VenueFeedDisconnected {
+                venue,
+                reason,
+                ts_ms,
+            } => {
+                self.market.disconnect_at(venue, None, ts_ms);
+                let _ = self.oms.storage_mut().record_risk_event(
+                    "VENUE_FEED_DISCONNECTED",
+                    &format!("{venue} {reason}"),
+                    ts_ms,
+                );
+                // Cancels risk orders on `venue` AND risk orders on opposite venues whose pair depends on `venue`!
+                self.ems.cancel_risk_orders(
+                    &mut self.oms,
+                    &self.market,
+                    Some(venue),
+                    None,
+                    &reason,
+                    self.risk.is_halted(),
+                    ts_ms,
+                )?;
+                self.flush_execution_fills()?;
+            }
+            CoreEvent::VenueFeedReconnected { venue, .. } => {
+                self.market.on_venue_reconnect(venue);
+            }
+            CoreEvent::OrderUpdate(report) => {
+                let ts_ms = self.clock_ms;
+                self.ems.process_order_report(
+                    &mut self.oms,
+                    &self.market,
+                    &report,
+                    self.risk.is_halted(),
+                    ts_ms,
+                )?;
+                self.guarded_hedges(ts_ms)?;
+            }
+            CoreEvent::CancelReceipt {
+                client_order_id,
+                receipt,
+                ts_ms: _,
+                venue,
+            } => {
+                if let Some(ord) = self.oms.order(&client_order_id).cloned() {
+                    if ord.venue != venue {
+                        return Err(CoreError::InvariantViolation("wrong cancel venue".into()));
+                    }
+                    let ts_ms = self.clock_ms;
+                    let attempts = ord.cancel_attempts.saturating_add(1);
+                    self.ems.handle_cancel_receipt(
+                        &mut self.oms,
+                        &self.market,
+                        &ord,
+                        receipt,
+                        attempts,
+                        "async_cancel_receipt",
+                        self.risk.is_halted(),
+                        ts_ms,
+                    )?;
+                    self.guarded_hedges(ts_ms)?;
+                }
+            }
+            CoreEvent::TradeFill(mut fill) => {
+                fill.normalize_ids();
+                let now = self.clock_ms;
+                if self.observe_trade(&fill, now)? {
+                    self.guarded_hedges(now)?;
+                } else {
+                    self.ledger.ingest_fill(self.oms.storage_mut(), fill)?;
+                }
+            }
+            CoreEvent::FundingSettlement(mut fs) => {
+                // CRITICAL P0-5: Commit funding settlement + position accrued_funding in ONE SQLite transaction!
+                if !self
+                    .ledger
+                    .has_funding_settlement(fs.venue, &fs.settlement_id)
+                {
+                    fs.pair_id = self
+                        .oms
+                        .commit_funding_settlement_atomic(&fs, self.clock_ms)?;
+                    self.ledger.publish_committed_funding_settlement(&fs);
+                }
+            }
+            CoreEvent::TimerTick { now_ms } => {
+                self.on_tick(now_ms)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deterministic single-writer tick orchestration.
+    pub fn on_tick(&mut self, now_ms: i64) -> Result<(), CoreError> {
+        self.ems.defer_hedges = true;
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let result = self.handle_tick(now_ms);
+        if result.is_err() {
+            // Keep protecting outstanding quotes even if database or page validation fails.
+            let _ = self.ems.cancel_risk_orders(
+                &mut self.oms,
+                &self.market,
+                None,
+                None,
+                "tick_error",
+                self.risk.is_halted(),
+                now_ms,
+            );
+            self.flush_execution_fills()?;
+        }
+        self.ems.defer_hedges = false;
+        result
+    }
+    fn cancel_unavailable_pairs(&mut self, now_ms: i64) -> Result<(), CoreError> {
+        let unavailable: Vec<_> = self
+            .oms
+            .positions()
+            .values()
+            .filter(|p| {
+                p.state != crate::oms::PairState::Flat
+                    && [p.long_venue, p.short_venue].iter().any(|&v| {
+                        !self.ems.gateway(v).is_some_and(|gw| gw.ready())
+                            || self.market.check_book_usable(v, &p.symbol, now_ms).is_err()
+                            || self.market.funding_fresh(v, &p.symbol, now_ms).is_none()
+                    })
+            })
+            .map(|p| (p.long_venue, p.symbol.clone()))
+            .collect();
+        for (venue, sym) in unavailable {
+            self.ems.cancel_risk_orders(
+                &mut self.oms,
+                &self.market,
+                Some(venue),
+                Some(&sym),
+                "pair_unavailable",
+                self.risk.is_halted(),
+                now_ms,
+            )?;
+        }
+        self.flush_execution_fills()
+    }
+    fn handle_tick(&mut self, now_ms: i64) -> Result<(), CoreError> {
+        self.flush_execution_fills()?;
+        // 0. CRITICAL P0-1: Evaluate Risk FIRST so pre-existing realized losses (e.g. funding settlement)
+        // latch StopLoss BEFORE polling discovers fills and attempts non-reduce hedging!
+        self.evaluate_and_apply_risk(now_ms)?;
+
+        self.cancel_unavailable_pairs(now_ms)?;
+        // 1. Poll active/unknown/pending-cancel orders & enforce timeouts.
+        self.ems
+            .poll_active_orders(&mut self.oms, &self.market, self.risk.is_halted(), now_ms)?;
+        self.flush_execution_fills()?;
+
+        let mut history_ready = true;
+        for venue in Venue::ALL {
+            if self.ems.gateway(venue).is_some() {
+                if !self
+                    .backfill_fills_page(venue, 256, now_ms)?
+                    .is_some_and(|page| page.complete)
+                {
+                    history_ready = false;
+                }
+            }
+        }
+        history_ready &= !self.incomplete_history.contains(&true);
+        self.reconcile_snapshots(now_ms)?;
+        if !history_ready || self.ledger.pending_count() != 0 {
+            self.ems.cancel_risk_orders(
+                &mut self.oms,
+                &self.market,
+                None,
+                None,
+                "incomplete execution history",
+                self.risk.is_halted(),
+                now_ms,
+            )?;
+            self.flush_execution_fills()?;
+        }
+        // 2. Re-evaluate Risk after polling (captures newly discovered fills/fees/anomalies BEFORE hedging!).
+        self.evaluate_and_apply_risk(now_ms)?;
+
+        if history_ready {
+            // 3. Drive pending incremental hedges (respecting hard reconcile locks, disconnects, and StopLoss).
+            self.ems.drive_pending_hedges(
+                &mut self.oms,
+                &self.market,
+                self.risk.is_halted(),
+                now_ms,
+            )?;
+            self.flush_execution_fills()?;
+        }
+        // 4. Enforce unhedged timeouts / emergency flatten.
+        self.ems
+            .check_unhedged_timeouts(&mut self.oms, &self.market, now_ms)?;
+        self.flush_execution_fills()?;
+
+        // Track symbols currently in closing state so a pair closing on this tick never immediately re-opens!
+        let closing_symbols_this_tick: Vec<String> = self
+            .oms
+            .positions()
+            .values()
+            .filter(|p| p.close_intent_active)
+            .map(|p| p.symbol.clone())
+            .collect();
+
+        // 5. Drive any active reduce-only closing pairs (even when halted or unreconciled!).
+        self.ems
+            .drive_closing_pairs(&mut self.oms, &self.market, now_ms)?;
+        self.flush_execution_fills()?;
+
+        // 6. Invoke strategy via read-only StrategyContext -> graduation gate -> Risk veto -> EMS!
+        self.intent_buf.clear();
+        {
+            let ctx = StrategyContext {
+                now_ms,
+                market: &self.market,
+                oms: &self.oms,
+                ledger: &self.ledger,
+                risk: &self.risk,
+            };
+            self.strategy.on_tick(&ctx, &mut self.intent_buf);
+        }
+
+        let intents: Vec<StrategyIntent> = self.intent_buf.drain(..).collect();
+        let strategy_gate_ok =
+            check_execution_env_gate(&self.strategy.metadata(), self.execution_env).is_ok();
+
+        for intent in intents {
+            if let StrategyIntent::OpenPair {
+                long_venue,
+                short_venue,
+                symbol,
+                ..
+            } = &intent
+            {
+                if [*long_venue, *short_venue].iter().any(|&v| {
+                    !self.ems.gateway(v).is_some_and(|gw| gw.ready())
+                        || self.market.funding_fresh(v, symbol, now_ms).is_none()
+                }) {
+                    continue;
+                }
+            }
+            if !intent.is_risk_reducing()
+                && self.oms.orders().values().any(|o| {
+                    o.status.is_terminal() && o.cum_filled_qty.is_positive() && !o.fee_complete
+                })
+            {
+                continue;
+            }
+            if !intent.is_risk_reducing() && (!strategy_gate_ok || !history_ready) {
+                continue;
+            }
+            if let StrategyIntent::OpenPair { ref symbol, .. }
+            | StrategyIntent::ScaleIn { ref symbol, .. } = intent
+            {
+                if closing_symbols_this_tick.iter().any(|s| s == symbol) {
+                    continue;
+                }
+            }
+            match self
+                .risk
+                .check_intent(&intent, &self.oms, &self.market, now_ms)
+            {
+                RiskDecision::Veto(_reason) => {
+                    continue;
+                }
+                RiskDecision::Allow => match intent {
+                    StrategyIntent::OpenPair { .. } => {
+                        self.ems.execute_open_pair(
+                            &mut self.oms,
+                            &self.market,
+                            intent,
+                            self.risk.is_halted(),
+                            now_ms,
+                        )?;
+                    }
+                    StrategyIntent::ScaleIn {
+                        pair_id,
+                        venue,
+                        symbol,
+                        side,
+                        qty,
+                        limit_px,
+                        ..
+                    } => {
+                        self.ems.execute_scale_in(
+                            &mut self.oms,
+                            &self.market,
+                            pair_id,
+                            venue,
+                            symbol,
+                            side,
+                            qty,
+                            limit_px,
+                            self.risk.is_halted(),
+                            now_ms,
+                        )?;
+                    }
+                    StrategyIntent::ClosePair {
+                        pair_id,
+                        urgent_ioc,
+                        reason,
+                    } => {
+                        self.ems.execute_close_pair(
+                            &mut self.oms,
+                            &self.market,
+                            &pair_id,
+                            urgent_ioc,
+                            reason,
+                            now_ms,
+                        )?;
+                    }
+                    StrategyIntent::ReduceLeg {
+                        pair_id,
+                        venue,
+                        symbol,
+                        side,
+                        qty,
+                        urgent_ioc,
+                        ..
+                    } => {
+                        self.ems.execute_reduce_leg(
+                            &mut self.oms,
+                            &self.market,
+                            &pair_id,
+                            venue,
+                            &symbol,
+                            side,
+                            qty,
+                            urgent_ioc,
+                            now_ms,
+                        )?;
+                    }
+                    StrategyIntent::CancelOrder {
+                        client_order_id,
+                        reason,
+                        ..
+                    } => {
+                        let _ = self.ems.request_cancel(
+                            &mut self.oms,
+                            &self.market,
+                            &client_order_id,
+                            &reason,
+                            self.risk.is_halted(),
+                            now_ms,
+                        )?;
+                    }
+                },
+            }
+            if history_ready {
+                self.guarded_hedges(now_ms)?;
+            }
+        }
+        self.flush_execution_fills()?;
+
+        Ok(())
+    }
+
+    pub fn reconcile_snapshots(&mut self, now_ms: i64) -> Result<(), CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let venues: Vec<Venue> = self.ems.gateways().keys().copied().collect();
+        for venue in venues {
+            let gw = Arc::clone(&self.ems.gateways()[&venue]);
+            gw.advance_sim_clock(now_ms);
+            match gw.query_account_snapshot() {
+                Ok(snap)
+                    if snap.venue != venue
+                        || !(0..=5000).contains(&now_ms.saturating_sub(snap.ts_ms)) =>
+                {
+                    self.oms
+                        .record_snapshot_failure(venue, "stale snapshot", now_ms)?;
+                }
+                Ok(snap) => {
+                    if let (Some(eq), Some(free)) = (snap.equity_usd, snap.available_margin_usd) {
+                        self.risk.update_venue_margin(venue, eq, free, now_ms);
+                    }
+                    self.oms.reconcile_venue_snapshot(&snap, now_ms)?;
+                }
+                Err(e) => {
+                    self.oms
+                        .record_snapshot_failure(venue, &e.to_string(), now_ms)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn backfill_fills_page(
+        &mut self,
+        venue: Venue,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<Option<FillPageIngestOutcome>, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let nested = self.ems.defer_hedges;
+        self.ems.defer_hedges = true;
+        self.incomplete_history[venue.idx()] = true;
+        let result = self.ingest_history(venue, limit, now_ms);
+        self.ems.defer_hedges = nested;
+        if matches!(&result,Ok(Some(page)) if page.complete) {
+            self.incomplete_history[venue.idx()] = false;
+            if !nested {
+                self.guarded_hedges(now_ms)?;
+            }
+        }
+        if !nested && self.incomplete_history[venue.idx()] {
+            self.evaluate_and_apply_risk(now_ms)?;
+        }
+        result
+    }
+
+    fn ingest_history(
+        &mut self,
+        venue: Venue,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<Option<FillPageIngestOutcome>, CoreError> {
+        let Some(gw) = self.ems.gateway(venue).cloned() else {
+            return Ok(None);
+        };
+        let mut total = FillPageIngestOutcome {
+            complete: false,
+            new_fills: 0,
+            fee_backfills: 0,
+            fee_conflicts: 0,
+            invalid_records: 0,
+            watermark_advanced: false,
+        };
+        for _ in 0..64 {
+            let scan = self.oms.storage().scan_cursor(venue)?;
+            let cursor = scan
+                .clone()
+                .or_else(|| self.ledger.watermark(venue).and_then(|w| w.cursor.clone()));
+            let mut page = match gw.fetch_fills_page(cursor.as_deref(), limit) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.oms.storage_mut().record_risk_event(
+                        "BACKFILL_PAGE_ERROR_WATERMARK_HELD",
+                        &format!("{venue}: {e}"),
+                        now_ms,
+                    )?;
+                    return Ok(None);
+                }
+            };
+            let more = page.has_more();
+            if more && page.fills.is_empty() {
+                page.has_missing_fields = true;
+            }
+            // Tracked observations commit with OMS first. No cursor can cross a failed order
+            // transaction. Retrying the same page reuses persisted venue trade IDs.
+            let mut external = Vec::new();
+            // Within one page, process the best identified version before anonymous duplicates.
+            for f in &mut page.fills {
+                f.normalize_ids();
+            }
+            page.fills.sort_by_key(|f| {
+                self.oms
+                    .resolve_client_order_id(
+                        f.venue,
+                        f.client_order_id.as_deref().unwrap_or(""),
+                        f.exchange_order_id.as_deref(),
+                    )
+                    .is_none()
+            });
+            for f in page.fills {
+                if f.venue != venue
+                    || !Ledger::is_valid_fill_record(&f)
+                    || !self.observe_trade(&f, now_ms)?
+                {
+                    external.push(f);
+                }
+            }
+            let malformed = page.has_missing_fields;
+            page.fills = external;
+            let out = self
+                .ledger
+                .ingest_fills_page(self.oms.storage_mut(), venue, page, now_ms)?;
+            total.complete = out.complete;
+            total.new_fills += out.new_fills;
+            total.fee_backfills += out.fee_backfills;
+            total.fee_conflicts += out.fee_conflicts;
+            total.invalid_records += out.invalid_records;
+            total.watermark_advanced |= out.watermark_advanced;
+            if !malformed && out.invalid_records == 0 && out.fee_conflicts == 0 {
+                if self.ledger.venue_pending(venue)
+                    && self.oms.storage().scan_cursor(venue)?.is_some()
+                {
+                    continue;
+                }
+                if scan.is_some() && !self.ledger.venue_pending(venue) {
+                    continue;
+                }
+            }
+            if !more || !out.watermark_advanced {
+                break;
+            }
+        }
+        Ok(Some(total))
+    }
+}

@@ -1,0 +1,1794 @@
+//! Single-Writer Order Management System (OMS).
+//!
+//! All mutations to positions, live orders, persistent close/reduce intents, pending hedge deltas,
+//! and reconcile locks pass serially through `SingleWriterOms`, committing atomically to SQLite WAL
+//! BEFORE updating in-memory state. This eliminates multi-copy overwrites (e.g. stale `mk` clones
+//! overwriting cancel backoff or incremental fill progress) and guarantees deterministic recovery.
+
+use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
+use crate::model::{
+    AccountSnapshot, AssetCategory, CoreError, FeeStatus, FillRecord, OrderApplyOutcome,
+    OrderReport, OrderRole, OrderStatus, Side, StrategyIntent, TrackedOrder, Venue,
+};
+use crate::storage::{
+    AtomicWriteBatch, PersistedIntent, PersistedStopLoss, Storage, VenueWatermark,
+};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+/// Lifecycle state of a dual-leg pair position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairState {
+    Flat,
+    MakerResting,
+    Hedging,
+    PairedActive,
+    Closing,
+    ReconcileRequired,
+}
+
+/// Canonical pair position managed exclusively by `SingleWriterOms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairPosition {
+    /// Immutable ledger identity across archival and reuse of the strategy name.
+    #[serde(default)]
+    pub economic_id: String,
+    #[serde(default)]
+    pub strategy_pair: String,
+    #[serde(default)]
+    pub reduction_only: bool,
+    pub pair_id: String,
+    pub symbol: String,
+    pub category: AssetCategory,
+    pub long_venue: Venue,
+    pub short_venue: Venue,
+    pub state: PairState,
+    pub target_notional: Usd,
+    pub entry_basis_bps: Bps,
+    pub long_qty: Qty,
+    pub long_notional: Usd,
+    pub short_qty: Qty,
+    pub short_notional: Usd,
+    /// Persistent close/reduce intent flag — survives restart so a closing pair NEVER re-opens!
+    pub close_intent_active: bool,
+    pub close_urgent_ioc: bool,
+    pub close_reason: Option<String>,
+    /// Monotonic exit generation incremented on every close/exit intent so late fills on prior-epoch
+    /// orders can NEVER be mistaken for new entries or trigger non-reduce hedging!
+    #[serde(default)]
+    pub exit_epoch: u64,
+    /// Explicit persisted pending hedge shortfall (non-zero when entry fill exceeded hedged qty).
+    pub pending_hedge_qty: Qty,
+    pub pending_hedge_venue: Option<Venue>,
+    pub pending_hedge_side: Option<Side>,
+    /// Optional strategy-supplied limit price for the hedge leg (used by DualTaker/OpenPair).
+    #[serde(default)]
+    pub pending_hedge_limit_px: Option<Price>,
+    pub unhedged_since_ms: Option<i64>,
+    pub accrued_funding_usd: Usd,
+    pub realized_fees_usd: Usd,
+    #[serde(default)]
+    pub closed_ms: Option<i64>,
+    /// Per-venue confirmed exposure intervals, indexed long then short.
+    #[serde(default)]
+    exposure_windows: [Vec<(i64, Option<i64>)>; 2],
+    pub opened_ms: i64,
+    pub updated_ms: i64,
+}
+
+impl PairPosition {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pair_id: String,
+        symbol: String,
+        category: AssetCategory,
+        long_venue: Venue,
+        short_venue: Venue,
+        target_notional: Usd,
+        entry_basis_bps: Bps,
+        now_ms: i64,
+    ) -> Self {
+        Self {
+            economic_id: pair_id.clone(),
+            strategy_pair: pair_id.clone(),
+            pair_id,
+            symbol,
+            category,
+            long_venue,
+            short_venue,
+            state: PairState::MakerResting,
+            target_notional,
+            entry_basis_bps,
+            long_qty: Qty::ZERO,
+            long_notional: Usd::ZERO,
+            short_qty: Qty::ZERO,
+            short_notional: Usd::ZERO,
+            reduction_only: false,
+            close_intent_active: false,
+            close_urgent_ioc: false,
+            close_reason: None,
+            exit_epoch: 0,
+            pending_hedge_qty: Qty::ZERO,
+            pending_hedge_venue: None,
+            pending_hedge_side: None,
+            pending_hedge_limit_px: None,
+            unhedged_since_ms: None,
+            accrued_funding_usd: Usd::ZERO,
+            realized_fees_usd: Usd::ZERO,
+            closed_ms: None,
+            exposure_windows: Default::default(),
+            opened_ms: now_ms,
+            updated_ms: now_ms,
+        }
+    }
+
+    #[inline]
+    pub const fn is_confirmed_flat(&self) -> bool {
+        self.long_qty.is_zero() && self.short_qty.is_zero()
+    }
+
+    #[inline]
+    pub const fn long_entry_px(&self) -> Option<Price> {
+        self.long_notional.div_qty_to_price(self.long_qty)
+    }
+
+    #[inline]
+    pub const fn short_entry_px(&self) -> Option<Price> {
+        self.short_notional.div_qty_to_price(self.short_qty)
+    }
+
+    /// Net imbalance `|long_qty - short_qty|`.
+    #[inline]
+    pub const fn imbalance_qty(&self) -> Qty {
+        if self.long_qty.raw() >= self.short_qty.raw() {
+            self.long_qty.saturating_sub(self.short_qty)
+        } else {
+            self.short_qty.saturating_sub(self.long_qty)
+        }
+    }
+
+    /// Apply a confirmed fill increment to the matching leg.
+    pub fn apply_leg_fill(&mut self, venue: Venue, side: Side, delta_qty: Qty, fill_px: Price) {
+        if delta_qty.is_zero() {
+            return;
+        }
+        let delta_notional = fill_px.mul_qty(delta_qty);
+        if venue == self.long_venue {
+            match side {
+                Side::Buy => {
+                    self.long_qty = self.long_qty.saturating_add(delta_qty);
+                    self.long_notional += delta_notional;
+                }
+                Side::Sell => {
+                    // Reducing long leg proportionally reduces remaining cost basis.
+                    let reduce = delta_qty.min(self.long_qty);
+                    let prev_qty = self.long_qty;
+                    self.long_qty = self.long_qty.saturating_sub(reduce);
+                    if self.long_qty.is_zero() {
+                        self.long_notional = Usd::ZERO;
+                    } else if prev_qty.is_positive() {
+                        let remaining_notional = self
+                            .long_notional
+                            .raw()
+                            .saturating_mul(self.long_qty.raw() as i128)
+                            / (prev_qty.raw() as i128);
+                        self.long_notional = Usd::from_raw(remaining_notional);
+                    }
+                }
+            }
+        } else if venue == self.short_venue {
+            match side {
+                Side::Sell => {
+                    self.short_qty = self.short_qty.saturating_add(delta_qty);
+                    self.short_notional += delta_notional;
+                }
+                Side::Buy => {
+                    let reduce = delta_qty.min(self.short_qty);
+                    let prev_qty = self.short_qty;
+                    self.short_qty = self.short_qty.saturating_sub(reduce);
+                    if self.short_qty.is_zero() {
+                        self.short_notional = Usd::ZERO;
+                    } else if prev_qty.is_positive() {
+                        let remaining_notional = self
+                            .short_notional
+                            .raw()
+                            .saturating_mul(self.short_qty.raw() as i128)
+                            / (prev_qty.raw() as i128);
+                        self.short_notional = Usd::from_raw(remaining_notional);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recompute exact pending hedge shortfall for an active opening/hedging pair.
+    pub fn recompute_pending_hedge(&mut self) {
+        if self.close_intent_active || self.reduction_only {
+            // In closing mode, we never open a new hedge leg — we only reduce existing legs.
+            self.pending_hedge_qty = Qty::ZERO;
+            self.pending_hedge_venue = None;
+            self.pending_hedge_side = None;
+            return;
+        }
+        if self.long_qty > self.short_qty {
+            self.pending_hedge_qty = self.long_qty.saturating_sub(self.short_qty);
+            self.pending_hedge_venue = Some(self.short_venue);
+            self.pending_hedge_side = Some(Side::Sell);
+        } else if self.short_qty > self.long_qty {
+            self.pending_hedge_qty = self.short_qty.saturating_sub(self.long_qty);
+            self.pending_hedge_venue = Some(self.long_venue);
+            self.pending_hedge_side = Some(Side::Buy);
+        } else {
+            self.pending_hedge_qty = Qty::ZERO;
+            self.pending_hedge_venue = None;
+            self.pending_hedge_side = None;
+        }
+    }
+}
+
+/// Strongly-typed reconcile lock keys so resolving one order NEVER clears an unrelated discrepancy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ReconcileLockKey {
+    ReceiptlessOrder {
+        venue: Venue,
+        client_order_id: String,
+    },
+    UnknownOrder {
+        venue: Venue,
+        client_order_id: String,
+    },
+    OrderAnomaly {
+        venue: Venue,
+        client_order_id: String,
+    },
+    /// Non-blocking fee conflict lock: blocks new strategy opens, does NOT block hedging of confirmed fills.
+    OrderFeeConflict {
+        venue: Venue,
+        client_order_id: String,
+    },
+    AccountPositionMismatch {
+        venue: Venue,
+        symbol: String,
+    },
+    UntrackedOpenOrder {
+        venue: Venue,
+        exchange_order_id: String,
+    },
+    SnapshotFailed {
+        venue: Venue,
+    },
+    DbWriteFailure {
+        context: String,
+    },
+    OrphanOrder {
+        venue: Venue,
+        client_order_id: String,
+    },
+}
+
+impl ReconcileLockKey {
+    pub fn as_storage_key(&self) -> String {
+        match self {
+            ReconcileLockKey::ReceiptlessOrder {
+                venue,
+                client_order_id,
+            } => format!("receiptless:{venue}:{client_order_id}"),
+            ReconcileLockKey::UnknownOrder {
+                venue,
+                client_order_id,
+            } => format!("unknown:{venue}:{client_order_id}"),
+            ReconcileLockKey::OrderAnomaly {
+                venue,
+                client_order_id,
+            } => format!("anomaly:{venue}:{client_order_id}"),
+            ReconcileLockKey::OrderFeeConflict {
+                venue,
+                client_order_id,
+            } => format!("fee_conflict:{venue}:{client_order_id}"),
+            ReconcileLockKey::AccountPositionMismatch { venue, symbol } => {
+                format!("pos_mismatch:{venue}:{symbol}")
+            }
+            ReconcileLockKey::UntrackedOpenOrder {
+                venue,
+                exchange_order_id,
+            } => format!("untracked_order:{venue}:{exchange_order_id}"),
+            ReconcileLockKey::SnapshotFailed { venue } => format!("snapshot_failed:{venue}"),
+            ReconcileLockKey::DbWriteFailure { context } => format!("db_write_failure:{context}"),
+            ReconcileLockKey::OrphanOrder {
+                venue,
+                client_order_id,
+            } => format!("orphan_order:{venue}:{client_order_id}"),
+        }
+    }
+}
+
+/// Outcome returned when `SingleWriterOms` applies an order report.
+#[derive(Debug, Clone)]
+pub struct OmsReportResult {
+    pub execution: Option<FillRecord>,
+    pub client_order_id: String,
+    pub pair_id: String,
+    pub venue: Venue,
+    pub symbol: String,
+    pub side: Side,
+    pub exchange_order_id: Option<String>,
+    pub role: OrderRole,
+    pub fee_status: crate::model::FeeStatus,
+    pub cum_filled_qty: Qty,
+    pub outcome: OrderApplyOutcome,
+    /// Newly added pending hedge quantity (if this was a live non-exit entry fill).
+    pub pending_hedge_qty: Qty,
+    /// True if this fill arrived late on an order superseded by a close/exit epoch -> MUST ONLY reduce risk!
+    pub late_exit_fill: bool,
+}
+
+/// Single-writer Order Management System.
+pub struct SingleWriterOms {
+    storage: Storage,
+    positions: FxHashMap<String, PairPosition>,
+    orders: FxHashMap<String, TrackedOrder>,
+    /// Secondary index: `(venue, exchange_order_id) -> client_order_id` preventing cross-venue collisions!
+    oid_index: FxHashMap<(Venue, String), String>,
+    trade_index: [FxHashMap<String, String>; 6],
+    persistent_intents: FxHashMap<String, PersistedIntent>,
+    reconcile_locks: FxHashMap<String, String>,
+    seq_counter: u64,
+}
+
+impl SingleWriterOms {
+    /// Open or recover a `SingleWriterOms` deterministically from SQLite WAL storage.
+    pub fn recover(storage: Storage, now_ms: i64) -> Result<Self, CoreError> {
+        let loaded = storage.load_all()?;
+        let mut positions = FxHashMap::default();
+        for mut pos in loaded.positions {
+            if pos.economic_id.is_empty() {
+                pos.economic_id = pos.pair_id.clone();
+                pos.strategy_pair = pos.pair_id.clone();
+            }
+            positions.insert(pos.pair_id.clone(), pos);
+        }
+
+        let mut orders = FxHashMap::default();
+        let mut oid_index = FxHashMap::default();
+        let mut trade_index: [FxHashMap<String, String>; 6] =
+            std::array::from_fn(|_| FxHashMap::default());
+        for ord in loaded.orders {
+            for t in &ord.trade_observations {
+                if trade_index[ord.venue.idx()]
+                    .insert(t.fill_id.clone(), ord.client_order_id.clone())
+                    .is_some()
+                {
+                    return Err(CoreError::InvariantViolation(
+                        "duplicate trade identity on recovery".into(),
+                    ));
+                }
+            }
+            if let Some(ref oid) = ord.exchange_order_id {
+                if !oid.trim().is_empty() {
+                    oid_index.insert((ord.venue, oid.clone()), ord.client_order_id.clone());
+                }
+            }
+            orders.insert(ord.client_order_id.clone(), ord);
+        }
+
+        let mut persistent_intents = FxHashMap::default();
+        for pi in loaded.intents {
+            persistent_intents.insert(pi.intent_id.clone(), pi);
+        }
+
+        let mut reconcile_locks = FxHashMap::default();
+        for (k, v) in loaded.reconcile_locks {
+            reconcile_locks.insert(k, v);
+        }
+
+        let seq_counter = orders.len() as u64 + 1;
+        let mut oms = Self {
+            storage,
+            positions,
+            orders,
+            oid_index,
+            trade_index,
+            persistent_intents,
+            reconcile_locks,
+            seq_counter,
+        };
+
+        oms.enforce_recovery_invariants(now_ms)?;
+        Ok(oms)
+    }
+
+    /// Enforce deterministic post-crash recovery invariants:
+    /// 1. Pending close/reduce intents keep `close_intent_active = true` and NEVER re-open.
+    /// 2. Any receiptless / `PendingSubmit` / `Submitted` / `Unknown` active order locks reconcile.
+    /// 3. Orphan active orders whose position was saved `Flat` re-attach as `ReconcileRequired`.
+    /// 4. Pending hedge deltas are recomputed accurately; in-flight hedges prevent double-hedging.
+    fn enforce_recovery_invariants(&mut self, now_ms: i64) -> Result<(), CoreError> {
+        let mut modified_positions: Vec<String> = Vec::new();
+        let mut new_locks: Vec<(String, String)> = Vec::new();
+
+        // 1. Re-apply any persisted ClosePair/ReduceLeg intents to positions.
+        for pi in self.persistent_intents.values() {
+            match &pi.intent {
+                StrategyIntent::ClosePair {
+                    pair_id,
+                    urgent_ioc,
+                    reason,
+                } => {
+                    if let Some(pos) = self.positions.get_mut(pair_id) {
+                        pos.close_intent_active = true;
+                        pos.close_urgent_ioc |= *urgent_ioc;
+                        if pos.close_reason.is_none() {
+                            pos.close_reason = Some(reason.clone());
+                        }
+                        if !pos.is_confirmed_flat() && pos.state != PairState::ReconcileRequired {
+                            pos.state = PairState::Closing;
+                        }
+                        pos.recompute_pending_hedge();
+                        pos.updated_ms = now_ms;
+                        modified_positions.push(pair_id.clone());
+                    }
+                }
+                StrategyIntent::ReduceLeg {
+                    pair_id,
+                    urgent_ioc,
+                    reason,
+                    ..
+                } => {
+                    if let Some(pos) = self.positions.get_mut(pair_id) {
+                        pos.close_intent_active = true;
+                        pos.close_urgent_ioc |= *urgent_ioc;
+                        if pos.close_reason.is_none() {
+                            pos.close_reason = Some(reason.clone());
+                        }
+                        if !pos.is_confirmed_flat() && pos.state != PairState::ReconcileRequired {
+                            pos.state = PairState::Closing;
+                        }
+                        pos.recompute_pending_hedge();
+                        pos.updated_ms = now_ms;
+                        modified_positions.push(pair_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Inspect all active orders for uncertain/receiptless/orphan state.
+        let active_order_ids: Vec<String> = self
+            .orders
+            .values()
+            .filter(|o| o.status.is_active())
+            .map(|o| o.client_order_id.clone())
+            .collect();
+
+        for cid in active_order_ids {
+            let ord = self.orders[&cid].clone();
+            if ord.is_receiptless() || ord.status.is_uncertain() {
+                let lock = if ord.is_receiptless() {
+                    ReconcileLockKey::ReceiptlessOrder {
+                        venue: ord.venue,
+                        client_order_id: ord.client_order_id.clone(),
+                    }
+                } else {
+                    ReconcileLockKey::UnknownOrder {
+                        venue: ord.venue,
+                        client_order_id: ord.client_order_id.clone(),
+                    }
+                };
+                new_locks.push((
+                    lock.as_storage_key(),
+                    format!(
+                        "recovered uncertain order {} status={:?} oid={:?}",
+                        ord.client_order_id, ord.status, ord.exchange_order_id
+                    ),
+                ));
+            }
+
+            match self.positions.get_mut(&ord.pair_id) {
+                Some(pos) => {
+                    if pos.state == PairState::Flat {
+                        // Orphan active order on a Flat position!
+                        pos.state = PairState::ReconcileRequired;
+                        pos.updated_ms = now_ms;
+                        modified_positions.push(pos.pair_id.clone());
+                        let lock = ReconcileLockKey::OrphanOrder {
+                            venue: ord.venue,
+                            client_order_id: ord.client_order_id.clone(),
+                        };
+                        new_locks.push((
+                            lock.as_storage_key(),
+                            format!(
+                                "orphan active order {} on flat position {}",
+                                ord.client_order_id, ord.pair_id
+                            ),
+                        ));
+                    } else if ord.status.is_uncertain() || ord.is_receiptless() {
+                        pos.state = PairState::ReconcileRequired;
+                        pos.updated_ms = now_ms;
+                        modified_positions.push(pos.pair_id.clone());
+                    }
+                }
+                None => {
+                    // Active order with no position row at all: synthesize ReconcileRequired position!
+                    let mut synth = PairPosition::new(
+                        ord.pair_id.clone(),
+                        ord.symbol.clone(),
+                        AssetCategory::Unknown,
+                        ord.venue,
+                        ord.venue,
+                        ord.price.mul_qty(ord.qty),
+                        Bps::ZERO,
+                        now_ms,
+                    );
+                    synth.state = PairState::ReconcileRequired;
+                    if ord.role.requires_reduce_only() {
+                        synth.close_intent_active = true;
+                    }
+                    self.positions.insert(synth.pair_id.clone(), synth);
+                    modified_positions.push(ord.pair_id.clone());
+                    let lock = ReconcileLockKey::OrphanOrder {
+                        venue: ord.venue,
+                        client_order_id: ord.client_order_id.clone(),
+                    };
+                    new_locks.push((
+                        lock.as_storage_key(),
+                        format!(
+                            "orphan active order {} missing position {}",
+                            ord.client_order_id, ord.pair_id
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // 3. Recompute pending hedge shortfall on all non-flat positions.
+        for pos in self.positions.values_mut() {
+            if !pos.is_confirmed_flat() {
+                pos.recompute_pending_hedge();
+                if pos.pending_hedge_qty.is_positive() && pos.unhedged_since_ms.is_none() {
+                    pos.unhedged_since_ms = Some(now_ms);
+                }
+                if pos.close_intent_active && pos.state != PairState::ReconcileRequired {
+                    pos.state = PairState::Closing;
+                }
+                modified_positions.push(pos.pair_id.clone());
+            }
+        }
+
+        modified_positions.sort();
+        modified_positions.dedup();
+
+        if !modified_positions.is_empty() || !new_locks.is_empty() {
+            for (k, v) in &new_locks {
+                self.reconcile_locks.insert(k.clone(), v.clone());
+            }
+            let mut batch = AtomicWriteBatch::default();
+            for pid in &modified_positions {
+                if let Some(p) = self.positions.get(pid) {
+                    batch.positions.push(p);
+                }
+            }
+            for (k, v) in &new_locks {
+                batch.upsert_locks.push((k.as_str(), v.as_str(), now_ms));
+            }
+            self.storage.commit_batch(&batch)?;
+        }
+
+        Ok(())
+    }
+
+    #[inline]
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    #[inline]
+    pub fn storage_mut(&mut self) -> &mut Storage {
+        &mut self.storage
+    }
+
+    #[inline]
+    pub fn next_client_order_id(&mut self, prefix: &str, now_ms: i64) -> String {
+        self.seq_counter += 1;
+        format!("{prefix}-{now_ms}-{}", self.seq_counter)
+    }
+
+    #[inline]
+    pub fn positions(&self) -> &FxHashMap<String, PairPosition> {
+        &self.positions
+    }
+
+    #[inline]
+    pub fn position(&self, pair_id: &str) -> Option<&PairPosition> {
+        self.positions.get(pair_id)
+    }
+
+    #[inline]
+    pub fn orders(&self) -> &FxHashMap<String, TrackedOrder> {
+        &self.orders
+    }
+
+    #[inline]
+    pub(crate) fn trade_owner(&self, venue: Venue, id: &str) -> Option<&String> {
+        self.trade_index[venue.idx()].get(id)
+    }
+    pub fn order(&self, client_order_id: &str) -> Option<&TrackedOrder> {
+        self.orders.get(client_order_id)
+    }
+
+    /// Resolve order by `(venue, client_order_id)` or `(venue, exchange_order_id)` safely.
+    pub fn resolve_client_order_id(
+        &self,
+        venue: Venue,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Option<String> {
+        if !client_order_id.trim().is_empty() {
+            if let Some(ord) = self.orders.get(client_order_id) {
+                if ord.venue == venue {
+                    return Some(client_order_id.to_string());
+                }
+            }
+        }
+        if let Some(oid) = exchange_order_id {
+            if !oid.trim().is_empty() {
+                if let Some(cid) = self.oid_index.get(&(venue, oid.to_string())) {
+                    return Some(cid.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn active_orders(&self) -> Vec<&TrackedOrder> {
+        self.orders
+            .values()
+            .filter(|o| o.status.is_active())
+            .collect()
+    }
+
+    pub fn active_orders_for_pair(&self, pair_id: &str) -> Vec<&TrackedOrder> {
+        self.orders
+            .values()
+            .filter(|o| o.pair_id == pair_id && o.status.is_active())
+            .collect()
+    }
+
+    /// True if there is ANY active (including `PendingSubmit`/`Submitted`/`Unknown`) hedge order for this pair.
+    /// Prevents double-hedging across ticks or restarts!
+    pub fn has_inflight_hedge(&self, pair_id: &str) -> bool {
+        self.orders.values().any(|o| {
+            o.pair_id == pair_id && o.role == OrderRole::HedgeTaker && o.status.is_active()
+        })
+    }
+
+    /// Sum of remaining quantities of active reduce/close orders on `(pair_id, venue, side)`.
+    pub fn inflight_reduce_qty(&self, pair_id: &str, venue: Venue, side: Side) -> Qty {
+        let mut total = Qty::ZERO;
+        for o in self.orders.values() {
+            if o.pair_id == pair_id
+                && o.venue == venue
+                && o.side == side
+                && o.reduce_only
+                && o.status.is_active()
+            {
+                total = total.saturating_add(o.remaining_qty());
+            }
+        }
+        total
+    }
+
+    #[inline]
+    pub fn has_reconcile_locks(&self) -> bool {
+        !self.reconcile_locks.is_empty()
+    }
+
+    /// True if ANY hard reconcile lock exists (everything except `fee_conflict:*`).
+    /// Hard locks strictly block automated non-reduce hedging as well as new opens!
+    #[inline]
+    pub fn requires_protective_cancel(&self) -> bool {
+        self.reconcile_locks.keys().any(|k| {
+            !["receiptless:", "unknown:", "fee_conflict:"]
+                .iter()
+                .any(|prefix| k.starts_with(prefix))
+        })
+    }
+
+    pub fn has_hard_reconcile_locks(&self) -> bool {
+        self.reconcile_locks
+            .keys()
+            .any(|k| !k.starts_with("fee_conflict:"))
+    }
+
+    #[inline]
+    pub fn reconcile_locks(&self) -> &FxHashMap<String, String> {
+        &self.reconcile_locks
+    }
+
+    #[inline]
+    pub fn persistent_intents(&self) -> &FxHashMap<String, PersistedIntent> {
+        &self.persistent_intents
+    }
+
+    /// Atomically create/update a pair position and persist an order BEFORE submitting to gateway.
+    ///
+    /// If DB commit fails, in-memory state is NOT mutated (zero divergence) and a `DbWriteFailure`
+    /// reconcile lock is recorded in memory.
+    pub fn register_presubmit_order(
+        &mut self,
+        position: Option<PairPosition>,
+        mut order: TrackedOrder,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        order.normalize_ids()?;
+        if self.orders.contains_key(&order.client_order_id)
+            || (position.is_some()
+                && self.positions.get(&order.pair_id).is_some_and(|p| {
+                    p.state != PairState::Flat || p.close_intent_active || !p.is_confirmed_flat()
+                }))
+        {
+            return Err(CoreError::InvariantViolation(
+                "duplicate CID or active pair".into(),
+            ));
+        }
+        // Invariant: NEVER open a non-reduce order on a pair with an active close intent!
+        if !order.reduce_only {
+            let existing_closing = position
+                .as_ref()
+                .map(|p| p.close_intent_active)
+                .or_else(|| {
+                    self.positions
+                        .get(&order.pair_id)
+                        .map(|p| p.close_intent_active)
+                })
+                .unwrap_or(false);
+            if existing_closing {
+                return Err(CoreError::InvariantViolation(format!(
+                    "cannot submit non-reduce order {} on closing pair {}",
+                    order.client_order_id, order.pair_id
+                )));
+            }
+        }
+
+        // Stamp current pair exit_epoch onto the order so future close intents isolate prior-epoch CIDs!
+        let current_epoch = position
+            .as_ref()
+            .map(|p| p.exit_epoch)
+            .or_else(|| self.positions.get(&order.pair_id).map(|p| p.exit_epoch))
+            .unwrap_or(0);
+        order.order_epoch = current_epoch;
+
+        // Retire old CIDs together with their flat position. Reports for the old generation
+        // can then drain only that generation, even when the symbol/venues are reused.
+        let mut retired = None;
+        let mut retired_orders = Vec::new();
+        if let Some(prev) = position
+            .as_ref()
+            .and_then(|p| self.positions.get(&p.pair_id))
+        {
+            let mut archived = prev.clone();
+            archived.pair_id = format!("retired:{}:{}", prev.exit_epoch, prev.pair_id);
+            if self.positions.contains_key(&archived.pair_id) {
+                return Err(CoreError::InvariantViolation("duplicate generation".into()));
+            }
+            for o in self.orders.values().filter(|o| o.pair_id == prev.pair_id) {
+                if o.status.is_active() {
+                    return Err(CoreError::InvariantViolation(
+                        "old generation still active".into(),
+                    ));
+                }
+                let mut old = o.clone();
+                old.pair_id = archived.pair_id.clone();
+                old.cancelled_for_exit = true;
+                retired_orders.push(old);
+            }
+            retired = Some(archived);
+        }
+        // If re-opening an existing Flat pair_id, preserve its monotonic `exit_epoch`!
+        let position = position.map(|mut p| {
+            if let Some(prev) = self.positions.get(&p.pair_id) {
+                p.exit_epoch = p.exit_epoch.max(prev.exit_epoch.saturating_add(1));
+                p.economic_id = format!("generation:{}:{}", p.exit_epoch, p.pair_id);
+                order.order_epoch = p.exit_epoch;
+            }
+            p
+        });
+
+        let mut batch = AtomicWriteBatch::default();
+        if let Some(ref pos) = position {
+            batch.positions.push(pos);
+        }
+        batch.orders.push(&order);
+        batch.orders.extend(retired_orders.iter());
+        batch.positions.extend(retired.iter());
+
+        if let Err(e) = self.storage.commit_batch(&batch) {
+            let lock = ReconcileLockKey::DbWriteFailure {
+                context: format!("presubmit:{}", order.client_order_id),
+            };
+            self.reconcile_locks
+                .insert(lock.as_storage_key(), format!("db commit failed: {e}"));
+            return Err(e);
+        }
+
+        if let Some(p) = retired {
+            self.positions.insert(p.pair_id.clone(), p);
+        }
+        for o in retired_orders {
+            self.orders.insert(o.client_order_id.clone(), o);
+        }
+        if let Some(pos) = position {
+            self.positions.insert(pos.pair_id.clone(), pos);
+        }
+        if let Some(ref oid) = order.exchange_order_id {
+            if !oid.trim().is_empty() {
+                self.oid_index
+                    .insert((order.venue, oid.clone()), order.client_order_id.clone());
+            }
+        }
+        self.orders.insert(order.client_order_id.clone(), order);
+        let _ = now_ms;
+        Ok(())
+    }
+
+    /// Atomically persist a close/reduce intent on a pair BEFORE sending cancel/close orders.
+    /// Guarantees that a crash after this call will NEVER re-open the pair.
+    pub fn persist_close_intent(
+        &mut self,
+        pair_id: &str,
+        urgent_ioc: bool,
+        reason: String,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut pos = self
+            .positions
+            .get(pair_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("pair {pair_id}")))?;
+
+        pos.close_intent_active = true;
+        pos.close_urgent_ioc |= urgent_ioc;
+        pos.close_reason = Some(reason.clone());
+        pos.exit_epoch = pos.exit_epoch.saturating_add(1);
+        pos.recompute_pending_hedge();
+        if !pos.is_confirmed_flat() && pos.state != PairState::ReconcileRequired {
+            pos.state = PairState::Closing;
+        }
+        pos.updated_ms = now_ms;
+
+        // Stamp `cancelled_for_exit = true` on EVERY existing non-reduce order belonging to this pair!
+        let mut exit_marked_orders: Vec<TrackedOrder> = Vec::new();
+        for ord in self.orders.values() {
+            if ord.pair_id == pair_id && !ord.reduce_only && !ord.cancelled_for_exit {
+                let mut cloned = ord.clone();
+                cloned.cancelled_for_exit = true;
+                cloned.updated_ms = now_ms;
+                exit_marked_orders.push(cloned);
+            }
+        }
+
+        let pi = PersistedIntent {
+            intent_id: format!("close:{pair_id}"),
+            pair_id: pair_id.to_string(),
+            intent: StrategyIntent::ClosePair {
+                pair_id: pair_id.to_string(),
+                urgent_ioc: pos.close_urgent_ioc,
+                reason,
+            },
+            created_ms: now_ms,
+        };
+
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&pos);
+        for o in &exit_marked_orders {
+            batch.orders.push(o);
+        }
+        batch.upsert_intents.push(&pi);
+
+        if let Err(e) = self.storage.commit_batch(&batch) {
+            let lock = ReconcileLockKey::DbWriteFailure {
+                context: format!("close_intent:{pair_id}"),
+            };
+            self.reconcile_locks
+                .insert(lock.as_storage_key(), format!("db commit failed: {e}"));
+            return Err(e);
+        }
+
+        self.positions.insert(pair_id.to_string(), pos);
+        for o in exit_marked_orders {
+            self.orders.insert(o.client_order_id.clone(), o);
+        }
+        self.persistent_intents.insert(pi.intent_id.clone(), pi);
+        Ok(())
+    }
+
+    /// Mark an order as `Unknown` (e.g., after RPC timeout/transport error) and lock reconcile atomically.
+    pub fn mark_order_unknown(
+        &mut self,
+        client_order_id: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut ord = self
+            .orders
+            .get(client_order_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("order {client_order_id}")))?;
+
+        if ord.status.is_terminal() {
+            return Ok(());
+        }
+        ord.status = OrderStatus::Unknown;
+        ord.updated_ms = now_ms;
+
+        let mut pos = self.positions.get(&ord.pair_id).cloned();
+        if let Some(ref mut p) = pos {
+            p.state = PairState::ReconcileRequired;
+            p.updated_ms = now_ms;
+        }
+
+        let lock_key = ReconcileLockKey::UnknownOrder {
+            venue: ord.venue,
+            client_order_id: ord.client_order_id.clone(),
+        }
+        .as_storage_key();
+        let lock_reason = format!("order {} unknown: {reason}", ord.client_order_id);
+
+        let mut batch = AtomicWriteBatch::default();
+        batch.orders.push(&ord);
+        if let Some(ref p) = pos {
+            batch.positions.push(p);
+        }
+        batch
+            .upsert_locks
+            .push((lock_key.as_str(), lock_reason.as_str(), now_ms));
+        batch
+            .risk_events
+            .push(("ORDER_UNKNOWN", lock_reason.as_str(), now_ms));
+
+        self.storage.commit_batch(&batch)?;
+
+        self.orders.insert(ord.client_order_id.clone(), ord);
+        if let Some(p) = pos {
+            self.positions.insert(p.pair_id.clone(), p);
+        }
+        self.reconcile_locks.insert(lock_key, lock_reason);
+        Ok(())
+    }
+
+    /// Single-writer unified order report application (Place ACK, Cancel ACK, Poll, WS push).
+    ///
+    /// Atomically persists order update + leg fill + pending hedge delta + hedged progress + reconcile locks.
+    pub fn apply_order_report(
+        &mut self,
+        report: &OrderReport,
+        now_ms: i64,
+    ) -> Result<Option<OmsReportResult>, CoreError> {
+        self.apply_observation(report, now_ms, None)
+    }
+
+    pub(crate) fn apply_observation(
+        &mut self,
+        report: &OrderReport,
+        now_ms: i64,
+        observations: Option<(Vec<FillRecord>, String, bool)>,
+    ) -> Result<Option<OmsReportResult>, CoreError> {
+        let by_oid = report
+            .exchange_order_id
+            .as_ref()
+            .and_then(|oid| self.oid_index.get(&(report.venue, oid.clone())));
+        if (!report.client_order_id.trim().is_empty()
+            && by_oid.is_some_and(|id| id != &report.client_order_id))
+            || self
+                .orders
+                .get(&report.client_order_id)
+                .is_some_and(|o| o.venue != report.venue)
+        {
+            let key = format!("identity:{}:{}", report.venue, report.client_order_id);
+            let mut batch = AtomicWriteBatch::default();
+            batch
+                .upsert_locks
+                .push((&key, "contradictory order identity", now_ms));
+            self.storage.commit_batch(&batch)?;
+            self.reconcile_locks
+                .insert(key, "contradictory order identity".into());
+            return Ok(None);
+        }
+        let cid = match self.resolve_client_order_id(
+            report.venue,
+            &report.client_order_id,
+            report.exchange_order_id.as_deref(),
+        ) {
+            Some(c) => c,
+            None => return Ok(None),
+        };
+
+        let mut ord = self.orders[&cid].clone();
+        let observed = observations.map(|(trades, id, replace)| {
+            ord.trade_observations = trades;
+            (id, replace)
+        });
+        let was_terminal_before = ord.status.is_terminal();
+        let outcome = ord.apply_report(report);
+
+        let mut pos = self.positions.get(&ord.pair_id).cloned();
+        let mut new_locks: Vec<(String, String)> = Vec::new();
+        let mut del_locks: Vec<String> = Vec::new();
+        let mut upsert_intents: Vec<PersistedIntent> = Vec::new();
+        let mut del_intents: Vec<String> = Vec::new();
+        let mut risk_events: Vec<(String, String)> = Vec::new();
+
+        // Distinguish hard anomalies (block hedging & require reconciliation) vs fee-only conflicts!
+        let has_hard_anomaly = outcome
+            .anomalies
+            .iter()
+            .any(|a| a.is_hard_reconcile_blocker());
+        let has_fee_conflict = outcome
+            .anomalies
+            .iter()
+            .any(|a| matches!(a, crate::model::OrderUpdateAnomaly::FeeConflict { .. }));
+
+        if has_hard_anomaly {
+            let lk = ReconcileLockKey::OrderAnomaly {
+                venue: ord.venue,
+                client_order_id: ord.client_order_id.clone(),
+            }
+            .as_storage_key();
+            let lk = if matches!(
+                outcome.anomalies.as_slice(),
+                [crate::model::OrderUpdateAnomaly::ZeroQtyFilled]
+            ) {
+                format!("zero_filled:{}:{}", ord.venue, ord.client_order_id)
+            } else {
+                lk
+            };
+            let detail = format!(
+                "order {} hard anomalies: {:?}",
+                ord.client_order_id, outcome.anomalies
+            );
+            new_locks.push((lk, detail.clone()));
+            risk_events.push(("ORDER_UPDATE_ANOMALY".into(), detail));
+        } else if has_fee_conflict {
+            let lk = ReconcileLockKey::OrderFeeConflict {
+                venue: ord.venue,
+                client_order_id: ord.client_order_id.clone(),
+            }
+            .as_storage_key();
+            let detail = format!(
+                "order {} fee conflict: {:?}",
+                ord.client_order_id, outcome.anomalies
+            );
+            new_locks.push((lk, detail.clone()));
+            risk_events.push(("ORDER_FEE_CONFLICT".into(), detail));
+        }
+
+        // A subsequent clean real-OID observation can resolve a zero-fill status contradiction.
+        let zero_key = format!("zero_filled:{}:{}", ord.venue, ord.client_order_id);
+        if !has_hard_anomaly
+            && !ord.is_receiptless()
+            && !ord.status.is_uncertain()
+            && self.reconcile_locks.contains_key(&zero_key)
+        {
+            del_locks.push(zero_key);
+        }
+        // Handle receiptless / uncertain order locks.
+        if ord.status.is_terminal() && !has_hard_anomaly {
+            del_locks.push(
+                ReconcileLockKey::ReceiptlessOrder {
+                    venue: ord.venue,
+                    client_order_id: ord.client_order_id.clone(),
+                }
+                .as_storage_key(),
+            );
+            del_locks.push(
+                ReconcileLockKey::UnknownOrder {
+                    venue: ord.venue,
+                    client_order_id: ord.client_order_id.clone(),
+                }
+                .as_storage_key(),
+            );
+            del_locks.push(
+                ReconcileLockKey::OrphanOrder {
+                    venue: ord.venue,
+                    client_order_id: ord.client_order_id.clone(),
+                }
+                .as_storage_key(),
+            );
+        } else if !ord.is_receiptless() && !ord.status.is_uncertain() && !has_hard_anomaly {
+            del_locks.push(
+                ReconcileLockKey::ReceiptlessOrder {
+                    venue: ord.venue,
+                    client_order_id: ord.client_order_id.clone(),
+                }
+                .as_storage_key(),
+            );
+            del_locks.push(
+                ReconcileLockKey::UnknownOrder {
+                    venue: ord.venue,
+                    client_order_id: ord.client_order_id.clone(),
+                }
+                .as_storage_key(),
+            );
+        } else if ord.is_receiptless() || ord.status.is_uncertain() {
+            let lk = if ord.is_receiptless() {
+                ReconcileLockKey::ReceiptlessOrder {
+                    venue: ord.venue,
+                    client_order_id: ord.client_order_id.clone(),
+                }
+            } else {
+                ReconcileLockKey::UnknownOrder {
+                    venue: ord.venue,
+                    client_order_id: ord.client_order_id.clone(),
+                }
+            };
+            new_locks.push((
+                lk.as_storage_key(),
+                format!(
+                    "order {} uncertain status={:?} oid={:?}",
+                    ord.client_order_id, ord.status, ord.exchange_order_id
+                ),
+            ));
+        }
+
+        // Apply leg fill & fee increment atomically to position!
+        let mut pending_hedge_qty = Qty::ZERO;
+        let mut late_exit_fill = false;
+        if let Some(ref mut p) = pos {
+            if ord.reduce_only && outcome.delta_fill_qty.is_positive() {
+                p.reduction_only = true;
+            }
+            let order_superseded_by_exit = ord.cancelled_for_exit
+                || ord.order_epoch < p.exit_epoch
+                || (was_terminal_before && !ord.reduce_only);
+
+            if outcome.delta_fill_qty.is_positive() {
+                p.apply_leg_fill(
+                    ord.venue,
+                    ord.side,
+                    outcome.delta_fill_qty,
+                    outcome.delta_fill_px,
+                );
+                let leg = usize::from(ord.venue == p.short_venue);
+                let exposed = if leg == 0 { p.long_qty } else { p.short_qty };
+                let windows = &mut p.exposure_windows[leg];
+                let when = report.ts_ms.max(p.opened_ms).min(now_ms);
+                if let Some((start, end)) = windows.last_mut().filter(|(_, end)| end.is_none()) {
+                    if exposed.is_zero() {
+                        *end = Some(when.max(*start));
+                    }
+                } else if exposed.is_positive() {
+                    windows.push((when, None));
+                }
+                if order_superseded_by_exit && !ord.reduce_only {
+                    // CRITICAL P0-2: Late fill on an order cancelled/superseded by exit MUST ONLY reduce risk!
+                    late_exit_fill = true;
+                    p.close_intent_active = true;
+                    p.close_urgent_ioc = true;
+                    p.close_reason = Some("late_fill_after_exit_reduce_only".into());
+                    upsert_intents.push(PersistedIntent {
+                        intent_id: format!("close:{}", p.pair_id),
+                        pair_id: p.pair_id.clone(),
+                        intent: StrategyIntent::ClosePair {
+                            pair_id: p.pair_id.clone(),
+                            urgent_ioc: true,
+                            reason: "late_fill_after_exit_reduce_only".into(),
+                        },
+                        created_ms: now_ms,
+                    });
+                    risk_events.push((
+                        "LATE_FILL_AFTER_EXIT".into(),
+                        format!(
+                            "pair={} cid={} delta={}",
+                            p.pair_id, ord.client_order_id, outcome.delta_fill_qty
+                        ),
+                    ));
+                }
+            }
+            if !outcome.delta_fee.is_zero() {
+                p.realized_fees_usd += outcome.delta_fee;
+            }
+            p.recompute_pending_hedge();
+            pending_hedge_qty = p.pending_hedge_qty;
+
+            if p.imbalance_qty().is_positive() {
+                if p.unhedged_since_ms.is_none() {
+                    p.unhedged_since_ms = Some(now_ms);
+                }
+            } else {
+                p.unhedged_since_ms = None;
+            }
+
+            // Recompute pair state cleanly using single-writer view (with updated `ord`).
+            let has_other_active = self.orders.values().any(|o| {
+                o.pair_id == p.pair_id
+                    && o.client_order_id != ord.client_order_id
+                    && o.status.is_active()
+            });
+            let any_active = ord.status.is_active() || has_other_active;
+            let any_uncertain = (ord.status.is_active()
+                && (ord.status.is_uncertain() || ord.is_receiptless()))
+                || self.orders.values().any(|o| {
+                    o.pair_id == p.pair_id
+                        && o.client_order_id != ord.client_order_id
+                        && o.status.is_active()
+                        && (o.status.is_uncertain() || o.is_receiptless())
+                });
+
+            if has_hard_anomaly || any_uncertain {
+                p.state = PairState::ReconcileRequired;
+            } else if p.is_confirmed_flat() && !any_active {
+                p.closed_ms.get_or_insert(now_ms);
+                p.state = PairState::Flat;
+                p.close_intent_active = false;
+                // Preserve takeover evidence until this generation is retired.
+                p.pending_hedge_qty = Qty::ZERO;
+                p.pending_hedge_limit_px = None;
+                p.unhedged_since_ms = None;
+                del_intents.push(format!("close:{}", p.pair_id));
+            } else if p.close_intent_active {
+                p.state = PairState::Closing;
+            } else if p.pending_hedge_qty.is_positive() {
+                p.state = PairState::Hedging;
+            } else if p.long_qty.is_positive() && p.long_qty == p.short_qty {
+                let has_active_maker = (ord.role == OrderRole::EntryMaker
+                    && ord.status.is_active())
+                    || self.orders.values().any(|o| {
+                        o.pair_id == p.pair_id
+                            && o.client_order_id != ord.client_order_id
+                            && o.role == OrderRole::EntryMaker
+                            && o.status.is_active()
+                    });
+                p.state = if has_active_maker {
+                    PairState::MakerResting
+                } else {
+                    PairState::PairedActive
+                };
+            } else if any_active {
+                p.state = PairState::MakerResting;
+            }
+            p.updated_ms = now_ms;
+        }
+
+        // The execution delta, order, position and hedge allocation share one WAL transaction.
+        let execution = if outcome.delta_fill_qty.is_positive() {
+            Some(FillRecord {
+                venue: ord.venue,
+                fill_id: format!("exec:{}:{}", cid, ord.cum_filled_qty.raw()),
+                client_order_id: Some(cid.clone()),
+                exchange_order_id: ord.exchange_order_id.clone(),
+                pair_id: Some(
+                    pos.as_ref()
+                        .map(|p| p.economic_id.clone())
+                        .unwrap_or_else(|| ord.pair_id.clone()),
+                ),
+                symbol: ord.symbol.clone(),
+                side: ord.side,
+                qty: outcome.delta_fill_qty,
+                price: outcome.delta_fill_px,
+                fee_status: if !outcome.delta_fee.is_zero() {
+                    FeeStatus::Reported(outcome.delta_fee)
+                } else if report.fee_status.is_known() && !has_fee_conflict {
+                    FeeStatus::ConfirmedZero
+                } else {
+                    FeeStatus::Missing
+                },
+                settle_ts_ms: report.ts_ms.max(1),
+                backfill_ts_ms: now_ms.max(1),
+            })
+        } else if !outcome.delta_fee.is_zero()
+            || (report.fee_status.is_known()
+                && !has_hard_anomaly
+                && !has_fee_conflict
+                && ord
+                    .last_execution
+                    .as_ref()
+                    .is_some_and(|x| !x.fee_status.is_known()))
+        {
+            ord.last_execution.clone().map(|mut f| {
+                let amount = f.fee_status.fee_usd_or_zero() + outcome.delta_fee;
+                f.fee_status = if amount.is_zero() {
+                    FeeStatus::ConfirmedZero
+                } else {
+                    FeeStatus::Reported(amount)
+                };
+                f.backfill_ts_ms = now_ms;
+                f
+            })
+        } else {
+            None
+        };
+        if let Some(ref f) = execution {
+            ord.last_execution = Some(f.clone());
+        }
+        let mut remaining = if ord.role == OrderRole::HedgeTaker {
+            outcome.delta_fill_qty
+        } else {
+            Qty::ZERO
+        };
+        let mut allocations = Vec::new();
+        if remaining.is_positive() {
+            let mut entries: Vec<_> = self
+                .orders
+                .values()
+                .filter(|o| {
+                    o.pair_id == ord.pair_id
+                        && o.order_epoch == ord.order_epoch
+                        && matches!(o.role, OrderRole::EntryMaker | OrderRole::EntryTaker)
+                })
+                .collect();
+            entries.sort_by_key(|o| (o.created_ms, &o.client_order_id));
+            for entry in entries {
+                let amount = remaining.min(entry.unhedged_filled_qty());
+                if amount.is_positive() {
+                    let mut updated = entry.clone();
+                    updated.hedged_qty = updated.hedged_qty.saturating_add(amount);
+                    allocations.push(updated);
+                    remaining = remaining.saturating_sub(amount);
+                }
+                if remaining.is_zero() {
+                    break;
+                }
+            }
+        }
+        let mut batch = AtomicWriteBatch::default();
+        batch.orders.extend(allocations.iter());
+        if has_hard_anomaly && observed.is_some() {
+            ord.trade_observations = self.orders[&cid].trade_observations.clone();
+        } else if let Some((id, true)) = &observed {
+            batch.replace_raw.push((ord.venue, id.as_str()));
+            del_locks.push(Self::pending_key(ord.venue, id));
+        }
+        batch.fills.extend(execution.iter());
+        batch.orders.push(&ord);
+        if let Some(ref p) = pos {
+            batch.positions.push(p);
+        }
+        for pi in &upsert_intents {
+            batch.upsert_intents.push(pi);
+        }
+        for (k, v) in &new_locks {
+            batch.upsert_locks.push((k.as_str(), v.as_str(), now_ms));
+        }
+        for k in &del_locks {
+            batch.delete_locks.push(k.as_str());
+        }
+        for id in &del_intents {
+            batch.delete_intent_ids.push(id.as_str());
+        }
+        for (et, dt) in &risk_events {
+            batch.risk_events.push((et.as_str(), dt.as_str(), now_ms));
+        }
+
+        if let Err(e) = self.storage.commit_batch(&batch) {
+            let lock = ReconcileLockKey::DbWriteFailure {
+                context: format!("apply_report:{}", ord.client_order_id),
+            };
+            self.reconcile_locks
+                .insert(lock.as_storage_key(), format!("db commit failed: {e}"));
+            return Err(e);
+        }
+
+        if !has_hard_anomaly {
+            if let Some((id, _)) = observed {
+                self.trade_index[ord.venue.idx()].insert(id, cid.clone());
+            }
+        }
+        for entry in allocations {
+            self.orders.insert(entry.client_order_id.clone(), entry);
+        }
+        // Commit succeeded -> update single-writer in-memory state!
+        if let Some(ref oid) = ord.exchange_order_id {
+            if !oid.trim().is_empty() {
+                self.oid_index
+                    .insert((ord.venue, oid.clone()), ord.client_order_id.clone());
+            }
+        }
+        let role = ord.role;
+        let pair_id = ord.pair_id.clone();
+        let venue = ord.venue;
+        let symbol = ord.symbol.clone();
+        let side = ord.side;
+        let exchange_order_id = ord.exchange_order_id.clone();
+        let fee_status = ord.fee_status;
+        let cum_filled_qty = ord.cum_filled_qty;
+        self.orders.insert(ord.client_order_id.clone(), ord);
+        if let Some(p) = pos {
+            self.positions.insert(p.pair_id.clone(), p);
+        }
+        for k in del_locks {
+            self.reconcile_locks.remove(&k);
+        }
+        for (k, v) in new_locks {
+            self.reconcile_locks.insert(k, v);
+        }
+        for id in del_intents {
+            self.persistent_intents.remove(&id);
+        }
+        for pi in upsert_intents {
+            self.persistent_intents.insert(pi.intent_id.clone(), pi);
+        }
+
+        Ok(Some(OmsReportResult {
+            execution,
+            client_order_id: cid,
+            pair_id,
+            venue,
+            symbol,
+            side,
+            exchange_order_id,
+            role,
+            fee_status,
+            cum_filled_qty,
+            outcome,
+            pending_hedge_qty,
+            late_exit_fill,
+        }))
+    }
+
+    /// Update cancel tracking state (backoff, attempts, `PendingCancel`, `not_found` clean rounds)
+    /// strictly via single-writer atomic commit so no clone can ever clobber backoff/fill state!
+    pub fn update_cancel_state(
+        &mut self,
+        client_order_id: &str,
+        cancel_requested: bool,
+        mark_pending_cancel: bool,
+        attempts: u32,
+        backoff_until_ms: i64,
+        clean_rounds: u8,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut ord = self
+            .orders
+            .get(client_order_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("order {client_order_id}")))?;
+
+        if ord.status.is_terminal() {
+            return Ok(());
+        }
+        ord.cancel_requested = cancel_requested;
+        if mark_pending_cancel {
+            ord.status = OrderStatus::PendingCancel;
+        }
+        ord.cancel_attempts = attempts;
+        ord.cancel_backoff_until_ms = backoff_until_ms;
+        ord.cancel_not_found_clean_rounds = clean_rounds;
+        ord.updated_ms = now_ms;
+
+        let mut batch = AtomicWriteBatch::default();
+        batch.orders.push(&ord);
+        self.storage.commit_batch(&batch)?;
+        self.orders.insert(ord.client_order_id.clone(), ord);
+        Ok(())
+    }
+
+    /// Reconcile a live venue `AccountSnapshot` bidirectionally against OMS state.
+    ///
+    /// Detects:
+    /// - Venue positions that do not match local OMS sum by symbol
+    /// - Untracked live open orders on venue
+    /// Clears account-level locks for this venue ONLY when the snapshot is completely clean!
+    pub fn reconcile_venue_snapshot(
+        &mut self,
+        snapshot: &AccountSnapshot,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let venue = snapshot.venue;
+        let mut expected_by_sym: FxHashMap<String, SignedQty> = FxHashMap::default();
+        for pos in self.positions.values() {
+            if pos.long_venue == venue && pos.long_qty.is_positive() {
+                *expected_by_sym
+                    .entry(pos.symbol.clone())
+                    .or_insert(SignedQty::ZERO) = expected_by_sym
+                    .get(&pos.symbol)
+                    .copied()
+                    .unwrap_or(SignedQty::ZERO)
+                    + pos.long_qty.to_signed();
+            }
+            if pos.short_venue == venue && pos.short_qty.is_positive() {
+                *expected_by_sym
+                    .entry(pos.symbol.clone())
+                    .or_insert(SignedQty::ZERO) = expected_by_sym
+                    .get(&pos.symbol)
+                    .copied()
+                    .unwrap_or(SignedQty::ZERO)
+                    - pos.short_qty.to_signed();
+            }
+        }
+
+        let mut actual_by_sym: FxHashMap<String, SignedQty> = FxHashMap::default();
+        for (sym, q) in &snapshot.positions {
+            if !q.is_zero() {
+                actual_by_sym.insert(sym.clone(), *q);
+            }
+        }
+
+        // Collect all symbols appearing on either side.
+        let mut all_syms: Vec<String> = expected_by_sym
+            .keys()
+            .chain(actual_by_sym.keys())
+            .cloned()
+            .collect();
+        all_syms.sort();
+        all_syms.dedup();
+
+        let mut new_locks: Vec<(String, String)> = Vec::new();
+        let mut del_locks: Vec<String> = Vec::new();
+
+        // Snapshot succeeded -> clear SnapshotFailed lock for this venue.
+        del_locks.push(ReconcileLockKey::SnapshotFailed { venue }.as_storage_key());
+
+        for sym in all_syms {
+            let exp = expected_by_sym
+                .get(&sym)
+                .copied()
+                .unwrap_or(SignedQty::ZERO);
+            let act = actual_by_sym.get(&sym).copied().unwrap_or(SignedQty::ZERO);
+            let lk = ReconcileLockKey::AccountPositionMismatch {
+                venue,
+                symbol: sym.clone(),
+            }
+            .as_storage_key();
+            if exp != act {
+                new_locks.push((
+                    lk,
+                    format!("position mismatch on {venue} {sym}: expected={exp}, actual={act}"),
+                ));
+            } else {
+                del_locks.push(lk);
+            }
+        }
+
+        // Clear any stale AccountPositionMismatch locks on this venue for symbols now absent & flat.
+        let prefix_pos = format!("pos_mismatch:{venue}:");
+        for existing_k in self.reconcile_locks.keys() {
+            if existing_k.starts_with(&prefix_pos)
+                && !new_locks.iter().any(|(nk, _)| nk == existing_k)
+            {
+                del_locks.push(existing_k.clone());
+            }
+        }
+
+        // Check untracked open orders on this venue.
+        let mut seen_untracked: Vec<String> = Vec::new();
+        for open in &snapshot.open_orders {
+            let tracked = self
+                .resolve_client_order_id(
+                    venue,
+                    open.client_order_id.as_deref().unwrap_or(""),
+                    Some(&open.exchange_order_id),
+                )
+                .and_then(|cid| self.orders.get(&cid))
+                .map(|o| o.status.is_active())
+                .unwrap_or(false);
+            if !tracked {
+                let lk = ReconcileLockKey::UntrackedOpenOrder {
+                    venue,
+                    exchange_order_id: open.exchange_order_id.clone(),
+                }
+                .as_storage_key();
+                seen_untracked.push(lk.clone());
+                new_locks.push((
+                    lk,
+                    format!(
+                        "untracked open order {} on {venue} sym={}",
+                        open.exchange_order_id, open.symbol
+                    ),
+                ));
+            }
+        }
+
+        let prefix_ord = format!("untracked_order:{venue}:");
+        for existing_k in self.reconcile_locks.keys() {
+            if existing_k.starts_with(&prefix_ord) && !seen_untracked.contains(existing_k) {
+                del_locks.push(existing_k.clone());
+            }
+        }
+
+        let is_clean = new_locks.is_empty();
+        let mut batch = AtomicWriteBatch::default();
+        for k in &del_locks {
+            batch.delete_locks.push(k.as_str());
+        }
+        for (k, v) in &new_locks {
+            batch.upsert_locks.push((k.as_str(), v.as_str(), now_ms));
+        }
+        self.storage.commit_batch(&batch)?;
+
+        for k in del_locks {
+            self.reconcile_locks.remove(&k);
+        }
+        for (k, v) in new_locks {
+            self.reconcile_locks.insert(k, v);
+        }
+        Ok(is_clean)
+    }
+
+    pub fn record_snapshot_failure(
+        &mut self,
+        venue: Venue,
+        err_msg: &str,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let lk = ReconcileLockKey::SnapshotFailed { venue }.as_storage_key();
+        let detail = format!("snapshot failed on {venue}: {err_msg}");
+        let mut batch = AtomicWriteBatch::default();
+        batch
+            .upsert_locks
+            .push((lk.as_str(), detail.as_str(), now_ms));
+        batch
+            .risk_events
+            .push(("SNAPSHOT_FAILED", detail.as_str(), now_ms));
+        self.storage.commit_batch(&batch)?;
+        self.reconcile_locks.insert(lk, detail);
+        Ok(())
+    }
+
+    pub fn persist_stop_loss(&mut self, sl: &PersistedStopLoss) -> Result<(), CoreError> {
+        let mut batch = AtomicWriteBatch::default();
+        batch.stop_loss = Some(sl);
+        self.storage.commit_batch(&batch)
+    }
+
+    pub fn persist_watermark(&mut self, wm: &VenueWatermark) -> Result<(), CoreError> {
+        let mut batch = AtomicWriteBatch::default();
+        batch.watermark = Some(wm);
+        self.storage.commit_batch(&batch)
+    }
+
+    pub fn credit_funding_to_pair(
+        &mut self,
+        pair_id: &str,
+        amount: Usd,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        if let Some(mut pos) = self.positions.get(pair_id).cloned() {
+            pos.accrued_funding_usd += amount;
+            pos.updated_ms = now_ms;
+            let mut batch = AtomicWriteBatch::default();
+            batch.positions.push(&pos);
+            self.storage.commit_batch(&batch)?;
+            self.positions.insert(pair_id.to_string(), pos);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn funding_owner<'a>(
+        positions: impl Iterator<Item = &'a PairPosition>,
+        fs: &crate::model::FundingSettlement,
+    ) -> Option<String> {
+        let name = fs.pair_id.as_deref()?;
+        let mut candidates = positions.filter(|p| {
+            (p.strategy_pair == name || p.economic_id == name)
+                && p.symbol == fs.symbol
+                && [p.long_venue, p.short_venue].contains(&fs.venue)
+                && p.exposure_windows[usize::from(fs.venue == p.short_venue)]
+                    .iter()
+                    .any(|(start, end)| {
+                        *start <= fs.settle_ts_ms && end.is_none_or(|t| fs.settle_ts_ms < t)
+                    })
+                && p.opened_ms <= fs.settle_ts_ms
+                && p.closed_ms
+                    .map_or(p.state != PairState::Flat, |end| fs.settle_ts_ms < end)
+        });
+        let owner = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        Some(owner.economic_id.clone())
+    }
+
+    pub(crate) fn pending_key(v: Venue, id: &str) -> String {
+        format!("fee_conflict:pending:{v}:{id}")
+    }
+    pub(crate) fn dispute_trade(
+        &mut self,
+        f: &crate::model::FillRecord,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let key = format!("fee_conflict:disputed:{}:{}", f.venue, f.fill_id);
+        let detail = format!("{f:?}");
+        let mut batch = AtomicWriteBatch::default();
+        batch.upsert_locks.push((&key, &detail, now));
+        batch.risk_events.push(("DISPUTED_TRADE", &detail, now));
+        self.storage.commit_batch(&batch)?;
+        self.reconcile_locks.insert(key, detail);
+        Ok(())
+    }
+    pub(crate) fn hold_trade(
+        &mut self,
+        f: &crate::model::FillRecord,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let key = Self::pending_key(f.venue, &f.fill_id);
+        let reason = "awaiting trade identity or fee verification";
+        let mut batch = AtomicWriteBatch::default();
+        batch.fills.push(f);
+        batch.upsert_locks.push((&key, reason, now));
+        self.storage.commit_batch(&batch)?;
+        self.reconcile_locks.insert(key, reason.into());
+        Ok(())
+    }
+
+    /// Atomically commit a `FundingSettlement` row AND credit `PairPosition::accrued_funding_usd`
+    /// in a SINGLE SQLite transaction so a crash can NEVER split ledger vs position funding!
+    pub fn commit_funding_settlement_atomic(
+        &mut self,
+        fs: &crate::model::FundingSettlement,
+        now_ms: i64,
+    ) -> Result<Option<String>, CoreError> {
+        let mut normalized = fs.clone();
+        normalized.pair_id = Self::funding_owner(self.positions.values(), fs);
+        let unmatched = normalized.pair_id.is_none() && fs.pair_id.is_some();
+        let detail = format!("{fs:?}");
+        let fs = &normalized;
+        let mut updated_pos = fs.pair_id.as_deref().and_then(|pid| {
+            self.positions
+                .values()
+                .find(|p| p.economic_id == pid)
+                .cloned()
+                .map(|mut p| {
+                    p.accrued_funding_usd += fs.amount_usd;
+                    p.updated_ms = now_ms;
+                    p
+                })
+        });
+
+        let mut batch = AtomicWriteBatch::default();
+        if unmatched {
+            batch
+                .risk_events
+                .push(("UNATTRIBUTED_FUNDING", &detail, now_ms));
+        }
+        batch.funding_settlements.push(fs);
+        if let Some(ref p) = updated_pos {
+            batch.positions.push(p);
+        }
+        self.storage.commit_batch(&batch)?;
+
+        if let Some(p) = updated_pos.take() {
+            self.positions.insert(p.pair_id.clone(), p);
+        }
+        Ok(normalized.pair_id)
+    }
+
+    /// Deterministically reconcile `PairPosition::accrued_funding_usd` from authoritative
+    /// `Ledger` funding totals on startup recovery (heals any historical split-transaction crash).
+    pub fn reconcile_funding_from_ledger(
+        &mut self,
+        ledger: &crate::ledger::Ledger,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut updated: Vec<PairPosition> = Vec::new();
+        for pos in self.positions.values() {
+            if let Some(summary) = ledger.pair_pnl(&pos.economic_id) {
+                if pos.accrued_funding_usd != summary.total_funding {
+                    let mut p = pos.clone();
+                    p.accrued_funding_usd = summary.total_funding;
+                    p.updated_ms = now_ms;
+                    updated.push(p);
+                }
+            }
+        }
+        if !updated.is_empty() {
+            let mut batch = AtomicWriteBatch::default();
+            for p in &updated {
+                batch.positions.push(p);
+            }
+            self.storage.commit_batch(&batch)?;
+            for p in updated {
+                self.positions.insert(p.pair_id.clone(), p);
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a DB write failure reconcile lock directly in memory when storage commit fails.
+    pub fn add_in_memory_db_lock(&mut self, context: &str, detail: String) {
+        let lk = ReconcileLockKey::DbWriteFailure {
+            context: context.to_string(),
+        }
+        .as_storage_key();
+        self.reconcile_locks.insert(lk, detail);
+    }
+}
