@@ -11,9 +11,12 @@ use thiserror::Error;
 pub const INLINE_BOOK_LEVELS: usize = 5;
 
 /// Supported venues (plus deterministic simulation venues).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Venue {
+    #[default]
     Bulk,
     Lighter,
     EntropyHl,
@@ -562,9 +565,7 @@ impl TrackedOrder {
                 reported: report.cum_filled_qty,
             });
         } else if report.cum_filled_qty > self.cum_filled_qty {
-            if !report.avg_fill_px.is_positive()
-                || report.avg_fill_px.mul_qty(report.cum_filled_qty) <= self.cum_filled_notional
-            {
+            if !report.avg_fill_px.is_positive() {
                 anomalies.push(OrderUpdateAnomaly::InvalidExecutionPrice);
                 return OrderApplyOutcome {
                     delta_fill_qty: Qty::ZERO,
@@ -576,20 +577,38 @@ impl TrackedOrder {
                 };
             }
             delta_fill_qty = report.cum_filled_qty.saturating_sub(self.cum_filled_qty);
-            let effective_avg_px = if report.avg_fill_px.is_positive() {
-                report.avg_fill_px
-            } else {
-                self.price
-            };
-            let new_cum_notional = effective_avg_px.mul_qty(report.cum_filled_qty);
-            let delta_notional = new_cum_notional.saturating_sub(self.cum_filled_notional);
-            delta_fill_px = if delta_notional.is_positive() {
-                delta_notional
+            let effective_avg_px = report.avg_fill_px;
+            let raw_cum_notional = effective_avg_px.mul_qty(report.cum_filled_qty);
+            // Exchanges format cumulative `avgPx` rounded/truncated to tick size or 5 sig figs,
+            // which multiplied by large `cum_filled_qty` can dip slightly below `cum_filled_notional`
+            // on a small tail fill (or equal it on sub-1e-8 dust). Allow up to max($0.01, 5 bps)
+            // VWAP rounding tolerance while still intercepting genuinely corrupted execution prices.
+            let vwap_round_tol = Usd::from_cents(1).max(Usd::from_raw(
+                (self.cum_filled_notional.raw().max(0)) / 2_000,
+            ));
+            if raw_cum_notional + vwap_round_tol < self.cum_filled_notional {
+                anomalies.push(OrderUpdateAnomaly::InvalidExecutionPrice);
+                return OrderApplyOutcome {
+                    delta_fill_qty: Qty::ZERO,
+                    delta_fill_px: self.price,
+                    delta_fee: Usd::ZERO,
+                    newly_terminal: false,
+                    still_active: self.status.is_active(),
+                    anomalies,
+                };
+            }
+            let (new_cum_notional, derived_px) = if raw_cum_notional > self.cum_filled_notional {
+                let delta_notional = raw_cum_notional.saturating_sub(self.cum_filled_notional);
+                let px = delta_notional
                     .div_qty_to_price(delta_fill_qty)
-                    .unwrap_or(effective_avg_px)
+                    .filter(|p| p.is_positive())
+                    .unwrap_or(effective_avg_px);
+                (raw_cum_notional, px)
             } else {
-                effective_avg_px
+                let fallback_delta = effective_avg_px.mul_qty(delta_fill_qty);
+                (self.cum_filled_notional + fallback_delta, effective_avg_px)
             };
+            delta_fill_px = derived_px;
             self.cum_filled_qty = report.cum_filled_qty;
             self.cum_filled_notional = new_cum_notional;
             // Live fill evidence immediately resets not_found clean rounds!
@@ -658,11 +677,11 @@ impl TrackedOrder {
 
         // 6. Advance order status ONLY if safe (block closing on fill regression/overfill or zero-qty Filled).
         if !was_terminal && !fill_invalid && !zero_qty_filled {
-            let allow_status_transition = match (self.status, report.status) {
-                (OrderStatus::PendingCancel, OrderStatus::Submitted) => false,
-                (_, OrderStatus::PendingSubmit) => false,
-                _ => true,
-            };
+            let allow_status_transition = !matches!(
+                (self.status, report.status),
+                (OrderStatus::PendingCancel, OrderStatus::Submitted)
+                    | (_, OrderStatus::PendingSubmit)
+            );
             if allow_status_transition {
                 self.status = report.status;
             }
@@ -1085,12 +1104,6 @@ pub struct AccountSnapshot {
     pub equity_usd: Option<Usd>,
     pub available_margin_usd: Option<Usd>,
     pub ts_ms: i64,
-}
-
-impl Default for Venue {
-    fn default() -> Self {
-        Venue::Bulk
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

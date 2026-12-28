@@ -51,6 +51,8 @@ pub struct FundingArbConfig {
     pub execution_mode: PairExecutionMode,
     pub min_net_apr_pct_x100: i64,
     pub max_payback_hours: i64,
+    /// Holding horizon (hours) over which round-trip entry/exit costs are amortized into `net_apr` (default 24h).
+    pub cost_amortization_hours: i64,
     pub exit_min_apr_pct_x100: i64,
     pub exit_confirm_ticks: u32,
     pub fast_exit_apr_pct_x100: i64,
@@ -310,6 +312,7 @@ impl FundingArbConfig {
             execution_mode: PairExecutionMode::MakerTaker,
             min_net_apr_pct_x100: 2_000,
             max_payback_hours: 24,
+            cost_amortization_hours: 24,
             exit_min_apr_pct_x100: 500,
             exit_confirm_ticks: 2,
             fast_exit_apr_pct_x100: -2_000,
@@ -405,6 +408,64 @@ impl FundingArbStrategy {
     #[inline]
     fn pair_id(symbol: &str, long_v: Venue, short_v: Venue) -> String {
         format!("{symbol}:{long_v}:{short_v}")
+    }
+
+    /// Select Maker & Taker legs respecting fee asymmetry AND Playbook §2.1 Lighter 300ms passive-making ban.
+    #[inline]
+    fn select_maker_taker_legs(
+        &self,
+        v_long: Venue,
+        v_short: Venue,
+        cat: AssetCategory,
+    ) -> (Venue, Side, Venue, Side, Bps) {
+        let fee_l = self.cfg.fees[v_long.idx()];
+        let fee_s = self.cfg.fees[v_short.idx()];
+        let cost_long_maker = fee_l.maker_bps(cat) + fee_s.taker_bps(cat);
+        let cost_short_maker = fee_s.maker_bps(cat) + fee_l.taker_bps(cat);
+
+        // Playbook §2.1: Never rest passive ALO Maker quotes on Lighter 300ms Standard accounts
+        // when paired against a 0ms-cancel counterparty venue.
+        let force_short_maker = self.cfg.execution_mode == PairExecutionMode::MakerTaker
+            && v_long == Venue::Lighter
+            && v_short != Venue::Lighter;
+        let force_long_maker = self.cfg.execution_mode == PairExecutionMode::MakerTaker
+            && v_short == Venue::Lighter
+            && v_long != Venue::Lighter;
+
+        let (maker_venue, maker_side, taker_venue, taker_side, mut entry_cost_bps) =
+            if force_short_maker {
+                (v_short, Side::Sell, v_long, Side::Buy, cost_short_maker)
+            } else if force_long_maker || cost_long_maker <= cost_short_maker {
+                (v_long, Side::Buy, v_short, Side::Sell, cost_long_maker)
+            } else {
+                (v_short, Side::Sell, v_long, Side::Buy, cost_short_maker)
+            };
+
+        if self.cfg.execution_mode == PairExecutionMode::DualTaker {
+            entry_cost_bps = fee_l.taker_bps(cat) + fee_s.taker_bps(cat);
+        }
+        if taker_venue == Venue::Lighter
+            || (self.cfg.execution_mode == PairExecutionMode::DualTaker
+                && maker_venue == Venue::Lighter)
+        {
+            entry_cost_bps = entry_cost_bps + self.cfg.lighter_taker_latency_cost_bps;
+        }
+        (
+            maker_venue,
+            maker_side,
+            taker_venue,
+            taker_side,
+            entry_cost_bps,
+        )
+    }
+
+    #[inline]
+    fn amortize_rt_cost_apr_x100(&self, rt_cost_bps: Bps) -> i64 {
+        let horizon_h = self.cfg.cost_amortization_hours.max(1) as i128;
+        // rt_cost_bps.raw() is in 1e-4 bp (1 bp = 10_000 = 0.01% = 1 x100 unit).
+        // Annualized over (8760 / horizon_h) turns per year:
+        ((rt_cost_bps.raw() as i128).saturating_mul(8_760) / (10_000i128.saturating_mul(horizon_h)))
+            as i64
     }
 
     fn evaluate_exits_and_scale_in(
@@ -519,6 +580,8 @@ impl FundingArbStrategy {
                     && (pos.category != AssetCategory::Rwa
                         || !self.cfg.rwa_rth_only
                         || is_us_rth_utc(ctx.now_ms))
+                    && f_long.step_size.is_positive()
+                    && f_short.step_size.is_positive()
                     && bl.side_depth_usd(Side::Buy) >= self.cfg.min_bottleneck_top5_usd
                     && bs.side_depth_usd(Side::Sell) >= self.cfg.min_bottleneck_top5_usd
                     && !ctx.risk.is_halted()
@@ -526,6 +589,9 @@ impl FundingArbStrategy {
                     && gross_apr_x100 >= self.cfg.min_net_apr_pct_x100
                     && ctx.oms.active_orders_for_pair(&pos.pair_id).is_empty()
                 {
+                    let basis_ok = ms
+                        .bps_diff_from(ml)
+                        .is_some_and(|b| b.abs() <= self.cfg.max_mid_dev_bps);
                     let last_si = self
                         .last_scale_in_ms
                         .get(&pos.pair_id)
@@ -534,31 +600,117 @@ impl FundingArbStrategy {
                     let cur_notional = pos.long_notional.max(pos.short_notional);
                     let remaining_notional =
                         self.cfg.target_pair_notional.saturating_sub(cur_notional);
-                    if ctx.now_ms.saturating_sub(last_si) >= self.cfg.scale_in_cooldown_ms
+                    if basis_ok
+                        && ctx.now_ms.saturating_sub(last_si) >= self.cfg.scale_in_cooldown_ms
                         && remaining_notional >= f_long.min_notional.max(f_short.min_notional)
                     {
                         let add_notional = remaining_notional.min(self.cfg.max_slice_notional);
                         let common_step = Qty::common_step(f_long.step_size, f_short.step_size);
-                        let qty =
-                            Qty::from_notional_floor(add_notional, ml).quantize_floor(common_step);
+                        let ref_mid = Price::midpoint(ml, ms);
+                        let qty = Qty::from_notional_floor(add_notional, ref_mid)
+                            .quantize_floor(common_step);
                         if qty >= f_long.min_qty
                             && qty >= f_short.min_qty
                             && qty.is_positive()
                             && ml.mul_qty(qty) >= f_long.min_notional
                             && ms.mul_qty(qty) >= f_short.min_notional
                         {
-                            if let Some(bid) = bl.best_bid() {
-                                self.last_scale_in_ms
-                                    .insert(pos.pair_id.clone(), ctx.now_ms);
-                                out_intents.push(StrategyIntent::ScaleIn {
-                                    pair_id: pos.pair_id.clone(),
-                                    venue: pos.long_venue,
-                                    symbol: pos.symbol.clone(),
-                                    side: Side::Buy,
-                                    qty,
-                                    limit_px: bid,
-                                    reason: format!("scale_in_gross_apr_x100={gross_apr_x100}"),
-                                });
+                            let (
+                                default_mk,
+                                default_mk_side,
+                                default_tk,
+                                default_tk_side,
+                                entry_cost_bps,
+                            ) = self.select_maker_taker_legs(
+                                pos.long_venue,
+                                pos.short_venue,
+                                pos.category,
+                            );
+                            let maker_venue = pos
+                                .preferred_maker_venue
+                                .filter(|&v| {
+                                    (v == pos.long_venue || v == pos.short_venue)
+                                        && (v != Venue::Lighter
+                                            || (pos.long_venue == Venue::Lighter
+                                                && pos.short_venue == Venue::Lighter))
+                                })
+                                .unwrap_or(default_mk);
+                            let (maker_side, taker_venue, taker_side) =
+                                if maker_venue == pos.long_venue {
+                                    (Side::Buy, pos.short_venue, Side::Sell)
+                                } else {
+                                    (Side::Sell, pos.long_venue, Side::Buy)
+                                };
+                            let _ = (default_mk_side, default_tk, default_tk_side);
+                            let taker_book = if taker_venue == pos.long_venue {
+                                &bl
+                            } else {
+                                &bs
+                            };
+                            let taker_mid = if taker_venue == pos.long_venue {
+                                ml
+                            } else {
+                                ms
+                            };
+                            let fee_l = self.cfg.fees[pos.long_venue.idx()];
+                            let fee_s = self.cfg.fees[pos.short_venue.idx()];
+                            let exit_cost_bps =
+                                fee_l.taker_bps(pos.category) + fee_s.taker_bps(pos.category);
+                            let slip_ok = (|| -> Option<Bps> {
+                                let entry_slip = taker_book
+                                    .vwap_for_qty(taker_side, qty)?
+                                    .bps_diff_from(taker_mid)?
+                                    .abs();
+                                let l_exit =
+                                    bl.vwap_for_qty(Side::Sell, qty)?.bps_diff_from(ml)?.abs();
+                                let s_exit =
+                                    bs.vwap_for_qty(Side::Buy, qty)?.bps_diff_from(ms)?.abs();
+                                let mut s = entry_slip + l_exit + s_exit;
+                                if [pos.long_venue, pos.short_venue].contains(&Venue::Lighter) {
+                                    s = s + self.cfg.lighter_taker_latency_cost_bps;
+                                }
+                                Some(entry_cost_bps + exit_cost_bps + s)
+                            })();
+                            let spread_1h_bps = spread_1h.to_bps();
+                            let economics_ok = slip_ok.is_some_and(|rt_cost_bps| {
+                                rt_cost_bps <= self.cfg.max_rt_cost_bps
+                                    && spread_1h_bps.raw() > 0
+                                    && (self.cfg.max_payback_hours <= 0
+                                        || (rt_cost_bps.raw() as i128)
+                                            <= (spread_1h_bps.raw() as i128)
+                                                .saturating_mul(self.cfg.max_payback_hours as i128))
+                                    && gross_apr_x100
+                                        .saturating_sub(self.amortize_rt_cost_apr_x100(rt_cost_bps))
+                                        >= self.cfg.min_net_apr_pct_x100
+                            });
+                            if economics_ok {
+                                let quote_px = match maker_side {
+                                    Side::Buy => bl.best_bid().map(|bid| {
+                                        match ctx.market.known_tick_size(maker_venue, &pos.symbol) {
+                                            Some(tick) => bid.quantize_floor(tick),
+                                            None => bid,
+                                        }
+                                    }),
+                                    Side::Sell => bs.best_ask().map(|ask| {
+                                        match ctx.market.known_tick_size(maker_venue, &pos.symbol) {
+                                            Some(tick) => ask.quantize_ceil(tick),
+                                            None => ask,
+                                        }
+                                    }),
+                                };
+                                if let Some(limit_px) = quote_px.filter(|p| p.is_positive()) {
+                                    self.last_scale_in_ms
+                                        .insert(pos.pair_id.clone(), ctx.now_ms);
+                                    out_intents.push(StrategyIntent::ScaleIn {
+                                        pair_id: pos.pair_id.clone(),
+                                        venue: maker_venue,
+                                        symbol: pos.symbol.clone(),
+                                        side: maker_side,
+                                        qty,
+                                        limit_px,
+                                        reason: format!("scale_in_gross_apr_x100={gross_apr_x100}"),
+                                    });
+                                }
                             }
                         }
                     }
@@ -601,16 +753,15 @@ impl FundingArbStrategy {
                 continue;
             }
 
-            let mut legs: SmallVec<
-                [(
-                    Venue,
-                    &crate::model::BookSnapshot,
-                    &crate::model::FundingSnapshot,
-                    Price,
-                    Usd,
-                    Usd,
-                ); 6],
-            > = SmallVec::new();
+            type CandidateLeg<'a> = (
+                Venue,
+                &'a crate::model::BookSnapshot,
+                &'a crate::model::FundingSnapshot,
+                Price,
+                Usd,
+                Usd,
+            );
+            let mut legs: SmallVec<[CandidateLeg<'_>; 6]> = SmallVec::new();
 
             for &v in &self.enabled_venues {
                 if let Ok(b) = ctx.market.check_book_usable(v, sym_str, ctx.now_ms) {
@@ -636,7 +787,8 @@ impl FundingArbStrategy {
 
             for i in 0..legs.len() {
                 let (v_long, b_long, f_long, mid_long, depth_long, _) = legs[i];
-                if depth_long < self.cfg.min_bottleneck_top5_usd {
+                if depth_long < self.cfg.min_bottleneck_top5_usd || !f_long.step_size.is_positive()
+                {
                     continue;
                 }
                 let cat = f_long.category;
@@ -654,6 +806,7 @@ impl FundingArbStrategy {
                     if cat == AssetCategory::Unknown
                         || f_short.category != cat
                         || depth_short < self.cfg.min_bottleneck_top5_usd
+                        || !f_short.step_size.is_positive()
                     {
                         continue;
                     }
@@ -672,25 +825,8 @@ impl FundingArbStrategy {
                     }
 
                     let fee_s = self.cfg.fees[v_short.idx()];
-                    let cost_long_maker = fee_l.maker_bps(cat) + fee_s.taker_bps(cat);
-                    let cost_short_maker = fee_s.maker_bps(cat) + fee_l.taker_bps(cat);
-
-                    let (maker_venue, maker_side, taker_venue, taker_side, mut entry_cost_bps) =
-                        if cost_long_maker <= cost_short_maker {
-                            (v_long, Side::Buy, v_short, Side::Sell, cost_long_maker)
-                        } else {
-                            (v_short, Side::Sell, v_long, Side::Buy, cost_short_maker)
-                        };
-                    if self.cfg.execution_mode == PairExecutionMode::DualTaker {
-                        entry_cost_bps = fee_l.taker_bps(cat) + fee_s.taker_bps(cat);
-                    }
-                    // Include Lighter 300ms taker latency cost when Lighter is used as a Taker leg!
-                    if taker_venue == Venue::Lighter
-                        || (self.cfg.execution_mode == PairExecutionMode::DualTaker
-                            && maker_venue == Venue::Lighter)
-                    {
-                        entry_cost_bps = entry_cost_bps + self.cfg.lighter_taker_latency_cost_bps;
-                    }
+                    let (maker_venue, maker_side, taker_venue, taker_side, entry_cost_bps) =
+                        self.select_maker_taker_legs(v_long, v_short, cat);
 
                     let common_step = Qty::common_step(f_long.step_size, f_short.step_size);
                     let ref_mid = Price::midpoint(mid_long, mid_short);
@@ -774,7 +910,7 @@ impl FundingArbStrategy {
                         continue;
                     }
 
-                    let rt_cost_apr_x100 = (rt_cost_bps.raw() as i128 * 365 / 10_000) as i64;
+                    let rt_cost_apr_x100 = self.amortize_rt_cost_apr_x100(rt_cost_bps);
                     let net_apr_x100 = gross_apr_x100.saturating_sub(rt_cost_apr_x100);
                     if net_apr_x100 < self.cfg.min_net_apr_pct_x100 {
                         continue;
@@ -805,35 +941,68 @@ impl FundingArbStrategy {
                     let maker_limit_px = match self.cfg.execution_mode {
                         PairExecutionMode::MakerTaker => match maker_side {
                             Side::Buy => match maker_book.best_bid() {
-                                Some(p) => p,
+                                Some(p) => match ctx.market.known_tick_size(maker_venue, sym_str) {
+                                    Some(tick) => p.quantize_floor(tick),
+                                    None => p,
+                                },
                                 None => continue,
                             },
                             Side::Sell => match maker_book.best_ask() {
-                                Some(p) => p,
+                                Some(p) => match ctx.market.known_tick_size(maker_venue, sym_str) {
+                                    Some(tick) => p.quantize_ceil(tick),
+                                    None => p,
+                                },
                                 None => continue,
                             },
                         },
                         PairExecutionMode::DualTaker => match maker_side {
                             Side::Buy => match maker_book.best_ask() {
-                                Some(p) => p.shift_bps(self.cfg.taker_slippage_bps),
+                                Some(p) => ctx.market.quantize_taker_limit_px(
+                                    maker_venue,
+                                    sym_str,
+                                    Side::Buy,
+                                    p,
+                                    p.shift_bps(self.cfg.taker_slippage_bps),
+                                ),
                                 None => continue,
                             },
                             Side::Sell => match maker_book.best_bid() {
-                                Some(p) => p.shift_bps(-self.cfg.taker_slippage_bps),
+                                Some(p) => ctx.market.quantize_taker_limit_px(
+                                    maker_venue,
+                                    sym_str,
+                                    Side::Sell,
+                                    p,
+                                    p.shift_bps(-self.cfg.taker_slippage_bps),
+                                ),
                                 None => continue,
                             },
                         },
                     };
                     let taker_limit_px = match taker_side {
                         Side::Buy => match taker_book.best_ask() {
-                            Some(p) => p.shift_bps(self.cfg.taker_slippage_bps),
+                            Some(p) => ctx.market.quantize_taker_limit_px(
+                                taker_venue,
+                                sym_str,
+                                Side::Buy,
+                                p,
+                                p.shift_bps(self.cfg.taker_slippage_bps),
+                            ),
                             None => continue,
                         },
                         Side::Sell => match taker_book.best_bid() {
-                            Some(p) => p.shift_bps(-self.cfg.taker_slippage_bps),
+                            Some(p) => ctx.market.quantize_taker_limit_px(
+                                taker_venue,
+                                sym_str,
+                                Side::Sell,
+                                p,
+                                p.shift_bps(-self.cfg.taker_slippage_bps),
+                            ),
                             None => continue,
                         },
                     };
+                    if !maker_limit_px.is_positive() || !taker_limit_px.is_positive() {
+                        continue;
+                    }
 
                     best = Some(BestCandidate {
                         sym_idx,

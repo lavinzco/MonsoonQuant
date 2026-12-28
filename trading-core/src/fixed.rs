@@ -469,6 +469,9 @@ impl Usd {
             return None;
         }
         let scaled = (v * (SCALE_I128 as f64)).round();
+        if scaled < (i128::MIN as f64) || scaled >= (i128::MAX as f64) {
+            return None;
+        }
         Some(Self(scaled as i128))
     }
 
@@ -619,7 +622,11 @@ impl Bps {
         if !v.is_finite() {
             return None;
         }
-        Some(Self((v * (BPS_SCALE as f64)).round() as i64))
+        let scaled = (v * (BPS_SCALE as f64)).round();
+        if scaled < (i64::MIN as f64) || scaled > (i64::MAX as f64) {
+            return None;
+        }
+        Some(Self(scaled as i64))
     }
 
     #[inline]

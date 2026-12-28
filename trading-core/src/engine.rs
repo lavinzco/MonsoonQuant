@@ -30,11 +30,182 @@ pub struct EngineConfig {
     pub market: MarketConfig,
     pub ems: EmsConfig,
     pub risk: RiskConfig,
+    /// Minimum interval between active-order query polls (`0` = every tick, e.g. for deterministic sim).
+    pub order_poll_interval_ms: i64,
+    /// Minimum interval between fill-history pagination polls when history is complete (`0` = every tick).
+    pub fills_backfill_interval_ms: i64,
+    /// Minimum interval between full-account snapshot reconciliations when clean (`0` = every tick).
+    pub snapshot_reconcile_interval_ms: i64,
+}
+
+impl EngineConfig {
+    /// Production-aligned intervals preventing REST polling storms while bypassing throttles on locks/gaps.
+    pub fn production_aligned() -> Self {
+        Self {
+            execution_env: ExecutionEnvironment::OfflineSim,
+            market: MarketConfig::default(),
+            ems: EmsConfig::default(),
+            risk: RiskConfig::default(),
+            order_poll_interval_ms: 1_000,
+            fills_backfill_interval_ms: 2_000,
+            snapshot_reconcile_interval_ms: 15_000,
+        }
+    }
+
+    /// Parse `[transport]`, `[strategy]`, and `[risk]` sections from `config/arb5_funding.toml`.
+    pub fn from_arb5_toml_str(toml_text: &str) -> Self {
+        let mut cfg = Self::production_aligned();
+        let mut section = String::new();
+        for raw_line in toml_text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_string();
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            match section.as_str() {
+                "transport" => match key {
+                    "stale_book_ms" => {
+                        if let Ok(ms) = val.parse::<i64>() {
+                            cfg.market.stale_book_ms = ms;
+                        }
+                    }
+                    "stale_funding_ms" => {
+                        if let Ok(ms) = val.parse::<i64>() {
+                            cfg.market.stale_funding_ms = ms;
+                        }
+                    }
+                    _ => {}
+                },
+                "strategy" => match key {
+                    "maker_quote_timeout_ms" => {
+                        if let Ok(ms) = val.parse::<i64>() {
+                            cfg.ems.maker_quote_timeout_ms = ms;
+                        }
+                    }
+                    "taker_max_slippage_bps" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            if let Some(b) = crate::fixed::Bps::from_f64_lossy(f) {
+                                cfg.ems.taker_max_slippage_bps = b;
+                            }
+                        }
+                    }
+                    "unhedged_timeout_ms" => {
+                        if let Ok(ms) = val.parse::<i64>() {
+                            cfg.ems.unhedged_timeout_ms = ms;
+                        }
+                    }
+                    "maker_exit_enabled" => {
+                        cfg.ems.maker_exit_enabled = val == "true";
+                    }
+                    "eval_interval_ms" => {
+                        if let Ok(ms) = val.parse::<i64>() {
+                            cfg.order_poll_interval_ms = ms.max(0);
+                        }
+                    }
+                    _ => {}
+                },
+                "risk" => match key {
+                    "max_pair_notional_usd" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            if let Some(u) = Usd::from_f64_lossy(f) {
+                                cfg.risk.max_pair_notional = u;
+                            }
+                        }
+                    }
+                    "max_venue_notional_usd" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            if let Some(u) = Usd::from_f64_lossy(f) {
+                                cfg.risk.max_venue_notional = u;
+                            }
+                        }
+                    }
+                    "max_gross_notional_usd" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            if let Some(u) = Usd::from_f64_lossy(f) {
+                                cfg.risk.max_gross_notional = u;
+                            }
+                        }
+                    }
+                    "max_concurrent_pairs" => {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cfg.risk.max_concurrent_pairs = n;
+                        }
+                    }
+                    "max_unhedged_usd" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            if let Some(u) = Usd::from_f64_lossy(f) {
+                                cfg.risk.max_unhedged_usd = u;
+                                cfg.ems.max_unhedged_usd = u;
+                            }
+                        }
+                    }
+                    "hourly_stop_loss_usd" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            if let Some(u) = Usd::from_f64_lossy(f) {
+                                cfg.risk.hourly_stop_loss_usd = u;
+                            }
+                        }
+                    }
+                    "daily_stop_loss_usd" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            if let Some(u) = Usd::from_f64_lossy(f) {
+                                cfg.risk.daily_stop_loss_usd = u;
+                            }
+                        }
+                    }
+                    "max_basis_jump_bps" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            if let Some(b) = crate::fixed::Bps::from_f64_lossy(f) {
+                                cfg.market.max_tick_jump_bps = b;
+                            }
+                        }
+                    }
+                    "l1_min_free_margin_ratio" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            cfg.risk.l1_min_free_margin_bps = (f * 10_000.0).round() as i64;
+                        }
+                    }
+                    "l2_equity_ratio" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            cfg.risk.l2_equity_ratio_bps = (f * 10_000.0).round() as i64;
+                        }
+                    }
+                    "l3_equity_ratio" => {
+                        if let Ok(f) = val.parse::<f64>() {
+                            cfg.risk.l3_equity_ratio_bps = (f * 10_000.0).round() as i64;
+                        }
+                    }
+                    "margin_poll_interval_ms" => {
+                        if let Ok(ms) = val.parse::<i64>() {
+                            cfg.snapshot_reconcile_interval_ms = ms.max(0);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        cfg
+    }
 }
 
 /// Deterministic single-writer core engine.
 pub struct TradingEngine {
     execution_env: ExecutionEnvironment,
+    order_poll_interval_ms: i64,
+    fills_backfill_interval_ms: i64,
+    snapshot_reconcile_interval_ms: i64,
+    last_order_poll_ms: Option<i64>,
+    last_fills_backfill_ms: Option<i64>,
+    last_snapshot_reconcile_ms: Option<i64>,
     clock_ms: i64,
     incomplete_history: [bool; 6],
     pub market: MarketState,
@@ -80,6 +251,12 @@ impl TradingEngine {
 
         Ok(Self {
             execution_env: cfg.execution_env,
+            order_poll_interval_ms: cfg.order_poll_interval_ms,
+            fills_backfill_interval_ms: cfg.fills_backfill_interval_ms,
+            snapshot_reconcile_interval_ms: cfg.snapshot_reconcile_interval_ms,
+            last_order_poll_ms: None,
+            last_fills_backfill_ms: None,
+            last_snapshot_reconcile_ms: None,
             clock_ms: now_ms,
             incomplete_history,
             market,
@@ -144,10 +321,14 @@ impl TradingEngine {
         let Some(cid) = resolved.or_else(|| known.cloned()) else {
             // Do not guess identity by price or quantity. An anonymous trade
             // can precede or follow the cumulative execution observation.
+            // CRITICAL: Exclude 0-fill `Rejected` orders (e.g. local Post-Only ALO rejects or 429
+            // pre-submit rejects that never received an exchange_order_id) so they NEVER falsely
+            // trap external/historical trades carrying real foreign exchange_order_ids into `pending`!
             if self.ledger.is_pending(fill.venue, &fill.fill_id)
                 || (self.ledger.get_fill(fill.venue, &fill.fill_id).is_none()
                     && self.oms.orders().values().any(|o| {
-                        o.venue == fill.venue
+                        !(o.status == OrderStatus::Rejected && o.cum_filled_qty.is_zero())
+                            && o.venue == fill.venue
                             && o.symbol == fill.symbol
                             && o.side == fill.side
                             && fill
@@ -189,6 +370,7 @@ impl TradingEngine {
             return Ok(false);
         };
         let o = self.oms.order(&cid).unwrap();
+        let ord_venue = o.venue;
         let raw = self.ledger.get_fill(fill.venue, &fill.fill_id);
         let merge_raw = raw.is_some();
         let mut normalized = fill.clone();
@@ -290,12 +472,44 @@ impl TradingEngine {
         )?;
         self.flush_execution_fills()?;
         if merge_raw {
-            self.ledger = Ledger::rebuild_from_storage(&self.oms.storage().load_all()?);
+            self.ledger.discard_raw_or_pending(ord_venue, &fill.fill_id);
         }
         if result.is_some_and(|r| !r.outcome.anomalies.is_empty()) {
             return Err(CoreError::InvariantViolation(
                 "trade needs reconciliation".into(),
             ));
+        }
+        Ok(true)
+    }
+
+    /// Deterministically resolve a held external pending trade once operator/reconciler confirms
+    /// it does not belong to any local order (either booking it as an external Ledger fill or discarding it).
+    pub fn resolve_external_pending_trade(
+        &mut self,
+        venue: Venue,
+        fill_id: &str,
+        book_into_ledger: bool,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let Some(pending_fill) = self.ledger.take_pending(venue, fill_id) else {
+            return Ok(false);
+        };
+        let keep_ref = if book_into_ledger {
+            Some(&pending_fill)
+        } else {
+            None
+        };
+        if let Err(e) = self
+            .oms
+            .release_pending_trade(venue, fill_id, keep_ref, now_ms)
+        {
+            self.ledger.publish_pending(pending_fill);
+            return Err(e);
+        }
+        if book_into_ledger {
+            self.ledger.publish_execution(pending_fill);
         }
         Ok(true)
     }
@@ -321,6 +535,7 @@ impl TradingEngine {
             &self.market,
             now_ms,
         );
+        self.ems.sync_risk(&self.risk);
 
         let mut persist_err: Option<CoreError> = None;
         if sl_dirty {
@@ -624,24 +839,56 @@ impl TradingEngine {
         self.evaluate_and_apply_risk(now_ms)?;
 
         self.cancel_unavailable_pairs(now_ms)?;
-        // 1. Poll active/unknown/pending-cancel orders & enforce timeouts.
-        self.ems
-            .poll_active_orders(&mut self.oms, &self.market, self.risk.is_halted(), now_ms)?;
-        self.flush_execution_fills()?;
+        // 1. Poll active/unknown/pending-cancel orders & enforce timeouts (respecting poll interval unless locked).
+        let should_poll_orders = !self.oms.active_order_ids().is_empty()
+            && (self.order_poll_interval_ms <= 0
+                || self.oms.has_reconcile_locks()
+                || self
+                    .last_order_poll_ms
+                    .is_none_or(|last| now_ms.saturating_sub(last) >= self.order_poll_interval_ms));
+        if should_poll_orders {
+            self.last_order_poll_ms = Some(now_ms);
+            self.ems.poll_active_orders(
+                &mut self.oms,
+                &self.market,
+                self.risk.is_halted(),
+                now_ms,
+            )?;
+            self.flush_execution_fills()?;
+        }
 
-        let mut history_ready = true;
-        for venue in Venue::ALL {
-            if self.ems.gateway(venue).is_some() {
-                if !self
-                    .backfill_fills_page(venue, 256, now_ms)?
-                    .is_some_and(|page| page.complete)
+        let mut history_ready = !self.incomplete_history.contains(&true);
+        let should_backfill = self.fills_backfill_interval_ms <= 0
+            || !history_ready
+            || self.ledger.pending_count() > 0
+            || self.oms.has_incomplete_terminal_order_fees()
+            || self
+                .last_fills_backfill_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= self.fills_backfill_interval_ms);
+        if should_backfill {
+            self.last_fills_backfill_ms = Some(now_ms);
+            history_ready = true;
+            for venue in Venue::ALL {
+                if self.ems.gateway(venue).is_some()
+                    && !self
+                        .backfill_fills_page(venue, 256, now_ms)?
+                        .is_some_and(|page| page.complete)
                 {
                     history_ready = false;
                 }
             }
+            history_ready &= !self.incomplete_history.contains(&true);
         }
-        history_ready &= !self.incomplete_history.contains(&true);
-        self.reconcile_snapshots(now_ms)?;
+
+        let should_reconcile_snapshots = self.snapshot_reconcile_interval_ms <= 0
+            || self.oms.has_reconcile_locks()
+            || self.last_snapshot_reconcile_ms.is_none_or(|last| {
+                now_ms.saturating_sub(last) >= self.snapshot_reconcile_interval_ms
+            });
+        if should_reconcile_snapshots {
+            self.last_snapshot_reconcile_ms = Some(now_ms);
+            self.reconcile_snapshots(now_ms)?;
+        }
         if !history_ready || self.ledger.pending_count() != 0 {
             self.ems.cancel_risk_orders(
                 &mut self.oms,
@@ -718,11 +965,7 @@ impl TradingEngine {
                     continue;
                 }
             }
-            if !intent.is_risk_reducing()
-                && self.oms.orders().values().any(|o| {
-                    o.status.is_terminal() && o.cum_filled_qty.is_positive() && !o.fee_complete
-                })
-            {
+            if !intent.is_risk_reducing() && self.oms.has_incomplete_terminal_order_fees() {
                 continue;
             }
             if !intent.is_risk_reducing() && (!strategy_gate_ok || !history_ready) {
@@ -852,6 +1095,7 @@ impl TradingEngine {
                 Ok(snap) => {
                     if let (Some(eq), Some(free)) = (snap.equity_usd, snap.available_margin_usd) {
                         self.risk.update_venue_margin(venue, eq, free, now_ms);
+                        self.ems.sync_risk(&self.risk);
                     }
                     self.oms.reconcile_venue_snapshot(&snap, now_ms)?;
                 }

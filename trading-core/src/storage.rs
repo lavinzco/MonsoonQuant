@@ -61,7 +61,7 @@ pub struct VenueWatermark {
 }
 
 /// Persisted stop-loss state payload (stored as JSON blob in singleton row).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedStopLoss {
     pub latched: bool,
     pub latch_reason: Option<String>,
@@ -70,18 +70,12 @@ pub struct PersistedStopLoss {
     pub realized_samples: Vec<(i64, i128)>,
     /// Rolling full mark-to-market equity samples `(ts_ms, mtm_usd_raw)` — only recorded when valuation is complete.
     pub mtm_samples: Vec<(i64, i128)>,
-}
-
-impl Default for PersistedStopLoss {
-    fn default() -> Self {
-        Self {
-            latched: false,
-            latch_reason: None,
-            latched_ms: None,
-            realized_samples: Vec::new(),
-            mtm_samples: Vec::new(),
-        }
-    }
+    /// Same-basis lower-bound peak samples `min(realized, mtm)` used during partial missing valuation.
+    #[serde(default)]
+    pub partial_floor_samples: Vec<(i64, i128)>,
+    /// Persisted per-venue baseline high-water equity (`Usd::raw()`) for L2/L3 margin drawdown guards across restarts.
+    #[serde(default)]
+    pub venue_baseline_equities: [Option<i128>; 6],
 }
 
 /// Persisted intent record.
@@ -340,6 +334,33 @@ impl Storage {
         for original in &batch.fills {
             let mut fill = (*original).clone();
             fill.normalize_ids();
+            if fill.client_order_id.is_none()
+                || fill.exchange_order_id.is_none()
+                || fill.pair_id.is_none()
+            {
+                let prev_ids: Option<(Option<String>, Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT client_order_id, exchange_order_id, pair_id FROM fills WHERE venue = ?1 AND fill_id = ?2",
+                        params![fill.venue.as_str(), fill.fill_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| CoreError::Storage(format!("lookup existing fill ids: {e}")))?;
+                if let Some((mut pcid, mut poid, mut ppair)) = prev_ids {
+                    crate::model::normalize_id(&mut pcid);
+                    crate::model::normalize_id(&mut poid);
+                    crate::model::normalize_id(&mut ppair);
+                    if fill.client_order_id.is_none() {
+                        fill.client_order_id = pcid;
+                    }
+                    if fill.exchange_order_id.is_none() {
+                        fill.exchange_order_id = poid;
+                    }
+                    if fill.pair_id.is_none() {
+                        fill.pair_id = ppair;
+                    }
+                }
+            }
             let json = serde_json::to_string(&fill)
                 .map_err(|e| CoreError::Storage(format!("serialize fill: {e}")))?;
             tx.execute(
@@ -388,7 +409,7 @@ impl Storage {
         if let Some((v, step)) = batch.scan_step {
             if let Some(token) = step {
                 tx.execute(
-                    "INSERT INTO scan_progress VALUES(?,?)",
+                    "INSERT OR IGNORE INTO scan_progress VALUES(?,?)",
                     params![v.as_str(), token],
                 )
             } else {
@@ -402,7 +423,7 @@ impl Storage {
         if let Some(wm) = batch.watermark {
             if let Some(token) = &wm.cursor {
                 tx.execute(
-                    "INSERT INTO cursor_history VALUES(?,?)",
+                    "INSERT OR IGNORE INTO cursor_history VALUES(?,?)",
                     params![wm.venue.as_str(), token],
                 )
                 .map_err(|e| CoreError::Storage(e.to_string()))?;

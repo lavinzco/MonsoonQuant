@@ -189,6 +189,34 @@ impl Ledger {
         f.normalize_ids();
         self.pending[f.venue.idx()].insert(f.fill_id.clone(), f);
     }
+    pub(crate) fn take_pending(&mut self, v: Venue, id: &str) -> Option<FillRecord> {
+        self.pending[v.idx()].remove(id)
+    }
+    /// Remove a previously held raw/pending fill in memory (when superseded by an OMS execution lot)
+    /// without reloading all SQLite tables.
+    pub(crate) fn discard_raw_or_pending(&mut self, v: Venue, id: &str) {
+        let vi = v.idx();
+        self.pending[vi].remove(id);
+        if let Some(old_rec) = self.fills[vi].remove(id) {
+            self.total_fill_count = self.total_fill_count.saturating_sub(1);
+            let old_fee = old_rec.fee_status.fee_usd_or_zero();
+            if !old_fee.is_zero() {
+                self.total_fees -= old_fee;
+            }
+            if let Some(ref oid) = old_rec.exchange_order_id {
+                if let Some(list) = self.oid_fills_index[vi].get_mut(oid) {
+                    list.retain(|fid| fid != id);
+                    if list.is_empty() {
+                        self.oid_fills_index[vi].remove(oid);
+                    }
+                }
+            }
+            self.fee_conflicts
+                .retain(|c| !(c.venue == v && c.fill_id == id));
+            self.recompute_fifo_for_venue_symbol(v, &old_rec.symbol);
+            self.recompute_all_pair_summaries();
+        }
+    }
     pub(crate) fn is_pending(&self, v: Venue, id: &str) -> bool {
         self.pending[v.idx()].contains_key(id)
     }
@@ -419,17 +447,18 @@ impl Ledger {
             // Reached end of feed without resolving pending trades: clear scan cursor for next round.
             Some(None)
         };
+        let all_already_ingested = staged_map.values().all(|s| !s.mutated);
+        let same_cursor = page.next_cursor.is_some()
+            && self.watermarks[vi]
+                .as_ref()
+                .is_some_and(|w| w.cursor == page.next_cursor);
+        let terminal_none_cursor = !page.has_more && page.next_cursor.is_none();
         let can_advance_watermark = !scanning && valid && cursor_ok;
         let watermark_actually_progressed = can_advance_watermark;
         let complete = !scanning
             && !page.has_more
             && valid
-            && (cursor_ok
-                || (valid_inputs.is_empty()
-                    && page.next_cursor.is_some()
-                    && self.watermarks[vi]
-                        .as_ref()
-                        .is_some_and(|w| w.cursor == page.next_cursor)));
+            && (cursor_ok || terminal_none_cursor || (all_already_ingested && same_cursor));
         let new_wm = if watermark_actually_progressed {
             Some(VenueWatermark {
                 venue,
@@ -513,6 +542,7 @@ impl Ledger {
 
     /// Late order attribution: idempotently bind fills sharing `(venue, exchange_order_id)` to
     /// `(client_order_id, pair_id)`, commit BEFORE publishing, and recompute per-pair gross PnL + fees!
+    #[allow(clippy::too_many_arguments)]
     pub fn bind_late_order_attribution(
         &mut self,
         storage: &mut Storage,
@@ -1010,6 +1040,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[allow(clippy::too_many_arguments)]
     fn mk_fill(
         venue: Venue,
         fill_id: &str,

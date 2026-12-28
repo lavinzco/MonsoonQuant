@@ -13,7 +13,7 @@ use crate::model::{
 use crate::storage::{
     AtomicWriteBatch, PersistedIntent, PersistedStopLoss, Storage, VenueWatermark,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 /// Lifecycle state of a dual-leg pair position.
@@ -43,6 +43,9 @@ pub struct PairPosition {
     pub category: AssetCategory,
     pub long_venue: Venue,
     pub short_venue: Venue,
+    /// Strategy-selected passive Maker leg (avoids 300ms-delayed venues & minimizes fee asymmetry on ScaleIn / CloseMaker).
+    #[serde(default)]
+    pub preferred_maker_venue: Option<Venue>,
     pub state: PairState,
     pub target_notional: Usd,
     pub entry_basis_bps: Bps,
@@ -97,6 +100,7 @@ impl PairPosition {
             category,
             long_venue,
             short_venue,
+            preferred_maker_venue: None,
             state: PairState::MakerResting,
             target_notional,
             entry_basis_bps,
@@ -328,6 +332,10 @@ pub struct SingleWriterOms {
     storage: Storage,
     positions: FxHashMap<String, PairPosition>,
     orders: FxHashMap<String, TrackedOrder>,
+    /// O(1) active order set avoiding O(total_historical_orders) scans on hot ticks.
+    active_order_ids: FxHashSet<String>,
+    /// O(1) set of terminal filled orders still awaiting complete fee confirmation.
+    incomplete_fee_order_ids: FxHashSet<String>,
     /// Secondary index: `(venue, exchange_order_id) -> client_order_id` preventing cross-venue collisions!
     oid_index: FxHashMap<(Venue, String), String>,
     trade_index: [FxHashMap<String, String>; 6],
@@ -350,6 +358,8 @@ impl SingleWriterOms {
         }
 
         let mut orders = FxHashMap::default();
+        let mut active_order_ids = FxHashSet::default();
+        let mut incomplete_fee_order_ids = FxHashSet::default();
         let mut oid_index = FxHashMap::default();
         let mut trade_index: [FxHashMap<String, String>; 6] =
             std::array::from_fn(|_| FxHashMap::default());
@@ -369,6 +379,11 @@ impl SingleWriterOms {
                     oid_index.insert((ord.venue, oid.clone()), ord.client_order_id.clone());
                 }
             }
+            if ord.status.is_active() {
+                active_order_ids.insert(ord.client_order_id.clone());
+            } else if ord.cum_filled_qty.is_positive() && !ord.fee_complete {
+                incomplete_fee_order_ids.insert(ord.client_order_id.clone());
+            }
             orders.insert(ord.client_order_id.clone(), ord);
         }
 
@@ -387,6 +402,8 @@ impl SingleWriterOms {
             storage,
             positions,
             orders,
+            active_order_ids,
+            incomplete_fee_order_ids,
             oid_index,
             trade_index,
             persistent_intents,
@@ -640,16 +657,45 @@ impl SingleWriterOms {
         None
     }
 
+    #[inline]
+    fn upsert_order_in_memory(&mut self, ord: TrackedOrder) {
+        let cid = ord.client_order_id.clone();
+        if ord.status.is_active() {
+            self.active_order_ids.insert(cid.clone());
+            self.incomplete_fee_order_ids.remove(&cid);
+        } else {
+            self.active_order_ids.remove(&cid);
+            if ord.cum_filled_qty.is_positive() && !ord.fee_complete {
+                self.incomplete_fee_order_ids.insert(cid.clone());
+            } else {
+                self.incomplete_fee_order_ids.remove(&cid);
+            }
+        }
+        self.orders.insert(cid, ord);
+    }
+
+    #[inline]
+    pub fn active_order_ids(&self) -> &FxHashSet<String> {
+        &self.active_order_ids
+    }
+
+    #[inline]
+    pub fn has_incomplete_terminal_order_fees(&self) -> bool {
+        !self.incomplete_fee_order_ids.is_empty()
+    }
+
     pub fn active_orders(&self) -> Vec<&TrackedOrder> {
-        self.orders
-            .values()
+        self.active_order_ids
+            .iter()
+            .filter_map(|cid| self.orders.get(cid))
             .filter(|o| o.status.is_active())
             .collect()
     }
 
     pub fn active_orders_for_pair(&self, pair_id: &str) -> Vec<&TrackedOrder> {
-        self.orders
-            .values()
+        self.active_order_ids
+            .iter()
+            .filter_map(|cid| self.orders.get(cid))
             .filter(|o| o.pair_id == pair_id && o.status.is_active())
             .collect()
     }
@@ -657,22 +703,26 @@ impl SingleWriterOms {
     /// True if there is ANY active (including `PendingSubmit`/`Submitted`/`Unknown`) hedge order for this pair.
     /// Prevents double-hedging across ticks or restarts!
     pub fn has_inflight_hedge(&self, pair_id: &str) -> bool {
-        self.orders.values().any(|o| {
-            o.pair_id == pair_id && o.role == OrderRole::HedgeTaker && o.status.is_active()
+        self.active_order_ids.iter().any(|cid| {
+            self.orders.get(cid).is_some_and(|o| {
+                o.pair_id == pair_id && o.role == OrderRole::HedgeTaker && o.status.is_active()
+            })
         })
     }
 
     /// Sum of remaining quantities of active reduce/close orders on `(pair_id, venue, side)`.
     pub fn inflight_reduce_qty(&self, pair_id: &str, venue: Venue, side: Side) -> Qty {
         let mut total = Qty::ZERO;
-        for o in self.orders.values() {
-            if o.pair_id == pair_id
-                && o.venue == venue
-                && o.side == side
-                && o.reduce_only
-                && o.status.is_active()
-            {
-                total = total.saturating_add(o.remaining_qty());
+        for cid in &self.active_order_ids {
+            if let Some(o) = self.orders.get(cid) {
+                if o.pair_id == pair_id
+                    && o.venue == venue
+                    && o.side == side
+                    && o.reduce_only
+                    && o.status.is_active()
+                {
+                    total = total.saturating_add(o.remaining_qty());
+                }
             }
         }
         total
@@ -815,7 +865,7 @@ impl SingleWriterOms {
             self.positions.insert(p.pair_id.clone(), p);
         }
         for o in retired_orders {
-            self.orders.insert(o.client_order_id.clone(), o);
+            self.upsert_order_in_memory(o);
         }
         if let Some(pos) = position {
             self.positions.insert(pos.pair_id.clone(), pos);
@@ -826,7 +876,7 @@ impl SingleWriterOms {
                     .insert((order.venue, oid.clone()), order.client_order_id.clone());
             }
         }
-        self.orders.insert(order.client_order_id.clone(), order);
+        self.upsert_order_in_memory(order);
         let _ = now_ms;
         Ok(())
     }
@@ -896,7 +946,7 @@ impl SingleWriterOms {
 
         self.positions.insert(pair_id.to_string(), pos);
         for o in exit_marked_orders {
-            self.orders.insert(o.client_order_id.clone(), o);
+            self.upsert_order_in_memory(o);
         }
         self.persistent_intents.insert(pi.intent_id.clone(), pi);
         Ok(())
@@ -948,7 +998,7 @@ impl SingleWriterOms {
 
         self.storage.commit_batch(&batch)?;
 
-        self.orders.insert(ord.client_order_id.clone(), ord);
+        self.upsert_order_in_memory(ord);
         if let Some(p) = pos {
             self.positions.insert(p.pair_id.clone(), p);
         }
@@ -1199,19 +1249,23 @@ impl SingleWriterOms {
             }
 
             // Recompute pair state cleanly using single-writer view (with updated `ord`).
-            let has_other_active = self.orders.values().any(|o| {
-                o.pair_id == p.pair_id
-                    && o.client_order_id != ord.client_order_id
-                    && o.status.is_active()
+            let has_other_active = self.active_order_ids.iter().any(|ocid| {
+                ocid != &ord.client_order_id
+                    && self
+                        .orders
+                        .get(ocid)
+                        .is_some_and(|o| o.pair_id == p.pair_id && o.status.is_active())
             });
             let any_active = ord.status.is_active() || has_other_active;
             let any_uncertain = (ord.status.is_active()
                 && (ord.status.is_uncertain() || ord.is_receiptless()))
-                || self.orders.values().any(|o| {
-                    o.pair_id == p.pair_id
-                        && o.client_order_id != ord.client_order_id
-                        && o.status.is_active()
-                        && (o.status.is_uncertain() || o.is_receiptless())
+                || self.active_order_ids.iter().any(|ocid| {
+                    ocid != &ord.client_order_id
+                        && self.orders.get(ocid).is_some_and(|o| {
+                            o.pair_id == p.pair_id
+                                && o.status.is_active()
+                                && (o.status.is_uncertain() || o.is_receiptless())
+                        })
                 });
 
             if has_hard_anomaly || any_uncertain {
@@ -1232,11 +1286,13 @@ impl SingleWriterOms {
             } else if p.long_qty.is_positive() && p.long_qty == p.short_qty {
                 let has_active_maker = (ord.role == OrderRole::EntryMaker
                     && ord.status.is_active())
-                    || self.orders.values().any(|o| {
-                        o.pair_id == p.pair_id
-                            && o.client_order_id != ord.client_order_id
-                            && o.role == OrderRole::EntryMaker
-                            && o.status.is_active()
+                    || self.active_order_ids.iter().any(|ocid| {
+                        ocid != &ord.client_order_id
+                            && self.orders.get(ocid).is_some_and(|o| {
+                                o.pair_id == p.pair_id
+                                    && o.role == OrderRole::EntryMaker
+                                    && o.status.is_active()
+                            })
                     });
                 p.state = if has_active_maker {
                     PairState::MakerResting
@@ -1374,7 +1430,7 @@ impl SingleWriterOms {
             }
         }
         for entry in allocations {
-            self.orders.insert(entry.client_order_id.clone(), entry);
+            self.upsert_order_in_memory(entry);
         }
         // Commit succeeded -> update single-writer in-memory state!
         if let Some(ref oid) = ord.exchange_order_id {
@@ -1391,7 +1447,7 @@ impl SingleWriterOms {
         let exchange_order_id = ord.exchange_order_id.clone();
         let fee_status = ord.fee_status;
         let cum_filled_qty = ord.cum_filled_qty;
-        self.orders.insert(ord.client_order_id.clone(), ord);
+        self.upsert_order_in_memory(ord);
         if let Some(p) = pos {
             self.positions.insert(p.pair_id.clone(), p);
         }
@@ -1427,6 +1483,7 @@ impl SingleWriterOms {
 
     /// Update cancel tracking state (backoff, attempts, `PendingCancel`, `not_found` clean rounds)
     /// strictly via single-writer atomic commit so no clone can ever clobber backoff/fill state!
+    #[allow(clippy::too_many_arguments)]
     pub fn update_cancel_state(
         &mut self,
         client_order_id: &str,
@@ -1458,7 +1515,7 @@ impl SingleWriterOms {
         let mut batch = AtomicWriteBatch::default();
         batch.orders.push(&ord);
         self.storage.commit_batch(&batch)?;
-        self.orders.insert(ord.client_order_id.clone(), ord);
+        self.upsert_order_in_memory(ord);
         Ok(())
     }
 
@@ -1467,6 +1524,7 @@ impl SingleWriterOms {
     /// Detects:
     /// - Venue positions that do not match local OMS sum by symbol
     /// - Untracked live open orders on venue
+    ///
     /// Clears account-level locks for this venue ONLY when the snapshot is completely clean!
     pub fn reconcile_venue_snapshot(
         &mut self,
@@ -1625,14 +1683,18 @@ impl SingleWriterOms {
     }
 
     pub fn persist_stop_loss(&mut self, sl: &PersistedStopLoss) -> Result<(), CoreError> {
-        let mut batch = AtomicWriteBatch::default();
-        batch.stop_loss = Some(sl);
+        let batch = AtomicWriteBatch {
+            stop_loss: Some(sl),
+            ..Default::default()
+        };
         self.storage.commit_batch(&batch)
     }
 
     pub fn persist_watermark(&mut self, wm: &VenueWatermark) -> Result<(), CoreError> {
-        let mut batch = AtomicWriteBatch::default();
-        batch.watermark = Some(wm);
+        let batch = AtomicWriteBatch {
+            watermark: Some(wm),
+            ..Default::default()
+        };
         self.storage.commit_batch(&batch)
     }
 
@@ -1661,6 +1723,31 @@ impl SingleWriterOms {
         let mut candidates = positions.filter(|p| {
             (p.strategy_pair == name || p.economic_id == name)
                 && p.symbol == fs.symbol
+                && [p.long_venue, p.short_venue].contains(&fs.venue)
+                && p.exposure_windows[usize::from(fs.venue == p.short_venue)]
+                    .iter()
+                    .any(|(start, end)| {
+                        *start <= fs.settle_ts_ms && end.is_none_or(|t| fs.settle_ts_ms < t)
+                    })
+                && p.opened_ms <= fs.settle_ts_ms
+                && p.closed_ms
+                    .map_or(p.state != PairState::Flat, |end| fs.settle_ts_ms < end)
+        });
+        let owner = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        Some(owner.economic_id.clone())
+    }
+
+    /// Attribute an exchange-originated untagged (`pair_id == None`) funding settlement when
+    /// uniquely one `PairPosition` held confirmed exposure on `(venue, symbol)` at `settle_ts_ms`.
+    pub(crate) fn funding_owner_untagged<'a>(
+        positions: impl Iterator<Item = &'a PairPosition>,
+        fs: &crate::model::FundingSettlement,
+    ) -> Option<String> {
+        let mut candidates = positions.filter(|p| {
+            p.symbol == fs.symbol
                 && [p.long_venue, p.short_venue].contains(&fs.venue)
                 && p.exposure_windows[usize::from(fs.venue == p.short_venue)]
                     .iter()
@@ -1710,6 +1797,29 @@ impl SingleWriterOms {
         Ok(())
     }
 
+    pub(crate) fn release_pending_trade(
+        &mut self,
+        venue: Venue,
+        fill_id: &str,
+        keep_fill: Option<&crate::model::FillRecord>,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let key = Self::pending_key(venue, fill_id);
+        let mut batch = AtomicWriteBatch::default();
+        batch.delete_locks.push(&key);
+        if let Some(f) = keep_fill {
+            batch.fills.push(f);
+        } else {
+            batch.replace_raw.push((venue, fill_id));
+        }
+        batch
+            .risk_events
+            .push(("EXTERNAL_PENDING_TRADE_RESOLVED", fill_id, now));
+        self.storage.commit_batch(&batch)?;
+        self.reconcile_locks.remove(&key);
+        Ok(())
+    }
+
     /// Atomically commit a `FundingSettlement` row AND credit `PairPosition::accrued_funding_usd`
     /// in a SINGLE SQLite transaction so a crash can NEVER split ledger vs position funding!
     pub fn commit_funding_settlement_atomic(
@@ -1718,8 +1828,14 @@ impl SingleWriterOms {
         now_ms: i64,
     ) -> Result<Option<String>, CoreError> {
         let mut normalized = fs.clone();
-        normalized.pair_id = Self::funding_owner(self.positions.values(), fs);
-        let unmatched = normalized.pair_id.is_none() && fs.pair_id.is_some();
+        crate::model::normalize_id(&mut normalized.pair_id);
+        let had_explicit_pair_tag = normalized.pair_id.is_some();
+        normalized.pair_id = if had_explicit_pair_tag {
+            Self::funding_owner(self.positions.values(), &normalized)
+        } else {
+            Self::funding_owner_untagged(self.positions.values(), &normalized)
+        };
+        let unmatched = normalized.pair_id.is_none() && had_explicit_pair_tag;
         let detail = format!("{fs:?}");
         let fs = &normalized;
         let mut updated_pos = fs.pair_id.as_deref().and_then(|pid| {

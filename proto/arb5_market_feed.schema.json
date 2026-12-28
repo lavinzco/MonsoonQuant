@@ -9,7 +9,7 @@
       "required": ["type", "venue", "symbol", "raw_symbol", "bids", "asks", "mid", "spread_bps", "recv_ms", "seq"],
       "properties": {
         "type": { "const": "arb5_book" },
-        "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex"] },
+        "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex", "ondo"] },
         "symbol": { "type": "string", "description": "Canonical normalized base symbol (e.g. BTC, ETH, GOLD, NVDA, SOL)" },
         "raw_symbol": { "type": "string", "description": "Exchange-native market identifier (e.g. BTC-USD, io:NVDA, BTC)" },
         "market_id": { "type": "string", "description": "Exchange-native numeric/string market id when applicable (e.g. Lighter market_id, HL asset_id)" },
@@ -44,7 +44,7 @@
       "required": ["type", "venue", "symbol", "raw_symbol", "rate_1h_dec", "mark_px", "index_px", "funding_interval_h", "recv_ms", "seq"],
       "properties": {
         "type": { "const": "arb5_funding" },
-        "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex"] },
+        "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex", "ondo"] },
         "symbol": { "type": "string" },
         "raw_symbol": { "type": "string" },
         "market_id": { "type": "string" },
@@ -68,7 +68,7 @@
       "required": ["type", "venue", "connected", "ws_recv_ms"],
       "properties": {
         "type": { "const": "feed_status" },
-        "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex"] },
+        "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex", "ondo"] },
         "connected": { "type": "boolean" },
         "reason": { "type": "string" },
         "ws_recv_ms": { "type": "integer" },

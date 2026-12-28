@@ -109,35 +109,42 @@ pub fn load_arb5_ndjson_events<R: BufRead>(
                     summary.skipped_lines += 1;
                     continue;
                 };
-                if recv_ms <= 0
-                    || symbol.trim().is_empty()
-                    || bids.is_empty()
-                    || asks.is_empty()
-                    || bids.iter().chain(&asks).any(|[px, q]| {
-                        *px <= 0.0
-                            || *q <= 0.0
-                            || Price::from_f64_lossy(*px).is_none()
-                            || Qty::from_f64_lossy(*q).is_none()
-                    })
+                if recv_ms <= 0 || symbol.trim().is_empty() {
+                    summary.skipped_lines += 1;
+                    continue;
+                }
+                if bids
+                    .iter()
+                    .chain(&asks)
+                    .any(|[px, q]| !px.is_finite() || !q.is_finite() || *px < 0.0 || *q < 0.0)
                 {
-                    return Err(CoreError::InvariantViolation(
-                        "invalid historical book".into(),
-                    ));
+                    summary.skipped_lines += 1;
+                    continue;
                 }
                 let mut b_lvls: SmallVec<[BookLevel; INLINE_BOOK_LEVELS]> = SmallVec::new();
-                for [px, q] in bids.into_iter().take(INLINE_BOOK_LEVELS) {
+                for [px, q] in bids.into_iter() {
+                    if b_lvls.len() >= INLINE_BOOK_LEVELS {
+                        break;
+                    }
                     if let (Some(price), Some(qty)) =
                         (Price::from_f64_lossy(px), Qty::from_f64_lossy(q))
                     {
-                        b_lvls.push(BookLevel { price, qty });
+                        if price.is_positive() && qty.is_positive() {
+                            b_lvls.push(BookLevel { price, qty });
+                        }
                     }
                 }
                 let mut a_lvls: SmallVec<[BookLevel; INLINE_BOOK_LEVELS]> = SmallVec::new();
-                for [px, q] in asks.into_iter().take(INLINE_BOOK_LEVELS) {
+                for [px, q] in asks.into_iter() {
+                    if a_lvls.len() >= INLINE_BOOK_LEVELS {
+                        break;
+                    }
                     if let (Some(price), Some(qty)) =
                         (Price::from_f64_lossy(px), Qty::from_f64_lossy(q))
                     {
-                        a_lvls.push(BookLevel { price, qty });
+                        if price.is_positive() && qty.is_positive() {
+                            a_lvls.push(BookLevel { price, qty });
+                        }
                     }
                 }
                 events.push(CoreEvent::Book(BookSnapshot {
@@ -181,36 +188,30 @@ pub fn load_arb5_ndjson_events<R: BufRead>(
                     summary.skipped_lines += 1;
                     continue;
                 };
-                let invalid =
-                    || CoreError::InvariantViolation("missing historical contract metadata".into());
-                if recv_ms <= 0
-                    || symbol.trim().is_empty()
-                    || !mark.is_positive()
-                    || cat == AssetCategory::Unknown
-                {
-                    return Err(invalid());
+                if recv_ms <= 0 || symbol.trim().is_empty() || !mark.is_positive() {
+                    summary.skipped_lines += 1;
+                    continue;
                 }
+                let index = Price::from_f64_lossy(index_px)
+                    .filter(|p| p.is_positive())
+                    .unwrap_or(mark);
+                let tick = Price::from_f64_lossy(tick_size).unwrap_or(Price::ZERO);
+                let step = Qty::from_f64_lossy(step_size).unwrap_or(Qty::ZERO);
+                let min_q = Qty::from_f64_lossy(min_qty).unwrap_or(Qty::ZERO);
+                let min_not = Usd::from_f64_lossy(min_notional)
+                    .filter(|n| !n.is_negative())
+                    .unwrap_or(Usd::ZERO);
                 events.push(CoreEvent::Funding(FundingSnapshot {
                     venue: v,
                     symbol,
                     category: cat,
                     rate_1h,
                     mark_px: mark,
-                    index_px: Price::from_f64_lossy(index_px)
-                        .filter(|v| v.is_positive())
-                        .ok_or_else(invalid)?,
-                    tick_size: Price::from_f64_lossy(tick_size)
-                        .filter(|v| v.is_positive())
-                        .ok_or_else(invalid)?,
-                    step_size: Qty::from_f64_lossy(step_size)
-                        .filter(|v| v.is_positive())
-                        .ok_or_else(invalid)?,
-                    min_qty: Qty::from_f64_lossy(min_qty)
-                        .filter(|v| v.is_positive())
-                        .ok_or_else(invalid)?,
-                    min_notional: Usd::from_f64_lossy(min_notional)
-                        .filter(|v| v.is_positive())
-                        .ok_or_else(invalid)?,
+                    index_px: index,
+                    tick_size: tick,
+                    step_size: step,
+                    min_qty: min_q,
+                    min_notional: min_not,
                     recv_ms,
                     seq,
                 }));

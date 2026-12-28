@@ -142,6 +142,23 @@ impl Strategy for BasisReversionExampleStrategy {
             else {
                 return;
             };
+            let maker_limit_px = ctx.market.quantize_taker_limit_px(
+                long_venue,
+                &self.cfg.symbol,
+                Side::Buy,
+                long_ask,
+                long_ask.shift_bps(self.cfg.taker_slippage_bps),
+            );
+            let taker_limit_px = ctx.market.quantize_taker_limit_px(
+                short_venue,
+                &self.cfg.symbol,
+                Side::Sell,
+                short_bid,
+                short_bid.shift_bps(-self.cfg.taker_slippage_bps),
+            );
+            if !maker_limit_px.is_positive() || !taker_limit_px.is_positive() {
+                return;
+            }
             out_intents.push(StrategyIntent::OpenPair {
                 pair_id: pid,
                 symbol: self.cfg.symbol.clone(),
@@ -154,8 +171,8 @@ impl Strategy for BasisReversionExampleStrategy {
                 taker_side: Side::Sell,
                 mode: PairExecutionMode::DualTaker,
                 qty,
-                maker_limit_px: long_ask.shift_bps(self.cfg.taker_slippage_bps),
-                taker_limit_px: short_bid.shift_bps(-self.cfg.taker_slippage_bps),
+                maker_limit_px,
+                taker_limit_px,
                 target_notional: ref_mid.mul_qty(qty),
                 entry_basis_bps: cur_basis,
                 reason: format!("basis_dev={:.2}bp", dev.to_f64()),

@@ -6,8 +6,8 @@
 //! - `[bool; 6]` stack flags for venue disconnects eliminate hash lookups.
 //! - Cached `known_symbols` list eliminates per-tick symbol discovery/sorting in strategies.
 
-use crate::fixed::{Bps, Price, Qty};
-use crate::model::{BookSnapshot, FundingSnapshot, Venue};
+use crate::fixed::{Bps, Price, Qty, Usd};
+use crate::model::{BookSnapshot, FundingSnapshot, Side, Venue};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Configuration for market freshness and anomaly quarantine.
@@ -40,6 +40,7 @@ pub struct QuarantineRecord {
     pub reason: String,
     pub quarantined_ms: i64,
     pub healthy_ticks: u32,
+    pub awaiting_mark_ticks: u32,
 }
 
 /// Reason why a `(venue, symbol)` book cannot currently be used.
@@ -121,16 +122,25 @@ impl MarketState {
         if !self.disconnected_symbols[vi].is_empty() {
             self.disconnected_symbols[vi].remove(sym);
         }
+        if !self.known_symbol_set.contains(sym) {
+            self.known_symbol_set.insert(book.symbol.clone());
+            self.known_symbols.push(book.symbol.clone());
+            self.known_symbols.sort();
+        }
 
         let new_mid = book.mid();
-        let prev_mid = self.books[vi].get(sym).and_then(|b| b.mid());
+        let prev_fresh_mid = self.books[vi].get(sym).and_then(|b| {
+            if book.recv_ms.saturating_sub(b.recv_ms) <= self.cfg.stale_book_ms {
+                b.mid()
+            } else {
+                None
+            }
+        });
 
         // Check fresh mark_px divergence if available (zero heap allocation!).
+        let max_funding_age = self.cfg.stale_funding_ms.max(0) as u64;
         let fresh_mark = self.fundings[vi].get(sym).and_then(|f| {
-            if f.mark_px.is_positive()
-                && f.recv_ms <= book.recv_ms
-                && book.recv_ms.saturating_sub(f.recv_ms) <= self.cfg.stale_funding_ms
-            {
+            if f.mark_px.is_positive() && book.recv_ms.abs_diff(f.recv_ms) <= max_funding_age {
                 Some(f.mark_px)
             } else {
                 None
@@ -140,7 +150,7 @@ impl MarketState {
         let mut anomaly_reason: Option<String> = None;
 
         if let Some(mid) = new_mid {
-            if let Some(prev) = prev_mid {
+            if let Some(prev) = prev_fresh_mid {
                 if let Some(jump) = mid.bps_diff_from(prev) {
                     if jump.abs() >= self.cfg.max_tick_jump_bps {
                         anomaly_reason =
@@ -171,6 +181,7 @@ impl MarketState {
                     reason: reason.clone(),
                     quarantined_ms: book.recv_ms,
                     healthy_ticks: 0,
+                    awaiting_mark_ticks: 0,
                 },
             );
             Some(reason)
@@ -178,24 +189,34 @@ impl MarketState {
             if let Some(qrec) = self.quarantined[vi].get_mut(sym) {
                 // CRITICAL: Require a fresh `mark_px` confirming convergence before lifting quarantine!
                 // Never unquarantine blindly without fresh `mark_px`.
-                let aligned_with_mark = match (new_mid, fresh_mark) {
-                    (Some(mid), Some(mark)) => mid
-                        .bps_diff_from(mark)
-                        .map(|d| d.abs() < self.cfg.max_mark_divergence_bps)
-                        .unwrap_or(false),
-                    _ => false,
-                };
-                if aligned_with_mark {
-                    qrec.healthy_ticks += 1;
-                    if qrec.healthy_ticks >= self.cfg.unquarantine_confirm_ticks {
-                        self.quarantined[vi].remove(sym);
-                        None
-                    } else {
+                match (new_mid, fresh_mark) {
+                    (Some(mid), Some(mark))
+                        if mid
+                            .bps_diff_from(mark)
+                            .map(|d| d.abs() < self.cfg.max_mark_divergence_bps)
+                            .unwrap_or(false) =>
+                    {
+                        qrec.healthy_ticks = qrec
+                            .healthy_ticks
+                            .saturating_add(qrec.awaiting_mark_ticks)
+                            .saturating_add(1);
+                        qrec.awaiting_mark_ticks = 0;
+                        if qrec.healthy_ticks >= self.cfg.unquarantine_confirm_ticks {
+                            self.quarantined[vi].remove(sym);
+                            None
+                        } else {
+                            Some(qrec.reason.clone())
+                        }
+                    }
+                    (Some(_), None) => {
+                        qrec.awaiting_mark_ticks = qrec.awaiting_mark_ticks.saturating_add(1);
                         Some(qrec.reason.clone())
                     }
-                } else {
-                    qrec.healthy_ticks = 0;
-                    Some(qrec.reason.clone())
+                    _ => {
+                        qrec.healthy_ticks = 0;
+                        qrec.awaiting_mark_ticks = 0;
+                        Some(qrec.reason.clone())
+                    }
                 }
             } else {
                 None
@@ -246,25 +267,52 @@ impl MarketState {
         }
 
         if mark_px.is_positive() {
-            if let Some(book_mid) = self.books[vi].get(sym_key.as_str()).and_then(|b| b.mid()) {
-                if let Some(div) = book_mid.bps_diff_from(mark_px) {
-                    if div.abs() >= self.cfg.max_mark_divergence_bps {
-                        let reason =
-                            format!("MARK_DIVERGENCE:book_vs_mark_bps={:.2}", div.to_f64());
-                        self.quarantined[vi].insert(
-                            sym_key,
-                            QuarantineRecord {
-                                reason: reason.clone(),
-                                quarantined_ms: recv_ms,
-                                healthy_ticks: 0,
-                            },
-                        );
-                        return Some(reason);
+            if let Some(book) = self.books[vi].get(sym_key.as_str()) {
+                let book_fresh =
+                    recv_ms.abs_diff(book.recv_ms) <= self.cfg.stale_book_ms.max(0) as u64;
+                if book_fresh {
+                    if let Some(book_mid) = book.mid() {
+                        if let Some(div) = book_mid.bps_diff_from(mark_px) {
+                            if div.abs() >= self.cfg.max_mark_divergence_bps {
+                                let reason =
+                                    format!("MARK_DIVERGENCE:book_vs_mark_bps={:.2}", div.to_f64());
+                                self.quarantined[vi].insert(
+                                    sym_key,
+                                    QuarantineRecord {
+                                        reason: reason.clone(),
+                                        quarantined_ms: recv_ms,
+                                        healthy_ticks: 0,
+                                        awaiting_mark_ticks: 0,
+                                    },
+                                );
+                                return Some(reason);
+                            } else if let Some(qrec) =
+                                self.quarantined[vi].get_mut(sym_key.as_str())
+                            {
+                                if qrec.awaiting_mark_ticks > 0 {
+                                    qrec.healthy_ticks =
+                                        qrec.healthy_ticks.saturating_add(qrec.awaiting_mark_ticks);
+                                    qrec.awaiting_mark_ticks = 0;
+                                    if qrec.healthy_ticks >= self.cfg.unquarantine_confirm_ticks {
+                                        self.quarantined[vi].remove(sym_key.as_str());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         None
+    }
+
+    /// Reset upstream gateway sequence watermarks across all venues upon UDS/TCP gateway restart.
+    /// Evicts cached books/fundings so a restarted gateway beginning at `seq = 1` is accepted cleanly
+    /// without reusing stale pre-restart quotes.
+    pub fn on_gateway_epoch_reset(&mut self, ts_ms: i64) {
+        for v in Venue::ALL {
+            self.disconnect_at(v, None, ts_ms);
+        }
     }
 
     /// Venue disconnect: mark venue disconnected AND clear all cached books/fundings on this venue
@@ -400,21 +448,73 @@ impl MarketState {
         self.books[venue.idx()].get(symbol)
     }
 
+    /// Exact venue step size ONLY when explicitly provided by contract metadata (never fabricates).
     #[inline]
-    pub fn step_size(&self, venue: Venue, symbol: &str) -> Qty {
+    pub fn known_step_size(&self, venue: Venue, symbol: &str) -> Option<Qty> {
         self.fundings[venue.idx()]
             .get(symbol)
             .map(|f| f.step_size)
             .filter(|q| q.is_positive())
+    }
+
+    /// Exact venue tick size ONLY when explicitly provided by contract metadata (never fabricates).
+    #[inline]
+    pub fn known_tick_size(&self, venue: Venue, symbol: &str) -> Option<Price> {
+        self.fundings[venue.idx()]
+            .get(symbol)
+            .map(|f| f.tick_size)
+            .filter(|p| p.is_positive())
+    }
+
+    #[inline]
+    pub fn known_min_qty(&self, venue: Venue, symbol: &str) -> Option<Qty> {
+        self.fundings[venue.idx()]
+            .get(symbol)
+            .map(|f| f.min_qty)
+            .filter(|q| q.is_positive())
+    }
+
+    #[inline]
+    pub fn known_min_notional(&self, venue: Venue, symbol: &str) -> Option<Usd> {
+        self.fundings[venue.idx()]
+            .get(symbol)
+            .map(|f| f.min_notional)
+            .filter(|n| n.is_positive())
+    }
+
+    /// Quantize a slippage-shifted Taker limit price onto the venue's tick grid (when known)
+    /// without exceeding the slippage cap while staying marketable at `ref_bbo`.
+    #[inline]
+    pub fn quantize_taker_limit_px(
+        &self,
+        venue: Venue,
+        symbol: &str,
+        side: Side,
+        ref_bbo: Price,
+        raw_limit: Price,
+    ) -> Price {
+        let Some(tick) = self.known_tick_size(venue, symbol) else {
+            return raw_limit;
+        };
+        match side {
+            Side::Buy => raw_limit
+                .quantize_floor(tick)
+                .max(ref_bbo.quantize_ceil(tick)),
+            Side::Sell => raw_limit
+                .quantize_ceil(tick)
+                .min(ref_bbo.quantize_floor(tick)),
+        }
+    }
+
+    #[inline]
+    pub fn step_size(&self, venue: Venue, symbol: &str) -> Qty {
+        self.known_step_size(venue, symbol)
             .unwrap_or_else(|| Qty::from_f64_lossy(0.01).unwrap())
     }
 
     #[inline]
     pub fn tick_size(&self, venue: Venue, symbol: &str) -> Price {
-        self.fundings[venue.idx()]
-            .get(symbol)
-            .map(|f| f.tick_size)
-            .filter(|p| p.is_positive())
+        self.known_tick_size(venue, symbol)
             .unwrap_or_else(|| Price::from_f64_lossy(0.01).unwrap())
     }
 }

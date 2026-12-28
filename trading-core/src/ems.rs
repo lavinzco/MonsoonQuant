@@ -56,6 +56,7 @@ pub struct Ems {
     pub cfg: EmsConfig,
     gateways: FxHashMap<Venue, Arc<dyn VenueGateway>>,
     venue_place_backoff_until_ms: FxHashMap<Venue, i64>,
+    pair_reject_backoff_until_ms: FxHashMap<(String, Venue), i64>,
     /// Execution fills & fee upgrades synthesized from confirmed order reports for immediate Ledger sync.
     pending_ledger_fills: Vec<FillRecord>,
     /// Prevents accumulating two `not_found` clean rounds on the same order within the same timestamp.
@@ -76,9 +77,15 @@ impl Ems {
             defer_hedges: false,
             gateways: FxHashMap::default(),
             venue_place_backoff_until_ms: FxHashMap::default(),
+            pair_reject_backoff_until_ms: FxHashMap::default(),
             pending_ledger_fills: Vec::with_capacity(16),
             last_not_found_verify_ms: FxHashMap::default(),
         }
+    }
+
+    #[inline]
+    pub fn sync_risk(&mut self, risk: &crate::risk::RiskManager) {
+        self.entry_risk = risk.clone();
     }
 
     pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) {
@@ -260,6 +267,7 @@ impl Ems {
             entry_basis_bps,
             now_ms,
         );
+        pos.preferred_maker_venue = Some(maker_venue);
         pos.pending_hedge_limit_px = Some(taker_limit_px);
 
         let cid = oms.next_client_order_id("ord", now_ms);
@@ -281,6 +289,7 @@ impl Ems {
     }
 
     /// Execute a `ScaleIn` intent on an existing paired position.
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_scale_in(
         &mut self,
         oms: &mut SingleWriterOms,
@@ -375,21 +384,31 @@ impl Ems {
         let Ok(book) = market.check_book_usable(venue, symbol, now_ms) else {
             return Ok(());
         };
-        let step = market.step_size(venue, symbol);
-        let submit_qty = if target_qty < step {
-            target_qty
-        } else {
-            target_qty.quantize_floor(step).max(step)
+        let submit_qty = match market.known_step_size(venue, symbol) {
+            Some(step) if target_qty >= step => target_qty.quantize_floor(step).max(step),
+            _ => target_qty,
         };
 
         let (order_type, limit_px) = if urgent_ioc {
             let px = match side {
                 Side::Buy => match book.best_ask() {
-                    Some(ask) => ask.shift_bps(self.cfg.taker_max_slippage_bps),
+                    Some(ask) => market.quantize_taker_limit_px(
+                        venue,
+                        symbol,
+                        Side::Buy,
+                        ask,
+                        ask.shift_bps(self.cfg.taker_max_slippage_bps),
+                    ),
                     None => return Ok(()),
                 },
                 Side::Sell => match book.best_bid() {
-                    Some(bid) => bid.shift_bps(-self.cfg.taker_max_slippage_bps),
+                    Some(bid) => market.quantize_taker_limit_px(
+                        venue,
+                        symbol,
+                        Side::Sell,
+                        bid,
+                        bid.shift_bps(-self.cfg.taker_max_slippage_bps),
+                    ),
                     None => return Ok(()),
                 },
             };
@@ -397,11 +416,17 @@ impl Ems {
         } else {
             let px = match side {
                 Side::Buy => match book.best_bid() {
-                    Some(bid) => bid,
+                    Some(bid) => match market.known_tick_size(venue, symbol) {
+                        Some(tick) => bid.quantize_floor(tick),
+                        None => bid,
+                    },
                     None => return Ok(()),
                 },
                 Side::Sell => match book.best_ask() {
-                    Some(ask) => ask,
+                    Some(ask) => match market.known_tick_size(venue, symbol) {
+                        Some(tick) => ask.quantize_ceil(tick),
+                        None => ask,
+                    },
                     None => return Ok(()),
                 },
             };
@@ -506,6 +531,19 @@ impl Ems {
         {
             return Ok(());
         }
+        if let Some(&until) = self.venue_place_backoff_until_ms.get(&order.venue) {
+            if now_ms < until {
+                return Ok(());
+            }
+        }
+        if let Some(&until) = self
+            .pair_reject_backoff_until_ms
+            .get(&(order.pair_id.clone(), order.venue))
+        {
+            if now_ms < until {
+                return Ok(());
+            }
+        }
         let Some(gw) = self.gateways.get(&order.venue).cloned() else {
             return Err(CoreError::NotFound(format!("gateway {}", order.venue)));
         };
@@ -513,6 +551,7 @@ impl Ems {
         if !gw.ready() {
             return Ok(());
         }
+        let pair_id_for_backoff = order.pair_id.clone();
         let req = PlaceOrderRequest {
             client_order_id: order.client_order_id.clone(),
             venue: order.venue,
@@ -573,6 +612,11 @@ impl Ems {
                 {
                     oms.mark_order_unknown(&req.client_order_id, &msg, now_ms)?;
                 } else {
+                    let wait = self.compute_backoff_ms(0, None);
+                    self.pair_reject_backoff_until_ms.insert(
+                        (pair_id_for_backoff, req.venue),
+                        now_ms.saturating_add(wait),
+                    );
                     let report = OrderReport {
                         venue: req.venue,
                         client_order_id: req.client_order_id,
@@ -620,6 +664,9 @@ impl Ems {
         let Some(res) = oms.apply_observation(report, now_ms, observations)? else {
             return Ok(None);
         };
+        if res.outcome.newly_terminal || !res.outcome.still_active {
+            self.last_not_found_verify_ms.remove(&res.client_order_id);
+        }
         if let Some(ref execution) = res.execution {
             self.pending_ledger_fills.push(execution.clone());
         }
@@ -1246,24 +1293,8 @@ impl Ems {
                 continue;
             };
 
-            // Verify the actual hedge account even on immediate callback and cancel paths.
-            let Some(gw) = self.gateways.get(&hedge_venue) else {
+            if !self.gateway(hedge_venue).is_some_and(|gw| gw.ready()) {
                 continue;
-            };
-            gw.advance_sim_clock(now_ms);
-            match gw.query_account_snapshot() {
-                Ok(snap)
-                    if snap.venue == hedge_venue
-                        && (0..=5000).contains(&now_ms.saturating_sub(snap.ts_ms)) =>
-                {
-                    if !oms.reconcile_venue_snapshot(&snap, now_ms)? {
-                        continue;
-                    }
-                }
-                _ => {
-                    oms.record_snapshot_failure(hedge_venue, "invalid hedge snapshot", now_ms)?;
-                    continue;
-                }
             }
             if [pos.long_venue, pos.short_venue]
                 .iter()
@@ -1284,30 +1315,82 @@ impl Ems {
                 continue;
             };
 
-            let slip_limit_px = match hedge_side {
+            // Quantize hedge quantity to hedge venue's step_size (handles sub-step partial Maker fills!).
+            let mut hedge_qty = pos.pending_hedge_qty;
+            if let Some(step) = market.known_step_size(hedge_venue, &pos.symbol) {
+                hedge_qty = hedge_qty.quantize_floor(step);
+            }
+            let min_qty = market
+                .known_min_qty(hedge_venue, &pos.symbol)
+                .unwrap_or(Qty::ZERO);
+            if hedge_qty.is_zero() || hedge_qty < min_qty {
+                let _ = oms.storage_mut().record_risk_event(
+                    "HEDGE_SUB_STEP_OR_MIN_QTY_DEFERRED",
+                    &format!(
+                        "pair={} venue={} pending={} quantized={} min_qty={}",
+                        pid, hedge_venue, pos.pending_hedge_qty, hedge_qty, min_qty
+                    ),
+                    now_ms,
+                );
+                continue;
+            }
+
+            let (ref_bbo, raw_slip_px) = match hedge_side {
                 Side::Buy => match book.best_ask() {
-                    Some(ask) => ask.shift_bps(self.cfg.taker_max_slippage_bps),
+                    Some(ask) => (ask, ask.shift_bps(self.cfg.taker_max_slippage_bps)),
                     None => continue,
                 },
                 Side::Sell => match book.best_bid() {
-                    Some(bid) => bid.shift_bps(-self.cfg.taker_max_slippage_bps),
+                    Some(bid) => (bid, bid.shift_bps(-self.cfg.taker_max_slippage_bps)),
                     None => continue,
                 },
             };
+            let slip_limit_px = market.quantize_taker_limit_px(
+                hedge_venue,
+                &pos.symbol,
+                hedge_side,
+                ref_bbo,
+                raw_slip_px,
+            );
 
             // Honor strategy's `pending_hedge_limit_px` if stricter than default slippage cap!
-            let limit_px = match pos.pending_hedge_limit_px {
+            let raw_limit_px = match pos.pending_hedge_limit_px {
                 Some(strat_px) if strat_px.is_positive() => match hedge_side {
                     Side::Buy => strat_px.min(slip_limit_px),
                     Side::Sell => strat_px.max(slip_limit_px),
                 },
                 _ => slip_limit_px,
             };
+            let limit_px = match market.known_tick_size(hedge_venue, &pos.symbol) {
+                Some(tick) => match hedge_side {
+                    Side::Buy => raw_limit_px.quantize_floor(tick),
+                    Side::Sell => raw_limit_px.quantize_ceil(tick),
+                },
+                None => raw_limit_px,
+            };
+            if !limit_px.is_positive() {
+                continue;
+            }
+
+            if let Some(min_not) = market.known_min_notional(hedge_venue, &pos.symbol) {
+                let est_notional = book.mid().unwrap_or(limit_px).mul_qty(hedge_qty);
+                if est_notional < min_not {
+                    let _ = oms.storage_mut().record_risk_event(
+                        "HEDGE_BELOW_MIN_NOTIONAL_DEFERRED",
+                        &format!(
+                            "pair={} venue={} notional={} min_notional={}",
+                            pid, hedge_venue, est_notional, min_not
+                        ),
+                        now_ms,
+                    );
+                    continue;
+                }
+            }
 
             // Guard 5 (P0-4): Enforce max_unhedged_usd sanity cap on hedge notional!
             let hedge_notional = limit_px
                 .max(book.mid().unwrap_or(limit_px))
-                .mul_qty(pos.pending_hedge_qty);
+                .mul_qty(hedge_qty);
             if hedge_notional > self.cfg.max_unhedged_usd {
                 let _ = oms.storage_mut().record_risk_event(
                     "HEDGE_NOTIONAL_EXCEEDS_CAP",
@@ -1331,7 +1414,7 @@ impl Ems {
                 OrderRole::HedgeTaker,
                 false,
                 limit_px,
-                pos.pending_hedge_qty,
+                hedge_qty,
                 now_ms,
             )?;
 
@@ -1469,6 +1552,7 @@ impl Ems {
                 continue;
             }
             // 2. Passive Maker-Taker exit path when non-urgent & `maker_exit_enabled` & paired!
+            // Respects `preferred_maker_venue` and avoids passive ALO Maker quotes on Lighter 300ms accounts.
             if !pos.close_urgent_ioc
                 && self.cfg.maker_exit_enabled
                 && pos.long_qty.is_positive()
@@ -1476,27 +1560,65 @@ impl Ems {
                 && pos.long_qty == pos.short_qty
             {
                 let inflight_long = oms.inflight_reduce_qty(&pid, pos.long_venue, Side::Sell);
-                if inflight_long.is_zero() {
-                    if let Ok(book) = market.check_book_usable(pos.long_venue, &pos.symbol, now_ms)
-                    {
-                        if let Some(ask) = book.best_ask() {
-                            let step = market.step_size(pos.long_venue, &pos.symbol);
-                            let submit_qty = if pos.long_qty < step {
-                                pos.long_qty
+                let inflight_short = oms.inflight_reduce_qty(&pid, pos.short_venue, Side::Buy);
+                if inflight_long.is_zero() && inflight_short.is_zero() {
+                    let close_maker_venue = pos
+                        .preferred_maker_venue
+                        .filter(|&v| {
+                            (v == pos.long_venue || v == pos.short_venue)
+                                && (v != Venue::Lighter
+                                    || (pos.long_venue == Venue::Lighter
+                                        && pos.short_venue == Venue::Lighter))
+                        })
+                        .unwrap_or_else(|| {
+                            if pos.long_venue == Venue::Lighter && pos.short_venue != Venue::Lighter
+                            {
+                                pos.short_venue
                             } else {
-                                pos.long_qty.quantize_floor(step).max(step)
-                            };
+                                pos.long_venue
+                            }
+                        });
+                    let (close_side, leg_qty) = if close_maker_venue == pos.long_venue {
+                        (Side::Sell, pos.long_qty)
+                    } else {
+                        (Side::Buy, pos.short_qty)
+                    };
+                    if let Ok(book) =
+                        market.check_book_usable(close_maker_venue, &pos.symbol, now_ms)
+                    {
+                        let quote_px = match close_side {
+                            Side::Sell => book.best_ask().map(|ask| {
+                                match market.known_tick_size(close_maker_venue, &pos.symbol) {
+                                    Some(tick) => ask.quantize_ceil(tick),
+                                    None => ask,
+                                }
+                            }),
+                            Side::Buy => book.best_bid().map(|bid| {
+                                match market.known_tick_size(close_maker_venue, &pos.symbol) {
+                                    Some(tick) => bid.quantize_floor(tick),
+                                    None => bid,
+                                }
+                            }),
+                        };
+                        if let Some(px) = quote_px.filter(|p| p.is_positive()) {
+                            let submit_qty =
+                                match market.known_step_size(close_maker_venue, &pos.symbol) {
+                                    Some(step) if leg_qty >= step => {
+                                        leg_qty.quantize_floor(step).max(step)
+                                    }
+                                    _ => leg_qty,
+                                };
                             let cid = oms.next_client_order_id("closemk", now_ms);
                             let mk_close = TrackedOrder::new_pending(
                                 cid,
                                 pid.clone(),
-                                pos.long_venue,
+                                close_maker_venue,
                                 pos.symbol.clone(),
-                                Side::Sell,
+                                close_side,
                                 OrderType::Alo,
                                 OrderRole::CloseMaker,
                                 true,
-                                ask,
+                                px,
                                 submit_qty,
                                 now_ms,
                             )?;
@@ -1525,20 +1647,32 @@ impl Ems {
                     continue;
                 };
 
-                let step = market.step_size(venue, &pos.symbol);
-                let submit_qty = if remaining_to_close < step {
-                    remaining_to_close
-                } else {
-                    remaining_to_close.quantize_floor(step).max(step)
+                let submit_qty = match market.known_step_size(venue, &pos.symbol) {
+                    Some(step) if remaining_to_close >= step => {
+                        remaining_to_close.quantize_floor(step).max(step)
+                    }
+                    _ => remaining_to_close,
                 };
 
                 let limit_px = match side {
                     Side::Buy => match book.best_ask() {
-                        Some(ask) => ask.shift_bps(self.cfg.taker_max_slippage_bps),
+                        Some(ask) => market.quantize_taker_limit_px(
+                            venue,
+                            &pos.symbol,
+                            Side::Buy,
+                            ask,
+                            ask.shift_bps(self.cfg.taker_max_slippage_bps),
+                        ),
                         None => continue,
                     },
                     Side::Sell => match book.best_bid() {
-                        Some(bid) => bid.shift_bps(-self.cfg.taker_max_slippage_bps),
+                        Some(bid) => market.quantize_taker_limit_px(
+                            venue,
+                            &pos.symbol,
+                            Side::Sell,
+                            bid,
+                            bid.shift_bps(-self.cfg.taker_max_slippage_bps),
+                        ),
                         None => continue,
                     },
                 };
@@ -1566,6 +1700,7 @@ impl Ems {
     /// Cancel ALL active risk-increasing (`!reduce_only && role.is_risk_increasing()`) orders
     /// where EITHER the order's own venue OR its pair's hedge venue matches `venue_filter` (P0-3)!
     /// Resting reductions also carry pair risk when the other leg is unavailable.
+    #[allow(clippy::too_many_arguments)]
     pub fn cancel_risk_orders(
         &mut self,
         oms: &mut SingleWriterOms,
@@ -1645,7 +1780,7 @@ impl Ems {
                     &format!("pair={} imbalance={}", pos.pair_id, pos.imbalance_qty()),
                     now_ms,
                 );
-                let _ = self.execute_close_pair(
+                self.execute_close_pair(
                     oms,
                     market,
                     &pos.pair_id,

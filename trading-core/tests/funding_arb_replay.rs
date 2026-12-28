@@ -20,6 +20,7 @@ use trading_core::sim::{FillPageFault, SimExchange, SnapshotFault};
 use trading_core::storage::Storage;
 use trading_core::strategies::funding_arb::{FundingArbConfig, FundingArbStrategy};
 
+#[allow(clippy::too_many_arguments)]
 fn feed_pair_market(
     engine: &mut TradingEngine,
     sym: &str,

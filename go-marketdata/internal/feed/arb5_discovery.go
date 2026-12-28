@@ -450,6 +450,8 @@ func discoverEntropyHL(ctx context.Context, client *http.Client, baseURL, dex st
 			MarketID:         strconv.Itoa(assetID),
 			Category:         ClassifyCategory(sym),
 			StepSize:         step,
+			MinQty:           step,
+			MinNotional:      10.0,
 			FundingIntervalH: 1.0,
 			GrowthMode:       growthOn,
 		})

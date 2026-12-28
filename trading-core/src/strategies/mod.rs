@@ -19,10 +19,11 @@ use crate::risk::RiskManager;
 use serde::{Deserialize, Serialize};
 
 /// Runtime execution environment enforcing strict separation of offline/paper/shadow vs mainnet live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "env", rename_all = "snake_case")]
 pub enum ExecutionEnvironment {
     /// Pure offline simulation / replay / tests.
+    #[default]
     OfflineSim,
     /// Paper trading against live public feeds (no exchange write access).
     Paper,
@@ -30,12 +31,6 @@ pub enum ExecutionEnvironment {
     Shadow,
     /// Production mainnet execution requiring explicit dual-switch confirmation AND live-validated evidence.
     MainnetLive { confirm_mainnet: bool },
-}
-
-impl Default for ExecutionEnvironment {
-    fn default() -> Self {
-        ExecutionEnvironment::OfflineSim
-    }
 }
 
 impl ExecutionEnvironment {

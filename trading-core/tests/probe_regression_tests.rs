@@ -132,6 +132,7 @@ fn seed_books_and_funding(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mk_fill(
     venue: Venue,
     fill_id: &str,
@@ -201,9 +202,11 @@ fn setup(s: Storage) -> (TradingEngine, SimExchange, SimExchange) {
 #[test]
 fn probe_01_disconnect_cancels_dependent_maker_and_mainnet_blocks_demo() {
     // MainnetLive refuses Demo (ReferenceExample) directly at engine entry!
-    let mut live_cfg = EngineConfig::default();
-    live_cfg.execution_env = ExecutionEnvironment::MainnetLive {
-        confirm_mainnet: true,
+    let live_cfg = EngineConfig {
+        execution_env: ExecutionEnvironment::MainnetLive {
+            confirm_mainnet: true,
+        },
+        ..Default::default()
     };
     assert!(TradingEngine::recover(
         live_cfg,
@@ -970,10 +973,14 @@ fn extra_reduce_leg_maker_exit_seq_regression_and_scale_in_caps() {
     ));
 
     // 4. maker_exit_enabled places passive ALO CloseMaker on non-urgent close!
-    let mut ems_cfg = trading_core::ems::EmsConfig::default();
-    ems_cfg.maker_exit_enabled = true;
-    let mut cfg = EngineConfig::default();
-    cfg.ems = ems_cfg;
+    let ems_cfg = trading_core::ems::EmsConfig {
+        maker_exit_enabled: true,
+        ..Default::default()
+    };
+    let cfg = EngineConfig {
+        ems: ems_cfg,
+        ..Default::default()
+    };
     let mut e2 =
         TradingEngine::recover(cfg, Storage::open_in_memory().unwrap(), Box::new(Demo), T).unwrap();
     let a2 = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_int(3));
@@ -3332,5 +3339,798 @@ mod round4 {
             stored_ext_after.exchange_order_id.as_deref(),
             Some("ext-oid")
         );
+    }
+}
+
+mod round5_review_fixes {
+    use super::*;
+    use std::io::Cursor;
+    use trading_core::market::{MarketConfig, MarketState};
+    use trading_core::model::OrderUpdateAnomaly;
+    use trading_core::oms::SingleWriterOms;
+    use trading_core::replay::load_arb5_ndjson_events;
+    use trading_core::risk::{MarginGuardLevel, RiskConfig, RiskManager};
+    use trading_core::storage::VenueWatermark;
+
+    /// R5-01 (P0 #1): Exchange VWAP tick/5-sig-fig rounding on small tail fills MUST NOT trigger
+    /// `InvalidExecutionPrice` or swallow `delta_fill_qty` / skip hedging, while genuinely corrupted
+    /// execution prices are still intercepted!
+    #[test]
+    fn vwap_tick_rounding_on_tail_fill_never_drops_delta_or_hedge_while_corrupted_px_blocked() {
+        let mut cfg = EngineConfig::default();
+        cfg.risk.max_pair_notional = Usd::from_dollars(200_000);
+        cfg.risk.max_venue_notional = Usd::from_dollars(200_000);
+        cfg.risk.max_gross_notional = Usd::from_dollars(400_000);
+        cfg.risk.max_unhedged_usd = Usd::from_dollars(200_000);
+        cfg.ems.max_unhedged_usd = Usd::from_dollars(200_000);
+
+        let mut e = TradingEngine::recover(
+            cfg,
+            Storage::open_in_memory().unwrap(),
+            Box::new(NoopStrategy),
+            T,
+        )
+        .unwrap();
+        let a = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
+        let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+        e.register_gateway(Arc::new(a.clone()));
+        e.register_gateway(Arc::new(b.clone()));
+        seed_books_and_funding(&mut e, &a, &b, "SOL", 100.01, T, 1);
+        a.set_book("SOL", p(99.99), p(100.03), q(2_000.0));
+        b.set_book("SOL", p(99.99), p(100.03), q(2_000.0));
+
+        e.ems
+            .execute_open_pair(
+                &mut e.oms,
+                &e.market,
+                StrategyIntent::OpenPair {
+                    pair_id: "p-vwap".into(),
+                    symbol: "SOL".into(),
+                    category: AssetCategory::Crypto,
+                    long_venue: Venue::Bulk,
+                    short_venue: Venue::Lighter,
+                    maker_venue: Venue::Bulk,
+                    maker_side: Side::Buy,
+                    taker_venue: Venue::Lighter,
+                    taker_side: Side::Sell,
+                    mode: PairExecutionMode::MakerTaker,
+                    qty: q(1000.20),
+                    maker_limit_px: p(100.04),
+                    taker_limit_px: p(99.80),
+                    target_notional: Usd::from_dollars(100_060),
+                    entry_basis_bps: Bps::ZERO,
+                    reason: "vwap_test".into(),
+                },
+                false,
+                T,
+            )
+            .unwrap();
+        let cid = a.placed_requests()[0].client_order_id.clone();
+        let oid = e.oms.order(&cid).unwrap().exchange_order_id.clone();
+
+        // Fill 1: 1000.00 @ $100.04 ($100,040.00)
+        e.on_event(CoreEvent::OrderUpdate(OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: cid.clone(),
+            exchange_order_id: oid.clone(),
+            status: OrderStatus::PartiallyFilled,
+            cum_filled_qty: q(1000.0),
+            avg_fill_px: p(100.04),
+            fee_status: FeeStatus::ConfirmedZero,
+            ts_ms: T + 10,
+            reason: None,
+        }))
+        .unwrap();
+        assert_eq!(e.oms.position("p-vwap").unwrap().short_qty, q(1000.0));
+
+        // Fill 2: +0.20 tail fill (exact 0.1 step multiple, $20 >= $10 min_notional) where exchange
+        // truncates/rounds 5-sig-fig avg_fill_px to $100.01 ($100,030.002 < $100,040.00!)
+        e.on_event(CoreEvent::OrderUpdate(OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: cid.clone(),
+            exchange_order_id: oid,
+            status: OrderStatus::Filled,
+            cum_filled_qty: q(1000.20),
+            avg_fill_px: p(100.01),
+            fee_status: FeeStatus::ConfirmedZero,
+            ts_ms: T + 20,
+            reason: None,
+        }))
+        .unwrap();
+
+        assert!(!e.oms.has_reconcile_locks());
+        let pos = e.oms.position("p-vwap").unwrap();
+        assert_eq!(pos.state, PairState::PairedActive);
+        assert_eq!(pos.long_qty, q(1000.20));
+        assert_eq!(pos.short_qty, q(1000.20));
+
+        // Meanwhile, genuinely corrupted execution price ($10.00 after $185.00) MUST still be blocked!
+        let mut ord_bad = TrackedOrder::new_pending(
+            "cid-corrupt".into(),
+            "p-corrupt".into(),
+            Venue::Bulk,
+            "SOL".into(),
+            Side::Buy,
+            OrderType::Alo,
+            OrderRole::EntryMaker,
+            false,
+            p(185.0),
+            q(2.0),
+            T,
+        )
+        .unwrap();
+        ord_bad.apply_report(&OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: "cid-corrupt".into(),
+            exchange_order_id: Some("oid-c".into()),
+            status: OrderStatus::PartiallyFilled,
+            cum_filled_qty: q(1.0),
+            avg_fill_px: p(185.0),
+            fee_status: FeeStatus::ConfirmedZero,
+            ts_ms: T + 1,
+            reason: None,
+        });
+        let bad_out = ord_bad.apply_report(&OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: "cid-corrupt".into(),
+            exchange_order_id: Some("oid-c".into()),
+            status: OrderStatus::Filled,
+            cum_filled_qty: q(2.0),
+            avg_fill_px: p(10.0),
+            fee_status: FeeStatus::ConfirmedZero,
+            ts_ms: T + 2,
+            reason: None,
+        });
+        assert_eq!(bad_out.delta_fill_qty, Qty::ZERO);
+        assert!(bad_out
+            .anomalies
+            .contains(&OrderUpdateAnomaly::InvalidExecutionPrice));
+    }
+
+    /// R5-02 (P0 #2): 0-fill `Rejected` local orders (e.g. Post-Only ALO reject) MUST NEVER trap
+    /// external/historical fills carrying real foreign `exchange_order_id`s into `pending`, and
+    /// `resolve_external_pending_trade` cleanly releases held anonymous external fills across restarts!
+    #[test]
+    fn rejected_zero_fill_orders_never_trap_external_fills_and_pending_release_persists() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("r5_02.db");
+        let (mut e, a, b) = setup(Storage::open_file(&db).unwrap());
+
+        // 1. First open attempt gets Post-Only ALO BusinessError -> Rejected with exchange_order_id = None!
+        a.with_faults(|f| {
+            f.push_place(PlaceFault::Http200BusinessError(
+                "alo_post_only_would_cross".into(),
+            ))
+        });
+        e.on_tick(T).unwrap();
+        assert!(e
+            .oms
+            .orders()
+            .values()
+            .any(|o| o.status == OrderStatus::Rejected && o.exchange_order_id.is_none()));
+
+        // 2. Historical/external fill arrives on (Bulk, SOL, Buy) with a foreign OID -> MUST NOT enter pending!
+        let mut ext = mk_fill(
+            Venue::Bulk,
+            "hist-pre-bot-fill-1",
+            Side::Buy,
+            0.5,
+            184.50,
+            FeeStatus::ConfirmedZero,
+            T - 5_000,
+            T + 1,
+        );
+        ext.symbol = "SOL".into();
+        ext.client_order_id = None;
+        ext.exchange_order_id = Some("foreign-oid-999".into());
+        ext.pair_id = None;
+        e.on_event(CoreEvent::TradeFill(ext)).unwrap();
+        assert_eq!(e.ledger.pending_count(), 0);
+        assert!(!e.oms.has_reconcile_locks());
+
+        // 3. After reject backoff (500ms), normal open succeeds!
+        a.set_auto_fill_maker(true);
+        seed_books_and_funding(&mut e, &a, &b, "SOL", 185.0, T + 600, 2);
+        e.ems
+            .execute_open_pair(
+                &mut e.oms,
+                &e.market,
+                open_sol_intent("p", 1.0),
+                false,
+                T + 600,
+            )
+            .unwrap();
+        e.flush_execution_fills().unwrap();
+        assert_eq!(e.oms.position("p").unwrap().state, PairState::PairedActive);
+
+        // 4. Genuinely anonymous-first external trade enters pending, then resolves cleanly via API!
+        let mut anon_ext = mk_fill(
+            Venue::Bulk,
+            "anon-manual-cli",
+            Side::Buy,
+            0.2,
+            185.0,
+            FeeStatus::Reported(Usd::from_cents(12)),
+            T + 700,
+            T + 700,
+        );
+        anon_ext.symbol = "SOL".into();
+        anon_ext.client_order_id = None;
+        anon_ext.exchange_order_id = None;
+        anon_ext.pair_id = None;
+        e.on_event(CoreEvent::TradeFill(anon_ext)).unwrap();
+        assert_eq!(e.ledger.pending_count(), 1);
+        assert!(e.oms.has_reconcile_locks());
+
+        let fees_before = e.ledger.total_fees();
+        assert!(e
+            .resolve_external_pending_trade(Venue::Bulk, "anon-manual-cli", true, T + 800)
+            .unwrap());
+        assert_eq!(e.ledger.pending_count(), 0);
+        assert!(!e.oms.has_reconcile_locks());
+        assert_eq!(e.ledger.total_fees(), fees_before + Usd::from_cents(12));
+
+        drop(e);
+        let (e_reloaded, _, _) = setup(Storage::open_file(&db).unwrap());
+        assert_eq!(e_reloaded.ledger.pending_count(), 0);
+        assert!(!e_reloaded.oms.has_reconcile_locks());
+    }
+
+    /// R5-03 (P1 #3): Off-tick slippage prices & sub-step partial Maker fills are quantized to target
+    /// venue `tick_size` / `step_size`, and HTTP 429 `RateLimited` backoff applies across ALL order paths!
+    #[test]
+    fn ems_quantizes_tick_and_step_sizes_and_enforces_rate_limit_backoff_on_hedges() {
+        let mut e = TradingEngine::recover(
+            EngineConfig::default(),
+            Storage::open_in_memory().unwrap(),
+            Box::new(NoopStrategy),
+            T,
+        )
+        .unwrap();
+        let a = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
+        let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+        e.register_gateway(Arc::new(a.clone()));
+        e.register_gateway(Arc::new(b.clone()));
+
+        // Bulk has finer step_size = 0.01; Lighter has coarser step_size = 0.1, tick_size = 0.01.
+        // Lighter best_bid = 185.03 -> raw -20 bps = 184.65994 (off-tick!).
+        a.set_book("SOL", p(185.03), p(185.07), q(500.0));
+        b.set_book("SOL", p(185.03), p(185.07), q(500.0));
+        for (v, step) in [(Venue::Bulk, 0.01), (Venue::Lighter, 0.1)] {
+            e.on_event(CoreEvent::Funding(FundingSnapshot {
+                venue: v,
+                symbol: "SOL".into(),
+                category: AssetCategory::Crypto,
+                rate_1h: Rate::ZERO,
+                mark_px: p(185.05),
+                index_px: p(185.05),
+                tick_size: p(0.01),
+                step_size: q(step),
+                min_qty: q(step),
+                min_notional: Usd::from_dollars(10),
+                recv_ms: T,
+                seq: 1,
+            }))
+            .unwrap();
+            e.on_event(CoreEvent::Book(BookSnapshot {
+                venue: v,
+                symbol: "SOL".into(),
+                bids: smallvec![BookLevel {
+                    price: p(185.03),
+                    qty: q(500.0)
+                }],
+                asks: smallvec![BookLevel {
+                    price: p(185.07),
+                    qty: q(500.0)
+                }],
+                recv_ms: T,
+                seq: 1,
+            }))
+            .unwrap();
+        }
+
+        e.ems
+            .execute_open_pair(
+                &mut e.oms,
+                &e.market,
+                StrategyIntent::OpenPair {
+                    pair_id: "p-step".into(),
+                    symbol: "SOL".into(),
+                    category: AssetCategory::Crypto,
+                    long_venue: Venue::Bulk,
+                    short_venue: Venue::Lighter,
+                    maker_venue: Venue::Bulk,
+                    maker_side: Side::Buy,
+                    taker_venue: Venue::Lighter,
+                    taker_side: Side::Sell,
+                    mode: PairExecutionMode::MakerTaker,
+                    qty: q(0.20),
+                    maker_limit_px: p(185.03),
+                    taker_limit_px: p(184.00),
+                    target_notional: Usd::from_dollars(37),
+                    entry_basis_bps: Bps::ZERO,
+                    reason: "step_test".into(),
+                },
+                false,
+                T,
+            )
+            .unwrap();
+        let mk_cid = a.placed_requests()[0].client_order_id.clone();
+
+        // Part A: Partial fill 0.15 on Bulk (not a multiple of Lighter's 0.10 step!) ->
+        // Lighter hedges quantized 0.10 immediately at on-tick price ($184.66), deferring 0.05 sub-step residual!
+        a.trigger_fill(&mk_cid, q(0.15), p(185.03), true);
+        e.on_event(CoreEvent::OrderUpdate(OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: mk_cid.clone(),
+            exchange_order_id: e.oms.order(&mk_cid).unwrap().exchange_order_id.clone(),
+            status: OrderStatus::PartiallyFilled,
+            cum_filled_qty: q(0.15),
+            avg_fill_px: p(185.03),
+            fee_status: FeeStatus::ConfirmedZero,
+            ts_ms: T + 10,
+            reason: None,
+        }))
+        .unwrap();
+        assert_eq!(b.placed_requests().len(), 1);
+        assert_eq!(b.placed_requests()[0].qty, q(0.10));
+        assert_eq!(b.placed_requests()[0].price.raw() % p(0.01).raw(), 0);
+        assert_eq!(b.position("SOL"), -q(0.10).to_signed());
+
+        // Remaining 0.05 fills on Bulk -> total pending = 0.10; inject 429 RateLimited(2_000ms) on Lighter!
+        b.with_faults(|f| f.push_place(PlaceFault::RateLimited(2_000)));
+        a.trigger_fill(&mk_cid, q(0.05), p(185.03), true);
+        e.on_event(CoreEvent::OrderUpdate(OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: mk_cid.clone(),
+            exchange_order_id: e.oms.order(&mk_cid).unwrap().exchange_order_id.clone(),
+            status: OrderStatus::Filled,
+            cum_filled_qty: q(0.20),
+            avg_fill_px: p(185.03),
+            fee_status: FeeStatus::ConfirmedZero,
+            ts_ms: T + 20,
+            reason: None,
+        }))
+        .unwrap();
+        assert_eq!(b.placed_requests().len(), 2);
+        assert_eq!(b.position("SOL"), -q(0.10).to_signed());
+
+        // Next tick 100ms later MUST respect Lighter 429 backoff (still 2 placed requests, no 429 storm)!
+        e.on_tick(T + 120).unwrap();
+        assert_eq!(b.placed_requests().len(), 2);
+
+        // After 2,500ms backoff expires, Lighter hedges the second 0.10 lot cleanly to reach PairedActive!
+        e.on_tick(T + 2_600).unwrap();
+        assert_eq!(b.placed_requests().len(), 3);
+        assert_eq!(b.position("SOL"), -q(0.20).to_signed());
+        assert_eq!(
+            e.oms.position("p-step").unwrap().state,
+            PairState::PairedActive
+        );
+    }
+
+    /// R5-04 (P1 #5 & P2 #10): Terminal pages with `next_cursor: None` and inclusive-cursor boundary
+    /// duplicate rows mark `complete = true`, and repeated `persist_watermark` at the same cursor never crashes!
+    #[test]
+    fn terminal_none_cursor_and_inclusive_boundary_duplicates_complete_and_watermark_upsert_safe() {
+        let (mut e, _, _) = setup(Storage::open_in_memory().unwrap());
+
+        // 1. Standard REST terminal page with `has_more: false, next_cursor: None` MUST mark complete!
+        let none_cursor_page = FillPage {
+            has_more: false,
+            fills: vec![fill()],
+            next_cursor: None,
+            has_missing_fields: false,
+        };
+        let out1 = e
+            .ledger
+            .ingest_fills_page(e.oms.storage_mut(), Venue::Bulk, none_cursor_page, T)
+            .unwrap();
+        assert!(out1.complete);
+        assert_eq!(out1.new_fills, 1);
+
+        // 2. Inclusive cursor pagination returning the already-ingested boundary fill with same cursor:
+        let cur_page = FillPage {
+            has_more: false,
+            fills: vec![fill()],
+            next_cursor: Some("wm-1".into()),
+            has_missing_fields: false,
+        };
+        let out2 = e
+            .ledger
+            .ingest_fills_page(e.oms.storage_mut(), Venue::Bulk, cur_page.clone(), T + 1)
+            .unwrap();
+        assert!(out2.complete && out2.watermark_advanced);
+
+        let out3 = e
+            .ledger
+            .ingest_fills_page(e.oms.storage_mut(), Venue::Bulk, cur_page, T + 2)
+            .unwrap();
+        assert!(
+            out3.complete && !out3.watermark_advanced,
+            "inclusive boundary duplicate row at current watermark cursor MUST report complete=true!"
+        );
+
+        // 3. Repeated `oms.persist_watermark` with identical cursor token MUST NOT fail UNIQUE constraint!
+        let wm = VenueWatermark {
+            venue: Venue::Bulk,
+            cursor: Some("wm-1".into()),
+            last_settle_ts_ms: T + 10,
+            updated_ms: T + 20,
+        };
+        e.oms.persist_watermark(&wm).unwrap();
+        e.oms.persist_watermark(&wm).unwrap();
+    }
+
+    /// R5-05 (P1 #6): `load_arb5_ndjson_events` handles real `go-marketdata` `entropy_hl` omitted
+    /// specs, `ondo` events, and empty-side books; `MarketState` avoids false `BASIS_JUMP` after stale
+    /// session gaps and unquarantines when fresh `on_funding` arrives after book stabilization!
+    #[test]
+    fn replay_loader_handles_entropy_ondo_empty_books_and_market_heals_stale_gaps_and_late_mark() {
+        let ndjson = r#"
+{"type":"arb5_funding","venue":"entropy_hl","symbol":"NVDA","raw_symbol":"io:NVDA","category":"rwa","rate_1h_dec":0.0002,"mark_px":140.0,"funding_interval_h":1.0,"step_size":0.01,"recv_ms":1700000000000,"seq":1}
+{"type":"arb5_funding","venue":"ondo","symbol":"UNLISTED","raw_symbol":"UNLISTED-PERP","category":"unknown","rate_1h_dec":0.0001,"mark_px":10.0,"funding_interval_h":1.0,"recv_ms":1700000000000,"seq":2}
+{"type":"arb5_book","venue":"entropy_hl","symbol":"NVDA","raw_symbol":"io:NVDA","bids":[[139.95,50.0]],"asks":[],"mid":0.0,"spread_bps":0.0,"recv_ms":1700000000100,"seq":3}
+"#;
+        let (events, summary) = load_arb5_ndjson_events(Cursor::new(ndjson)).unwrap();
+        assert_eq!(summary.skipped_lines, 0);
+        assert_eq!(summary.funding_events, 2);
+        assert_eq!(summary.book_events, 1);
+
+        let mut mkt = MarketState::new(MarketConfig::default());
+        for ev in events {
+            match ev {
+                CoreEvent::Funding(f) => {
+                    mkt.on_funding(f);
+                }
+                CoreEvent::Book(b) => {
+                    let q = mkt.on_book(b);
+                    assert_eq!(q.as_deref(), Some("INVALID_OR_CROSSED_BOOK"));
+                }
+                _ => {}
+            }
+        }
+        assert!(mkt.is_quarantined(Venue::EntropyHl, "NVDA"));
+
+        // Book stabilizes for 2 ticks while mark_px is stale (> 60s), then fresh mark_px arrives via on_funding -> lifts quarantine!
+        let t_late = 1_700_000_100_000i64;
+        for s in 0..2 {
+            mkt.on_book(BookSnapshot {
+                venue: Venue::EntropyHl,
+                symbol: "NVDA".into(),
+                bids: smallvec![BookLevel {
+                    price: p(140.00),
+                    qty: q(50.0)
+                }],
+                asks: smallvec![BookLevel {
+                    price: p(140.04),
+                    qty: q(50.0)
+                }],
+                recv_ms: t_late + s * 100,
+                seq: 10 + s as u64,
+            });
+        }
+        assert!(
+            mkt.is_quarantined(Venue::EntropyHl, "NVDA"),
+            "must wait for fresh mark_px before unquarantining!"
+        );
+        mkt.on_funding(FundingSnapshot {
+            venue: Venue::EntropyHl,
+            symbol: "NVDA".into(),
+            category: AssetCategory::Rwa,
+            rate_1h: Rate::ZERO,
+            mark_px: p(140.02),
+            index_px: p(140.02),
+            tick_size: p(0.01),
+            step_size: q(0.01),
+            min_qty: q(0.01),
+            min_notional: Usd::from_dollars(10),
+            recv_ms: t_late + 150,
+            seq: 12,
+        });
+        assert!(
+            !mkt.is_quarantined(Venue::EntropyHl, "NVDA"),
+            "fresh aligned on_funding after 2 stable book ticks MUST lift quarantine!"
+        );
+
+        // Overnight session reopen gap (+3% after 8 hours > stale_book_ms) with aligned fresh mark_px MUST NOT trigger BASIS_JUMP!
+        let t_reopen = t_late + 8 * 3_600_000;
+        mkt.on_funding(FundingSnapshot {
+            venue: Venue::EntropyHl,
+            symbol: "NVDA".into(),
+            category: AssetCategory::Rwa,
+            rate_1h: Rate::ZERO,
+            mark_px: p(144.50),
+            index_px: p(144.50),
+            tick_size: p(0.01),
+            step_size: q(0.01),
+            min_qty: q(0.01),
+            min_notional: Usd::from_dollars(10),
+            recv_ms: t_reopen,
+            seq: 20,
+        });
+        let q_reopen = mkt.on_book(BookSnapshot {
+            venue: Venue::EntropyHl,
+            symbol: "NVDA".into(),
+            bids: smallvec![BookLevel {
+                price: p(144.48),
+                qty: q(50.0)
+            }],
+            asks: smallvec![BookLevel {
+                price: p(144.52),
+                qty: q(50.0)
+            }],
+            recv_ms: t_reopen,
+            seq: 21,
+        });
+        assert!(q_reopen.is_none());
+
+        // Gateway restart resets seq counter to 1 after on_gateway_epoch_reset:
+        mkt.on_gateway_epoch_reset(t_reopen + 500);
+        assert!(mkt
+            .on_book(BookSnapshot {
+                venue: Venue::EntropyHl,
+                symbol: "NVDA".into(),
+                bids: smallvec![BookLevel {
+                    price: p(144.48),
+                    qty: q(50.0)
+                }],
+                asks: smallvec![BookLevel {
+                    price: p(144.52),
+                    qty: q(50.0)
+                }],
+                recv_ms: t_reopen + 600,
+                seq: 1,
+            })
+            .is_none());
+        assert!(mkt
+            .check_book_usable(Venue::EntropyHl, "NVDA", t_reopen + 600)
+            .is_ok());
+    }
+
+    /// R5-06 (P2 #7 & #9): Hedged position with +$200 realized PnL and -$200 unrealized PnL ($0 net MTM)
+    /// MUST NOT falsely latch StopLoss when an unrelated pair loses valuation, and L2/L3 margin
+    /// `baseline_equity` persists across restarts!
+    #[test]
+    fn same_basis_partial_valuation_prevents_false_latch_on_hedged_roll_and_persists_margin_baseline(
+    ) {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("r5_06.db");
+        let mut oms = SingleWriterOms::recover(Storage::open_file(&db).unwrap(), T).unwrap();
+
+        // Pair A ("MON") and Pair B ("SOL", short entry $200, current price $400 => -$200 unrealized,
+        // offset by +$200 realized profit from rolled leg => total MTM = $0!).
+        let mut pair_a = PairPosition::new(
+            "p-mon".into(),
+            "MON".into(),
+            AssetCategory::Crypto,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(100),
+            Bps::ZERO,
+            T,
+        );
+        pair_a.long_qty = q(10.0);
+        pair_a.long_notional = Usd::from_dollars(100);
+        pair_a.short_qty = q(10.0);
+        pair_a.short_notional = Usd::from_dollars(100);
+        pair_a.state = PairState::PairedActive;
+
+        let mut pair_b = PairPosition::new(
+            "p-sol".into(),
+            "SOL".into(),
+            AssetCategory::Crypto,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(200),
+            Bps::ZERO,
+            T,
+        );
+        pair_b.short_qty = q(1.0);
+        pair_b.short_notional = Usd::from_dollars(200);
+        pair_b.state = PairState::PairedActive;
+
+        let mut batch = trading_core::storage::AtomicWriteBatch::default();
+        batch.positions.push(&pair_a);
+        batch.positions.push(&pair_b);
+        oms.storage_mut().commit_batch(&batch).unwrap();
+        let mut oms = SingleWriterOms::recover(Storage::open_file(&db).unwrap(), T).unwrap();
+
+        let mut mkt = MarketState::new(MarketConfig::default());
+        for (sym, px) in [("MON", 10.0), ("SOL", 400.0)] {
+            for v in [Venue::Bulk, Venue::Lighter] {
+                mkt.on_book(BookSnapshot {
+                    venue: v,
+                    symbol: sym.into(),
+                    bids: smallvec![BookLevel {
+                        price: p(px - 0.01),
+                        qty: q(100.0)
+                    }],
+                    asks: smallvec![BookLevel {
+                        price: p(px + 0.01),
+                        qty: q(100.0)
+                    }],
+                    recv_ms: T,
+                    seq: 1,
+                });
+            }
+        }
+
+        let mut risk = RiskManager::new(RiskConfig::default(), None);
+        assert_eq!(
+            risk.update_venue_margin(
+                Venue::Bulk,
+                Usd::from_dollars(10_000),
+                Usd::from_dollars(8_000),
+                T
+            ),
+            MarginGuardLevel::Normal
+        );
+        // Tick 1: Fully valued! Realized = +$200, Unrealized = -$200 => MTM = $0 (0 drawdown).
+        let (_, dirty1) = risk.evaluate_tick(Usd::from_dollars(200), &oms, &mkt, T + 1_000);
+        assert!(dirty1);
+        assert!(!risk.is_halted());
+        oms.persist_stop_loss(risk.stop_loss_state()).unwrap();
+
+        // Tick 2: Unrelated MON loses its book! Account MTM on valued positions is STILL $0 (+$200 - $200).
+        // MUST NOT falsely latch StopLoss!
+        mkt.on_symbol_disconnect(Venue::Lighter, "MON");
+        let (_, _) = risk.evaluate_tick(Usd::from_dollars(200), &oms, &mkt, T + 2_000);
+        assert!(
+            !risk.is_halted(),
+            "hedged +$200 realized / -$200 unrealized ($0 MTM) MUST NOT false-latch when MON book goes stale!"
+        );
+
+        // Restart recovery: Bulk equity drops to $5,500 (55% of persisted $10,000 baseline < 56% L2 threshold!)
+        let loaded = oms.storage().load_all().unwrap();
+        let mut risk_recovered = RiskManager::new(RiskConfig::default(), loaded.stop_loss);
+        assert_eq!(
+            risk_recovered.update_venue_margin(
+                Venue::Bulk,
+                Usd::from_dollars(5_500),
+                Usd::from_dollars(4_000),
+                T + 3_000
+            ),
+            MarginGuardLevel::L2Deleverage,
+            "persisted $10,000 baseline equity MUST trigger L2Deleverage at $5,500 after restart!"
+        );
+    }
+
+    /// R5-07 (P2 #8, #9 & P3 #11): When Long=Lighter and Short=Bulk, Entry, `ScaleIn`, AND passive
+    /// `CloseMaker` ALL avoid passive ALO Maker quotes on Lighter (placing ALO Maker on Bulk and IOC
+    /// Taker on Lighter); untagged exchange `FundingSettlement { pair_id: None }` attributes cleanly;
+    /// and `EngineConfig::from_arb5_toml_str` aligns `[transport]`/`[strategy]`/`[risk]` settings!
+    #[test]
+    fn lighter_never_used_as_passive_maker_across_entry_scale_in_and_close_and_untagged_funding_attributes(
+    ) {
+        let raw_toml = include_str!("../../config/arb5_funding.toml");
+        let eng_cfg = EngineConfig::from_arb5_toml_str(raw_toml);
+        assert_eq!(eng_cfg.market.stale_book_ms, 5_000);
+        assert_eq!(eng_cfg.market.stale_funding_ms, 60_000);
+        assert_eq!(eng_cfg.snapshot_reconcile_interval_ms, 15_000);
+        assert_eq!(eng_cfg.risk.hourly_stop_loss_usd, Usd::from_dollars(150));
+        assert_eq!(eng_cfg.risk.daily_stop_loss_usd, Usd::from_dollars(350));
+
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("r5_07.db");
+        let mut strat_cfg = FundingArbConfig::synthetic_fixture();
+        strat_cfg.target_pair_notional = Usd::from_dollars(500);
+        strat_cfg.max_slice_notional = Usd::from_dollars(200);
+        strat_cfg.scale_in_enabled = true;
+        strat_cfg.scale_in_cooldown_ms = 1_000;
+        strat_cfg.maker_exit_enabled = true;
+
+        let mut cfg = EngineConfig::default();
+        cfg.ems.maker_exit_enabled = true;
+
+        let mut e = TradingEngine::recover(
+            cfg,
+            Storage::open_file(&db).unwrap(),
+            Box::new(FundingArbStrategy::new(strat_cfg)),
+            T,
+        )
+        .unwrap();
+        let bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
+        let lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+        bulk.set_auto_fill_maker(true);
+        e.register_gateway(Arc::new(bulk.clone()));
+        e.register_gateway(Arc::new(lighter.clone()));
+
+        let feed = |eng: &mut TradingEngine, r_lighter: f64, r_bulk: f64, ts: i64, seq: u64| {
+            bulk.set_book("SOL", p(184.98), p(185.02), q(500.0));
+            lighter.set_book("SOL", p(184.98), p(185.02), q(500.0));
+            for (v, r) in [(Venue::Lighter, r_lighter), (Venue::Bulk, r_bulk)] {
+                eng.on_event(CoreEvent::Funding(FundingSnapshot {
+                    venue: v,
+                    symbol: "SOL".into(),
+                    category: AssetCategory::Crypto,
+                    rate_1h: Rate::from_f64_lossy(r).unwrap(),
+                    mark_px: p(185.0),
+                    index_px: p(185.0),
+                    tick_size: p(0.01),
+                    step_size: q(0.1),
+                    min_qty: q(0.1),
+                    min_notional: Usd::from_dollars(10),
+                    recv_ms: ts,
+                    seq,
+                }))
+                .unwrap();
+                eng.on_event(CoreEvent::Book(BookSnapshot {
+                    venue: v,
+                    symbol: "SOL".into(),
+                    bids: smallvec![BookLevel {
+                        price: p(184.98),
+                        qty: q(500.0)
+                    }],
+                    asks: smallvec![BookLevel {
+                        price: p(185.02),
+                        qty: q(500.0)
+                    }],
+                    recv_ms: ts,
+                    seq,
+                }))
+                .unwrap();
+            }
+        };
+
+        // 1. Lighter rate = -0.0002/h (Long), Bulk rate = +0.0003/h (Short) -> pair "SOL:lighter:bulk"!
+        feed(&mut e, -0.0002, 0.0003, T, 1);
+        e.on_tick(T).unwrap();
+        let pid = "SOL:lighter:bulk";
+        assert_eq!(e.oms.position(pid).unwrap().state, PairState::PairedActive);
+        assert_eq!(e.oms.position(pid).unwrap().long_venue, Venue::Lighter);
+        assert_eq!(e.oms.position(pid).unwrap().short_venue, Venue::Bulk);
+
+        // 2. ScaleIn after cooldown (T + 1_500): MUST place ALO Maker Sell on Bulk and IOC Taker Buy on Lighter!
+        feed(&mut e, -0.0002, 0.0003, T + 1_500, 2);
+        e.on_tick(T + 1_500).unwrap();
+        assert!(
+            lighter
+                .placed_requests()
+                .iter()
+                .all(|r| r.order_type == OrderType::Ioc),
+            "Lighter MUST NEVER receive passive ALO Maker orders on Entry or ScaleIn!"
+        );
+        assert_eq!(bulk.placed_requests().len(), 2);
+        assert!(bulk
+            .placed_requests()
+            .iter()
+            .all(|r| r.order_type == OrderType::Alo && r.side == Side::Sell));
+
+        // 3. Untagged live exchange FundingSettlement (`pair_id: None`) attributes atomically to `SOL:lighter:bulk`!
+        e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            venue: Venue::Lighter,
+            settlement_id: "lighter-raw-fs-1".into(),
+            pair_id: None,
+            symbol: "SOL".into(),
+            amount_usd: Usd::from_cents(125),
+            settle_ts_ms: T + 1_600,
+        }))
+        .unwrap();
+        assert_eq!(
+            e.oms.position(pid).unwrap().accrued_funding_usd,
+            Usd::from_cents(125)
+        );
+
+        // 4. Carry decays -> passive CloseMaker MUST ALSO place ALO Buy on Bulk (NOT ALO Sell on Lighter!),
+        //    and mirror IOC Sell on Lighter to reach Flat!
+        for step in 1..=2 {
+            let ts = T + 2_000 + step * 500;
+            feed(&mut e, 0.0, 0.0, ts, 2 + step as u64);
+            e.on_tick(ts).unwrap();
+        }
+        assert_eq!(e.oms.position(pid).unwrap().state, PairState::Flat);
+        assert!(
+            lighter
+                .placed_requests()
+                .iter()
+                .all(|r| r.order_type == OrderType::Ioc),
+            "Lighter MUST NEVER receive passive CloseMaker ALO quotes either!"
+        );
+        let bulk_close = bulk.placed_requests().last().unwrap().clone();
+        assert_eq!(bulk_close.role, OrderRole::CloseMaker);
+        assert_eq!(bulk_close.order_type, OrderType::Alo);
+        assert_eq!(bulk_close.side, Side::Buy);
+        assert!(bulk_close.reduce_only);
     }
 }

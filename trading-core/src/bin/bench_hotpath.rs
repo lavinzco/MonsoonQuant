@@ -378,11 +378,10 @@ fn main() {
             2_000,
             64,
             |_| {
-                black_box(
-                    ems.drive_pending_hedges(&mut oms, &mkt, false, now_ms)
-                        .unwrap(),
-                );
-                black_box(ems.drive_closing_pairs(&mut oms, &mkt, now_ms).unwrap());
+                ems.drive_pending_hedges(&mut oms, &mkt, false, now_ms)
+                    .unwrap();
+                ems.drive_closing_pairs(&mut oms, &mkt, now_ms).unwrap();
+                black_box(oms.positions().len());
             },
         ));
     }

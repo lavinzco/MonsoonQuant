@@ -168,7 +168,10 @@ pub struct RiskManager {
     realized_24h: RollingMaxDeque,
     mtm_1h: RollingMaxDeque,
     mtm_24h: RollingMaxDeque,
+    partial_floor_1h: RollingMaxDeque,
+    partial_floor_24h: RollingMaxDeque,
     venue_margins: [Option<VenueMarginState>; 6],
+    margin_baseline_dirty: bool,
     missing_valuation_since_ms: FxHashMap<String, i64>,
 }
 
@@ -179,6 +182,8 @@ impl RiskManager {
         let mut realized_24h = RollingMaxDeque::new(ONE_DAY_MS);
         let mut mtm_1h = RollingMaxDeque::new(ONE_HOUR_MS);
         let mut mtm_24h = RollingMaxDeque::new(ONE_DAY_MS);
+        let mut partial_floor_1h = RollingMaxDeque::new(ONE_HOUR_MS);
+        let mut partial_floor_24h = RollingMaxDeque::new(ONE_DAY_MS);
 
         for &(ts, v) in &stop_loss.realized_samples {
             realized_1h.push(ts, v);
@@ -188,6 +193,15 @@ impl RiskManager {
             mtm_1h.push(ts, v);
             mtm_24h.push(ts, v);
         }
+        let floor_src = if !stop_loss.partial_floor_samples.is_empty() {
+            &stop_loss.partial_floor_samples
+        } else {
+            &stop_loss.realized_samples
+        };
+        for &(ts, v) in floor_src {
+            partial_floor_1h.push(ts, v);
+            partial_floor_24h.push(ts, v);
+        }
 
         Self {
             cfg,
@@ -196,7 +210,10 @@ impl RiskManager {
             realized_24h,
             mtm_1h,
             mtm_24h,
+            partial_floor_1h,
+            partial_floor_24h,
             venue_margins: std::array::from_fn(|_| None),
+            margin_baseline_dirty: false,
             missing_valuation_since_ms: FxHashMap::default(),
         }
     }
@@ -224,10 +241,16 @@ impl RiskManager {
         now_ms: i64,
     ) -> MarginGuardLevel {
         let vi = venue.idx();
-        let baseline = self.venue_margins[vi]
+        let persisted_base = self.stop_loss.venue_baseline_equities[vi].map(Usd::from_raw);
+        let prev_base = self.venue_margins[vi]
             .as_ref()
-            .map(|m| m.baseline_equity.max(equity))
-            .unwrap_or(equity);
+            .map(|m| m.baseline_equity)
+            .or(persisted_base);
+        let baseline = prev_base.map(|b| b.max(equity)).unwrap_or(equity);
+        if self.stop_loss.venue_baseline_equities[vi] != Some(baseline.raw()) {
+            self.stop_loss.venue_baseline_equities[vi] = Some(baseline.raw());
+            self.margin_baseline_dirty = true;
+        }
 
         let eq_ratio_bps = if baseline.is_positive() {
             (equity.raw().saturating_mul(10_000) / baseline.raw()) as i64
@@ -361,7 +384,10 @@ impl RiskManager {
 
         // Reserve remaining notional of active risk-increasing entry orders so concurrent/inflight
         // resting quotes cannot exceed venue or gross limits!
-        for ord in oms.orders().values() {
+        for cid in oms.active_order_ids() {
+            let Some(ord) = oms.order(cid) else {
+                continue;
+            };
             if ord.status.is_active() && ord.role.is_risk_increasing() && !ord.reduce_only {
                 let rem_notional = ord.price.mul_qty(ord.remaining_qty());
                 gross += rem_notional;
@@ -606,7 +632,8 @@ impl RiskManager {
         now_ms: i64,
     ) -> (Vec<RiskAction>, bool) {
         let mut actions = Vec::new();
-        let mut sl_dirty = false;
+        let mut sl_dirty = self.margin_baseline_dirty;
+        self.margin_baseline_dirty = false;
 
         let val = Self::evaluate_valuations(oms.positions(), market, now_ms);
 
@@ -654,7 +681,21 @@ impl RiskManager {
         }
 
         // 3. Same-basis Full MTM peak comparison ONLY when all open positions have real prices!
+        // Also maintain `partial_floor` = `min(realized, mtm)` when fully valued (`realized` otherwise),
+        // so hedged legs with positive realized PnL + offsetting unrealized loss never falsely inflate
+        // partial-valuation drawdown when an unrelated symbol loses its book!
         let combined_valued = realized_net_pnl + val.fully_valued_unrealized_pnl;
+        let partial_floor_val = Usd::from_raw(realized_net_pnl.raw().min(combined_valued.raw()));
+        self.partial_floor_1h.push(now_ms, partial_floor_val.raw());
+        self.partial_floor_24h.push(now_ms, partial_floor_val.raw());
+        if Self::push_bucketed_sample(
+            &mut self.stop_loss.partial_floor_samples,
+            now_ms,
+            partial_floor_val,
+        ) {
+            sl_dirty = true;
+        }
+
         if val.all_positions_valued {
             self.mtm_1h.push(now_ms, combined_valued.raw());
             self.mtm_24h.push(now_ms, combined_valued.raw());
@@ -677,8 +718,8 @@ impl RiskManager {
                 ));
             }
         } else {
-            let conservative_dd_1h = self.realized_1h.drawdown(now_ms, combined_valued);
-            let conservative_dd_24h = self.realized_24h.drawdown(now_ms, combined_valued);
+            let conservative_dd_1h = self.partial_floor_1h.drawdown(now_ms, combined_valued);
+            let conservative_dd_24h = self.partial_floor_24h.drawdown(now_ms, combined_valued);
             if trip_reason.is_none() && conservative_dd_1h >= self.cfg.hourly_stop_loss_usd {
                 trip_reason = Some(format!(
                     "hourly_partial_valued_stop_loss:dd={conservative_dd_1h} >= limit={}",
@@ -789,7 +830,10 @@ impl RiskManager {
         // 7. CRITICAL P0-3: Check BOTH the active risk order's venue AND its pair's hedge venue!
         // If EITHER leg's book is unavailable/disconnected/quarantined, immediately cancel the risk order!
         let mut seen_targets: Vec<(Venue, &str)> = Vec::new();
-        for ord in oms.orders().values() {
+        for cid in oms.active_order_ids() {
+            let Some(ord) = oms.order(cid) else {
+                continue;
+            };
             if !ord.status.is_active() || ord.reduce_only || !ord.role.is_risk_increasing() {
                 continue;
             }

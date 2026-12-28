@@ -27,9 +27,11 @@ fn evidence_gate_blocks_unverified_strategies_at_engine_entry_and_rejects_self_a
     assert!(check_production_graduation_gate(&arb_meta, true).is_err());
     assert!(check_production_graduation_gate(&arb_meta, false).is_ok());
 
-    let mut live_cfg = EngineConfig::default();
-    live_cfg.execution_env = ExecutionEnvironment::MainnetLive {
-        confirm_mainnet: true,
+    let live_cfg = EngineConfig {
+        execution_env: ExecutionEnvironment::MainnetLive {
+            confirm_mainnet: true,
+        },
+        ..Default::default()
     };
     assert!(
         TradingEngine::recover(
@@ -100,8 +102,10 @@ fn offline_example_strategy_runs_two_full_rounds_via_adapter_contract() {
     let risex = SimExchange::new(Venue::Risex, Bps::ZERO, Bps::from_tenths(35));
     let arcus = SimExchange::new(Venue::Arcus, Bps::ZERO, Bps::from_tenths(22));
 
-    let mut cfg = BasisExampleConfig::default();
-    cfg.target_notional = Usd::from_dollars(140);
+    let cfg = BasisExampleConfig {
+        target_notional: Usd::from_dollars(140),
+        ..Default::default()
+    };
     let strategy = Box::new(BasisReversionExampleStrategy::new(cfg, Bps::from_int(5)));
 
     let mut engine = TradingEngine::recover(
