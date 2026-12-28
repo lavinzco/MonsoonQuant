@@ -168,6 +168,72 @@ impl StopLossGuard {
         Ok(None)
     }
 
+    /// Evaluates a determinable (confirmed-realized or fully-valued-pairs) equity figure against
+    /// the existing rolling 1h / 24h peak baseline WITHOUT recording an incomplete sample into
+    /// `samples`. Guarantees missing valuation on one leg can NEVER mask or bypass hard stop-loss,
+    /// while also refusing to fabricate prices for unknown legs.
+    pub fn check_determinable_drawdown(
+        &mut self,
+        now_secs: i64,
+        equity_usd: f64,
+        label: &str,
+    ) -> Result<Option<String>> {
+        if self.state.tripped {
+            return Ok(self.state.trip_reason.clone());
+        }
+        if !equity_usd.is_finite() {
+            return self.latch(now_secs, format!("non_finite_{label}_equity"));
+        }
+        if now_secs + MAX_CLOCK_ROLLBACK_SECS < self.state.last_ts_secs {
+            return self.latch(
+                now_secs,
+                format!("clock_rollback: now={now_secs} < last={}", self.state.last_ts_secs),
+            );
+        }
+
+        let mut peak_1h: Option<f64> = None;
+        let mut peak_24h: Option<f64> = None;
+        for s in &self.state.samples {
+            if now_secs - s.ts_secs <= DAY_SECS {
+                peak_24h = Some(peak_24h.map_or(s.equity_usd, |p| p.max(s.equity_usd)));
+            }
+            if now_secs - s.ts_secs <= HOUR_SECS {
+                peak_1h = Some(peak_1h.map_or(s.equity_usd, |p| p.max(s.equity_usd)));
+            }
+        }
+        // Fallback to the latest known baseline sample if all stored samples predate DAY_SECS
+        // so a long valuation outage cannot erase the hard stop-loss baseline.
+        if peak_24h.is_none() {
+            peak_24h = self.state.samples.back().map(|s| s.equity_usd);
+        }
+
+        if let Some(p1h) = peak_1h {
+            let dd_1h = p1h - equity_usd;
+            if dd_1h >= self.hourly_limit_usd {
+                return self.latch(
+                    now_secs,
+                    format!(
+                        "hourly_stop_loss_breached({label}): dd_1h={dd_1h:.2} >= limit={:.2} (peak={p1h:.2}, eq={equity_usd:.2})",
+                        self.hourly_limit_usd
+                    ),
+                );
+            }
+        }
+        if let Some(p24h) = peak_24h {
+            let dd_24h = p24h - equity_usd;
+            if dd_24h >= self.daily_limit_usd {
+                return self.latch(
+                    now_secs,
+                    format!(
+                        "daily_stop_loss_breached({label}): dd_24h={dd_24h:.2} >= limit={:.2} (peak={p24h:.2}, eq={equity_usd:.2})",
+                        self.daily_limit_usd
+                    ),
+                );
+            }
+        }
+        Ok(None)
+    }
+
     pub fn latch(&mut self, now_secs: i64, reason: String) -> Result<Option<String>> {
         self.state.tripped = true;
         self.state.trip_reason = Some(reason.clone());

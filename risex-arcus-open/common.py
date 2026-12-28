@@ -149,8 +149,12 @@ class BookTop:
         return (
             math.isfinite(self.bid)
             and math.isfinite(self.ask)
+            and math.isfinite(self.bid_sz)
+            and math.isfinite(self.ask_sz)
             and self.bid > 0.0
             and self.ask > 0.0
+            and self.bid_sz > 0.0
+            and self.ask_sz > 0.0
             and self.ask >= self.bid
         )
 

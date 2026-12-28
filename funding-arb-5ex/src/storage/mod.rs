@@ -1,11 +1,71 @@
-use crate::types::{FundingSettlement, OrderAck, OrderRequest, PairPosition, TrackedOrder};
+use crate::types::{
+    ExecutionFill, FeeStatus, FundingSettlement, OrderAck, OrderRequest, PairPosition, Side,
+    TrackedOrder, Venue,
+};
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+
+/// Outcome of idempotent execution-fill upsert in SQLite (`execution_fills`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecutionFillUpsertOutcome {
+    Inserted,
+    FeeUpgraded { fee_delta_usd: f64 },
+    DuplicateUnchanged,
+    Conflict { reason: String },
+}
+
+/// Summary of an existing strategy order looked up by `(venue, exchange_order_id)`.
+#[derive(Debug, Clone)]
+pub struct OrderFeeRecord {
+    pub client_order_id: String,
+    pub pair_id: Option<String>,
+    pub status: String,
+    #[allow(dead_code)]
+    pub qty: f64,
+    pub filled_qty: f64,
+    pub fee_usd: f64,
+    pub fee_status: FeeStatus,
+}
+
+/// Aggregate of persisted `execution_fills` for a single `(venue, order_id)`.
+#[derive(Debug, Clone, Default)]
+pub struct OrderFillFeeAggregate {
+    pub fill_count: usize,
+    pub total_qty: f64,
+    pub reported_fee_usd: f64,
+    pub missing_fee_fills: usize,
+    pub reported_fee_fills: usize,
+}
+
+fn fee_status_to_str(status: FeeStatus) -> &'static str {
+    match status {
+        FeeStatus::Missing => "missing",
+        FeeStatus::ConfirmedZero => "confirmed_zero",
+        FeeStatus::Reported => "reported",
+    }
+}
+
+fn fee_status_from_str(s: &str) -> FeeStatus {
+    match s {
+        "confirmed_zero" => FeeStatus::ConfirmedZero,
+        "reported" => FeeStatus::Reported,
+        _ => FeeStatus::Missing,
+    }
+}
+
+fn table_has_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str) -> Result<bool> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = tx.prepare(&sql)?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cols.iter().any(|c| c == column))
+}
 
 /// Restored state loaded from SQLite on startup (P1-4, R2-04).
 #[derive(Debug, Default)]
@@ -17,6 +77,8 @@ pub struct RecoveredState {
     pub realized_pnl_usd: f64,
     /// All non-terminal `tracked_orders` persisted in `tracked_orders`.
     pub active_tracked_orders: Vec<TrackedOrder>,
+    /// Persisted deferred-hedge intents (`pair_id -> reason`) surviving restarts.
+    pub deferred_hedges: HashMap<String, String>,
 }
 
 /// Dual persistence store: SQLite WAL for structured queries/atomic recovery + append-only JSONL ledger.
@@ -66,6 +128,7 @@ impl LedgerStore {
                 filled_qty REAL NOT NULL,
                 avg_fill_px REAL NOT NULL,
                 fee_usd REAL NOT NULL,
+                fee_status TEXT NOT NULL DEFAULT 'missing',
                 reason TEXT,
                 ts_ms INTEGER NOT NULL
             );
@@ -99,7 +162,22 @@ impl LedgerStore {
                 venue TEXT NOT NULL,
                 symbol TEXT NOT NULL,
                 amount_usd REAL NOT NULL,
-                ts_ms INTEGER NOT NULL
+                ts_ms INTEGER NOT NULL,
+                recorded_ms INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS execution_fills (
+                venue TEXT NOT NULL,
+                fill_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                side TEXT NOT NULL,
+                qty REAL NOT NULL,
+                price REAL NOT NULL,
+                fee_usd REAL,
+                fee_status TEXT NOT NULL,
+                executed_ts_ms INTEGER NOT NULL,
+                backfilled_ts_ms INTEGER NOT NULL,
+                PRIMARY KEY (venue, fill_id)
             );
             CREATE TABLE IF NOT EXISTS engine_meta (
                 key TEXT PRIMARY KEY,
@@ -113,6 +191,33 @@ impl LedgerStore {
             );
             ",
         )?;
+        // Transactional, error-checked schema migrations for existing SQLite databases.
+        let mut conn = conn;
+        {
+            let tx = conn.transaction()?;
+            if !table_has_column(&tx, "funding_settlements", "recorded_ms")? {
+                tx.execute(
+                    "ALTER TABLE funding_settlements ADD COLUMN recorded_ms INTEGER",
+                    [],
+                )
+                .context("migrate funding_settlements.recorded_ms")?;
+            }
+            if !table_has_column(&tx, "orders", "fee_status")? {
+                tx.execute(
+                    "ALTER TABLE orders ADD COLUMN fee_status TEXT NOT NULL DEFAULT 'missing'",
+                    [],
+                )
+                .context("migrate orders.fee_status")?;
+                // Preserve historical non-zero recorded fees as `reported`; keep `0.0` as `missing`
+                // because legacy rows did not distinguish omitted fees from confirmed zero fees.
+                tx.execute(
+                    "UPDATE orders SET fee_status = 'reported' WHERE fee_status = 'missing' AND ABS(fee_usd) > 1e-12",
+                    [],
+                )
+                .context("backfill historical non-zero orders.fee_status")?;
+            }
+            tx.commit()?;
+        }
 
         let existing_id: Option<String> = conn
             .query_row(
@@ -205,20 +310,58 @@ impl LedgerStore {
                 [],
                 |row| row.get(0),
             )
-            .ok();
+            .optional()?;
         if let Some(s) = realized {
             out.realized_pnl_usd = s.parse().unwrap_or(0.0);
+        }
+
+        let deferred_raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM engine_meta WHERE key = 'deferred_hedges_json'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = deferred_raw {
+            out.deferred_hedges = serde_json::from_str(&raw)
+                .context("deserialize persisted deferred_hedges_json")?;
         }
 
         Ok(out)
     }
 
-    /// R2-04: Atomically persists position, optional tracked order, and realized PnL in a single SQLite transaction.
+    /// R2-04: Atomically persists position, optional tracked order (syncing `orders` fee/qty/status),
+    /// and realized PnL in a single SQLite transaction.
+    #[allow(dead_code)]
     pub fn save_state_atomic(
         &mut self,
         pos: &PairPosition,
         ord: Option<&TrackedOrder>,
         realized_pnl_usd: f64,
+    ) -> Result<()> {
+        self.save_state_inner(pos, ord, realized_pnl_usd, None)
+    }
+
+    /// Atomically persists position, optional tracked order (syncing `orders`), realized PnL,
+    /// AND the persisted `deferred_hedges` map in a single SQLite transaction so restarts never
+    /// lose pending orphan-leg hedge intents.
+    pub fn save_state_and_deferred_atomic(
+        &mut self,
+        pos: &PairPosition,
+        ord: Option<&TrackedOrder>,
+        realized_pnl_usd: f64,
+        deferred_hedges: &HashMap<String, String>,
+    ) -> Result<()> {
+        self.save_state_inner(pos, ord, realized_pnl_usd, Some(deferred_hedges))
+    }
+
+    fn save_state_inner(
+        &mut self,
+        pos: &PairPosition,
+        ord: Option<&TrackedOrder>,
+        realized_pnl_usd: f64,
+        deferred_hedges: Option<&HashMap<String, String>>,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
@@ -262,12 +405,45 @@ impl LedgerStore {
                         o.updated_ms,
                     ],
                 )?;
+                // Keep `orders` table synchronized with live `TrackedOrder` fills/fees/status so
+                // live polling and execution-fill backfill share one authoritative accounted baseline!
+                tx.execute(
+                    "UPDATE orders
+                     SET exchange_order_id = CASE WHEN ?2 != '' THEN ?2 ELSE exchange_order_id END,
+                         status = ?3,
+                         filled_qty = MAX(filled_qty, ?4),
+                         avg_fill_px = CASE WHEN ?4 > 0 THEN ?5 ELSE avg_fill_px END,
+                         fee_status = CASE
+                             WHEN ?7 = 'missing' AND ?4 <= filled_qty + 1e-12 AND fee_status != 'missing' THEN fee_status
+                             WHEN fee_usd > ?6 + 1e-12 THEN fee_status
+                             ELSE ?7
+                         END,
+                         fee_usd = MAX(fee_usd, ?6)
+                     WHERE client_order_id = ?1",
+                    params![
+                        o.client_order_id,
+                        o.exchange_order_id,
+                        o_status,
+                        o.cum_filled_qty,
+                        o.avg_fill_px,
+                        o.cum_fee_usd,
+                        fee_status_to_str(o.fee_status),
+                    ],
+                )?;
             }
 
             tx.execute(
                 "INSERT OR REPLACE INTO engine_meta (key, value) VALUES ('realized_pnl_usd', ?1)",
                 params![format!("{realized_pnl_usd:.10}")],
             )?;
+
+            if let Some(dh) = deferred_hedges {
+                let dh_json = serde_json::to_string(dh)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO engine_meta (key, value) VALUES ('deferred_hedges_json', ?1)",
+                    params![dh_json],
+                )?;
+            }
         }
         tx.commit()?;
 
@@ -292,10 +468,15 @@ impl LedgerStore {
     pub fn record_order(&mut self, req: &OrderRequest, ack: &OrderAck) -> Result<()> {
         let status_str = format!("{:?}", ack.status);
         let type_str = format!("{:?}", req.order_type);
+        let fee_status_str = match ack.fee_status {
+            FeeStatus::Missing => "missing",
+            FeeStatus::ConfirmedZero => "confirmed_zero",
+            FeeStatus::Reported => "reported",
+        };
         self.conn.execute(
             "INSERT OR REPLACE INTO orders
-             (client_order_id, exchange_order_id, venue, symbol, side, order_type, price, qty, status, filled_qty, avg_fill_px, fee_usd, reason, ts_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             (client_order_id, exchange_order_id, venue, symbol, side, order_type, price, qty, status, filled_qty, avg_fill_px, fee_usd, fee_status, reason, ts_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 req.client_order_id,
                 ack.exchange_order_id,
@@ -309,6 +490,7 @@ impl LedgerStore {
                 ack.filled_qty,
                 ack.avg_fill_px,
                 ack.fee_usd,
+                fee_status_str,
                 ack.reason,
                 ack.ts_ms,
             ],
@@ -318,6 +500,406 @@ impl LedgerStore {
             "req": req,
             "ack": ack,
         }))
+    }
+
+    /// Atomically upserts an execution fill deduplicated by `(venue, fill_id)`:
+    /// - Inserts new fills (storing SQL `NULL` in `fee_usd` when `fee_status == Missing`).
+    /// - Upgrades an existing `Missing`-fee fill when a later backfill supplies `Reported`/`ConfirmedZero`.
+    /// - Never downgrades a known fee back to `Missing` and never silently overwrites conflicting
+    ///   fill attributes or non-missing fees (returns `Conflict` for alerting).
+    pub fn upsert_execution_fill_atomic(
+        &mut self,
+        fill: &ExecutionFill,
+    ) -> Result<ExecutionFillUpsertOutcome> {
+        let fee_status_str = fee_status_to_str(fill.fee_status);
+        let fee_opt = match fill.fee_status {
+            FeeStatus::Missing => None,
+            FeeStatus::ConfirmedZero => Some(0.0),
+            FeeStatus::Reported => fill.fee_usd.map(f64::abs),
+        };
+        let tx = self.conn.transaction()?;
+        let existing: Option<(String, String, String, f64, f64, Option<f64>, String, i64)> = tx
+            .query_row(
+                "SELECT symbol, order_id, side, qty, price, fee_usd, fee_status, executed_ts_ms
+                 FROM execution_fills WHERE venue = ?1 AND fill_id = ?2",
+                params![fill.venue.as_str(), fill.fill_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let outcome = match existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO execution_fills
+                     (venue, fill_id, symbol, order_id, side, qty, price, fee_usd, fee_status, executed_ts_ms, backfilled_ts_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        fill.venue.as_str(),
+                        fill.fill_id,
+                        fill.symbol,
+                        fill.order_id,
+                        fill.side.to_string(),
+                        fill.qty,
+                        fill.price,
+                        fee_opt,
+                        fee_status_str,
+                        fill.executed_ts_ms,
+                        fill.backfilled_ts_ms,
+                    ],
+                )?;
+                ExecutionFillUpsertOutcome::Inserted
+            }
+            Some((
+                ex_sym,
+                ex_oid,
+                ex_side,
+                ex_qty,
+                ex_px,
+                ex_fee,
+                ex_fee_st_s,
+                ex_exec_ts,
+            )) => {
+                let side_s = fill.side.to_string();
+                if ex_sym != fill.symbol
+                    || !ex_side.eq_ignore_ascii_case(&side_s)
+                    || (ex_qty - fill.qty).abs() > 1e-9
+                    || (ex_px - fill.price).abs() > 1e-9
+                {
+                    ExecutionFillUpsertOutcome::Conflict {
+                        reason: format!(
+                            "core_mismatch existing(sym={ex_sym},side={ex_side},qty={ex_qty},px={ex_px}) vs incoming(sym={},side={side_s},qty={},px={})",
+                            fill.symbol, fill.qty, fill.price
+                        ),
+                    }
+                } else {
+                    let ex_status = fee_status_from_str(&ex_fee_st_s);
+                    let resolved_oid = if !ex_oid.is_empty() {
+                        ex_oid
+                    } else {
+                        fill.order_id.clone()
+                    };
+                    let resolved_exec_ts = if ex_exec_ts > 0 {
+                        ex_exec_ts
+                    } else {
+                        fill.executed_ts_ms
+                    };
+                    match (ex_status, fill.fee_status) {
+                        (FeeStatus::Missing, FeeStatus::Reported | FeeStatus::ConfirmedZero) => {
+                            let new_fee = fee_opt.unwrap_or(0.0).abs();
+                            tx.execute(
+                                "UPDATE execution_fills
+                                 SET order_id = ?3, fee_usd = ?4, fee_status = ?5, executed_ts_ms = ?6, backfilled_ts_ms = ?7
+                                 WHERE venue = ?1 AND fill_id = ?2",
+                                params![
+                                    fill.venue.as_str(),
+                                    fill.fill_id,
+                                    resolved_oid,
+                                    fee_opt,
+                                    fee_status_str,
+                                    resolved_exec_ts,
+                                    fill.backfilled_ts_ms,
+                                ],
+                            )?;
+                            ExecutionFillUpsertOutcome::FeeUpgraded {
+                                fee_delta_usd: new_fee,
+                            }
+                        }
+                        (_, FeeStatus::Missing) => ExecutionFillUpsertOutcome::DuplicateUnchanged,
+                        (a, b) => {
+                            let prev_v = ex_fee.unwrap_or(0.0).abs();
+                            let new_v = fee_opt.unwrap_or(0.0).abs();
+                            if a == b && (prev_v - new_v).abs() <= 1e-9 {
+                                ExecutionFillUpsertOutcome::DuplicateUnchanged
+                            } else {
+                                ExecutionFillUpsertOutcome::Conflict {
+                                    reason: format!(
+                                        "fee_conflict existing({a:?},{prev_v:.8}) vs incoming({b:?},{new_v:.8})"
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        tx.commit()?;
+
+        match &outcome {
+            ExecutionFillUpsertOutcome::Inserted => {
+                let _ = self.append_jsonl(&json!({
+                    "kind": "execution_fill",
+                    "fill": fill,
+                }));
+            }
+            ExecutionFillUpsertOutcome::FeeUpgraded { fee_delta_usd } => {
+                let _ = self.append_jsonl(&json!({
+                    "kind": "execution_fill_fee_upgraded",
+                    "fill": fill,
+                    "fee_delta_usd": fee_delta_usd,
+                }));
+            }
+            ExecutionFillUpsertOutcome::DuplicateUnchanged
+            | ExecutionFillUpsertOutcome::Conflict { .. } => {}
+        }
+        Ok(outcome)
+    }
+
+    /// Idempotently persists an execution fill deduplicated by `(venue, fill_id)`.
+    /// Returns `true` when newly inserted or fee-upgraded from `Missing`, `false` on unchanged duplicate.
+    #[allow(dead_code)]
+    pub fn record_execution_fill(&mut self, fill: &ExecutionFill) -> Result<bool> {
+        match self.upsert_execution_fill_atomic(fill)? {
+            ExecutionFillUpsertOutcome::Inserted
+            | ExecutionFillUpsertOutcome::FeeUpgraded { .. } => Ok(true),
+            ExecutionFillUpsertOutcome::DuplicateUnchanged
+            | ExecutionFillUpsertOutcome::Conflict { .. } => Ok(false),
+        }
+    }
+
+    /// Looks up a strategy-owned order by `(venue, exchange_order_id)` for live fee backfill.
+    /// Propagates real SQLite errors instead of swallowing them with `.ok()`.
+    pub fn find_order_by_exchange_id(
+        &self,
+        venue: Venue,
+        exchange_order_id: &str,
+    ) -> Result<Option<OrderFeeRecord>> {
+        if exchange_order_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let row: Option<(String, String, f64, f64, f64, String)> = self
+            .conn
+            .query_row(
+                "SELECT client_order_id, status, qty, filled_qty, fee_usd, fee_status
+                 FROM orders WHERE venue = ?1 AND exchange_order_id = ?2 LIMIT 1",
+                params![venue.as_str(), exchange_order_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()
+            .context("query orders by exchange_order_id")?;
+        let Some((client_order_id, status, qty, filled_qty, fee_usd, fee_status_s)) = row else {
+            return Ok(None);
+        };
+        let pair_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT pair_id FROM tracked_orders WHERE client_order_id = ?1 LIMIT 1",
+                params![client_order_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .context("query tracked_orders pair_id")?;
+        Ok(Some(OrderFeeRecord {
+            client_order_id,
+            pair_id,
+            status,
+            qty,
+            filled_qty,
+            fee_usd,
+            fee_status: fee_status_from_str(&fee_status_s),
+        }))
+    }
+
+    /// Returns all `(venue, exchange_order_id)` pairs that have persisted `execution_fills`
+    /// matching a strategy order in `orders` so startup recovery converges any fee backfill
+    /// interrupted by a crash between fill persistence and order/PnL accounting.
+    pub fn list_execution_fill_orders(&self) -> Result<Vec<(Venue, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT ef.venue, ef.order_id
+             FROM execution_fills ef
+             INNER JOIN orders o
+               ON o.venue = ef.venue AND o.exchange_order_id = ef.order_id
+             WHERE ef.order_id != ''
+             ORDER BY ef.venue ASC, ef.order_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (v_s, oid) = r?;
+            if let Some(v) = Venue::from_str_opt(&v_s) {
+                out.push((v, oid));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_fill_watermark_ms(&self, venue: Venue) -> Result<Option<i64>> {
+        let key = format!("fill_watermark_ms:{}", venue.as_str());
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM engine_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| s.parse::<i64>().ok()))
+    }
+
+    pub fn save_fill_watermark_ms(&mut self, venue: Venue, ts_ms: i64) -> Result<()> {
+        let key = format!("fill_watermark_ms:{}", venue.as_str());
+        let prev = self.load_fill_watermark_ms(venue)?.unwrap_or(0);
+        let next = prev.max(ts_ms);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO engine_meta (key, value) VALUES (?1, ?2)",
+            params![key, next.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Aggregates all deduplicated `execution_fills` stored for `(venue, order_id)`.
+    pub fn aggregate_execution_fills_for_order(
+        &self,
+        venue: Venue,
+        order_id: &str,
+    ) -> Result<OrderFillFeeAggregate> {
+        let mut stmt = self.conn.prepare(
+            "SELECT qty, fee_usd, fee_status FROM execution_fills WHERE venue = ?1 AND order_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![venue.as_str(), order_id], |row| {
+            Ok((
+                row.get::<_, f64>(0)?,
+                row.get::<_, Option<f64>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut agg = OrderFillFeeAggregate::default();
+        for r in rows {
+            let (qty, fee_opt, st_s) = r?;
+            agg.fill_count += 1;
+            agg.total_qty += qty;
+            match (fee_status_from_str(&st_s), fee_opt) {
+                (FeeStatus::Missing, _) | (_, None) => agg.missing_fee_fills += 1,
+                (FeeStatus::Reported, Some(f)) => {
+                    agg.reported_fee_usd += f.abs();
+                    agg.reported_fee_fills += 1;
+                }
+                (FeeStatus::ConfirmedZero, Some(_)) => {}
+            }
+        }
+        Ok(agg)
+    }
+
+    /// Atomically persists an order's backfilled fee into `orders`, optional `tracked_orders`,
+    /// `positions`, and `engine_meta` inside a single SQLite transaction.
+    pub fn apply_order_fee_backfill_atomic(
+        &mut self,
+        client_order_id: &str,
+        new_order_fee_usd: f64,
+        new_order_fee_status: FeeStatus,
+        new_realized_pnl_usd: f64,
+        updated_pos: Option<&PairPosition>,
+        updated_tracked_order: Option<&TrackedOrder>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE orders SET fee_usd = ?2, fee_status = ?3 WHERE client_order_id = ?1",
+            params![
+                client_order_id,
+                new_order_fee_usd,
+                fee_status_to_str(new_order_fee_status),
+            ],
+        )?;
+        if let Some(o) = updated_tracked_order {
+            let o_status = format!("{:?}", o.status);
+            let o_payload = serde_json::to_string(o)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO tracked_orders
+                 (client_order_id, pair_id, venue, status, payload_json, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    o.client_order_id,
+                    o.pair_id,
+                    o.venue.as_str(),
+                    o_status,
+                    o_payload,
+                    o.updated_ms,
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO engine_meta (key, value) VALUES ('realized_pnl_usd', ?1)",
+            params![format!("{new_realized_pnl_usd:.10}")],
+        )?;
+        if let Some(pos) = updated_pos {
+            let state_str = format!("{:?}", pos.state);
+            let payload = serde_json::to_string(pos)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO positions
+                 (pair_id, pair_key, symbol, long_venue, short_venue, state, long_qty, short_qty, long_entry_px, short_entry_px, accrued_funding_usd, realized_fees_usd, payload_json, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    pos.pair_id,
+                    pos.pair_key(),
+                    pos.symbol,
+                    pos.long_venue.as_str(),
+                    pos.short_venue.as_str(),
+                    state_str,
+                    pos.long_qty,
+                    pos.short_qty,
+                    pos.long_entry_px,
+                    pos.short_entry_px,
+                    pos.accrued_funding_usd,
+                    pos.realized_fees_usd,
+                    payload,
+                    pos.updated_ms,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        let _ = self.append_jsonl(&json!({
+            "kind": "order_fee_backfill",
+            "client_order_id": client_order_id,
+            "fee_usd": new_order_fee_usd,
+            "fee_status": new_order_fee_status,
+            "realized_pnl_usd": new_realized_pnl_usd,
+        }));
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn load_execution_fills(&self, symbol: &str) -> Result<Vec<ExecutionFill>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT venue, fill_id, symbol, order_id, side, qty, price, fee_usd, fee_status, executed_ts_ms, backfilled_ts_ms
+             FROM execution_fills WHERE symbol = ?1 ORDER BY executed_ts_ms ASC, fill_id ASC",
+        )?;
+        let rows = stmt.query_map([symbol], |row| {
+            let venue_s: String = row.get(0)?;
+            let side_s: String = row.get(4)?;
+            let fee_opt: Option<f64> = row.get(7)?;
+            let fee_st_s: String = row.get(8)?;
+            let fee_status = match fee_st_s.as_str() {
+                "confirmed_zero" => FeeStatus::ConfirmedZero,
+                "reported" => FeeStatus::Reported,
+                _ => FeeStatus::Missing,
+            };
+            Ok(ExecutionFill {
+                fill_id: row.get(1)?,
+                venue: Venue::from_str_opt(&venue_s).unwrap_or(Venue::Bulk),
+                symbol: row.get(2)?,
+                order_id: row.get(3)?,
+                side: if side_s.eq_ignore_ascii_case("sell") { Side::Sell } else { Side::Buy },
+                qty: row.get(5)?,
+                price: row.get(6)?,
+                fee_usd: fee_opt,
+                fee_status,
+                executed_ts_ms: row.get(9)?,
+                backfilled_ts_ms: row.get(10)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     #[allow(dead_code)]
@@ -392,8 +974,8 @@ impl LedgerStore {
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
             "INSERT OR IGNORE INTO funding_settlements
-             (settlement_id, pair_id, venue, symbol, amount_usd, ts_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (settlement_id, pair_id, venue, symbol, amount_usd, ts_ms, recorded_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 s.settlement_id,
                 s.pair_id,
@@ -401,6 +983,7 @@ impl LedgerStore {
                 s.symbol,
                 s.amount_usd,
                 s.ts_ms,
+                s.recorded_ms,
             ],
         )?;
         if changed == 0 {
@@ -449,8 +1032,8 @@ impl LedgerStore {
     pub fn record_funding_settlement(&mut self, s: &FundingSettlement) -> Result<bool> {
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO funding_settlements
-             (settlement_id, pair_id, venue, symbol, amount_usd, ts_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (settlement_id, pair_id, venue, symbol, amount_usd, ts_ms, recorded_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 s.settlement_id,
                 s.pair_id,
@@ -458,6 +1041,7 @@ impl LedgerStore {
                 s.symbol,
                 s.amount_usd,
                 s.ts_ms,
+                s.recorded_ms,
             ],
         )?;
         if changed > 0 {
@@ -576,6 +1160,7 @@ mod tests {
             filled_qty: 0.01,
             avg_fill_px: 95005.0,
             fee_usd: 0.0,
+            fee_status: FeeStatus::ConfirmedZero,
             reason: None,
             ts_ms: 1700000000000,
         };

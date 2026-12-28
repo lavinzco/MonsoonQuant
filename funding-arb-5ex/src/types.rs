@@ -351,6 +351,35 @@ pub enum OrderRole {
     CloseLeg,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeStatus {
+    /// Exchange response omitted the fee field; zero amount MUST NOT be treated as confirmed zero fee.
+    #[default]
+    Missing,
+    /// Exchange explicitly reported a 0.0 fee (or verified zero-fee tier).
+    ConfirmedZero,
+    /// Exchange explicitly reported a non-zero fee amount.
+    Reported,
+}
+
+impl FeeStatus {
+    /// Classifies an optional exchange-reported fee into `(fee_usd, FeeStatus)`.
+    pub fn from_optional_fee(opt: Option<f64>) -> (f64, Self) {
+        match opt {
+            Some(v) if v.is_finite() => {
+                let a = v.abs();
+                if a > 1e-12 {
+                    (a, FeeStatus::Reported)
+                } else {
+                    (0.0, FeeStatus::ConfirmedZero)
+                }
+            }
+            _ => (0.0, FeeStatus::Missing),
+        }
+    }
+}
+
 /// Persistent tracked order for P0-1/2/3/4, P1-3/4/6, P2-4.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackedOrder {
@@ -377,7 +406,21 @@ pub struct TrackedOrder {
     pub hedged_qty: f64,
     pub avg_fill_px: f64,
     pub cum_fee_usd: f64,
+    #[serde(default)]
+    pub fee_status: FeeStatus,
     pub cancel_requested: bool,
+    /// Number of cancel RPC attempts made for this order (for exponential backoff & storm prevention).
+    #[serde(default)]
+    pub cancel_attempts: u32,
+    /// Timestamp (ms) of the most recent cancel attempt.
+    #[serde(default)]
+    pub last_cancel_ms: i64,
+    /// Earliest timestamp (ms) at which another cancel attempt is allowed.
+    #[serde(default)]
+    pub next_cancel_ms: i64,
+    /// Count of consecutive clean (not-open + position-matched) verifications after cancel `not found`.
+    #[serde(default)]
+    pub cancel_verify_clean_count: u32,
     pub strategy_owned: bool,
     pub placed_ms: i64,
     pub updated_ms: i64,
@@ -396,6 +439,8 @@ pub struct OrderUpdateEvent {
     pub avg_fill_px: f64,
     /// Cumulative fee in USD for this order (idempotent).
     pub cum_fee_usd: f64,
+    #[serde(default)]
+    pub fee_status: FeeStatus,
     pub ts_ms: i64,
     pub reason: Option<String>,
 }
@@ -409,7 +454,31 @@ pub struct FundingSettlement {
     pub symbol: String,
     /// Positive = received funding; negative = paid funding.
     pub amount_usd: f64,
+    /// Exchange settlement timestamp (ms).
     pub ts_ms: i64,
+    /// Local backfill/ingestion timestamp (ms), distinct from exchange settlement time `ts_ms`.
+    #[serde(default)]
+    pub recorded_ms: Option<i64>,
+}
+
+/// Individual execution fill record for deduplicated historical reconciliation & dual-leg PnL audit.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionFill {
+    pub fill_id: String,
+    pub venue: Venue,
+    pub symbol: String,
+    pub order_id: String,
+    pub side: Side,
+    pub qty: f64,
+    pub price: f64,
+    /// Explicit `None` when exchange omitted the fee field; `Some(0.0)` only when confirmed zero.
+    pub fee_usd: Option<f64>,
+    pub fee_status: FeeStatus,
+    /// Exchange execution / settlement timestamp (ms).
+    pub executed_ts_ms: i64,
+    /// Local ingestion / backfill timestamp (ms).
+    pub backfilled_ts_ms: i64,
 }
 
 /// Active hedged (or transitioning) two-leg funding arbitrage position.
@@ -508,6 +577,8 @@ pub struct OrderAck {
     pub filled_qty: f64,
     pub avg_fill_px: f64,
     pub fee_usd: f64,
+    #[serde(default)]
+    pub fee_status: FeeStatus,
     pub reason: Option<String>,
     pub ts_ms: i64,
 }
@@ -530,6 +601,8 @@ pub struct CancelAck {
     pub cum_filled_qty: Option<f64>,
     pub avg_fill_px: Option<f64>,
     pub cum_fee_usd: Option<f64>,
+    #[serde(default)]
+    pub fee_status: FeeStatus,
     pub reason: Option<String>,
 }
 
@@ -554,6 +627,10 @@ pub struct VenueSnapshot {
     pub positions: HashMap<String, f64>,
     /// Open order IDs currently resting on the venue.
     pub open_order_ids: Vec<String>,
+    /// Optional mapping from exchange `order_id` -> `client_order_index` / `client_order_id`
+    /// so pending `cid:` orders (e.g. Lighter) reconcile cleanly without false untracked alerts.
+    #[serde(default)]
+    pub open_order_client_ids: HashMap<String, String>,
     /// Total account equity in USD (collateral + unrealized PnL), if reported by the venue.
     #[serde(default)]
     pub equity_usd: Option<f64>,

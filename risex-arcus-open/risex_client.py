@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -411,15 +412,17 @@ class RiseXExecClient:
             except (TypeError, ValueError):
                 seq = None
 
-        if is_snap:
-            self._local_books[mid] = {"bids": {}, "asks": {}}
-            self._waiting_snapshot.discard(sym)
-            if seq is not None:
-                self._last_seq[mid] = seq
-        else:
+        if not is_snap:
             if mid not in self._local_books or sym in self._waiting_snapshot:
                 return
-            if seq is not None and mid in self._last_seq:
+            if mid in self._last_seq:
+                if seq is None:
+                    log.warning(
+                        "RISEx orderbook delta missing sequence on sequenced market %s (prev=%d); waiting for snapshot",
+                        sym, self._last_seq[mid],
+                    )
+                    self._invalidate_symbol(sym, mid, "missing_sequence")
+                    return
                 prev_seq = self._last_seq[mid]
                 if seq <= prev_seq:
                     return
@@ -434,16 +437,50 @@ class RiseXExecClient:
             elif seq is not None:
                 self._last_seq[mid] = seq
 
+        # Atomically validate EVERY bid/ask entry in this frame BEFORE mutating `_local_books`
+        # or refreshing `self.books[sym]` timestamps. Any malformed/non-numeric/non-finite/
+        # non-positive price/negative quantity entry invalidates the symbol until the next clean snapshot.
+        parsed_sides: dict[str, list[tuple[float, float]]] = {"bids": [], "asks": []}
+        for side_key in ("bids", "asks"):
+            raw_levels = data.get(side_key)
+            if raw_levels is None:
+                continue
+            if not isinstance(raw_levels, list):
+                self._invalidate_symbol(sym, mid, "zero_or_invalid_level")
+                return
+            out_side = parsed_sides[side_key]
+            for lvl in raw_levels:
+                if not isinstance(lvl, dict):
+                    self._invalidate_symbol(sym, mid, "zero_or_invalid_level")
+                    return
+                px_s = lvl.get("price")
+                qty_s = lvl.get("quantity")
+                if px_s is None or qty_s is None or isinstance(px_s, bool) or isinstance(qty_s, bool):
+                    self._invalidate_symbol(sym, mid, "zero_or_invalid_level")
+                    return
+                try:
+                    px, qty = float(px_s), float(qty_s)
+                except (TypeError, ValueError):
+                    self._invalidate_symbol(sym, mid, "zero_or_invalid_level")
+                    return
+                if not (math.isfinite(px) and math.isfinite(qty)) or px <= 0.0 or qty < 0.0:
+                    self._invalidate_symbol(sym, mid, "zero_or_invalid_level")
+                    return
+                out_side.append((px, qty))
+
+        if is_snap:
+            self._local_books[mid] = {"bids": {}, "asks": {}}
+            self._waiting_snapshot.discard(sym)
+            if seq is not None:
+                self._last_seq[mid] = seq
+            else:
+                self._last_seq.pop(mid, None)
+
         book = self._local_books[mid]
         for side_key in ("bids", "asks"):
             side_map = book[side_key]
-            for lvl in data.get(side_key) or []:
-                px_s = lvl.get("price")
-                qty_s = lvl.get("quantity")
-                if px_s is None or qty_s is None:
-                    continue
-                px, qty = float(px_s), float(qty_s)
-                if qty <= 0.0:
+            for px, qty in parsed_sides[side_key]:
+                if qty == 0.0:
                     side_map.pop(px, None)
                 else:
                     side_map[px] = qty

@@ -162,6 +162,8 @@ class StrategyConfig:
     enforce_shadow_net_edge: bool = False
     # P1-2: async post-send book sampling delays for unfilled/partial orders
     unfilled_sample_delays_ms: tuple[int, ...] = (50, 100, 200, 400, 1000)
+    # Rate-limit interval (seconds) for repetitive `book_invalidated` telemetry events per (venue, symbol, reason)
+    book_invalidated_log_interval_s: float = 5.0
 
     @property
     def effective_entry_max_book_age_s(self) -> float:
@@ -376,6 +378,8 @@ class UsOpenLiveEngine:
             s: _WindowSymbolReport() for s in self.active_symbols
         }
         self._stage_latencies: dict[str, list[float]] = {}
+        # Rate-limit state for repetitive `book_invalidated` telemetry: key -> (last_emit_ns, suppressed_count)
+        self._invalid_log_state: dict[tuple[str, str | None, str], tuple[int, int]] = {}
 
     def _record_latency(self, stage: str, ms: float) -> None:
         if math.isfinite(ms) and ms >= 0.0:
@@ -392,16 +396,30 @@ class UsOpenLiveEngine:
         """
         Called by venue clients on WS disconnect, sequence gap, crossed/empty book, or snapshot rebuild.
         Immediately clears persistence for affected symbol(s) without blocking OPEN/RESIDUAL exits.
+        Rate-limits repetitive identical `book_invalidated` telemetry events while preserving suppressed count.
         """
         targets = [symbol] if (symbol is not None and symbol in self._state) else list(self._state.keys())
         for sym in targets:
             self._state[sym].reset_persistence()
-        if self.telemetry:
-            self.telemetry.write("book_invalidated", {
-                "venue": venue,
-                "symbol": symbol,
-                "reason": reason,
-            })
+        if not self.telemetry:
+            return
+        now = self._mono_clock_ns()
+        key = (venue, symbol, reason)
+        interval_ns = max(0, int(self.cfg.book_invalidated_log_interval_s * 1e9))
+        prev = self._invalid_log_state.get(key)
+        if prev is not None and interval_ns > 0 and (now - prev[0]) < interval_ns:
+            self._invalid_log_state[key] = (prev[0], prev[1] + 1)
+            return
+        suppressed = prev[1] if prev is not None else 0
+        self._invalid_log_state[key] = (now, 0)
+        payload: dict[str, Any] = {
+            "venue": venue,
+            "symbol": symbol,
+            "reason": reason,
+        }
+        if suppressed > 0:
+            payload["suppressed_count"] = suppressed
+        self.telemetry.write("book_invalidated", payload)
 
     def _observe_window(self, now: int, start: int, end: int) -> bool:
         sec = now // 1_000_000_000

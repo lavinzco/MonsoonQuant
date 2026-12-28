@@ -1275,6 +1275,275 @@ class TestNewRequirements20261222(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_risex_and_arcus_empty_book_disconnect_and_zero_price_qty_events(self) -> None:
+        rx_s, ax_s = _specs(("NVDA",))
+
+        # 1. BookTop.valid strictly rejects zero/negative/NaN price OR quantity
+        self.assertTrue(BookTop("risex", "NVDA", 100.0, 1.0, 100.1, 1.0, 1).valid)
+        self.assertFalse(BookTop("risex", "NVDA", 100.0, 0.0, 100.1, 1.0, 1).valid)
+        self.assertFalse(BookTop("risex", "NVDA", 100.0, 1.0, 100.1, 0.0, 1).valid)
+        self.assertFalse(BookTop("risex", "NVDA", 0.0, 1.0, 100.1, 1.0, 1).valid)
+        self.assertFalse(BookTop("risex", "NVDA", 100.0, float("nan"), 100.1, 1.0, 1).valid)
+        self.assertFalse(BookTop("risex", "NVDA", 100.2, 1.0, 100.1, 1.0, 1).valid)
+
+        # 2. RISEx: snapshot -> zero-qty wipe (empty side) -> zero/NaN/malformed levels -> disconnect
+        rx_inval: list[tuple[str, str | None, str]] = []
+        rx = RiseXExecClient(rx_s, on_book_invalidated=lambda v, s, r: rx_inval.append((v, s, r)))
+        rx.connected.set()
+        mid = rx_s["NVDA"].market_id
+
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "snapshot", "market_id": mid,
+            "data": {"sequence": 1, "bids": [{"price": "100.0", "quantity": "5"}], "asks": [{"price": "100.1", "quantity": "5"}]},
+        }, recv_ns=1_000, recv_mono_ns=1_000)
+        self.assertTrue(rx.is_book_healthy("NVDA"))
+
+        # Delta wipes out only bid level -> empty_side invalidation
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "delta", "market_id": mid,
+            "data": {"sequence": 2, "bids": [{"price": "100.0", "quantity": "0"}], "asks": []},
+        }, recv_ns=2_000, recv_mono_ns=2_000)
+        self.assertFalse(rx.is_book_healthy("NVDA"))
+        self.assertEqual(rx_inval[-1], ("risex", "NVDA", "empty_side"))
+
+        # Snapshot with zero price / zero quantity / NaN / malformed must NOT crash & must invalidate
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "snapshot", "market_id": mid,
+            "data": {
+                "sequence": 3,
+                "bids": [{"price": "0", "quantity": "5"}, {"price": "nan", "quantity": "1"}, {"price": "bad", "quantity": "1"}],
+                "asks": [{"price": "100.1", "quantity": "0"}],
+            },
+        }, recv_ns=3_000, recv_mono_ns=3_000)
+        self.assertFalse(rx.is_book_healthy("NVDA"))
+        self.assertEqual(rx_inval[-1], ("risex", "NVDA", "zero_or_invalid_level"))
+
+        # Recover via clean snapshot then disconnect
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "snapshot", "market_id": mid,
+            "data": {"sequence": 4, "bids": [{"price": "100.0", "quantity": "5"}], "asks": [{"price": "100.1", "quantity": "5"}]},
+        }, recv_ns=4_000, recv_mono_ns=4_000)
+        self.assertTrue(rx.is_book_healthy("NVDA"))
+        rx.connected.clear()
+        rx._invalidate_all("ws_disconnected")
+        self.assertFalse(rx.is_book_healthy("NVDA"))
+        self.assertEqual(rx_inval[-1], ("risex", None, "ws_disconnected"))
+
+        # 3. Arcus: empty book, zero-price/qty/NaN/malformed, filtered zero level, and disconnect
+        ax_inval: list[tuple[str, str | None, str]] = []
+        ax = ArcusClient(ax_s, on_book_invalidated=lambda v, s, r: ax_inval.append((v, s, r)))
+        ax.connected.set()
+        disp = ax_s["NVDA"].display_name
+
+        # Empty asks -> empty_side
+        ax._handle_msg({
+            "type": "subscribed", "channel": "l2Orderbook", "id": disp,
+            "contents": {"bids": [["100.0", "5"]], "asks": []},
+        }, recv_ns=1_000, recv_mono_ns=1_000)
+        self.assertFalse(ax.is_book_healthy("NVDA"))
+        self.assertEqual(ax_inval[-1], ("arcus", "NVDA", "empty_side"))
+
+        # Zero qty / zero price / malformed / NaN -> must NOT crash & must invalidate
+        ax._handle_msg({
+            "type": "channel_data", "channel": "l2Orderbook", "id": disp,
+            "contents": {
+                "bids": [["100.0", "0"], ["0", "5"], ["bad"], ["nan", "2"]],
+                "asks": [["100.1", "5"]],
+            },
+        }, recv_ns=2_000, recv_mono_ns=2_000)
+        self.assertFalse(ax.is_book_healthy("NVDA"))
+        self.assertEqual(ax_inval[-1], ("arcus", "NVDA", "zero_or_invalid_level"))
+
+        # Mixed zero-qty top + valid second level -> filters invalid level and installs clean BBO
+        ax._handle_msg({
+            "type": "channel_data", "channel": "l2Orderbook", "id": disp,
+            "contents": {
+                "bids": [["100.0", "0"], ["99.9", "5"]],
+                "asks": [["100.1", "4"]],
+            },
+        }, recv_ns=3_000, recv_mono_ns=3_000)
+        self.assertTrue(ax.is_book_healthy("NVDA"))
+        self.assertAlmostEqual(ax.books["NVDA"].bid, 99.9)
+        self.assertAlmostEqual(ax.books["NVDA"].bid_sz, 5.0)
+
+        # Disconnect clears book & emits ws_disconnected
+        ax.connected.clear()
+        ax._invalidate_all("ws_disconnected")
+        self.assertFalse(ax.is_book_healthy("NVDA"))
+        self.assertEqual(ax_inval[-1], ("arcus", None, "ws_disconnected"))
+
+    def test_book_invalidated_log_rate_limiting_preserves_persistence_reset(self) -> None:
+        rx_s, ax_s = _specs(("NVDA",))
+        rx, ax = FakeVenue("risex", rx_s), FakeVenue("arcus", ax_s)
+        t = [100_000_000_000]
+        events: list[tuple[str, dict]] = []
+        sink = SimpleNamespace(write=lambda ev, row: events.append((ev, row)), session_id="s-rl")
+        cfg = StrategyConfig(symbols=("NVDA",), book_invalidated_log_interval_s=5.0)
+        eng = UsOpenLiveEngine(cfg, rx, ax, telemetry=sink, clock_ns=lambda: t[0])
+
+        # 10 rapid identical invalidations within 0.9s -> only 1 telemetry event emitted, persistence reset every time
+        for i in range(10):
+            eng._state["NVDA"].persist_count = 3
+            eng.invalidate_book("arcus", "NVDA", "empty_side")
+            self.assertEqual(eng._state["NVDA"].persist_count, 0)
+            t[0] += 100_000_000  # +100ms
+
+        inv_evs = [p for ev, p in events if ev == "book_invalidated"]
+        self.assertEqual(len(inv_evs), 1)
+        self.assertEqual(inv_evs[0]["reason"], "empty_side")
+        self.assertNotIn("suppressed_count", inv_evs[0])
+
+        # Different reason emits immediately without waiting for empty_side window
+        eng.invalidate_book("arcus", None, "ws_disconnected")
+        inv_evs = [p for ev, p in events if ev == "book_invalidated"]
+        self.assertEqual(len(inv_evs), 2)
+        self.assertEqual(inv_evs[1]["reason"], "ws_disconnected")
+
+        # After 5s window elapses, next empty_side emits with suppressed_count == 9
+        t[0] += 5_000_000_000
+        eng.invalidate_book("arcus", "NVDA", "empty_side")
+        inv_evs = [p for ev, p in events if ev == "book_invalidated"]
+        self.assertEqual(len(inv_evs), 3)
+        self.assertEqual(inv_evs[2]["reason"], "empty_side")
+        self.assertEqual(inv_evs[2]["suppressed_count"], 9)
+
+    def test_risex_mixed_bad_delta_invalidates_atomically_without_refreshing_stale_book(self) -> None:
+        rx_s, _ = _specs(("NVDA",))
+        rx_inval: list[tuple[str, str | None, str]] = []
+        book_callbacks: list[BookTop] = []
+        rx = RiseXExecClient(
+            rx_s,
+            on_book=lambda bt: book_callbacks.append(bt),
+            on_book_invalidated=lambda v, s, r: rx_inval.append((v, s, r)),
+        )
+        rx.connected.set()
+        mid = rx_s["NVDA"].market_id
+
+        # 1. Clean initial snapshot
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "snapshot", "market_id": mid,
+            "data": {
+                "sequence": 10,
+                "bids": [{"price": "100.0", "quantity": "5"}],
+                "asks": [{"price": "100.1", "quantity": "5"}],
+            },
+        }, recv_ns=1_000, recv_mono_ns=1_000)
+        self.assertTrue(rx.is_book_healthy("NVDA"))
+        self.assertEqual(len(book_callbacks), 1)
+
+        # 2. Delta with ONE bad bid (non-numeric qty) + ONE valid ask:
+        #    MUST discard the entire frame, NOT refresh timestamp / publish callback, and invalidate symbol!
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "delta", "market_id": mid,
+            "data": {
+                "sequence": 11,
+                "bids": [{"price": "100.0", "quantity": "bad"}],
+                "asks": [{"price": "100.2", "quantity": "8"}],
+            },
+        }, recv_ns=2_000, recv_mono_ns=2_000)
+        self.assertFalse(rx.is_book_healthy("NVDA"))
+        self.assertNotIn("NVDA", rx.books)
+        self.assertEqual(len(book_callbacks), 1, "bad delta must never publish refreshed book")
+        self.assertEqual(rx_inval[-1], ("risex", "NVDA", "zero_or_invalid_level"))
+
+        # 3. Follow-up delta while waiting_snapshot must be ignored until a clean snapshot arrives
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "delta", "market_id": mid,
+            "data": {
+                "sequence": 12,
+                "bids": [{"price": "100.05", "quantity": "5"}],
+                "asks": [],
+            },
+        }, recv_ns=3_000, recv_mono_ns=3_000)
+        self.assertFalse(rx.is_book_healthy("NVDA"))
+        self.assertEqual(len(book_callbacks), 1)
+
+        # 4. Missing field (`quantity` omitted) or non-dict entry in snapshot also invalidates cleanly
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "snapshot", "market_id": mid,
+            "data": {
+                "sequence": 13,
+                "bids": [{"price": "100.0"}],
+                "asks": [{"price": "100.1", "quantity": "5"}],
+            },
+        }, recv_ns=4_000, recv_mono_ns=4_000)
+        self.assertFalse(rx.is_book_healthy("NVDA"))
+        self.assertEqual(rx_inval[-1], ("risex", "NVDA", "zero_or_invalid_level"))
+
+        # 5. Clean snapshot recovers book
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "snapshot", "market_id": mid,
+            "data": {
+                "sequence": 14,
+                "bids": [{"price": "100.0", "quantity": "4"}],
+                "asks": [{"price": "100.1", "quantity": "6"}],
+            },
+        }, recv_ns=5_000, recv_mono_ns=5_000)
+        self.assertTrue(rx.is_book_healthy("NVDA"))
+        self.assertEqual(len(book_callbacks), 2)
+        self.assertEqual(rx.books["NVDA"].local_ts_ns, 5_000)
+
+    def test_risex_missing_sequence_delta_on_sequenced_book_invalidates(self) -> None:
+        rx_s, _ = _specs(("NVDA",))
+        rx_inval: list[tuple[str, str | None, str]] = []
+        book_callbacks: list[BookTop] = []
+        rx = RiseXExecClient(
+            rx_s,
+            on_book=lambda bt: book_callbacks.append(bt),
+            on_book_invalidated=lambda v, s, r: rx_inval.append((v, s, r)),
+        )
+        rx.connected.set()
+        mid = rx_s["NVDA"].market_id
+
+        # 1. Sequenced snapshot establishes sequence tracking
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "snapshot", "market_id": mid,
+            "data": {
+                "sequence": 10,
+                "bids": [{"price": "100.0", "quantity": "5"}],
+                "asks": [{"price": "100.1", "quantity": "5"}],
+            },
+        }, recv_ns=1_000, recv_mono_ns=1_000)
+        self.assertTrue(rx.is_book_healthy("NVDA"))
+        self.assertEqual(len(book_callbacks), 1)
+
+        # 2. Valid contiguous delta seq=11 updates book
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "delta", "market_id": mid,
+            "data": {
+                "sequence": 11,
+                "bids": [{"price": "100.02", "quantity": "6"}],
+                "asks": [],
+            },
+        }, recv_ns=2_000, recv_mono_ns=2_000)
+        self.assertTrue(rx.is_book_healthy("NVDA"))
+        self.assertEqual(len(book_callbacks), 2)
+
+        # 3. Delta missing sequence on a sequenced book MUST invalidate instead of mutating silently
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "delta", "market_id": mid,
+            "data": {
+                "bids": [{"price": "105.0", "quantity": "10"}],
+                "asks": [],
+            },
+        }, recv_ns=3_000, recv_mono_ns=3_000)
+        self.assertFalse(rx.is_book_healthy("NVDA"))
+        self.assertNotIn("NVDA", rx.books)
+        self.assertEqual(rx_inval[-1], ("risex", "NVDA", "missing_sequence"))
+        self.assertEqual(len(book_callbacks), 2)
+
+        # 4. Subsequent sequenced snapshot cleanly restores book
+        rx._handle_ws_msg({
+            "channel": "orderbook", "type": "snapshot", "market_id": mid,
+            "data": {
+                "sequence": 20,
+                "bids": [{"price": "100.0", "quantity": "4"}],
+                "asks": [{"price": "100.1", "quantity": "4"}],
+            },
+        }, recv_ns=4_000, recv_mono_ns=4_000)
+        self.assertTrue(rx.is_book_healthy("NVDA"))
+        self.assertEqual(len(book_callbacks), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

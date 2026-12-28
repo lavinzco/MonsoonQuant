@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -468,8 +469,31 @@ class ArcusClient:
             if not bids or not asks:
                 self._invalidate_symbol(sym, "empty_side")
                 return
-            bids_l2 = tuple((float(b[0]), float(b[1])) for b in bids[:10])
-            asks_l2 = tuple((float(a[0]), float(a[1])) for a in asks[:10])
+            parsed_bids: list[tuple[float, float]] = []
+            parsed_asks: list[tuple[float, float]] = []
+            had_bad_level = False
+            for raw_side, target in ((bids, parsed_bids), (asks, parsed_asks)):
+                for lvl in raw_side:
+                    if not isinstance(lvl, (list, tuple)) or len(lvl) < 2:
+                        had_bad_level = True
+                        continue
+                    try:
+                        px, qty = float(lvl[0]), float(lvl[1])
+                    except (TypeError, ValueError):
+                        had_bad_level = True
+                        continue
+                    if not (math.isfinite(px) and math.isfinite(qty)) or px <= 0.0 or qty <= 0.0:
+                        had_bad_level = True
+                        continue
+                    target.append((px, qty))
+            if not parsed_bids or not parsed_asks:
+                reason = "zero_or_invalid_level" if had_bad_level else "empty_side"
+                self._invalidate_symbol(sym, reason)
+                return
+            parsed_bids.sort(key=lambda x: x[0], reverse=True)
+            parsed_asks.sort(key=lambda x: x[0])
+            bids_l2 = tuple(parsed_bids[:10])
+            asks_l2 = tuple(parsed_asks[:10])
             bid_p, bid_q = bids_l2[0]
             ask_p, ask_q = asks_l2[0]
             exch_ts_ns = _to_ns(contents.get("timestamp"))

@@ -1,7 +1,7 @@
 use crate::execution::{normalize_symbol, VenueExecutor};
 use crate::types::{
-    CancelAck, CancelRequest, OrderAck, OrderQuery, OrderRequest, OrderStatus, OrderType, Side,
-    Venue, VenueSnapshot,
+    CancelAck, CancelRequest, FeeStatus, OrderAck, OrderQuery, OrderRequest, OrderStatus,
+    OrderType, Side, Venue, VenueSnapshot,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
@@ -190,6 +190,7 @@ impl EntropyExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::Missing,
                 reason: Some(if top_status.is_empty() {
                     format!("unexpected_order_status: {val}")
                 } else {
@@ -261,6 +262,7 @@ impl EntropyExecutor {
             filled_qty,
             avg_fill_px,
             fee_usd: 0.0,
+            fee_status: if filled_qty > 1e-12 { FeeStatus::Missing } else { FeeStatus::ConfirmedZero },
             reason,
             ts_ms: now_ms,
         }
@@ -492,6 +494,7 @@ impl VenueExecutor for EntropyExecutor {
                     filled_qty: 0.0,
                     avg_fill_px: 0.0,
                     fee_usd: 0.0,
+                    fee_status: FeeStatus::Missing,
                     reason: Some(format!("transport_error: {e}")),
                     ts_ms: now_ms,
                 });
@@ -563,6 +566,7 @@ impl VenueExecutor for EntropyExecutor {
             filled_qty,
             avg_fill_px: avg_px,
             fee_usd: 0.0,
+            fee_status: if filled_qty > 1e-12 { FeeStatus::Missing } else { FeeStatus::ConfirmedZero },
             reason,
             ts_ms: now_ms,
         })
@@ -613,6 +617,7 @@ impl VenueExecutor for EntropyExecutor {
             cum_filled_qty: None,
             avg_fill_px: None,
             cum_fee_usd: None,
+            fee_status: FeeStatus::Missing,
             reason: if confirmed {
                 None
             } else {
@@ -646,6 +651,7 @@ impl VenueExecutor for EntropyExecutor {
                 filled_qty: 0.0,
                 avg_fill_px: 0.0,
                 fee_usd: 0.0,
+                fee_status: FeeStatus::Missing,
                 reason: Some(format!("invalid_hl_oid: {}", req.exchange_order_id)),
                 ts_ms: now_ms,
             });
@@ -664,6 +670,7 @@ impl VenueExecutor for EntropyExecutor {
                     filled_qty: 0.0,
                     avg_fill_px: 0.0,
                     fee_usd: 0.0,
+                    fee_status: FeeStatus::Missing,
                     reason: Some(format!("hl_order_query_error: {e}")),
                     ts_ms: now_ms,
                 });

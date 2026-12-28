@@ -25,6 +25,7 @@ pub enum PauseReason {
     OrphanRecoveredOrder(String),
     PendingOrderUnconfirmed(String),
     PairReconcileRequired(String),
+    UntrustedValuation { venue: Venue, symbol: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +190,23 @@ impl RiskManager {
         Ok(None)
     }
 
+    pub fn check_determinable_equity(
+        &mut self,
+        now_secs: i64,
+        equity_usd: f64,
+        label: &str,
+    ) -> Result<Option<String>> {
+        if let Some(reason) = self
+            .stop_loss
+            .check_determinable_drawdown(now_secs, equity_usd, label)?
+        {
+            self.halted = true;
+            self.halt_reason = Some(reason.clone());
+            return Ok(Some(reason));
+        }
+        Ok(None)
+    }
+
     pub fn add_pause_reason(&mut self, reason: PauseReason) {
         self.pause_reasons.insert(reason);
     }
@@ -224,6 +242,34 @@ impl RiskManager {
                     | PauseReason::AccountUntrackedOpenOrder { .. }
             )
         })
+    }
+
+    /// Returns true if `venue` currently has any unresolved account-level discrepancy
+    /// (failed snapshot, position mismatch, or untracked open order).
+    /// Used to block risk-increasing actions targeting that venue while preserving safe cancels and reduce-only closes.
+    pub fn is_venue_account_unreconciled(&self, venue: Venue) -> bool {
+        self.pause_reasons.iter().any(|r| match r {
+            PauseReason::AccountSnapshotFailed(v)
+            | PauseReason::AccountPositionMismatch { venue: v, .. }
+            | PauseReason::AccountUntrackedOpenOrder { venue: v, .. } => *v == venue,
+            _ => false,
+        })
+    }
+
+    /// Replaces the set of active `UntrustedValuation` pause reasons without touching other pause reasons.
+    pub fn set_untrusted_valuations(&mut self, active: HashSet<(Venue, String)>) {
+        self.pause_reasons
+            .retain(|r| !matches!(r, PauseReason::UntrustedValuation { .. }));
+        for (venue, symbol) in active {
+            self.pause_reasons
+                .insert(PauseReason::UntrustedValuation { venue, symbol });
+        }
+    }
+
+    pub fn has_untrusted_valuations(&self) -> bool {
+        self.pause_reasons
+            .iter()
+            .any(|r| matches!(r, PauseReason::UntrustedValuation { .. }))
     }
 
     pub fn new_opens_allowed(&self) -> bool {
