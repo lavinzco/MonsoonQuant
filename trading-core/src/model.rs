@@ -1,0 +1,1338 @@
+//! Unified domain model: fixed-point order model, strict terminal state machine,
+//! explicit 3-state `FeeStatus`, unified events, persistent strategy intents, and gateway/module traits.
+
+use crate::fixed::{Bps, Fee, Price, Qty, Rate, SignedQty, Usd};
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use std::fmt;
+use thiserror::Error;
+
+/// Maximum top-of-book levels kept inline on the stack (zero heap allocation in hot path).
+pub const INLINE_BOOK_LEVELS: usize = 5;
+
+/// Supported venues (plus deterministic simulation venues).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Venue {
+    Bulk,
+    Lighter,
+    EntropyHl,
+    Ondo,
+    Arcus,
+    Risex,
+}
+
+impl Venue {
+    pub const ALL: [Venue; 6] = [
+        Venue::Bulk,
+        Venue::Lighter,
+        Venue::EntropyHl,
+        Venue::Ondo,
+        Venue::Arcus,
+        Venue::Risex,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Venue::Bulk => "bulk",
+            Venue::Lighter => "lighter",
+            Venue::EntropyHl => "entropy_hl",
+            Venue::Ondo => "ondo",
+            Venue::Arcus => "arcus",
+            Venue::Risex => "risex",
+        }
+    }
+
+    #[inline]
+    pub const fn idx(self) -> usize {
+        match self {
+            Venue::Bulk => 0,
+            Venue::Lighter => 1,
+            Venue::EntropyHl => 2,
+            Venue::Ondo => 3,
+            Venue::Arcus => 4,
+            Venue::Risex => 5,
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bulk" => Some(Venue::Bulk),
+            "lighter" => Some(Venue::Lighter),
+            "entropy_hl" | "entropy" | "io" => Some(Venue::EntropyHl),
+            "ondo" | "ondo_perps" | "ondoperps" => Some(Venue::Ondo),
+            "arcus" => Some(Venue::Arcus),
+            "risex" | "rise" => Some(Venue::Risex),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Venue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetCategory {
+    Crypto,
+    Rwa,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+impl Side {
+    #[inline]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Side::Buy => Side::Sell,
+            Side::Sell => Side::Buy,
+        }
+    }
+
+    #[inline]
+    pub const fn sign(self) -> i64 {
+        match self {
+            Side::Buy => 1,
+            Side::Sell => -1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum OrderType {
+    /// Post-Only Add-Liquidity-Only Maker order.
+    Alo,
+    /// Immediate-Or-Cancel Taker order.
+    Ioc,
+    /// Good-Til-Cancelled limit order.
+    Gtc,
+}
+
+/// Functional role of an order within a strategy/execution lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderRole {
+    EntryMaker,
+    EntryTaker,
+    HedgeTaker,
+    CloseMaker,
+    CloseTaker,
+    ReduceOnly,
+}
+
+impl OrderRole {
+    /// Roles that MUST ALWAYS enforce `reduce_only == true`.
+    #[inline]
+    pub const fn requires_reduce_only(self) -> bool {
+        matches!(
+            self,
+            OrderRole::CloseMaker | OrderRole::CloseTaker | OrderRole::ReduceOnly
+        )
+    }
+
+    /// True if the order can add new directional/notional risk.
+    #[inline]
+    pub const fn is_risk_increasing(self) -> bool {
+        matches!(self, OrderRole::EntryMaker | OrderRole::EntryTaker)
+    }
+
+    #[inline]
+    pub const fn is_maker(self) -> bool {
+        matches!(self, OrderRole::EntryMaker | OrderRole::CloseMaker)
+    }
+}
+
+/// Explicit three-state fee status propagated end-to-end across OMS, EMS, and Ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "fee_raw", rename_all = "snake_case")]
+pub enum FeeStatus {
+    /// Fee has not yet been reported by the exchange or backfill.
+    Missing,
+    /// Fee was explicitly confirmed to be zero (e.g. 0-fee venue or confirmed zero in fill).
+    ConfirmedZero,
+    /// Fee was explicitly reported with a fixed-point USD amount (positive = paid, negative = rebate).
+    Reported(Fee),
+}
+
+impl FeeStatus {
+    #[inline]
+    pub const fn fee_usd_or_zero(self) -> Fee {
+        match self {
+            FeeStatus::Missing | FeeStatus::ConfirmedZero => Usd::ZERO,
+            FeeStatus::Reported(v) => v,
+        }
+    }
+
+    #[inline]
+    pub const fn is_known(self) -> bool {
+        !matches!(self, FeeStatus::Missing)
+    }
+
+    /// Merge an incoming cumulative fee status with an existing cumulative fee status.
+    ///
+    /// Returns `(merged_status, delta_fee_to_book, conflict_detected)`.
+    /// CRITICAL: Even when a conflict is detected (e.g., fee regression or `ConfirmedZero` vs non-zero),
+    /// callers MUST NOT swallow new fill quantities or skip hedge/risk handling!
+    pub fn merge_cumulative(self, incoming: FeeStatus) -> (FeeStatus, Fee, bool) {
+        match (self, incoming) {
+            // Nothing new reported: keep existing without conflict.
+            (cur, FeeStatus::Missing) => (cur, Usd::ZERO, false),
+            // Transition from Missing -> known
+            (FeeStatus::Missing, FeeStatus::ConfirmedZero) => {
+                (FeeStatus::ConfirmedZero, Usd::ZERO, false)
+            }
+            (FeeStatus::Missing, FeeStatus::Reported(v)) => {
+                if v.is_zero() {
+                    (FeeStatus::ConfirmedZero, Usd::ZERO, false)
+                } else {
+                    (FeeStatus::Reported(v), v, false)
+                }
+            }
+            // ConfirmedZero receiving another ConfirmedZero or Reported(0)
+            (FeeStatus::ConfirmedZero, FeeStatus::ConfirmedZero) => {
+                (FeeStatus::ConfirmedZero, Usd::ZERO, false)
+            }
+            (FeeStatus::ConfirmedZero, FeeStatus::Reported(v)) => {
+                if v.is_zero() {
+                    (FeeStatus::ConfirmedZero, Usd::ZERO, false)
+                } else {
+                    // Conflict: previously confirmed zero, now non-zero reported.
+                    // Accept updated fee for safety (do not understate cost), but flag conflict!
+                    (FeeStatus::Reported(v), v, true)
+                }
+            }
+            // Reported(old) receiving ConfirmedZero -> regression/conflict! Keep old fee.
+            (FeeStatus::Reported(old), FeeStatus::ConfirmedZero) => {
+                if old.is_zero() {
+                    (FeeStatus::ConfirmedZero, Usd::ZERO, false)
+                } else {
+                    (FeeStatus::Reported(old), Usd::ZERO, true)
+                }
+            }
+            // Reported(old) receiving Reported(new)
+            (FeeStatus::Reported(old), FeeStatus::Reported(new)) => {
+                if new == old {
+                    (FeeStatus::Reported(old), Usd::ZERO, false)
+                } else if new > old {
+                    // Monotonic cumulative fee increase across partial fills
+                    (FeeStatus::Reported(new), new - old, false)
+                } else {
+                    // Fee regression (new < old): keep high-water mark, book 0 delta, flag conflict!
+                    (FeeStatus::Reported(old), Usd::ZERO, true)
+                }
+            }
+        }
+    }
+}
+
+/// Strict order lifecycle state machine.
+///
+/// Only the explicit whitelist `{Filled, Cancelled, Rejected, Expired}` is terminal.
+/// Non-terminal states (`PendingSubmit`, `Submitted`, `Resting`, `PartiallyFilled`,
+/// `PendingCancel`, `Unknown`) MUST NEVER be treated as cancelled or removed from active tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderStatus {
+    /// Persisted locally before sending to gateway (crash-safe pre-submit).
+    PendingSubmit,
+    /// Sent to gateway; awaiting resting/fill/terminal acknowledgement.
+    Submitted,
+    /// Confirmed live on the exchange orderbook with zero fills so far.
+    Resting,
+    /// Confirmed live with `0 < cum_filled_qty < qty`.
+    PartiallyFilled,
+    /// Cancel was requested/accepted by exchange as pending (NON-TERMINAL!).
+    PendingCancel,
+    /// RPC timeout / error / unconfirmed status; fate must be reconciled before assuming dead.
+    Unknown,
+    /// Strictly terminal: completely filled.
+    Filled,
+    /// Strictly terminal: confirmed cancelled by exchange (may have partial fills).
+    Cancelled,
+    /// Strictly terminal: explicitly rejected by exchange (0 fill).
+    Rejected,
+    /// Strictly terminal: expired (e.g., IOC unfilled remainder or post-only reject/expire).
+    Expired,
+}
+
+impl OrderStatus {
+    /// Strict terminal whitelist. `PendingCancel` and `Unknown` are NEVER terminal.
+    #[inline]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            OrderStatus::Filled
+                | OrderStatus::Cancelled
+                | OrderStatus::Rejected
+                | OrderStatus::Expired
+        )
+    }
+
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        !self.is_terminal()
+    }
+
+    #[inline]
+    pub const fn is_uncertain(self) -> bool {
+        matches!(
+            self,
+            OrderStatus::PendingSubmit | OrderStatus::Submitted | OrderStatus::Unknown
+        )
+    }
+}
+
+/// Anomalies intercepted by the order state machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OrderUpdateAnomaly {
+    InvalidExecutionPrice,
+    /// Reported cumulative filled quantity was strictly less than previously confirmed quantity.
+    FillQtyRegression {
+        prev: Qty,
+        reported: Qty,
+    },
+    /// Reported cumulative filled quantity exceeded the order's original quantity.
+    Overfill {
+        order_qty: Qty,
+        reported: Qty,
+    },
+    /// Reported exchange_order_id conflicted with an already-bound real exchange_order_id.
+    OrderIdMismatch {
+        expected: String,
+        reported: String,
+    },
+    /// Reported `Filled` status while cumulative filled quantity is zero.
+    ZeroQtyFilled,
+    /// Out-of-order transition attempting to move a terminal order back to a non-terminal or conflicting terminal state.
+    TerminalRollback {
+        current: OrderStatus,
+        reported: OrderStatus,
+    },
+    /// Cumulative fee status regressed or contradicted an earlier confirmed status.
+    FeeConflict {
+        prev: FeeStatus,
+        reported: FeeStatus,
+    },
+}
+
+impl OrderUpdateAnomaly {
+    /// Hard anomalies block automated hedging and require immediate reconciliation.
+    /// `FeeConflict` alone must NOT swallow confirmed incremental fills or block risk hedging.
+    #[inline]
+    pub const fn is_hard_reconcile_blocker(&self) -> bool {
+        !matches!(self, OrderUpdateAnomaly::FeeConflict { .. })
+    }
+}
+
+/// Unified order report ingested from Place ACK, Cancel ACK, `query_order`, or WS push.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderReport {
+    pub venue: Venue,
+    pub client_order_id: String,
+    pub exchange_order_id: Option<String>,
+    pub status: OrderStatus,
+    pub cum_filled_qty: Qty,
+    pub avg_fill_px: Price,
+    pub fee_status: FeeStatus,
+    pub ts_ms: i64,
+    pub reason: Option<String>,
+}
+
+/// Outcome of applying an `OrderReport` to a `TrackedOrder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderApplyOutcome {
+    /// Positive newly discovered filled quantity (`>= 0`).
+    pub delta_fill_qty: Qty,
+    /// Derived incremental execution price for `delta_fill_qty`.
+    pub delta_fill_px: Price,
+    /// Incremental fee to book into ledger (exact delta).
+    pub delta_fee: Fee,
+    /// True if order transitioned into a confirmed terminal state on this update.
+    pub newly_terminal: bool,
+    /// True if order remains active (non-terminal OR anomaly prevented closing).
+    pub still_active: bool,
+    /// Any anomalies intercepted (if non-empty, caller MUST raise a reconcile lock).
+    pub anomalies: SmallVec<[OrderUpdateAnomaly; 2]>,
+}
+
+/// Canonical single-writer tracked order record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedOrder {
+    /// Venue trade IDs are observations of cumulative order progress, not extra ledger lots.
+    #[serde(default)]
+    pub trade_observations: Vec<FillRecord>,
+    #[serde(default)]
+    pub last_execution: Option<FillRecord>,
+    pub client_order_id: String,
+    /// `None` if pre-submit or receiptless RPC failure; may start with `"cid:"` for receiptless venue tx.
+    pub exchange_order_id: Option<String>,
+    pub pair_id: String,
+    pub venue: Venue,
+    pub symbol: String,
+    pub side: Side,
+    pub order_type: OrderType,
+    pub role: OrderRole,
+    pub reduce_only: bool,
+    pub price: Price,
+    pub qty: Qty,
+    pub status: OrderStatus,
+    pub cum_filled_qty: Qty,
+    pub cum_filled_notional: Usd,
+    pub hedged_qty: Qty,
+    pub fee_status: FeeStatus,
+    /// Cumulative filled quantity explicitly covered by a known fee status (`ConfirmedZero` / `Reported`).
+    #[serde(default)]
+    pub fee_covered_qty: Qty,
+    /// True ONLY when terminal AND `fee_status.is_known()` AND `fee_covered_qty >= cum_filled_qty`.
+    pub fee_complete: bool,
+    /// Pair exit generation at order creation (isolates old CIDs from re-opened pairs).
+    #[serde(default)]
+    pub order_epoch: u64,
+    /// True once a pair-level close/exit intent cancelled or superseded this order; any late fill MUST ONLY reduce risk!
+    #[serde(default)]
+    pub cancelled_for_exit: bool,
+    pub cancel_requested: bool,
+    /// Consecutive clean dual-source verification rounds after `not_found` (reset to 0 on ANY live evidence!).
+    pub cancel_not_found_clean_rounds: u8,
+    pub cancel_attempts: u32,
+    pub cancel_backoff_until_ms: i64,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+impl TrackedOrder {
+    /// Construct a new pre-submit order enforcing role/reduce_only invariants.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_pending(
+        client_order_id: String,
+        pair_id: String,
+        venue: Venue,
+        symbol: String,
+        side: Side,
+        order_type: OrderType,
+        role: OrderRole,
+        reduce_only: bool,
+        price: Price,
+        qty: Qty,
+        now_ms: i64,
+    ) -> Result<Self, CoreError> {
+        if role.requires_reduce_only() && !reduce_only {
+            return Err(CoreError::InvariantViolation(format!(
+                "order role {role:?} requires reduce_only=true"
+            )));
+        }
+        if qty.is_zero() {
+            return Err(CoreError::InvariantViolation(
+                "order qty must be strictly positive".into(),
+            ));
+        }
+        if !price.is_positive()
+            || client_order_id.trim().is_empty()
+            || pair_id.trim().is_empty()
+            || symbol.trim().is_empty()
+            || role.requires_reduce_only() != reduce_only
+        {
+            return Err(CoreError::InvariantViolation(
+                "invalid order identity, limit or role".into(),
+            ));
+        }
+        Ok(Self {
+            last_execution: None,
+            trade_observations: Vec::new(),
+            client_order_id,
+            exchange_order_id: None,
+            pair_id,
+            venue,
+            symbol,
+            side,
+            order_type,
+            role,
+            reduce_only,
+            price,
+            qty,
+            status: OrderStatus::PendingSubmit,
+            cum_filled_qty: Qty::ZERO,
+            cum_filled_notional: Usd::ZERO,
+            hedged_qty: Qty::ZERO,
+            fee_status: FeeStatus::Missing,
+            fee_covered_qty: Qty::ZERO,
+            fee_complete: false,
+            order_epoch: 0,
+            cancelled_for_exit: false,
+            cancel_requested: false,
+            cancel_not_found_clean_rounds: 0,
+            cancel_attempts: 0,
+            cancel_backoff_until_ms: 0,
+            created_ms: now_ms,
+            updated_ms: now_ms,
+        })
+    }
+
+    #[inline]
+    pub const fn remaining_qty(&self) -> Qty {
+        self.qty.saturating_sub(self.cum_filled_qty)
+    }
+
+    #[inline]
+    pub const fn unhedged_filled_qty(&self) -> Qty {
+        self.cum_filled_qty.saturating_sub(self.hedged_qty)
+    }
+
+    #[inline]
+    pub fn is_receiptless(&self) -> bool {
+        match &self.exchange_order_id {
+            None => true,
+            Some(id) => id.trim().is_empty() || id.starts_with("cid:"),
+        }
+    }
+
+    /// Unified strict state-machine transition for Place ACK, Cancel ACK, Poll, and WS updates.
+    pub fn apply_report(&mut self, report: &OrderReport) -> OrderApplyOutcome {
+        let mut anomalies: SmallVec<[OrderUpdateAnomaly; 2]> = SmallVec::new();
+        let was_terminal = self.status.is_terminal();
+
+        // 0. Identity check: if already bound to a real non-cid OID, reject conflicting real OID!
+        if let Some(ref incoming_oid) = report.exchange_order_id {
+            if !incoming_oid.trim().is_empty() && !incoming_oid.starts_with("cid:") {
+                if let Some(ref existing_oid) = self.exchange_order_id {
+                    if !existing_oid.trim().is_empty()
+                        && !existing_oid.starts_with("cid:")
+                        && existing_oid != incoming_oid
+                    {
+                        anomalies.push(OrderUpdateAnomaly::OrderIdMismatch {
+                            expected: existing_oid.clone(),
+                            reported: incoming_oid.clone(),
+                        });
+                        return OrderApplyOutcome {
+                            delta_fill_qty: Qty::ZERO,
+                            delta_fill_px: self.price,
+                            delta_fee: Usd::ZERO,
+                            newly_terminal: false,
+                            still_active: self.status.is_active(),
+                            anomalies,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Bind real exchange_order_id when discovered (upgrade from None or cid:).
+        if let Some(ref oid) = report.exchange_order_id {
+            if !oid.trim().is_empty() {
+                let should_upgrade = match &self.exchange_order_id {
+                    None => true,
+                    Some(cur) => {
+                        cur.trim().is_empty()
+                            || (cur.starts_with("cid:") && !oid.starts_with("cid:"))
+                    }
+                };
+                if should_upgrade {
+                    self.exchange_order_id = Some(oid.clone());
+                }
+            }
+        }
+
+        // 1. Check fill quantity bounds & monotonicity (never accept regressing or overfilling reports).
+        let mut delta_fill_qty = Qty::ZERO;
+        let mut delta_fill_px = self.price;
+        let mut fill_invalid = false;
+
+        if report.cum_filled_qty > self.qty {
+            fill_invalid = true;
+            anomalies.push(OrderUpdateAnomaly::Overfill {
+                order_qty: self.qty,
+                reported: report.cum_filled_qty,
+            });
+        } else if report.cum_filled_qty < self.cum_filled_qty {
+            fill_invalid = true;
+            anomalies.push(OrderUpdateAnomaly::FillQtyRegression {
+                prev: self.cum_filled_qty,
+                reported: report.cum_filled_qty,
+            });
+        } else if report.cum_filled_qty > self.cum_filled_qty {
+            if !report.avg_fill_px.is_positive()
+                || report.avg_fill_px.mul_qty(report.cum_filled_qty) <= self.cum_filled_notional
+            {
+                anomalies.push(OrderUpdateAnomaly::InvalidExecutionPrice);
+                return OrderApplyOutcome {
+                    delta_fill_qty: Qty::ZERO,
+                    delta_fill_px: self.price,
+                    delta_fee: Usd::ZERO,
+                    newly_terminal: false,
+                    still_active: self.status.is_active(),
+                    anomalies,
+                };
+            }
+            delta_fill_qty = report.cum_filled_qty.saturating_sub(self.cum_filled_qty);
+            let effective_avg_px = if report.avg_fill_px.is_positive() {
+                report.avg_fill_px
+            } else {
+                self.price
+            };
+            let new_cum_notional = effective_avg_px.mul_qty(report.cum_filled_qty);
+            let delta_notional = new_cum_notional.saturating_sub(self.cum_filled_notional);
+            delta_fill_px = if delta_notional.is_positive() {
+                delta_notional
+                    .div_qty_to_price(delta_fill_qty)
+                    .unwrap_or(effective_avg_px)
+            } else {
+                effective_avg_px
+            };
+            self.cum_filled_qty = report.cum_filled_qty;
+            self.cum_filled_notional = new_cum_notional;
+            // Live fill evidence immediately resets not_found clean rounds!
+            self.cancel_not_found_clean_rounds = 0;
+        }
+
+        // 2. Merge fee status (CRITICAL: fee conflict MUST NOT swallow delta_fill_qty!).
+        // Only apply fee updates if fill itself was not rejected as invalid/overfill.
+        let mut delta_fee = Usd::ZERO;
+        if !fill_invalid {
+            let prev_fee = self.fee_status;
+            // A second source covering exactly the same executions is not
+            // an incremental bill. Keep the confirmed amount until reconciled.
+            let (merged_fee, df, fee_conflict) = if self.fee_covered_qty == self.cum_filled_qty
+                && prev_fee.is_known()
+                && report.fee_status.is_known()
+                && prev_fee.fee_usd_or_zero() != report.fee_status.fee_usd_or_zero()
+            {
+                (prev_fee, Usd::ZERO, true)
+            } else if self.fee_covered_qty < self.cum_filled_qty
+                && prev_fee == FeeStatus::ConfirmedZero
+            {
+                FeeStatus::Missing.merge_cumulative(report.fee_status)
+            } else {
+                prev_fee.merge_cumulative(report.fee_status)
+            };
+            self.fee_status = merged_fee;
+            delta_fee = df;
+            if report.fee_status.is_known() && !fee_conflict {
+                self.fee_covered_qty = self.fee_covered_qty.max(self.cum_filled_qty);
+            }
+            if fee_conflict {
+                anomalies.push(OrderUpdateAnomaly::FeeConflict {
+                    prev: prev_fee,
+                    reported: report.fee_status,
+                });
+            }
+        }
+
+        // 3. Intercept zero-qty Filled anomaly (NEVER drop live order!).
+        let zero_qty_filled = report.status == OrderStatus::Filled && self.cum_filled_qty.is_zero();
+        if zero_qty_filled {
+            anomalies.push(OrderUpdateAnomaly::ZeroQtyFilled);
+        }
+
+        // 4. Intercept terminal rollback / conflicting terminal status.
+        let terminal_rollback = if was_terminal {
+            report.status != self.status
+        } else {
+            false
+        };
+        if terminal_rollback {
+            anomalies.push(OrderUpdateAnomaly::TerminalRollback {
+                current: self.status,
+                reported: report.status,
+            });
+        }
+
+        // 5. Reset not_found clean counter on ANY live-order evidence.
+        if matches!(
+            report.status,
+            OrderStatus::Resting | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel
+        ) {
+            self.cancel_not_found_clean_rounds = 0;
+        }
+
+        // 6. Advance order status ONLY if safe (block closing on fill regression/overfill or zero-qty Filled).
+        if !was_terminal && !fill_invalid && !zero_qty_filled {
+            let allow_status_transition = match (self.status, report.status) {
+                (OrderStatus::PendingCancel, OrderStatus::Submitted) => false,
+                (_, OrderStatus::PendingSubmit) => false,
+                _ => true,
+            };
+            if allow_status_transition {
+                self.status = report.status;
+            }
+        }
+
+        // Fee is complete ONLY when terminal AND fee is known AND full filled qty is fee-covered!
+        self.fee_complete = self.status.is_terminal()
+            && self.fee_status.is_known()
+            && self.fee_covered_qty >= self.cum_filled_qty;
+
+        if report.ts_ms > self.updated_ms {
+            self.updated_ms = report.ts_ms;
+        }
+
+        let newly_terminal = !was_terminal && self.status.is_terminal();
+        let still_active = self.status.is_active();
+
+        OrderApplyOutcome {
+            delta_fill_qty,
+            delta_fill_px,
+            delta_fee,
+            newly_terminal,
+            still_active,
+            anomalies,
+        }
+    }
+}
+
+/// Top-of-book L2 level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookLevel {
+    pub price: Price,
+    pub qty: Qty,
+}
+
+/// Fixed-point L2 book snapshot with inline stack-allocated levels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookSnapshot {
+    pub venue: Venue,
+    pub symbol: String,
+    pub bids: SmallVec<[BookLevel; INLINE_BOOK_LEVELS]>,
+    pub asks: SmallVec<[BookLevel; INLINE_BOOK_LEVELS]>,
+    pub recv_ms: i64,
+    pub seq: u64,
+}
+
+impl BookSnapshot {
+    #[inline]
+    pub fn best_bid(&self) -> Option<Price> {
+        self.bids
+            .first()
+            .filter(|l| l.qty.is_positive())
+            .map(|l| l.price)
+            .filter(|p| p.is_positive())
+    }
+
+    #[inline]
+    pub fn best_ask(&self) -> Option<Price> {
+        self.asks
+            .first()
+            .filter(|l| l.qty.is_positive())
+            .map(|l| l.price)
+            .filter(|p| p.is_positive())
+    }
+
+    #[inline]
+    pub fn mid(&self) -> Option<Price> {
+        let bid = self.best_bid()?;
+        let ask = self.best_ask()?;
+        if ask < bid {
+            return None;
+        }
+        Some(Price::midpoint(bid, ask))
+    }
+
+    #[inline]
+    pub fn spread_bps(&self) -> Option<Bps> {
+        let bid = self.best_bid()?;
+        let ask = self.best_ask()?;
+        let mid = self.mid()?;
+        let diff = ask.bps_diff_from(bid)?;
+        // exact spread vs mid
+        let _ = mid;
+        Some(diff)
+    }
+
+    /// Top-5 USD liquidity sum on the bid or ask side (capped strictly to `INLINE_BOOK_LEVELS`).
+    pub fn side_depth_usd(&self, side: Side) -> Usd {
+        let levels = match side {
+            Side::Buy => &self.asks,
+            Side::Sell => &self.bids,
+        };
+        let mut total = Usd::ZERO;
+        for lvl in levels.iter().take(INLINE_BOOK_LEVELS) {
+            total += lvl.price.mul_qty(lvl.qty);
+        }
+        total
+    }
+
+    /// Estimate VWAP price for taking `qty` on the given `side` (`Buy` walks asks, `Sell` walks bids).
+    pub fn vwap_for_qty(&self, side: Side, qty: Qty) -> Option<Price> {
+        if qty.is_zero() {
+            return None;
+        }
+        let levels = match side {
+            Side::Buy => &self.asks,
+            Side::Sell => &self.bids,
+        };
+        let mut remaining = qty;
+        let mut notional = Usd::ZERO;
+        for lvl in levels {
+            let take = remaining.min(lvl.qty);
+            notional += lvl.price.mul_qty(take);
+            remaining = remaining.saturating_sub(take);
+            if remaining.is_zero() {
+                break;
+            }
+        }
+        if !remaining.is_zero() {
+            return None;
+        }
+        notional.div_qty_to_price(qty)
+    }
+}
+
+/// Funding rate, mark/index price, and contract metadata snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingSnapshot {
+    pub venue: Venue,
+    pub symbol: String,
+    pub category: AssetCategory,
+    pub rate_1h: Rate,
+    pub mark_px: Price,
+    pub index_px: Price,
+    pub tick_size: Price,
+    pub step_size: Qty,
+    pub min_qty: Qty,
+    pub min_notional: Usd,
+    pub recv_ms: i64,
+    pub seq: u64,
+}
+
+/// Individual trade fill record for Ledger deduplication & FIFO PnL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillRecord {
+    pub venue: Venue,
+    pub fill_id: String,
+    pub client_order_id: Option<String>,
+    pub exchange_order_id: Option<String>,
+    pub pair_id: Option<String>,
+    pub symbol: String,
+    pub side: Side,
+    pub qty: Qty,
+    pub price: Price,
+    pub fee_status: FeeStatus,
+    /// Exchange settlement / execution timestamp.
+    pub settle_ts_ms: i64,
+    /// Local ingestion / backfill timestamp (strictly separated from `settle_ts_ms`).
+    pub backfill_ts_ms: i64,
+}
+
+pub(crate) fn normalize_id(id: &mut Option<String>) {
+    if id.as_ref().is_some_and(|x| x.trim().is_empty()) {
+        *id = None;
+    }
+}
+impl FillRecord {
+    pub(crate) fn normalize_ids(&mut self) {
+        normalize_id(&mut self.client_order_id);
+        normalize_id(&mut self.exchange_order_id);
+        normalize_id(&mut self.pair_id);
+    }
+}
+impl TrackedOrder {
+    pub(crate) fn normalize_ids(&mut self) -> Result<(), CoreError> {
+        if self.client_order_id.trim().is_empty() {
+            return Err(CoreError::InvariantViolation("blank order CID".into()));
+        }
+        normalize_id(&mut self.exchange_order_id);
+        for f in self
+            .trade_observations
+            .iter_mut()
+            .chain(self.last_execution.iter_mut())
+        {
+            f.normalize_ids();
+        }
+        Ok(())
+    }
+}
+/// Paginated fills response from `VenueGateway::fetch_fills_page`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillPage {
+    /// Explicit continuation proof. Even terminal pages carry a durable resume token.
+    pub has_more: bool,
+    pub fills: Vec<FillRecord>,
+    pub next_cursor: Option<String>,
+    /// True if exchange omitted required fields or returned a truncated/malformed record.
+    pub has_missing_fields: bool,
+}
+
+impl FillPage {
+    #[inline]
+    pub fn has_more(&self) -> bool {
+        self.has_more
+    }
+}
+
+/// Funding settlement event for exact deduplicated cashflow accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingSettlement {
+    pub venue: Venue,
+    pub settlement_id: String,
+    pub pair_id: Option<String>,
+    pub symbol: String,
+    pub amount_usd: Usd,
+    pub settle_ts_ms: i64,
+}
+
+/// Unified event stream entering the single-writer core.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoreEvent {
+    Book(BookSnapshot),
+    Funding(FundingSnapshot),
+    SymbolFeedDisconnected {
+        venue: Venue,
+        symbol: String,
+        reason: String,
+        ts_ms: i64,
+    },
+    VenueFeedDisconnected {
+        venue: Venue,
+        reason: String,
+        ts_ms: i64,
+    },
+    VenueFeedReconnected {
+        venue: Venue,
+        ts_ms: i64,
+    },
+    OrderUpdate(OrderReport),
+    CancelReceipt {
+        venue: Venue,
+        client_order_id: String,
+        receipt: CancelOrderReceipt,
+        ts_ms: i64,
+    },
+    TradeFill(FillRecord),
+    FundingSettlement(FundingSettlement),
+    TimerTick {
+        now_ms: i64,
+    },
+}
+
+/// Strategy execution mode for a paired open intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairExecutionMode {
+    MakerTaker,
+    DualTaker,
+}
+
+/// Persistent strategy intents emitted by strategies and routed through Risk + OMS + EMS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StrategyIntent {
+    OpenPair {
+        pair_id: String,
+        symbol: String,
+        category: AssetCategory,
+        long_venue: Venue,
+        short_venue: Venue,
+        maker_venue: Venue,
+        maker_side: Side,
+        taker_venue: Venue,
+        taker_side: Side,
+        mode: PairExecutionMode,
+        qty: Qty,
+        maker_limit_px: Price,
+        taker_limit_px: Price,
+        target_notional: Usd,
+        entry_basis_bps: Bps,
+        reason: String,
+    },
+    ScaleIn {
+        pair_id: String,
+        venue: Venue,
+        symbol: String,
+        side: Side,
+        qty: Qty,
+        limit_px: Price,
+        reason: String,
+    },
+    ClosePair {
+        pair_id: String,
+        urgent_ioc: bool,
+        reason: String,
+    },
+    ReduceLeg {
+        pair_id: String,
+        venue: Venue,
+        symbol: String,
+        side: Side,
+        qty: Qty,
+        urgent_ioc: bool,
+        reason: String,
+    },
+    CancelOrder {
+        venue: Venue,
+        client_order_id: String,
+        reason: String,
+    },
+}
+
+impl StrategyIntent {
+    #[inline]
+    pub const fn is_risk_reducing(&self) -> bool {
+        matches!(
+            self,
+            StrategyIntent::ClosePair { .. }
+                | StrategyIntent::ReduceLeg { .. }
+                | StrategyIntent::CancelOrder { .. }
+        )
+    }
+}
+
+/// Request sent to `VenueGateway::place_order`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceOrderRequest {
+    pub client_order_id: String,
+    pub venue: Venue,
+    pub symbol: String,
+    pub side: Side,
+    pub order_type: OrderType,
+    pub role: OrderRole,
+    pub price: Price,
+    pub qty: Qty,
+    pub reduce_only: bool,
+}
+
+/// Receipt returned by `VenueGateway::place_order`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceOrderReceipt {
+    pub client_order_id: String,
+    pub exchange_order_id: Option<String>,
+    pub status: OrderStatus,
+    pub cum_filled_qty: Qty,
+    pub avg_fill_px: Price,
+    pub fee_status: FeeStatus,
+    pub ts_ms: i64,
+    pub reason: Option<String>,
+}
+
+/// Request sent to `VenueGateway::cancel_order`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelOrderRequest {
+    pub venue: Venue,
+    pub symbol: String,
+    pub client_order_id: String,
+    pub exchange_order_id: Option<String>,
+}
+
+/// Strict terminal whitelist semantics for cancel receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CancelOrderReceipt {
+    /// Exchange explicitly confirmed terminal cancellation (optionally reporting final fills).
+    ConfirmedCancelled {
+        cum_filled_qty: Option<Qty>,
+        avg_fill_px: Option<Price>,
+        fee_status: FeeStatus,
+    },
+    /// Order was already completely filled before cancel arrived.
+    AlreadyFilled {
+        cum_filled_qty: Qty,
+        avg_fill_px: Price,
+        fee_status: FeeStatus,
+    },
+    /// Exchange accepted cancel request asynchronously; order is STILL LIVE / NON-TERMINAL!
+    PendingCancel { reason: Option<String> },
+    /// Order not found in cancel endpoint; MUST undergo dual-source verification (query + clean snapshots)!
+    NotFound { reason: Option<String> },
+    /// Cancel explicitly rejected (e.g. invalid state / business error on HTTP 200).
+    Rejected { reason: String },
+}
+
+impl CancelOrderReceipt {
+    /// Strict whitelist: ONLY `ConfirmedCancelled` confirms cancellation.
+    #[inline]
+    pub const fn is_confirmed_cancelled(&self) -> bool {
+        matches!(self, CancelOrderReceipt::ConfirmedCancelled { .. })
+    }
+}
+
+/// Request sent to `VenueGateway::query_order`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderQueryRequest {
+    pub venue: Venue,
+    pub symbol: String,
+    pub client_order_id: String,
+    pub exchange_order_id: Option<String>,
+}
+
+/// Receipt returned by `VenueGateway::query_order`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderQueryReceipt {
+    Found(OrderReport),
+    /// Order was not found in active or inactive query results (still requires snapshot verification!).
+    NotFound,
+    /// Query succeeded with ambiguous/unparseable exchange state.
+    Unknown(String),
+}
+
+/// Live exchange account snapshot used for bidirectional reconciliation and margin guards.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSnapshot {
+    pub venue: Venue,
+    /// Net signed positions by symbol (`+` long, `-` short).
+    pub positions: Vec<(String, SignedQty)>,
+    /// Live open order exchange IDs and optional client order IDs.
+    pub open_orders: Vec<SnapshotOpenOrder>,
+    pub equity_usd: Option<Usd>,
+    pub available_margin_usd: Option<Usd>,
+    pub ts_ms: i64,
+}
+
+impl Default for Venue {
+    fn default() -> Self {
+        Venue::Bulk
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotOpenOrder {
+    pub exchange_order_id: String,
+    pub client_order_id: Option<String>,
+    pub symbol: String,
+    pub side: Side,
+    pub remaining_qty: Qty,
+}
+
+/// Gateway errors distinguishing transport/RPC timeouts, rate limits, and business errors.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum GatewayError {
+    #[error("rpc timeout / receipt unknown: {0}")]
+    TimeoutUnknown(String),
+    #[error("rate limited (retry_after_ms={retry_after_ms:?}): {message}")]
+    RateLimited {
+        retry_after_ms: Option<i64>,
+        message: String,
+    },
+    #[error("transport/rpc error: {0}")]
+    Transport(String),
+    #[error("http 200 business error: {0}")]
+    BusinessError(String),
+    #[error("malformed response: {0}")]
+    Malformed(String),
+}
+
+/// Unified venue gateway boundary trait.
+///
+/// Synchronous by design for deterministic single-writer execution, replay, and simulation.
+/// Live deployments bridge async HTTP/WS I/O behind this trait or via an actor boundary.
+pub trait VenueGateway: Send + Sync {
+    /// Unknown gateway types are never authorized for offline execution.
+    fn is_simulated(&self) -> bool {
+        false
+    }
+    /// Both execution legs must be available before dispatch. Cancels remain usable.
+    fn ready(&self) -> bool {
+        false
+    }
+    fn advance_sim_clock(&self, _now_ms: i64) {}
+    fn venue(&self) -> Venue;
+
+    fn place_order(&self, req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError>;
+
+    fn cancel_order(&self, req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError>;
+
+    fn query_order(&self, req: &OrderQueryRequest) -> Result<OrderQueryReceipt, GatewayError>;
+
+    fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError>;
+
+    fn fetch_fills_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<FillPage, GatewayError>;
+}
+
+/// Unified error type for `trading-core`.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("invariant violation: {0}")]
+    InvariantViolation(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("gateway error: {0}")]
+    Gateway(#[from] GatewayError),
+    #[error("not found: {0}")]
+    NotFound(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_order(role: OrderRole, reduce_only: bool) -> TrackedOrder {
+        TrackedOrder::new_pending(
+            "cid-1".into(),
+            "pair-1".into(),
+            Venue::Bulk,
+            "SOL".into(),
+            Side::Buy,
+            OrderType::Alo,
+            role,
+            reduce_only,
+            Price::from_f64_lossy(185.0).unwrap(),
+            Qty::from_int(1).unwrap(),
+            1_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reduce_only_role_invariant_enforced() {
+        for role in [
+            OrderRole::CloseMaker,
+            OrderRole::CloseTaker,
+            OrderRole::ReduceOnly,
+        ] {
+            let err = TrackedOrder::new_pending(
+                "cid-bad".into(),
+                "pair-1".into(),
+                Venue::Bulk,
+                "SOL".into(),
+                Side::Sell,
+                OrderType::Ioc,
+                role,
+                false,
+                Price::from_int(100).unwrap(),
+                Qty::from_int(1).unwrap(),
+                1_000,
+            );
+            assert!(err.is_err(), "role {role:?} MUST reject reduce_only=false");
+        }
+    }
+
+    #[test]
+    fn terminal_whitelist_rejects_pending_cancel_and_unknown() {
+        assert!(!OrderStatus::PendingSubmit.is_terminal());
+        assert!(!OrderStatus::Submitted.is_terminal());
+        assert!(!OrderStatus::Resting.is_terminal());
+        assert!(!OrderStatus::PartiallyFilled.is_terminal());
+        assert!(!OrderStatus::PendingCancel.is_terminal());
+        assert!(!OrderStatus::Unknown.is_terminal());
+        assert!(OrderStatus::Filled.is_terminal());
+        assert!(OrderStatus::Cancelled.is_terminal());
+        assert!(OrderStatus::Rejected.is_terminal());
+        assert!(OrderStatus::Expired.is_terminal());
+    }
+
+    #[test]
+    fn state_machine_intercepts_regressions_zero_qty_filled_and_preserves_new_fills_on_fee_conflict(
+    ) {
+        let mut ord = mk_order(OrderRole::EntryMaker, false);
+        ord.status = OrderStatus::Resting;
+
+        // 1. Zero-qty Filled MUST be intercepted and leave order active
+        let zero_fill = ord.apply_report(&OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: "cid-1".into(),
+            exchange_order_id: Some("oid-1".into()),
+            status: OrderStatus::Filled,
+            cum_filled_qty: Qty::ZERO,
+            avg_fill_px: Price::ZERO,
+            fee_status: FeeStatus::Missing,
+            ts_ms: 1_100,
+            reason: None,
+        });
+        assert!(zero_fill.still_active);
+        assert!(zero_fill
+            .anomalies
+            .contains(&OrderUpdateAnomaly::ZeroQtyFilled));
+        assert_eq!(ord.status, OrderStatus::Resting);
+
+        // 2. Partial fill 0.4 with Reported($0.10) fee
+        let pf = ord.apply_report(&OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: "cid-1".into(),
+            exchange_order_id: Some("oid-1".into()),
+            status: OrderStatus::PartiallyFilled,
+            cum_filled_qty: Qty::from_f64_lossy(0.4).unwrap(),
+            avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(10)),
+            ts_ms: 1_200,
+            reason: None,
+        });
+        assert_eq!(pf.delta_fill_qty, Qty::from_f64_lossy(0.4).unwrap());
+        assert_eq!(pf.delta_fee, Usd::from_cents(10));
+        assert!(!ord.fee_complete, "partial fill must not mark fee_complete");
+
+        // 3. Regressing fill qty (0.2 < 0.4) with Cancelled -> MUST NOT close order!
+        let reg = ord.apply_report(&OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: "cid-1".into(),
+            exchange_order_id: Some("oid-1".into()),
+            status: OrderStatus::Cancelled,
+            cum_filled_qty: Qty::from_f64_lossy(0.2).unwrap(),
+            avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(10)),
+            ts_ms: 1_300,
+            reason: None,
+        });
+        assert!(reg.still_active);
+        assert!(matches!(
+            reg.anomalies.first(),
+            Some(OrderUpdateAnomaly::FillQtyRegression { .. })
+        ));
+        assert_eq!(ord.cum_filled_qty, Qty::from_f64_lossy(0.4).unwrap());
+
+        // 4. New fill arrives (0.7) WITH conflicting regressing fee ($0.05 < $0.10):
+        // MUST STILL report delta_fill_qty = 0.3 while flagging FeeConflict!
+        let fee_conf = ord.apply_report(&OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: "cid-1".into(),
+            exchange_order_id: Some("oid-1".into()),
+            status: OrderStatus::PartiallyFilled,
+            cum_filled_qty: Qty::from_f64_lossy(0.7).unwrap(),
+            avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(5)),
+            ts_ms: 1_400,
+            reason: None,
+        });
+        assert_eq!(fee_conf.delta_fill_qty, Qty::from_f64_lossy(0.3).unwrap());
+        assert_eq!(fee_conf.delta_fee, Usd::ZERO);
+        assert!(matches!(
+            fee_conf.anomalies.first(),
+            Some(OrderUpdateAnomaly::FeeConflict { .. })
+        ));
+
+        // 5. Complete fill 1.0 -> terminal Filled; subsequent out-of-order Resting -> TerminalRollback
+        let done = ord.apply_report(&OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: "cid-1".into(),
+            exchange_order_id: Some("oid-1".into()),
+            status: OrderStatus::Filled,
+            cum_filled_qty: Qty::from_int(1).unwrap(),
+            avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(25)),
+            ts_ms: 1_500,
+            reason: None,
+        });
+        assert!(done.newly_terminal);
+        assert!(!done.still_active);
+        assert!(ord.fee_complete);
+
+        let rollback = ord.apply_report(&OrderReport {
+            venue: Venue::Bulk,
+            client_order_id: "cid-1".into(),
+            exchange_order_id: Some("oid-1".into()),
+            status: OrderStatus::Resting,
+            cum_filled_qty: Qty::from_int(1).unwrap(),
+            avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(25)),
+            ts_ms: 1_600,
+            reason: None,
+        });
+        assert!(matches!(
+            rollback.anomalies.first(),
+            Some(OrderUpdateAnomaly::TerminalRollback { .. })
+        ));
+        assert_eq!(ord.status, OrderStatus::Filled);
+    }
+}
