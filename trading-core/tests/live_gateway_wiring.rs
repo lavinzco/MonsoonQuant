@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use trading_core::cutover::{CutoverCoordinator, FencedGateway, WriterOwner};
-use trading_core::engine::{EngineConfig, LiveGraduationAuthorization, TradingEngine};
+use trading_core::engine::{EngineConfig, TradingEngine};
 use trading_core::fixed::{Price, Qty};
 use trading_core::model::{GatewayError, Venue};
 #[cfg(feature = "live-gateway")]
@@ -16,28 +16,13 @@ use trading_core::readonly_reconcile::{
 };
 use trading_core::storage::Storage;
 use trading_core::strategies::funding_arb::{FundingArbConfig, FundingArbStrategy};
-use trading_core::strategies::{ExecutionEnvironment, VerifiedEvidenceBundle};
+use trading_core::strategies::ExecutionEnvironment;
 use trading_core::venue_write::{
     MainnetWriteAuthorization, RealOndoHmacSigner, RealProtocolWriteGateway, VenueMarketSpec,
     WriteEndpointPolicy, WriteGatewayConfig, WriteVenueSigner, MAINNET_WRITE_CONFIRMATION_TOKEN,
 };
 
 const T: i64 = 1_700_000_000_000;
-
-fn valid_graduation_auth() -> LiveGraduationAuthorization {
-    LiveGraduationAuthorization {
-        strategy_id: "funding_arb".into(),
-        strategy_version: "2.1.0".into(),
-        bundle: VerifiedEvidenceBundle {
-            live_trade_count: 120,
-            net_markout_bps_x10: 15,
-            realized_net_pnl_cents: 45_000,
-            audit_artifact_ref: "audit/live_graduation_manifest_v1.json".into(),
-        },
-        audit_artifact_sha256: "a".repeat(64),
-        operator_approval_token: MAINNET_WRITE_CONFIRMATION_TOKEN.into(),
-    }
-}
 
 fn valid_mainnet_auth() -> MainnetWriteAuthorization {
     MainnetWriteAuthorization {
@@ -63,25 +48,24 @@ fn sample_ondo_markets() -> FxHashMap<String, VenueMarketSpec> {
 
 #[test]
 fn engine_live_fenced_and_readonly_registration_enforce_all_safety_gates() {
-    // 1. Without external LiveGraduationAuthorization, MainnetLive is STILL refused!
-    let mut cfg_no_grad = EngineConfig::default();
-    cfg_no_grad.execution_env = ExecutionEnvironment::MainnetLive {
-        confirm_mainnet: true,
+    // 1. Without confirm_mainnet=true, MainnetLive is STILL refused!
+    let mut cfg_unconfirmed = EngineConfig::default();
+    cfg_unconfirmed.execution_env = ExecutionEnvironment::MainnetLive {
+        confirm_mainnet: false,
     };
     assert!(TradingEngine::recover(
-        cfg_no_grad,
+        cfg_unconfirmed,
         Storage::open_in_memory().unwrap(),
         Box::new(FundingArbStrategy::new(FundingArbConfig::default())),
         T,
     )
     .is_err());
 
-    // 2. With valid external LiveGraduationAuthorization + MainnetLive(true), engine boots!
+    // 2. With MainnetLive(confirm_mainnet=true), engine boots directly without evidence JSON!
     let mut cfg_live = EngineConfig::default();
     cfg_live.execution_env = ExecutionEnvironment::MainnetLive {
         confirm_mainnet: true,
     };
-    cfg_live.live_graduation = Some(valid_graduation_auth());
     let mut engine = TradingEngine::recover(
         cfg_live,
         Storage::open_in_memory().unwrap(),

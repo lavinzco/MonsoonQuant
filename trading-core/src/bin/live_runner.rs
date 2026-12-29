@@ -8,10 +8,9 @@
 //!     margin, and fill reconciliation while physically forbidding all order/cancel writes.
 //!   - Explicit `--mode mainnet-live`: requires dual-switch mainnet write authorization
 //!     (`--allow-mainnet-write` + `--confirm-mainnet-token CONFIRM_MAINNET_WRITE_EXPLICIT`),
-//!     an external `LiveGraduationAuthorization` JSON manifest (`--evidence-json`), a persistent
-//!     SQLite `CutoverCoordinator` lease (`--lease-db`) actively owned by `WriterOwner::TradingCore`,
-//!     and venue market precision specs (`--markets-json`), wrapping every `RealProtocolWriteGateway`
-//!     in `FencedGateway`.
+//!     a persistent SQLite `CutoverCoordinator` lease (`--lease-db`) actively owned by
+//!     `WriterOwner::TradingCore`, and venue market precision specs (`--markets-json`), wrapping
+//!     every `RealProtocolWriteGateway` in `FencedGateway`.
 //!
 //! Safety red lines (Playbook §5):
 //! - Zero hardcoded credentials: all keys/secrets are read strictly from process environment variables.
@@ -28,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use trading_core::cutover::{CutoverCoordinator, FencedGateway, WriterOwner};
-use trading_core::engine::{EngineConfig, LiveGraduationAuthorization, TradingEngine};
+use trading_core::engine::{EngineConfig, TradingEngine};
 use trading_core::fixed::{Price, Qty};
 use trading_core::live_signers::{
     RealBulkKeychainSigner, RealEntropyEip712Signer, RealLighterFfiSigner, RealOndoHmacSigner,
@@ -71,7 +70,6 @@ struct CliArgs {
     state_db: PathBuf,
     lease_db: Option<PathBuf>,
     markets_json: Option<PathBuf>,
-    evidence_json: Option<PathBuf>,
     feed_source: FeedSource,
     mode: RunMode,
     allow_mainnet_write: bool,
@@ -102,7 +100,6 @@ fn usage() -> &'static str {
        --max-ticks <n>                    Optional bounded tick count before clean exit\n\
        --lease-db <path>                  Persistent CutoverCoordinator SQLite lease DB (required in mainnet-live)\n\
        --markets-json <path>              Per-venue VenueMarketSpec JSON (required in mainnet-live)\n\
-       --evidence-json <path>             External LiveGraduationAuthorization JSON (required in mainnet-live)\n\
        --allow-mainnet-write              First mainnet write switch (required in mainnet-live)\n\
        --confirm-mainnet-token <token>    Second switch: must equal CONFIRM_MAINNET_WRITE_EXPLICIT\n\
        --native-reduce-only-venues <csv>  Venues empirically verified for native reduce_only (default: none)\n"
@@ -114,7 +111,6 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut state_db: Option<PathBuf> = None;
     let mut lease_db: Option<PathBuf> = None;
     let mut markets_json: Option<PathBuf> = None;
-    let mut evidence_json: Option<PathBuf> = None;
     let mut feed_tcp: Option<String> = None;
     let mut feed_uds: Option<PathBuf> = None;
     let mut mode = RunMode::ReadOnly;
@@ -149,11 +145,6 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next().ok_or("--markets-json requires a path")?,
                 ));
             }
-            "--evidence-json" => {
-                evidence_json = Some(PathBuf::from(
-                    args.next().ok_or("--evidence-json requires a path")?,
-                ));
-            }
             "--feed-tcp" => {
                 feed_tcp = Some(args.next().ok_or("--feed-tcp requires host:port")?);
             }
@@ -174,16 +165,18 @@ fn parse_args() -> Result<CliArgs, String> {
                 allow_mainnet_write = true;
             }
             "--confirm-mainnet-token" => {
-                confirm_mainnet_token =
-                    args.next().ok_or("--confirm-mainnet-token requires value")?;
+                confirm_mainnet_token = args
+                    .next()
+                    .ok_or("--confirm-mainnet-token requires value")?;
             }
             "--native-reduce-only-venues" => {
                 let raw = args
                     .next()
                     .ok_or("--native-reduce-only-venues requires csv")?;
                 for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let v = Venue::from_str_opt(tok)
-                        .ok_or_else(|| format!("unknown venue '{tok}' in --native-reduce-only-venues"))?;
+                    let v = Venue::from_str_opt(tok).ok_or_else(|| {
+                        format!("unknown venue '{tok}' in --native-reduce-only-venues")
+                    })?;
                     native_reduce_only_venues.insert(v);
                 }
             }
@@ -229,7 +222,6 @@ fn parse_args() -> Result<CliArgs, String> {
         state_db,
         lease_db,
         markets_json,
-        evidence_json,
         feed_source,
         mode,
         allow_mainnet_write,
@@ -261,9 +253,11 @@ fn load_markets_specs(
 ) -> Result<FxHashMap<Venue, FxHashMap<String, VenueMarketSpec>>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("read markets json {}: {e}", path.display()))?;
-    let raw: std::collections::BTreeMap<String, std::collections::BTreeMap<String, MarketSpecJson>> =
-        serde_json::from_str(&text)
-            .map_err(|e| format!("parse markets json {}: {e}", path.display()))?;
+    let raw: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, MarketSpecJson>,
+    > = serde_json::from_str(&text)
+        .map_err(|e| format!("parse markets json {}: {e}", path.display()))?;
     let mut out: FxHashMap<Venue, FxHashMap<String, VenueMarketSpec>> = FxHashMap::default();
     for (v_name, syms) in raw {
         let venue = Venue::from_str_opt(&v_name)
@@ -302,8 +296,8 @@ fn build_venue_gateways(
 ) -> Result<(Arc<ReadOnlyVenueGateway>, Option<RealProtocolWriteGateway>), String> {
     match venue {
         Venue::Bulk => {
-            let rest_url =
-                opt_env("BULK_REST_URL").unwrap_or_else(|| "https://exchange-api.bulk.trade".into());
+            let rest_url = opt_env("BULK_REST_URL")
+                .unwrap_or_else(|| "https://exchange-api.bulk.trade".into());
             let is_testnet = rest_url.contains("testnet");
             let ro_secret = opt_env("BULK_READONLY_SECRET")
                 .unwrap_or_else(|| "mainnet-readonly-query".into())
@@ -313,8 +307,8 @@ fn build_venue_gateways(
                 let acct_override = opt_env("BULK_ACCOUNT_PUBKEY");
                 let signer = RealBulkKeychainSigner::new(&pk, acct_override.as_deref(), is_testnet)
                     .map_err(|e| format!("init Bulk signer: {e}"))?;
-                let pubkey = trading_core::venue_write::BulkOrderSigner::account_pubkey(&signer)
-                    .to_string();
+                let pubkey =
+                    trading_core::venue_write::BulkOrderSigner::account_pubkey(&signer).to_string();
                 (pubkey, Some(WriteVenueSigner::Bulk(Arc::new(signer))))
             } else {
                 let pubkey = require_env("BULK_ACCOUNT_PUBKEY")?;
@@ -365,8 +359,8 @@ fn build_venue_gateways(
             let api_key_index: i32 = require_env("LIGHTER_API_KEY_INDEX")?
                 .parse()
                 .map_err(|_| "invalid LIGHTER_API_KEY_INDEX")?;
-            let account_id_label = opt_env("LIGHTER_ACCOUNT_ID")
-                .unwrap_or_else(|| format!("lighter:{account_index}"));
+            let account_id_label =
+                opt_env("LIGHTER_ACCOUNT_ID").unwrap_or_else(|| format!("lighter:{account_index}"));
             let signer_lib_path = opt_env("LIGHTER_SIGNER_LIB_PATH");
             let api_pk = opt_env("LIGHTER_API_PRIVATE_KEY");
             let chain_id: i32 = opt_env("LIGHTER_CHAIN_ID")
@@ -443,8 +437,8 @@ fn build_venue_gateways(
             Ok((ro, wr))
         }
         Venue::EntropyHl => {
-            let rest_url = opt_env("ENTROPY_REST_URL")
-                .unwrap_or_else(|| "https://api.hyperliquid.xyz".into());
+            let rest_url =
+                opt_env("ENTROPY_REST_URL").unwrap_or_else(|| "https://api.hyperliquid.xyz".into());
             let hip3_dex = opt_env("ENTROPY_HIP3_DEX").or_else(|| Some("io".into()));
             let vault_address = opt_env("ENTROPY_VAULT_ADDRESS");
             let user_override = opt_env("ENTROPY_USER_ADDRESS");
@@ -466,9 +460,9 @@ fn build_venue_gateways(
                     }),
                 )
             } else {
-                let addr = user_override
-                    .or(vault_address)
-                    .ok_or("EntropyHl readonly requires ENTROPY_USER_ADDRESS or ENTROPY_VAULT_ADDRESS")?;
+                let addr = user_override.or(vault_address).ok_or(
+                    "EntropyHl readonly requires ENTROPY_USER_ADDRESS or ENTROPY_VAULT_ADDRESS",
+                )?;
                 (addr, None)
             };
             let ro = Arc::new(
@@ -509,12 +503,11 @@ fn build_venue_gateways(
             Ok((ro, wr))
         }
         Venue::Ondo => {
-            let rest_url = opt_env("ONDO_REST_URL")
-                .unwrap_or_else(|| "https://api.ondoperps.xyz".into());
+            let rest_url =
+                opt_env("ONDO_REST_URL").unwrap_or_else(|| "https://api.ondoperps.xyz".into());
             let api_key_id = require_env("ONDO_API_KEY_ID")?;
             let api_secret = require_env("ONDO_API_SECRET")?;
-            let account_id_label =
-                opt_env("ONDO_ACCOUNT_ID").unwrap_or_else(|| "ondo-live".into());
+            let account_id_label = opt_env("ONDO_ACCOUNT_ID").unwrap_or_else(|| "ondo-live".into());
             let ro = Arc::new(
                 ReadOnlyVenueGateway::new(
                     &rest_url,
@@ -556,7 +549,9 @@ fn build_venue_gateways(
             };
             Ok((ro, wr))
         }
-        other => Err(format!("venue {other} does not have a live gateway adapter")),
+        other => Err(format!(
+            "venue {other} does not have a live gateway adapter"
+        )),
     }
 }
 
@@ -576,9 +571,8 @@ fn spawn_feed_reader(
             let connect_res: Result<Box<dyn std::io::Read + Send>, String> = match &source {
                 FeedSource::LocalTcp { addr } => match TcpStream::connect(addr) {
                     Ok(s) => {
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(
-                            DEFAULT_READ_TIMEOUT_MS,
-                        )));
+                        let _ = s
+                            .set_read_timeout(Some(Duration::from_millis(DEFAULT_READ_TIMEOUT_MS)));
                         Ok(Box::new(s))
                     }
                     Err(e) => Err(format!("tcp connect {addr}: {e}")),
@@ -625,9 +619,7 @@ fn spawn_feed_reader(
             while !stop.load(Ordering::SeqCst) {
                 match line_reader.read_next(&mut buf_reader) {
                     Ok(BoundedLineRead::Line(line_bytes)) if !line_bytes.is_empty() => {
-                        if let Ok((events, _)) =
-                            load_arb5_ndjson_events(Cursor::new(line_bytes))
-                        {
+                        if let Ok((events, _)) = load_arb5_ndjson_events(Cursor::new(line_bytes)) {
                             for ev in events {
                                 if tx.send(FeedMsg::Event(ev)).is_err() {
                                     return;
@@ -667,6 +659,72 @@ fn spawn_feed_reader(
     })
 }
 
+// For a new observation DB, collect history before the first rolling PnL
+// sample. Never rebase a recovered session or modify its stop-loss state.
+fn bootstrap_readonly_history<G: trading_core::model::VenueGateway>(
+    storage: &mut Storage,
+    readers: &FxHashMap<Venue, Arc<G>>,
+) -> Result<(), String> {
+    use trading_core::{ledger::Ledger, storage::AtomicWriteBatch};
+    let old = storage.load_all().map_err(|e| e.to_string())?;
+    if old.stop_loss.is_some()
+        || !old.fills.is_empty()
+        || !old.orders.is_empty()
+        || !old.intents.is_empty()
+        || !old.watermarks.is_empty()
+        || !old.funding_settlements.is_empty()
+        || !old.reconcile_locks.is_empty()
+    {
+        return Ok(());
+    }
+    let mut scratch = Storage::open_in_memory().map_err(|e| e.to_string())?;
+    let mut ledger = Ledger::new();
+    let mut venues: Vec<_> = readers.keys().copied().collect();
+    venues.sort();
+    for venue in venues {
+        let gw = &readers[&venue];
+        let mut cursor = None;
+        let mut complete = false;
+        for _ in 0..64 {
+            gw.advance_sim_clock(now_epoch_ms());
+            let page = gw
+                .fetch_fills_page(cursor.as_deref(), 256)
+                .map_err(|_| format!("readonly initial history query failed on {venue}"))?;
+            let more = page.has_more;
+            cursor = page.next_cursor.clone();
+            let outcome = ledger
+                .ingest_fills_page(&mut scratch, venue, page, now_epoch_ms())
+                .map_err(|e| e.to_string())?;
+            if outcome.invalid_records != 0
+                || outcome.fee_conflicts != 0
+                || (more && !outcome.watermark_advanced)
+            {
+                return Err(format!("ambiguous readonly initial history on {venue}"));
+            }
+            if !more {
+                complete = outcome.complete;
+                break;
+            }
+        }
+        if !complete {
+            return Err(format!("incomplete readonly initial history on {venue}"));
+        }
+    }
+    let mut batch = AtomicWriteBatch::default();
+    batch.fills = ledger.fills();
+    batch.risk_events.push((
+        "READONLY_OPENING_HISTORY",
+        "historical fills before initial observation",
+        now_epoch_ms(),
+    ));
+    storage.commit_batch(&batch).map_err(|e| e.to_string())?;
+    eprintln!(
+        "[live_runner] initialized readonly history fills={}",
+        batch.fills.len()
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let cli = parse_args()?;
     let toml_text = std::fs::read_to_string(&cli.config_path)
@@ -697,24 +755,13 @@ fn run() -> Result<(), String> {
                     "mainnet-live refused: BOTH --allow-mainnet-write AND --confirm-mainnet-token {MAINNET_WRITE_CONFIRMATION_TOKEN} are required"
                 ));
             }
-            let ev_path = cli
-                .evidence_json
-                .as_deref()
-                .ok_or("mainnet-live requires --evidence-json <LiveGraduationAuthorization.json>")?;
-            let ev_text = std::fs::read_to_string(ev_path)
-                .map_err(|e| format!("read --evidence-json {}: {e}", ev_path.display()))?;
-            let grad: LiveGraduationAuthorization = serde_json::from_str(&ev_text)
-                .map_err(|e| format!("parse --evidence-json {}: {e}", ev_path.display()))?;
             let lease_path = cli
                 .lease_db
                 .as_deref()
                 .ok_or("mainnet-live requires --lease-db <sqlite_lease.db>")?;
-            let coord = CutoverCoordinator::open_file(
-                lease_path,
-                WriterOwner::TradingCore,
-                now_epoch_ms(),
-            )
-            .map_err(|e| format!("open CutoverCoordinator lease DB: {e}"))?;
+            let coord =
+                CutoverCoordinator::open_file(lease_path, WriterOwner::TradingCore, now_epoch_ms())
+                    .map_err(|e| format!("open CutoverCoordinator lease DB: {e}"))?;
             let lease = coord.current_lease();
             if lease.owner != WriterOwner::TradingCore || lease.epoch == 0 {
                 return Err(format!(
@@ -725,7 +772,6 @@ fn run() -> Result<(), String> {
             engine_cfg.execution_env = ExecutionEnvironment::MainnetLive {
                 confirm_mainnet: true,
             };
-            engine_cfg.live_graduation = Some(grad);
             (
                 WriteEndpointPolicy {
                     mainnet_auth: Some(write_auth.clone()),
@@ -746,10 +792,33 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
-    let storage = Storage::open_file(&cli.state_db)
+    let mut storage = Storage::open_file(&cli.state_db)
         .map_err(|e| format!("open state DB {}: {e}", cli.state_db.display()))?;
-    let start_ms = now_epoch_ms();
     let strategy = Box::new(FundingArbStrategy::new(strat_cfg));
+    let mut readers = FxHashMap::default();
+    let http_timeout = Duration::from_millis(cli.http_timeout_ms);
+    if cli.mode == RunMode::ReadOnly {
+        use trading_core::strategies::Strategy;
+        let mut venues = engine_cfg.configured_venues.clone();
+        venues.extend(strategy.configured_venues());
+        venues.sort();
+        venues.dedup();
+        for venue in venues {
+            let (ro, _) = build_venue_gateways(
+                venue,
+                cli.mode,
+                &write_policy,
+                readonly_policy,
+                None,
+                false,
+                http_timeout,
+                now_epoch_ms(),
+            )?;
+            readers.insert(venue, ro);
+        }
+        bootstrap_readonly_history(&mut storage, &readers)?;
+    }
+    let start_ms = now_epoch_ms();
     let mut engine = TradingEngine::recover(engine_cfg, storage, strategy, start_ms)
         .map_err(|e| format!("recover TradingEngine: {e}"))?;
 
@@ -757,20 +826,26 @@ fn run() -> Result<(), String> {
     if enabled_venues.is_empty() {
         return Err("no enabled venues configured in TOML".into());
     }
-    let http_timeout = Duration::from_millis(cli.http_timeout_ms);
     for &venue in &enabled_venues {
         let m_opt = markets_by_venue.as_ref().and_then(|m| m.get(&venue));
         let native_ro = cli.native_reduce_only_venues.contains(&venue);
-        let (ro, wr_opt) = build_venue_gateways(
-            venue,
-            cli.mode,
-            &write_policy,
-            readonly_policy,
-            m_opt,
-            native_ro,
-            http_timeout,
-            start_ms,
-        )?;
+        let (ro, wr_opt) = if cli.mode == RunMode::ReadOnly {
+            (
+                readers.remove(&venue).ok_or("readonly gateway absent")?,
+                None,
+            )
+        } else {
+            build_venue_gateways(
+                venue,
+                cli.mode,
+                &write_policy,
+                readonly_policy,
+                m_opt,
+                native_ro,
+                http_timeout,
+                start_ms,
+            )?
+        };
         match cli.mode {
             RunMode::ReadOnly => {
                 engine
@@ -792,10 +867,7 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("register live fenced {venue}: {e}"))?;
             }
         }
-        eprintln!(
-            "[live_runner] registered venue={venue} mode={:?}",
-            cli.mode
-        );
+        eprintln!("[live_runner] registered venue={venue} mode={:?}", cli.mode);
     }
 
     let (tx, rx) = mpsc::sync_channel::<FeedMsg>(2048);

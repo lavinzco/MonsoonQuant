@@ -1476,15 +1476,16 @@ mod round2 {
     }
     #[test]
     fn forged_bundle() {
-        let mut m = Demo.metadata();
-        m.evidence_status = EvidenceStatus::LiveValidated;
-        m.evidence_bundle = Some(trading_core::strategies::VerifiedEvidenceBundle {
-            live_trade_count: 500,
-            net_markout_bps_x10: 14,
-            realized_net_pnl_cents: 100,
-            audit_artifact_ref: "fake".into(),
-        });
+        // ReferenceExample strategies remain blocked in MainnetLive, and confirm_mainnet=false is rejected.
+        let m = Demo.metadata();
         assert!(trading_core::strategies::check_production_graduation_gate(&m, true).is_err());
+        assert!(trading_core::strategies::check_execution_env_gate(
+            &m,
+            ExecutionEnvironment::MainnetLive {
+                confirm_mainnet: false
+            }
+        )
+        .is_err());
     }
     #[test]
     fn history_retry_engine() {

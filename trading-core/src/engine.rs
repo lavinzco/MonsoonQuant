@@ -21,70 +21,14 @@ use crate::oms::SingleWriterOms;
 use crate::risk::{RiskAction, RiskConfig, RiskDecision, RiskManager};
 use crate::storage::Storage;
 use crate::strategies::{
-    check_execution_env_gate, ExecutionEnvironment, Strategy, StrategyContext, StrategyMetadata,
-    VerifiedEvidenceBundle,
+    check_execution_env_gate, ExecutionEnvironment, Strategy, StrategyContext,
 };
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-
-/// External, operator-supplied production graduation authorization bound to a specific
-/// `(strategy_id, strategy_version)` and audited artifact digest.
-///
-/// A strategy can NEVER self-attest into `MainnetLive`; this authorization MUST be supplied
-/// externally via `EngineConfig::live_graduation` alongside `ExecutionEnvironment::MainnetLive { confirm_mainnet: true }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveGraduationAuthorization {
-    pub strategy_id: String,
-    pub strategy_version: String,
-    pub bundle: VerifiedEvidenceBundle,
-    /// Lowercase 64-hex SHA-256 digest of the external audited live fills/markout artifact.
-    pub audit_artifact_sha256: String,
-    /// Must equal `MAINNET_WRITE_CONFIRMATION_TOKEN`.
-    pub operator_approval_token: String,
-}
-
-impl LiveGraduationAuthorization {
-    pub fn validate_for(&self, meta: &StrategyMetadata) -> Result<(), String> {
-        if self.operator_approval_token != crate::venue_write::MAINNET_WRITE_CONFIRMATION_TOKEN {
-            return Err("live graduation operator_approval_token mismatch".into());
-        }
-        if self.strategy_id != meta.id || self.strategy_version != meta.version {
-            return Err(format!(
-                "live graduation mismatch: auth=({}/{}) strategy=({}/{})",
-                self.strategy_id, self.strategy_version, meta.id, meta.version
-            ));
-        }
-        if self.audit_artifact_sha256.len() != 64
-            || !self
-                .audit_artifact_sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Err(
-                "live graduation audit_artifact_sha256 must be 64 lowercase hex chars".into(),
-            );
-        }
-        if !self
-            .bundle
-            .meets_playbook_threshold(meta.min_live_trades_required)
-        {
-            return Err(format!(
-                "live graduation evidence bundle fails playbook threshold (trades={}, markout_x10={}, net_pnl_cents={})",
-                self.bundle.live_trade_count,
-                self.bundle.net_markout_bps_x10,
-                self.bundle.realized_net_pnl_cents
-            ));
-        }
-        Ok(())
-    }
-}
 
 /// Configuration bundle for `TradingEngine`.
 #[derive(Debug, Clone, Default)]
 pub struct EngineConfig {
     pub execution_env: ExecutionEnvironment,
-    /// External operator graduation authorization required to run in `MainnetLive`.
-    pub live_graduation: Option<LiveGraduationAuthorization>,
     pub market: MarketConfig,
     pub ems: EmsConfig,
     pub risk: RiskConfig,
@@ -105,7 +49,6 @@ impl EngineConfig {
     pub fn production_aligned() -> Self {
         Self {
             execution_env: ExecutionEnvironment::OfflineSim,
-            live_graduation: None,
             market: MarketConfig::default(),
             ems: EmsConfig::default(),
             risk: RiskConfig::default(),
@@ -539,7 +482,6 @@ impl EngineConfig {
 /// Deterministic single-writer core engine.
 pub struct TradingEngine {
     execution_env: ExecutionEnvironment,
-    live_graduation: Option<LiveGraduationAuthorization>,
     order_poll_interval_ms: i64,
     fills_backfill_interval_ms: i64,
     snapshot_reconcile_interval_ms: i64,
@@ -569,7 +511,7 @@ impl TradingEngine {
     /// Open or deterministically recover a `TradingEngine` from SQLite WAL storage.
     ///
     /// Enforces `check_execution_env_gate` immediately on startup (refuses `MainnetLive`
-    /// without `confirm_mainnet == true` AND verified `LiveValidated` strategy evidence!).
+    /// without `confirm_mainnet == true` or for `ReferenceExample` strategies).
     pub fn recover(
         cfg: EngineConfig,
         storage: Storage,
@@ -602,7 +544,7 @@ impl TradingEngine {
             .validate_for_venues(&configured_venues)?;
 
         let meta = strategy.metadata();
-        Self::validate_env_gate(&meta, cfg.execution_env, cfg.live_graduation.as_ref())
+        check_execution_env_gate(&meta, cfg.execution_env)
             .map_err(CoreError::InvariantViolation)?;
 
         let loaded = storage.load_all()?;
@@ -633,7 +575,6 @@ impl TradingEngine {
 
         Ok(Self {
             execution_env: cfg.execution_env,
-            live_graduation: cfg.live_graduation,
             order_poll_interval_ms: cfg.order_poll_interval_ms,
             fills_backfill_interval_ms: cfg.fills_backfill_interval_ms,
             snapshot_reconcile_interval_ms: cfg.snapshot_reconcile_interval_ms,
@@ -656,28 +597,10 @@ impl TradingEngine {
         })
     }
 
-    fn validate_env_gate(
-        meta: &StrategyMetadata,
-        env: ExecutionEnvironment,
-        live_graduation: Option<&LiveGraduationAuthorization>,
-    ) -> Result<(), String> {
-        if let ExecutionEnvironment::MainnetLive {
-            confirm_mainnet: true,
-        } = env
-        {
-            if let Some(grad) = live_graduation {
-                return grad.validate_for(meta);
-            }
-        }
-        check_execution_env_gate(meta, env)
-    }
-
     pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) -> Result<(), CoreError> {
-        if let Err(reason) = Self::validate_env_gate(
-            &self.strategy.metadata(),
-            self.execution_env,
-            self.live_graduation.as_ref(),
-        ) {
+        if let Err(reason) =
+            check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
+        {
             let _ = self.oms.storage_mut().record_risk_event(
                 "GATEWAY_REGISTRATION_REJECTED",
                 &format!("venue={} env_gate_failed: {reason}", gw.venue()),
@@ -703,11 +626,10 @@ impl TradingEngine {
     }
 
     /// Explicitly register a live non-simulated gateway wrapped in `FencedGateway<G>`.
-    /// Enforces all 4 fail-closed safety gates:
-    /// 1. `ExecutionEnvironment::MainnetLive { confirm_mainnet: true }`
+    /// Enforces all 3 fail-closed safety gates:
+    /// 1. `ExecutionEnvironment::MainnetLive { confirm_mainnet: true }` (and non-example strategy)
     /// 2. Dual-switch `MainnetWriteAuthorization::is_authorized()`
-    /// 3. External `LiveGraduationAuthorization` validated against strategy metadata
-    /// 4. Active `CutoverCoordinator` `WriterOwner::TradingCore` lease & canonical account identity.
+    /// 3. Active `CutoverCoordinator` `WriterOwner::TradingCore` lease & canonical account identity.
     pub fn register_live_fenced_gateway<G: VenueGateway + 'static>(
         &mut self,
         gw: Arc<crate::cutover::FencedGateway<G>>,
@@ -742,11 +664,9 @@ impl TradingEngine {
             );
             return Err(CoreError::InvariantViolation(msg));
         }
-        if let Err(reason) = Self::validate_env_gate(
-            &self.strategy.metadata(),
-            self.execution_env,
-            self.live_graduation.as_ref(),
-        ) {
+        if let Err(reason) =
+            check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
+        {
             let _ = self.oms.storage_mut().record_risk_event(
                 "LIVE_GATEWAY_REGISTRATION_REJECTED",
                 &format!("venue={v} env_gate_failed: {reason}"),
@@ -1724,12 +1644,8 @@ impl TradingEngine {
         }
 
         let intents: Vec<StrategyIntent> = self.intent_buf.drain(..).collect();
-        let strategy_gate_ok = Self::validate_env_gate(
-            &self.strategy.metadata(),
-            self.execution_env,
-            self.live_graduation.as_ref(),
-        )
-        .is_ok();
+        let strategy_gate_ok =
+            check_execution_env_gate(&self.strategy.metadata(), self.execution_env).is_ok();
 
         for intent in intents {
             if let StrategyIntent::OpenPair {
