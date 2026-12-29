@@ -78,6 +78,9 @@ pub struct Ems {
     gateways: FxHashMap<Venue, Arc<dyn VenueGateway>>,
     protective_reduce_contexts: FxHashMap<Venue, ProtectiveReduceContext>,
     venue_place_backoff_until_ms: FxHashMap<Venue, i64>,
+    /// Shorter rate-limit backoff ceiling for protective orders (reduce-only exits & hedges) so a
+    /// long venue `Retry-After` (up to 1h) never leaves a pair stranded naked on one leg.
+    venue_reduce_backoff_until_ms: FxHashMap<Venue, i64>,
     pair_reject_backoff_until_ms: FxHashMap<(String, Venue), i64>,
     /// Execution fills & fee upgrades synthesized from confirmed order reports for immediate Ledger sync.
     pending_ledger_fills: Vec<FillRecord>,
@@ -103,6 +106,7 @@ impl Ems {
             gateways: FxHashMap::default(),
             protective_reduce_contexts: FxHashMap::default(),
             venue_place_backoff_until_ms: FxHashMap::default(),
+            venue_reduce_backoff_until_ms: FxHashMap::default(),
             pair_reject_backoff_until_ms: FxHashMap::default(),
             pending_ledger_fills: Vec::with_capacity(16),
             pending_ledger_replacements: Vec::new(),
@@ -434,11 +438,8 @@ impl Ems {
                 "venue {venue} account capability disallows passive ALO protective reduce"
             )));
         }
-        if order_type == OrderType::Ioc && !cap.allow_taker {
-            return Err(CoreError::InvariantViolation(format!(
-                "venue {venue} account capability disallows IOC taker order"
-            )));
-        }
+        // Protective reduce-only IOC disposal is always permitted even on maker-only venues so
+        // emergency exits and stop-loss closes never deadlock.
         let Some(gw) = self.gateways.get(&venue).cloned() else {
             return Err(CoreError::NotFound(format!("gateway {venue}")));
         };
@@ -762,6 +763,18 @@ impl Ems {
         }
     }
 
+    #[inline]
+    fn compute_reduce_backoff_ms(&self, attempts: u32, hint_ms: Option<i64>) -> i64 {
+        const MAX_REDUCE_RATE_LIMIT_BACKOFF_MS: i64 = 2_000;
+        let exp = 1i64.checked_shl(attempts.min(10)).unwrap_or(1024);
+        let calc = self.cfg.cancel_backoff_base_ms.saturating_mul(exp);
+        let base = calc.min(MAX_REDUCE_RATE_LIMIT_BACKOFF_MS);
+        match hint_ms {
+            Some(h) if h > base => h.min(MAX_REDUCE_RATE_LIMIT_BACKOFF_MS),
+            _ => base,
+        }
+    }
+
     /// Execute a validated `OpenPair` intent (Maker-Taker or Dual-Taker).
     ///
     /// Convention (P1-9 fixed):
@@ -1071,7 +1084,7 @@ impl Ems {
                     order.venue, cap.order_latency_ms
                 )));
             }
-        } else if order.order_type == OrderType::Ioc && !cap.allow_taker {
+        } else if order.order_type == OrderType::Ioc && !order.reduce_only && !cap.allow_taker {
             return Err(CoreError::InvariantViolation(format!(
                 "venue {} account capability disallows IOC taker order",
                 order.venue
@@ -1116,16 +1129,44 @@ impl Ems {
                 return Ok(());
             }
         }
+        let hard_locked = if order.role == OrderRole::HedgeTaker {
+            oms.position(&order.pair_id).map_or_else(
+                || oms.has_hard_reconcile_lock_for_venue_symbol(order.venue, &order.symbol),
+                |p| oms.has_hard_reconcile_lock_for_pair(p),
+            )
+        } else {
+            oms.has_hard_reconcile_locks()
+        };
         if !order.reduce_only
             && (risk_halted
-                || oms.has_hard_reconcile_locks()
+                || hard_locked
                 || market
                     .check_book_usable(order.venue, &order.symbol, now_ms)
                     .is_err())
         {
             return Ok(());
         }
-        if let Some(&until) = self.venue_place_backoff_until_ms.get(&order.venue) {
+        let is_protective = order.reduce_only || order.role == OrderRole::HedgeTaker;
+        if is_protective {
+            if let Some(&until) = self.venue_reduce_backoff_until_ms.get(&order.venue) {
+                if now_ms < until {
+                    let _ = oms.storage_mut().record_risk_event(
+                        "PROTECTIVE_ORDER_DELAYED_BY_BACKOFF",
+                        &format!(
+                            "venue={} pair={} cid={} role={:?} until_ms={} now_ms={}",
+                            order.venue,
+                            order.pair_id,
+                            order.client_order_id,
+                            order.role,
+                            until,
+                            now_ms
+                        ),
+                        now_ms,
+                    );
+                    return Ok(());
+                }
+            }
+        } else if let Some(&until) = self.venue_place_backoff_until_ms.get(&order.venue) {
             if now_ms < until {
                 return Ok(());
             }
@@ -1263,6 +1304,9 @@ impl Ems {
                 let wait = self.compute_place_backoff_ms(1, retry_after_ms);
                 self.venue_place_backoff_until_ms
                     .insert(req.venue, now_ms.saturating_add(wait));
+                let reduce_wait = self.compute_reduce_backoff_ms(1, retry_after_ms);
+                self.venue_reduce_backoff_until_ms
+                    .insert(req.venue, now_ms.saturating_add(reduce_wait));
                 let report = OrderReport {
                     venue: req.venue,
                     client_order_id: req.client_order_id,
@@ -2117,9 +2161,10 @@ impl Ems {
                 continue;
             }
 
-            // Guard 3 (CRITICAL P0-1): ANY hard reconcile lock (e.g. AccountPositionMismatch on hedge venue!)
-            // MUST block automated non-reduce hedging until snapshot reconciliation clears the discrepancy!
-            if oms.has_hard_reconcile_locks() {
+            // Guard 3 (CRITICAL P0-1): Hard reconcile locks concerning THIS pair's venues & symbol
+            // MUST block automated non-reduce hedging until snapshot reconciliation clears them,
+            // while locks on unrelated venues/symbols must NOT leave healthy pairs naked.
+            if oms.has_hard_reconcile_lock_for_pair(&pos) {
                 let _ = oms.storage_mut().record_risk_event(
                     "HEDGE_BLOCKED_BY_RECONCILE_LOCK",
                     &format!("pair={} pending_qty={}", pid, pos.pending_hedge_qty),
@@ -2154,10 +2199,13 @@ impl Ems {
             match hedge_gw.query_account_snapshot() {
                 Ok(snap)
                     if snap.venue == hedge_venue
+                        && hedge_gw
+                            .account_id()
+                            .is_none_or(|exp| snap.account_id.as_deref() == Some(exp.as_str()))
                         && (0..=5_000).contains(&now_ms.saturating_sub(snap.ts_ms)) =>
                 {
                     let clean = oms.reconcile_venue_snapshot(&snap, now_ms)?;
-                    if !clean || oms.has_hard_reconcile_locks() {
+                    if !clean || oms.has_hard_reconcile_lock_for_pair(&pos) {
                         let _ = oms.storage_mut().record_risk_event(
                             "HEDGE_BLOCKED_BY_PRE_HEDGE_RECONCILE",
                             &format!(
@@ -2170,7 +2218,11 @@ impl Ems {
                     }
                 }
                 Ok(_) => {
-                    oms.record_snapshot_failure(hedge_venue, "stale pre-hedge snapshot", now_ms)?;
+                    oms.record_snapshot_failure(
+                        hedge_venue,
+                        "stale or mismatched-account pre-hedge snapshot",
+                        now_ms,
+                    )?;
                     continue;
                 }
                 Err(e) => {
@@ -2212,6 +2264,7 @@ impl Ems {
                     ),
                     now_ms,
                 );
+                self.try_trim_unhedgeable_residual(oms, market, &pos, now_ms)?;
                 continue;
             }
 
@@ -2263,11 +2316,13 @@ impl Ems {
                         ),
                         now_ms,
                     );
+                    self.try_trim_unhedgeable_residual(oms, market, &pos, now_ms)?;
                     continue;
                 }
             }
 
-            // Guard 5 (P0-4): Enforce max_unhedged_usd sanity cap on hedge notional!
+            // Guard 5: Telemetry warning if confirmed filled leg's notional drifted above `max_unhedged_usd`,
+            // but NEVER refuse to hedge an already-filled confirmed leg (refusing preserves naked risk!).
             let hedge_notional = limit_px
                 .max(book.mid().unwrap_or(limit_px))
                 .mul_qty(hedge_qty);
@@ -2275,12 +2330,11 @@ impl Ems {
                 let _ = oms.storage_mut().record_risk_event(
                     "HEDGE_NOTIONAL_EXCEEDS_CAP",
                     &format!(
-                        "pair={} notional={} cap={}",
+                        "pair={} notional={} cap={} action=hedging_confirmed_exposure",
                         pid, hedge_notional, self.cfg.max_unhedged_usd
                     ),
                     now_ms,
                 );
-                continue;
             }
 
             let cid = oms.next_client_order_id("hedge", now_ms);
@@ -2303,6 +2357,120 @@ impl Ems {
         Ok(())
     }
 
+    /// When a partial fill leaves a residual smaller than the hedge venue's `step_size` / `min_qty`
+    /// or `min_notional`, trim ONLY that unhedgeable residual reduce-only on the exposed venue so
+    /// the hedged portion stays intact instead of being flattened by `unhedged_timeout_ms`.
+    fn try_trim_unhedgeable_residual(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        pos: &PairPosition,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let (exposed_venue, reduce_side) = if pos.long_qty > pos.short_qty {
+            (pos.long_venue, Side::Sell)
+        } else if pos.short_qty > pos.long_qty {
+            (pos.short_venue, Side::Buy)
+        } else {
+            return Ok(false);
+        };
+        if oms.has_hard_reconcile_lock_for_venue_symbol(exposed_venue, &pos.symbol) {
+            return Ok(false);
+        }
+        // If an EntryMaker is still resting on this pair, wait briefly (up to half of
+        // `unhedged_timeout_ms`) for follow-up partial fills to accumulate into a full hedge step
+        // before trimming the sub-step residual on the exposed venue.
+        let has_active_entry_maker = oms
+            .active_orders_for_pair(&pos.pair_id)
+            .iter()
+            .any(|o| !o.reduce_only && o.role == OrderRole::EntryMaker);
+        if has_active_entry_maker {
+            let elapsed = pos
+                .unhedged_since_ms
+                .map(|since| now_ms.saturating_sub(since))
+                .unwrap_or(0);
+            if elapsed < self.cfg.unhedged_timeout_ms / 2 {
+                return Ok(false);
+            }
+        }
+        if !self.gateway(exposed_venue).is_some_and(|g| g.ready()) {
+            return Ok(false);
+        }
+        let inflight = oms.inflight_reduce_qty(&pos.pair_id, exposed_venue, reduce_side);
+        let remaining = pos.pending_hedge_qty.saturating_sub(inflight);
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let Ok(book) = market.check_book_usable(exposed_venue, &pos.symbol, now_ms) else {
+            return Ok(false);
+        };
+        let mut trim_qty = remaining;
+        if let Some(step) = market.known_step_size(exposed_venue, &pos.symbol) {
+            trim_qty = trim_qty.quantize_floor(step);
+        }
+        let min_qty = market
+            .known_min_qty(exposed_venue, &pos.symbol)
+            .unwrap_or(Qty::ZERO);
+        if trim_qty.is_zero() || trim_qty < min_qty {
+            return Ok(false);
+        }
+        let limit_px = match reduce_side {
+            Side::Buy => match book.best_ask() {
+                Some(ask) => market.quantize_taker_limit_px(
+                    exposed_venue,
+                    &pos.symbol,
+                    Side::Buy,
+                    ask,
+                    ask.shift_bps(self.cfg.taker_max_slippage_bps),
+                ),
+                None => return Ok(false),
+            },
+            Side::Sell => match book.best_bid() {
+                Some(bid) => market.quantize_taker_limit_px(
+                    exposed_venue,
+                    &pos.symbol,
+                    Side::Sell,
+                    bid,
+                    bid.shift_bps(-self.cfg.taker_max_slippage_bps),
+                ),
+                None => return Ok(false),
+            },
+        };
+        if !limit_px.is_positive() {
+            return Ok(false);
+        }
+        if let Some(min_not) = market.known_min_notional(exposed_venue, &pos.symbol) {
+            let est_notional = book.mid().unwrap_or(limit_px).mul_qty(trim_qty);
+            if est_notional < min_not {
+                return Ok(false);
+            }
+        }
+        let cid = oms.next_client_order_id("trim", now_ms);
+        let trim_ord = TrackedOrder::new_pending(
+            cid,
+            pos.pair_id.clone(),
+            exposed_venue,
+            pos.symbol.clone(),
+            reduce_side,
+            OrderType::Ioc,
+            OrderRole::ReduceOnly,
+            true,
+            limit_px,
+            trim_qty,
+            now_ms,
+        )?;
+        let _ = oms.storage_mut().record_risk_event(
+            "HEDGE_UNHEDGEABLE_RESIDUAL_TRIMMED",
+            &format!(
+                "pair={} venue={} side={:?} trim_qty={}",
+                pos.pair_id, exposed_venue, reduce_side, trim_qty
+            ),
+            now_ms,
+        );
+        self.submit_tracked_order(oms, market, None, trim_ord, true, now_ms)?;
+        Ok(true)
+    }
+
     /// Drive `reduce_only` closing orders for all pairs with `close_intent_active == true`.
     /// Supports both urgent concurrent IOC `CloseTaker` and passive `CloseMaker` (when `maker_exit_enabled` and non-urgent).
     pub fn drive_closing_pairs(
@@ -2318,6 +2486,7 @@ impl Ems {
             .map(|p| p.pair_id.clone())
             .collect();
 
+        let mut first_err: Option<CoreError> = None;
         for pid in closing_ids {
             let Some(pos) = oms.position(&pid).cloned() else {
                 continue;
@@ -2331,14 +2500,16 @@ impl Ems {
                 .map(|o| o.client_order_id.clone())
                 .collect();
             for cid in non_reduce {
-                let _ = self.request_cancel(
+                if let Err(e) = self.request_cancel(
                     oms,
                     market,
                     &cid,
                     "closing_pair_cancel_risk_order",
                     true,
                     now_ms,
-                )?;
+                ) {
+                    first_err.get_or_insert(e);
+                }
             }
 
             // Emergency takeover must wait for terminal cancel evidence. A cancel may itself
@@ -2351,7 +2522,16 @@ impl Ems {
                     .map(|o| o.client_order_id.clone())
                     .collect();
                 for cid in makers {
-                    self.request_cancel(oms, market, &cid, "urgent_exit_takeover", true, now_ms)?;
+                    if let Err(e) = self.request_cancel(
+                        oms,
+                        market,
+                        &cid,
+                        "urgent_exit_takeover",
+                        true,
+                        now_ms,
+                    ) {
+                        first_err.get_or_insert(e);
+                    }
                 }
             }
             let Some(pos) = oms.position(&pid).cloned() else {
@@ -2372,7 +2552,7 @@ impl Ems {
                 || (!pos.close_urgent_ioc && !self.passive_ready(&pos, market, now_ms))
             {
                 if let Some((v, side, qty)) = self.protective_leg(&pos, market, now_ms) {
-                    self.execute_reduce_leg(
+                    if let Err(e) = self.execute_reduce_leg(
                         oms,
                         market,
                         &pid,
@@ -2382,7 +2562,9 @@ impl Ems {
                         qty,
                         true,
                         now_ms,
-                    )?;
+                    ) {
+                        first_err.get_or_insert(e);
+                    }
                     continue;
                 }
                 let (v, side) = if pos.long_qty > pos.short_qty {
@@ -2394,7 +2576,7 @@ impl Ems {
                     continue;
                 }
                 let qty = Self::outage_budget(oms, &pos, v, side);
-                self.execute_reduce_leg(
+                if let Err(e) = self.execute_reduce_leg(
                     oms,
                     market,
                     &pid,
@@ -2404,7 +2586,9 @@ impl Ems {
                     qty,
                     true,
                     now_ms,
-                )?;
+                ) {
+                    first_err.get_or_insert(e);
+                }
                 continue;
             }
             // A partial passive execution authorizes only the confirmed net difference.
@@ -2418,7 +2602,7 @@ impl Ems {
                 let gap = pos
                     .imbalance_qty()
                     .saturating_sub(oms.inflight_reduce_qty(&pid, venue, side));
-                self.execute_reduce_leg(
+                if let Err(e) = self.execute_reduce_leg(
                     oms,
                     market,
                     &pid,
@@ -2428,7 +2612,9 @@ impl Ems {
                     gap,
                     true,
                     now_ms,
-                )?;
+                ) {
+                    first_err.get_or_insert(e);
+                }
                 continue;
             }
             // 2. Passive Maker-Taker exit path when non-urgent & `maker_exit_enabled` & paired!
@@ -2498,7 +2684,7 @@ impl Ems {
                                         _ => leg_qty,
                                     };
                                 let cid = oms.next_client_order_id("closemk", now_ms);
-                                let mk_close = TrackedOrder::new_pending(
+                                match TrackedOrder::new_pending(
                                     cid,
                                     pid.clone(),
                                     close_maker_venue,
@@ -2510,10 +2696,18 @@ impl Ems {
                                     px,
                                     submit_qty,
                                     now_ms,
-                                )?;
-                                self.submit_tracked_order(
-                                    oms, market, None, mk_close, true, now_ms,
-                                )?;
+                                ) {
+                                    Ok(mk_close) => {
+                                        if let Err(e) = self.submit_tracked_order(
+                                            oms, market, None, mk_close, true, now_ms,
+                                        ) {
+                                            first_err.get_or_insert(e);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        first_err.get_or_insert(e);
+                                    }
+                                }
                             }
                         }
                         continue;
@@ -2524,6 +2718,27 @@ impl Ems {
             }
 
             // 3. Urgent IOC or imbalanced residual close: reduce each non-zero leg via reduce_only IOC!
+            // If BOTH legs are open and either venue is currently in short protective rate-limit
+            // backoff, defer both legs together so we do not intentionally close one leg into a
+            // naked position while waiting for the other venue's backoff to expire.
+            if pos.long_qty.is_positive() && pos.short_qty.is_positive() {
+                let any_leg_backed_off = [pos.long_venue, pos.short_venue].iter().any(|v| {
+                    self.venue_reduce_backoff_until_ms
+                        .get(v)
+                        .is_some_and(|&until| now_ms < until)
+                });
+                if any_leg_backed_off {
+                    let _ = oms.storage_mut().record_risk_event(
+                        "PROTECTIVE_ORDER_DELAYED_BY_BACKOFF",
+                        &format!(
+                            "pair={} reason=defer_both_legs_during_reduce_backoff now_ms={}",
+                            pid, now_ms
+                        ),
+                        now_ms,
+                    );
+                    continue;
+                }
+            }
             for (venue, side, leg_qty) in [
                 (pos.long_venue, Side::Sell, pos.long_qty),
                 (pos.short_venue, Side::Buy, pos.short_qty),
@@ -2572,7 +2787,7 @@ impl Ems {
                 };
 
                 let cid = oms.next_client_order_id("close", now_ms);
-                let close_ord = TrackedOrder::new_pending(
+                let close_ord = match TrackedOrder::new_pending(
                     cid,
                     pid.clone(),
                     venue,
@@ -2584,11 +2799,22 @@ impl Ems {
                     limit_px,
                     submit_qty,
                     now_ms,
-                )?;
-                self.submit_tracked_order(oms, market, None, close_ord, true, now_ms)?;
+                ) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        continue;
+                    }
+                };
+                if let Err(e) =
+                    self.submit_tracked_order(oms, market, None, close_ord, true, now_ms)
+                {
+                    first_err.get_or_insert(e);
+                    continue;
+                }
             }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Cancel ALL active risk-increasing (`!reduce_only && role.is_risk_increasing()`) orders
@@ -2654,14 +2880,20 @@ impl Ems {
             .cloned()
             .collect();
 
+        let mut first_err: Option<CoreError> = None;
         for pos in pairs {
             let since = pos.unhedged_since_ms.unwrap();
             if now_ms.saturating_sub(since) < self.cfg.unhedged_timeout_ms {
                 continue;
             }
+            let exposed_venue = if pos.long_qty > pos.short_qty {
+                pos.long_venue
+            } else {
+                pos.short_venue
+            };
             if pos.state == PairState::ReconcileRequired
                 || oms.has_inflight_hedge(&pos.pair_id)
-                || oms.has_hard_reconcile_locks()
+                || oms.has_hard_reconcile_lock_for_venue_symbol(exposed_venue, &pos.symbol)
             {
                 let _ = oms.storage_mut().record_risk_event(
                     "UNHEDGED_TIMEOUT_WHILE_RECONCILING",
@@ -2674,17 +2906,19 @@ impl Ems {
                     &format!("pair={} imbalance={}", pos.pair_id, pos.imbalance_qty()),
                     now_ms,
                 );
-                self.execute_close_pair(
+                if let Err(e) = self.execute_close_pair(
                     oms,
                     market,
                     &pos.pair_id,
                     true,
                     "unhedged_emergency_flatten".into(),
                     now_ms,
-                )?;
+                ) {
+                    first_err.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     pub fn reconcile_all_snapshots(
@@ -2770,6 +3004,14 @@ mod tests {
         }
 
         let mut ems = Ems::new(EmsConfig::default());
+        for v in [Venue::Bulk, Venue::Lighter] {
+            ems.entry_risk.update_venue_margin(
+                v,
+                Usd::from_dollars(10_000),
+                Usd::from_dollars(8_000),
+                now_ms,
+            );
+        }
         ems.register_gateway(Arc::new(bulk.clone())).unwrap();
         ems.register_gateway(Arc::new(lighter.clone())).unwrap();
 
@@ -2836,6 +3078,14 @@ mod tests {
         }
 
         let mut ems = Ems::new(EmsConfig::default());
+        for v in [Venue::Bulk, Venue::Lighter] {
+            ems.entry_risk.update_venue_margin(
+                v,
+                Usd::from_dollars(10_000),
+                Usd::from_dollars(8_000),
+                now_ms,
+            );
+        }
         ems.register_gateway(Arc::new(bulk.clone())).unwrap();
         ems.register_gateway(Arc::new(lighter.clone())).unwrap();
 
@@ -2936,6 +3186,14 @@ mod tests {
         bulk.with_faults(|f| f.push_place(PlaceFault::TimeoutLanded));
 
         let mut ems = Ems::new(EmsConfig::default());
+        for v in [Venue::Bulk, Venue::Lighter] {
+            ems.entry_risk.update_venue_margin(
+                v,
+                Usd::from_dollars(10_000),
+                Usd::from_dollars(8_000),
+                now_ms,
+            );
+        }
         ems.register_gateway(Arc::new(bulk.clone())).unwrap();
         ems.register_gateway(Arc::new(lighter.clone())).unwrap();
 

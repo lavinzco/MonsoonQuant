@@ -419,7 +419,13 @@ fn cutover_drill_02_clean_handover_duplicate_idempotency_crash_recovery_and_reco
             (Venue::Bulk, "sim:bulk".into()),
             (Venue::Lighter, "sim:lighter".into()),
         ],
-        external_isolation: core_iso_proof(2),
+        external_isolation: {
+            let mut iso = core_iso_proof(2);
+            if let Some(h) = coord_reopened.current_lease().holder_instance_id {
+                iso.stopped_instance_ids.push(h);
+            }
+            iso
+        },
         max_snapshot_age_ms: 5_000,
     };
 
@@ -647,7 +653,13 @@ fn cutover_drill_03_fail_closed_on_empty_oms_mismatch_dangling_order_uncertain_o
             (Venue::Bulk, "sim:bulk".into()),
             (Venue::Lighter, "sim:lighter".into()),
         ],
-        external_isolation: core_iso_proof(2),
+        external_isolation: {
+            let mut iso = core_iso_proof(2);
+            if let Some(h) = coord.current_lease().holder_instance_id {
+                iso.stopped_instance_ids.push(h);
+            }
+            iso
+        },
         max_snapshot_age_ms: 5_000,
     };
     let rb = coord

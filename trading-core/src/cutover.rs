@@ -1398,16 +1398,31 @@ impl WriterFence {
                 )));
             }
 
-            // Enforce strict per-(owner, epoch, op_key) duplicate-submission prevention!
-            let existing_op: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT write_id, outcome FROM submitted_write_ops
-                     WHERE owner = ?1 AND epoch = ?2 AND op_key = ?3",
-                    params![caller.as_str(), expected_epoch as i64, op],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| CoreError::Storage(format!("check duplicate write op: {e}")))?;
+            // Enforce strict per-(owner, epoch, op_key) duplicate-submission prevention,
+            // symmetrically covering both `place:` and `protective_reduce:` on the same CID!
+            let sibling_protective_op = op
+                .strip_prefix("place:")
+                .map(|rest| format!("protective_reduce:{rest}"));
+            let existing_op: Option<(String, String)> = match sibling_protective_op.as_deref() {
+                Some(sibling) => tx
+                    .query_row(
+                        "SELECT write_id, outcome FROM submitted_write_ops
+                         WHERE owner = ?1 AND epoch = ?2 AND op_key IN (?3, ?4)",
+                        params![caller.as_str(), expected_epoch as i64, op, sibling],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| CoreError::Storage(format!("check duplicate write op: {e}")))?,
+                None => tx
+                    .query_row(
+                        "SELECT write_id, outcome FROM submitted_write_ops
+                         WHERE owner = ?1 AND epoch = ?2 AND op_key = ?3",
+                        params![caller.as_str(), expected_epoch as i64, op],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| CoreError::Storage(format!("check duplicate write op: {e}")))?,
+            };
             if let Some((prev_wid, prev_outcome)) = existing_op {
                 return Ok(Err(format!(
                     "DUPLICATE_WRITE_OP_REJECTED: (owner={caller:?}, epoch={expected_epoch}, op_key='{op}') already recorded as write_id='{prev_wid}' outcome='{prev_outcome}'"
@@ -2892,7 +2907,12 @@ impl<G: VenueGateway> FencedGateway<G> {
                     Some(oid) if is_canonical_id(oid) && !oid.starts_with("cid:") => false,
                     _ => true,
                 };
-                let ts_valid = rcpt.ts_ms > 0;
+                const MAX_RECEIPT_FUTURE_SKEW_MS: i64 = 5_000;
+                let local_done_ms = wall_done_ms
+                    .max(guard.started_ms())
+                    .max(self.effective_now_ms());
+                let ts_valid = rcpt.ts_ms > 0
+                    && rcpt.ts_ms <= local_done_ms.saturating_add(MAX_RECEIPT_FUTURE_SKEW_MS);
                 let within_qty = rcpt.cum_filled_qty <= req.qty;
                 let zero_qty_filled =
                     rcpt.status == OrderStatus::Filled && !rcpt.cum_filled_qty.is_positive();
@@ -2913,9 +2933,7 @@ impl<G: VenueGateway> FencedGateway<G> {
                     || terminal_requires_real_oid
                     || !fill_px_ok
                 {
-                    let lpw = wall_done_ms
-                        .max(guard.started_ms())
-                        .max(self.effective_now_ms());
+                    let lpw = local_done_ms;
                     let detail = format!(
                         "contradictory_or_foreign_place_receipt:req_cid={}:rcpt_cid={}:oid={:?}:status={:?}:filled={}:req_qty={}:ts={}",
                         req.client_order_id,
@@ -2941,7 +2959,8 @@ impl<G: VenueGateway> FencedGateway<G> {
                 if !receiptless {
                     guard.known_exchange_order_id = rcpt.exchange_order_id.clone();
                 }
-                self.observe_clock(rcpt.ts_ms);
+                let clamped_rcpt_ts_ms = rcpt.ts_ms.min(local_done_ms);
+                self.observe_clock(clamped_rcpt_ts_ms);
 
                 // Unified business status/qty invariant check (e.g. Filled 0.5 on qty 1.0,
                 // Cancelled/Expired with full qty 1.0, Resting with fills, PartiallyFilled with 0/full qty).
@@ -2953,10 +2972,7 @@ impl<G: VenueGateway> FencedGateway<G> {
                     rcpt.exchange_order_id.as_deref(),
                     true,
                 ) {
-                    let lpw = wall_done_ms
-                        .max(guard.started_ms())
-                        .max(rcpt.ts_ms)
-                        .max(self.effective_now_ms());
+                    let lpw = local_done_ms;
                     let detail = format!(
                         "CONTRADICTORY_STATUS_QTY:reported={:?}:cum={}:req_qty={}:{sq_err}",
                         rcpt.status, rcpt.cum_filled_qty, req.qty
@@ -2989,7 +3005,7 @@ impl<G: VenueGateway> FencedGateway<G> {
                     || rcpt.status == OrderStatus::PendingCancel
                     || (!rcpt.status.is_terminal() && receiptless)
                 {
-                    let lpw = wall_done_ms.max(guard.started_ms()).max(rcpt.ts_ms);
+                    let lpw = local_done_ms;
                     guard.mark_uncertain(
                         "PLACE_UNCERTAIN_RECEIPT",
                         req.venue,
@@ -3003,8 +3019,10 @@ impl<G: VenueGateway> FencedGateway<G> {
                         0,
                     );
                 } else {
-                    guard
-                        .mark_confirmed_at(format!("PLACE_OK:{:?}", rcpt.status), Some(rcpt.ts_ms));
+                    guard.mark_confirmed_at(
+                        format!("PLACE_OK:{:?}", rcpt.status),
+                        Some(clamped_rcpt_ts_ms),
+                    );
                 }
                 Ok(rcpt)
             }
@@ -4007,8 +4025,22 @@ impl CutoverCoordinator {
             }
 
             // 2. Strict persisted `started_ms`, epoch/holder, monotonic `external_fence_token`,
-            //    and fresh per-order reconciliation evidence verification inside the SAME tx!
+            //    per-ID self/liveness isolation checks, and fresh per-order reconciliation
+            //    evidence verification inside the SAME tx!
             let mut reasons = Vec::new();
+            if proof.instance_id == self.fence.instance_id() {
+                reasons.push("cannot_self_isolate_running_instance".into());
+            }
+            for sid in &proof.isolation_proof.stopped_instance_ids {
+                if sid == self.fence.instance_id() {
+                    reasons.push("cannot_self_isolate_running_instance".into());
+                }
+                if let Some(spid) = parse_instance_pid(sid) {
+                    if is_process_alive(spid) {
+                        reasons.push(format!("isolated_instance_still_alive:{sid}"));
+                    }
+                }
+            }
             let min_exclusive_token = cur_ext_tok.max(row_ext_tok_i64.max(0) as u64);
             proof.isolation_proof.validate_common(
                 proof.owner,
@@ -5316,6 +5348,18 @@ impl CutoverCoordinator {
             false,
             &mut reasons,
         );
+        if let Some(holder) = cur.holder_instance_id.as_deref() {
+            let holder = holder.strip_prefix("__REVOKED__:").unwrap_or(holder);
+            if !holder.trim().is_empty()
+                && !input
+                    .external_isolation
+                    .stopped_instance_ids
+                    .iter()
+                    .any(|s| s == holder)
+            {
+                reasons.push(format!("rollback_isolation_missing_bound_holder:{holder}"));
+            }
+        }
         if cur.owner == WriterOwner::Legacy {
             reasons.push("legacy_already_active_writer".into());
         }
@@ -5456,15 +5500,29 @@ impl CutoverCoordinator {
                 )));
             }
 
-            let cur_last_write_ts: i64 = tx
+            let (cur_last_write_ts, cur_holder_id): (i64, String) = tx
                 .query_row(
-                    "SELECT last_confirmed_write_ts_ms FROM writer_lease WHERE id = 1",
+                    "SELECT last_confirmed_write_ts_ms, holder_instance_id FROM writer_lease WHERE id = 1",
                     [],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .map_err(|e|CoreError::Storage(e.to_string()))?;
-            if snapshots.iter().any(|snap|snap.ts_ms<cur_last_write_ts){
-                return Err(CoreError::InvariantViolation("snapshot_predates_last_write".into()));
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if snapshots.iter().any(|snap| snap.ts_ms < cur_last_write_ts) {
+                return Err(CoreError::InvariantViolation(
+                    "snapshot_predates_last_write".into(),
+                ));
+            }
+            if expected_from == WriterOwner::TradingCore && to == WriterOwner::Legacy {
+                let bound_holder = cur_holder_id
+                    .strip_prefix("__REVOKED__:")
+                    .unwrap_or(&cur_holder_id);
+                if !bound_holder.trim().is_empty()
+                    && !revoked_instance_ids.iter().any(|id| id == bound_holder)
+                {
+                    return Err(CoreError::InvariantViolation(format!(
+                        "rollback_isolation_missing_bound_holder:{bound_holder}"
+                    )));
+                }
             }
 
             let updated = tx

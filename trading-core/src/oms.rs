@@ -805,6 +805,142 @@ impl SingleWriterOms {
             .any(|k| !k.starts_with("fee_conflict:"))
     }
 
+    /// Scoped hard reconcile lock check for a specific `(venue, symbol)` pair so an unrelated
+    /// venue's snapshot/position mismatch never leaves a filled leg on healthy venues naked.
+    pub fn has_hard_reconcile_lock_for_venue_symbol(&self, venue: Venue, symbol: &str) -> bool {
+        let v_str = venue.as_str();
+        self.reconcile_locks.iter().any(|(k, detail)| {
+            if k.starts_with("fee_conflict:") {
+                return false;
+            }
+            if k.starts_with("db_write_failure:") {
+                return true;
+            }
+            if let Some(rest) = k.strip_prefix("snapshot_failed:") {
+                return rest == v_str;
+            }
+            if let Some(rest) = k.strip_prefix("pos_mismatch:") {
+                return rest
+                    .split_once(':')
+                    .is_some_and(|(v, sym)| v == v_str && sym == symbol);
+            }
+            if let Some(rest) = k.strip_prefix("untracked_order:") {
+                return rest.split_once(':').is_some_and(|(v, _)| v == v_str);
+            }
+            for prefix in [
+                "receiptless:",
+                "unknown:",
+                "anomaly:",
+                "orphan_order:",
+                "zero_filled:",
+                "status_qty_contradiction:",
+                "identity:",
+            ] {
+                if let Some(rest) = k.strip_prefix(prefix) {
+                    if let Some((v, cid)) = rest.split_once(':') {
+                        if v != v_str {
+                            return false;
+                        }
+                        if let Some(ord) = self.orders.get(cid) {
+                            return ord.symbol == symbol;
+                        }
+                        // For identity locks keyed by a mismatched incoming CID, check detail for expected_cid.
+                        if let Some(exp_cid) = detail
+                            .split("expected_cid=")
+                            .nth(1)
+                            .and_then(|s| s.split_whitespace().next())
+                        {
+                            if let Some(ord) = self.orders.get(exp_cid) {
+                                return ord.symbol == symbol;
+                            }
+                        }
+                        return true;
+                    }
+                }
+            }
+            // Unknown hard lock class -> fail closed
+            true
+        })
+    }
+
+    /// Scoped hard reconcile lock check for a specific `PairPosition` (checks both legs' venues & symbol).
+    pub fn has_hard_reconcile_lock_for_pair(&self, pos: &PairPosition) -> bool {
+        self.has_hard_reconcile_lock_for_venue_symbol(pos.long_venue, &pos.symbol)
+            || self.has_hard_reconcile_lock_for_venue_symbol(pos.short_venue, &pos.symbol)
+    }
+
+    /// Audited operator resolution for any persisted reconcile lock (`identity:*`, `anomaly:*`,
+    /// `fee_conflict:disputed:*`, etc.), atomically deleting the lock and restoring pair state
+    /// if no remaining locks or uncertain orders affect it.
+    pub fn resolve_reconcile_lock(
+        &mut self,
+        lock_key: &str,
+        operator_reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        if !self.reconcile_locks.contains_key(lock_key) {
+            return Ok(false);
+        }
+        let detail = format!("lock={lock_key} reason={operator_reason}");
+        let mut updated_positions: Vec<PairPosition> = Vec::new();
+        {
+            let mut batch = AtomicWriteBatch::default();
+            batch.delete_locks.push(lock_key);
+            batch
+                .risk_events
+                .push(("RECONCILE_LOCK_RESOLVED", detail.as_str(), now_ms));
+            self.storage.commit_batch(&batch)?;
+        }
+        self.reconcile_locks.remove(lock_key);
+
+        for pos in self.positions.values() {
+            if pos.state != PairState::ReconcileRequired {
+                continue;
+            }
+            let any_uncertain = self.active_order_ids.iter().any(|ocid| {
+                self.orders.get(ocid).is_some_and(|o| {
+                    o.pair_id == pos.pair_id
+                        && o.status.is_active()
+                        && (o.status.is_uncertain() || o.is_receiptless())
+                })
+            });
+            if !any_uncertain && !self.has_hard_reconcile_lock_for_pair(pos) {
+                let mut p = pos.clone();
+                let any_active = self.active_order_ids.iter().any(|ocid| {
+                    self.orders
+                        .get(ocid)
+                        .is_some_and(|o| o.pair_id == p.pair_id && o.status.is_active())
+                });
+                p.recompute_pending_hedge();
+                p.state = if p.is_confirmed_flat() && !any_active {
+                    p.close_intent_active = false;
+                    PairState::Flat
+                } else if p.close_intent_active {
+                    PairState::Closing
+                } else if p.pending_hedge_qty.is_positive() {
+                    PairState::Hedging
+                } else if p.long_qty.is_positive() && p.long_qty == p.short_qty {
+                    PairState::PairedActive
+                } else {
+                    PairState::MakerResting
+                };
+                p.updated_ms = now_ms;
+                updated_positions.push(p);
+            }
+        }
+        if !updated_positions.is_empty() {
+            let mut batch = AtomicWriteBatch::default();
+            for p in &updated_positions {
+                batch.positions.push(p);
+            }
+            self.storage.commit_batch(&batch)?;
+            for p in updated_positions {
+                self.positions.insert(p.pair_id.clone(), p);
+            }
+        }
+        Ok(true)
+    }
+
     #[inline]
     pub fn reconcile_locks(&self) -> &FxHashMap<String, String> {
         &self.reconcile_locks
@@ -930,8 +1066,30 @@ impl SingleWriterOms {
             p
         });
 
+        // If scaling into an existing balanced position that still carries a stale opening
+        // `pending_hedge_limit_px` (e.g. recovered from older state), clear it atomically so the
+        // new scale-in hedge is bounded by live book + EMS slippage cap instead of the old price.
+        let mut scale_in_cleared_pos: Option<PairPosition> = None;
+        if position.is_none()
+            && !order.reduce_only
+            && order.role == crate::model::OrderRole::EntryMaker
+        {
+            if let Some(existing) = self.positions.get(&order.pair_id) {
+                if existing.pending_hedge_qty.is_zero()
+                    && existing.pending_hedge_limit_px.is_some()
+                {
+                    let mut updated = existing.clone();
+                    updated.pending_hedge_limit_px = None;
+                    updated.updated_ms = now_ms;
+                    scale_in_cleared_pos = Some(updated);
+                }
+            }
+        }
+
         let mut batch = AtomicWriteBatch::default();
         if let Some(ref pos) = position {
+            batch.positions.push(pos);
+        } else if let Some(ref pos) = scale_in_cleared_pos {
             batch.positions.push(pos);
         }
         batch.orders.push(&order);
@@ -954,6 +1112,8 @@ impl SingleWriterOms {
             self.upsert_order_in_memory(o);
         }
         if let Some(pos) = position {
+            self.positions.insert(pos.pair_id.clone(), pos);
+        } else if let Some(pos) = scale_in_cleared_pos {
             self.positions.insert(pos.pair_id.clone(), pos);
         }
         if let Some(ref oid) = order.exchange_order_id {
@@ -1160,13 +1320,22 @@ impl SingleWriterOms {
                 .is_some_and(|o| o.venue != report.venue)
         {
             let key = format!("identity:{}:{}", report.venue, report.client_order_id);
+            let detail = match (by_oid, report.exchange_order_id.as_deref()) {
+                (Some(expected_cid), Some(oid)) => format!(
+                    "contradictory order identity: expected_cid={expected_cid} oid={oid}"
+                ),
+                (Some(expected_cid), None) => {
+                    format!("contradictory order identity: expected_cid={expected_cid}")
+                }
+                (None, Some(oid)) => format!("contradictory order identity: oid={oid}"),
+                (None, None) => "contradictory order identity".into(),
+            };
             let mut batch = AtomicWriteBatch::default();
             batch
                 .upsert_locks
-                .push((&key, "contradictory order identity", now_ms));
+                .push((&key, detail.as_str(), now_ms));
             self.storage.commit_batch(&batch)?;
-            self.reconcile_locks
-                .insert(key, "contradictory order identity".into());
+            self.reconcile_locks.insert(key, detail);
             return Ok(None);
         }
         let cid = match self.resolve_client_order_id(
@@ -1383,6 +1552,22 @@ impl SingleWriterOms {
             if self.reconcile_locks.contains_key(&sq_key) {
                 del_locks.push(sq_key);
             }
+            // Clear any prior `identity:<venue>:*` lock bound to this order once a consistent
+            // canonical report for the same `(venue, cid, oid)` confirms identity!
+            let id_prefix = format!("identity:{}:", ord.venue);
+            let cid_marker = format!("expected_cid={}", ord.client_order_id);
+            let oid_marker = ord
+                .exchange_order_id
+                .as_deref()
+                .map(|o| format!("oid={o}"));
+            for (k, v) in &self.reconcile_locks {
+                if k.starts_with(&id_prefix)
+                    && (v.contains(&cid_marker)
+                        || oid_marker.as_deref().is_some_and(|m| v.contains(m)))
+                {
+                    del_locks.push(k.clone());
+                }
+            }
         }
         // Handle receiptless / uncertain order locks.
         if ord.status.is_terminal() && !has_hard_anomaly {
@@ -1447,7 +1632,10 @@ impl SingleWriterOms {
         let mut pending_hedge_qty = Qty::ZERO;
         let mut late_exit_fill = false;
         if let Some(ref mut p) = pos {
-            if ord.reduce_only && outcome.delta_fill_qty.is_positive() {
+            if ord.reduce_only
+                && outcome.delta_fill_qty.is_positive()
+                && !ord.client_order_id.starts_with("trim-")
+            {
                 p.reduction_only = true;
             }
             let order_superseded_by_exit = ord.cancelled_for_exit
@@ -1556,6 +1744,9 @@ impl SingleWriterOms {
             } else if p.pending_hedge_qty.is_positive() {
                 p.state = PairState::Hedging;
             } else if p.long_qty.is_positive() && p.long_qty == p.short_qty {
+                // Opening/scale-in hedge is complete: clear any prior entry hedge limit so future
+                // ScaleIn hedges use live book pricing + EMS slippage cap instead of a stale limit!
+                p.pending_hedge_limit_px = None;
                 let has_active_maker = (ord.role == OrderRole::EntryMaker
                     && ord.status.is_active())
                     || self.active_order_ids.iter().any(|ocid| {
@@ -2305,6 +2496,12 @@ impl SingleWriterOms {
         fs: &crate::model::FundingSettlement,
         now_ms: i64,
     ) -> Result<Option<String>, CoreError> {
+        if !crate::ledger::Ledger::is_valid_funding_settlement(fs) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid funding settlement: id='{}' sym='{}' settle_ts={}",
+                fs.settlement_id, fs.symbol, fs.settle_ts_ms
+            )));
+        }
         let mut normalized = fs.clone();
         crate::model::normalize_id(&mut normalized.pair_id);
         let had_explicit_pair_tag = normalized.pair_id.is_some();

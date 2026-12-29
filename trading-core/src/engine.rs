@@ -239,17 +239,42 @@ impl EngineConfig {
             let key = k.trim();
             let val = v.trim().trim_matches('"');
             if let Some(v_name) = section.strip_prefix("venues.") {
-                if let Some(venue) = Venue::from_str_opt(v_name) {
-                    if key == "enabled" {
-                        enabled[venue.idx()] = match val {
-                            "true" => true,
-                            "false" => false,
-                            other => {
-                                return Err(CoreError::InvariantViolation(format!(
-                                    "invalid boolean for venues.{v_name}.enabled: '{other}'"
-                                )));
-                            }
-                        };
+                let Some(venue) = Venue::from_str_opt(v_name) else {
+                    return Err(CoreError::InvariantViolation(format!(
+                        "unknown venue section '[venues.{v_name}]'"
+                    )));
+                };
+                match key {
+                    "enabled" => {
+                        enabled[venue.idx()] = parse_bool(&section, key, val)?;
+                    }
+                    "rest_url" | "ws_url" | "hip3_dex" | "account_tier" => {}
+                    "chain_id" | "order_latency_ms" => {
+                        let _ = parse_non_neg_i64(&section, key, val)?;
+                    }
+                    "funding_interval_h" => {
+                        let f = parse_finite_f64(&section, key, val)?;
+                        if f <= 0.0 {
+                            return Err(CoreError::InvariantViolation(format!(
+                                "[{section}].{key} must be > 0, got {f}"
+                            )));
+                        }
+                    }
+                    "maker_fee_bps_crypto"
+                    | "taker_fee_bps_crypto"
+                    | "maker_fee_bps_rwa"
+                    | "taker_fee_bps_rwa" => {
+                        let _ = parse_finite_f64(&section, key, val)?;
+                    }
+                    "allow_passive_maker"
+                    | "allow_passive_reduce_maker"
+                    | "allow_taker" => {
+                        let _ = parse_bool(&section, key, val)?;
+                    }
+                    other => {
+                        return Err(CoreError::InvariantViolation(format!(
+                            "unknown key '[{section}].{other}'"
+                        )));
                     }
                 }
                 continue;
@@ -262,7 +287,15 @@ impl EngineConfig {
                     "stale_funding_ms" => {
                         cfg.market.stale_funding_ms = parse_pos_i64("transport", key, val)?;
                     }
-                    _ => {}
+                    "uds_path" | "tcp_addr" => {}
+                    "book_levels" | "discovery_interval_secs" | "min_overlap_venues" => {
+                        let _ = parse_pos_i64("transport", key, val)?;
+                    }
+                    other => {
+                        return Err(CoreError::InvariantViolation(format!(
+                            "unknown key '[transport].{other}'"
+                        )));
+                    }
                 },
                 "strategy" => match key {
                     "maker_quote_timeout_ms" => {
@@ -280,7 +313,54 @@ impl EngineConfig {
                     "eval_interval_ms" => {
                         cfg.order_poll_interval_ms = parse_non_neg_i64("strategy", key, val)?;
                     }
-                    _ => {}
+                    "execution_mode" => {
+                        if val != "maker_taker" && val != "dual_taker" {
+                            return Err(CoreError::InvariantViolation(format!(
+                                "invalid [strategy].execution_mode: '{val}'"
+                            )));
+                        }
+                    }
+                    "symbol_allowlist" | "symbol_blocklist" => {}
+                    "min_net_apr_pct"
+                    | "exit_min_apr_pct"
+                    | "fast_exit_apr_pct"
+                    | "rotation_min_gain_apr_pct" => {
+                        let _ = parse_finite_f64("strategy", key, val)?;
+                    }
+                    "max_payback_hours"
+                    | "maker_slice_notional_usd"
+                    | "maker_requote_bps" => {
+                        let f = parse_finite_f64("strategy", key, val)?;
+                        if f <= 0.0 {
+                            return Err(CoreError::InvariantViolation(format!(
+                                "[strategy].{key} must be > 0, got {f}"
+                            )));
+                        }
+                    }
+                    "min_bottleneck_top5_usd" | "max_rt_cost_bps" | "max_mid_dev_bps" => {
+                        let f = parse_finite_f64("strategy", key, val)?;
+                        if f < 0.0 {
+                            return Err(CoreError::InvariantViolation(format!(
+                                "[strategy].{key} must be >= 0, got {f}"
+                            )));
+                        }
+                    }
+                    "min_persistence_ticks"
+                    | "exit_confirm_ticks"
+                    | "fast_exit_confirm_ticks" => {
+                        let _ = parse_pos_i64("strategy", key, val)?;
+                    }
+                    "scale_in_cooldown_ms" => {
+                        let _ = parse_non_neg_i64("strategy", key, val)?;
+                    }
+                    "scale_in_enabled" | "enable_rotation" | "rwa_rth_only" => {
+                        let _ = parse_bool("strategy", key, val)?;
+                    }
+                    other => {
+                        return Err(CoreError::InvariantViolation(format!(
+                            "unknown key '[strategy].{other}'"
+                        )));
+                    }
                 },
                 "risk" => match key {
                     "max_pair_notional_usd" => {
@@ -321,9 +401,54 @@ impl EngineConfig {
                     "margin_poll_interval_ms" => {
                         cfg.snapshot_reconcile_interval_ms = parse_non_neg_i64("risk", key, val)?;
                     }
-                    _ => {}
+                    "total_capital_usd" | "target_pair_notional_usd" => {
+                        let _ = parse_pos_usd("risk", key, val)?;
+                    }
+                    "liquidity_fraction"
+                    | "l2_min_free_margin_ratio"
+                    | "l3_min_free_margin_ratio" => {
+                        let _ = parse_unit_ratio_bps("risk", key, val)?;
+                    }
+                    "pre_open_safe_leverage"
+                    | "pre_open_margin_buffer"
+                    | "l1_max_effective_leverage"
+                    | "l2_max_effective_leverage"
+                    | "l3_max_effective_leverage" => {
+                        let f = parse_finite_f64("risk", key, val)?;
+                        if f <= 0.0 {
+                            return Err(CoreError::InvariantViolation(format!(
+                                "[risk].{key} must be > 0, got {f}"
+                            )));
+                        }
+                    }
+                    "venue_margin_guard_enabled" => {
+                        let enabled_guard = parse_bool("risk", key, val)?;
+                        if !enabled_guard {
+                            return Err(CoreError::InvariantViolation(
+                                "[risk].venue_margin_guard_enabled cannot be disabled in trading-core"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err(CoreError::InvariantViolation(format!(
+                            "unknown key '[risk].{other}'"
+                        )));
+                    }
                 },
-                _ => {}
+                "storage" => match key {
+                    "data_dir" | "sqlite_filename" | "jsonl_filename" | "stop_loss_prefix" => {}
+                    other => {
+                        return Err(CoreError::InvariantViolation(format!(
+                            "unknown key '[storage].{other}'"
+                        )));
+                    }
+                },
+                other_sec => {
+                    return Err(CoreError::InvariantViolation(format!(
+                        "unknown config section '[{other_sec}]'"
+                    )));
+                }
             }
         }
         let caps = crate::protocol_adapters::parse_venue_capabilities_from_toml_checked(toml_text)?;
@@ -998,25 +1123,87 @@ impl TradingEngine {
         self.on_event(event)
     }
 
+    /// Explicitly resolve an audited reconcile lock (`identity:*`, `anomaly:*`, `fee_conflict:disputed:*`, etc.).
+    pub fn resolve_reconcile_lock(
+        &mut self,
+        lock_key: &str,
+        operator_reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        self.oms
+            .resolve_reconcile_lock(lock_key, operator_reason, now_ms)
+    }
+
+    /// Operator resolution for an external fill fee conflict in `Ledger`.
+    pub fn resolve_ledger_fee_conflict(
+        &mut self,
+        venue: Venue,
+        fill_id: &str,
+        accepted_fee: FeeStatus,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        self.ledger
+            .resolve_fee_conflict(self.oms.storage_mut(), venue, fill_id, accepted_fee, now_ms)
+    }
+
+    /// Operator resolution for a permanently invalid venue fill row quarantined during backfill,
+    /// allowing subsequent fill-history pagination to skip the row and advance the watermark.
+    pub fn resolve_quarantined_invalid_fill(
+        &mut self,
+        venue: Venue,
+        fill_id: &str,
+        operator_reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let lock_key = format!("invalid_fill:{venue}:{}", fill_id.trim());
+        let _ = self
+            .oms
+            .resolve_reconcile_lock(&lock_key, operator_reason, now_ms)?;
+        self.oms.storage_mut().resolve_quarantined_invalid_fill(
+            venue,
+            fill_id,
+            operator_reason,
+            now_ms,
+        )
+    }
+
     /// Single-writer deterministic event ingestion at the current logical time.
     pub fn on_event(&mut self, event: CoreEvent) -> Result<(), CoreError> {
         self.ems.defer_hedges = true;
-        // Only advance `clock_ms` from local receive / tick timestamps; NEVER advance `clock_ms`
-        // from exchange-supplied timestamps (`OrderUpdate`, `FundingSettlement`, `TradeFill`).
-        let local_observed = match &event {
-            CoreEvent::Book(x) => Some(x.recv_ms),
-            CoreEvent::Funding(x) => Some(x.recv_ms),
+        // Only advance `clock_ms` arbitrarily on `TimerTick`; bound non-tick local feed events
+        // against future clock jumps so one future-stamped frame can never poison `clock_ms`!
+        let max_event_advance_ms = self.market.cfg.stale_book_ms.max(5_000);
+        match &event {
+            CoreEvent::TimerTick { now_ms } => {
+                self.clock_ms = self.clock_ms.max(*now_ms);
+            }
+            CoreEvent::Book(x) => {
+                if x.recv_ms <= self.clock_ms.saturating_add(max_event_advance_ms) {
+                    self.clock_ms = self.clock_ms.max(x.recv_ms);
+                }
+            }
+            CoreEvent::Funding(x) => {
+                if x.recv_ms <= self.clock_ms.saturating_add(max_event_advance_ms) {
+                    self.clock_ms = self.clock_ms.max(x.recv_ms);
+                }
+            }
             CoreEvent::VenueFeedReconnected { ts_ms, .. }
             | CoreEvent::SymbolFeedDisconnected { ts_ms, .. }
             | CoreEvent::VenueFeedDisconnected { ts_ms, .. }
-            | CoreEvent::CancelReceipt { ts_ms, .. } => Some(*ts_ms),
-            CoreEvent::TimerTick { now_ms } => Some(*now_ms),
+            | CoreEvent::CancelReceipt { ts_ms, .. } => {
+                if *ts_ms <= self.clock_ms.saturating_add(max_event_advance_ms) {
+                    self.clock_ms = self.clock_ms.max(*ts_ms);
+                }
+            }
             CoreEvent::OrderUpdate(_)
             | CoreEvent::FundingSettlement(_)
-            | CoreEvent::TradeFill(_) => None,
-        };
-        if let Some(observed) = local_observed {
-            self.clock_ms = self.clock_ms.max(observed);
+            | CoreEvent::TradeFill(_) => {}
         }
         let result = self.handle_event(event);
         self.ems.defer_hedges = false;
@@ -1167,6 +1354,20 @@ impl TradingEngine {
                 }
             }
             CoreEvent::FundingSettlement(mut fs) => {
+                if !Ledger::is_valid_funding_settlement(&fs) {
+                    let detail = format!(
+                        "venue={} id='{}' sym='{}' amount={} settle_ts={}",
+                        fs.venue, fs.settlement_id, fs.symbol, fs.amount_usd, fs.settle_ts_ms
+                    );
+                    let _ = self.oms.storage_mut().record_risk_event(
+                        "INVALID_FUNDING_SETTLEMENT_REJECTED",
+                        &detail,
+                        self.clock_ms,
+                    );
+                    return Err(CoreError::InvariantViolation(format!(
+                        "invalid funding settlement: {detail}"
+                    )));
+                }
                 // CRITICAL P0-5: Commit funding settlement + position accrued_funding in ONE SQLite transaction!
                 if !self
                     .ledger
@@ -1558,11 +1759,36 @@ impl TradingEngine {
                     self.oms
                         .record_snapshot_failure(venue, "stale snapshot", now_ms)?;
                 }
+                Ok(snap)
+                    if gw.account_id().is_some()
+                        && snap.account_id.as_deref() != gw.account_id().as_deref() =>
+                {
+                    self.venue_reconciled[venue.idx()] = false;
+                    all_clean = false;
+                    self.oms.record_snapshot_failure(
+                        venue,
+                        &format!(
+                            "snapshot account_id mismatch: got={:?} expected={:?}",
+                            snap.account_id,
+                            gw.account_id()
+                        ),
+                        now_ms,
+                    )?;
+                }
                 Ok(snap) => {
-                    if let (Some(eq), Some(free)) = (snap.equity_usd, snap.available_margin_usd) {
-                        self.risk.update_venue_margin(venue, eq, free, now_ms);
-                        self.ems.sync_risk(&self.risk);
-                    }
+                    let (Some(eq), Some(free)) = (snap.equity_usd, snap.available_margin_usd)
+                    else {
+                        self.venue_reconciled[venue.idx()] = false;
+                        all_clean = false;
+                        self.oms.record_snapshot_failure(
+                            venue,
+                            "snapshot missing equity_usd or available_margin_usd",
+                            now_ms,
+                        )?;
+                        continue;
+                    };
+                    self.risk.update_venue_margin(venue, eq, free, now_ms);
+                    self.ems.sync_risk(&self.risk);
                     let clean = self.oms.reconcile_venue_snapshot(&snap, now_ms)?;
                     self.venue_reconciled[venue.idx()] = clean;
                     if clean {
@@ -1678,26 +1904,43 @@ impl TradingEngine {
                     )
                     .is_none()
             });
+            let mut disputed_tracked = 0usize;
             for f in page.fills {
-                if f.venue != venue
-                    || !Ledger::is_valid_fill_record(&f)
-                    || !self.observe_trade(&f, now_ms)?
-                {
+                if f.venue != venue || !Ledger::is_valid_fill_record(&f) {
                     external.push(f);
+                    continue;
                 }
+                match self.observe_trade(&f, now_ms) {
+                    Ok(true) => {}
+                    Ok(false) => external.push(f),
+                    Err(CoreError::InvariantViolation(_)) => {
+                        // `observe_trade` has already recorded the `fee_conflict:disputed:*` lock
+                        // and `DISPUTED_TRADE` risk event. Keep history incomplete (blocking new risk)
+                        // WITHOUT aborting `handle_tick` before hedging/flatten/closing/strategy steps!
+                        disputed_tracked += 1;
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            if disputed_tracked > 0 {
+                page.has_missing_fields = true;
             }
             let malformed = page.has_missing_fields;
             page.fills = external;
             let out = self
                 .ledger
                 .ingest_fills_page(self.oms.storage_mut(), venue, page, now_ms)?;
-            total.complete = out.complete;
+            total.complete = out.complete && disputed_tracked == 0;
             total.new_fills += out.new_fills;
             total.fee_backfills += out.fee_backfills;
             total.fee_conflicts += out.fee_conflicts;
-            total.invalid_records += out.invalid_records;
+            total.invalid_records += out.invalid_records + disputed_tracked;
             total.watermark_advanced |= out.watermark_advanced;
-            if !malformed && out.invalid_records == 0 && out.fee_conflicts == 0 {
+            if !malformed
+                && disputed_tracked == 0
+                && out.invalid_records == 0
+                && out.fee_conflicts == 0
+            {
                 if self.ledger.venue_pending(venue)
                     && self.oms.storage().scan_cursor(venue)?.is_some()
                 {

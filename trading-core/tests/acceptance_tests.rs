@@ -95,7 +95,14 @@ fn seed_books_and_funding(
                 seq,
             }))
             .unwrap();
+        engine.risk.update_venue_margin(
+            v,
+            Usd::from_dollars(10_000),
+            Usd::from_dollars(8_000),
+            ts_ms,
+        );
     }
+    engine.ems.sync_risk(&engine.risk);
 }
 
 fn open_sol_intent(pair_id: &str, qty: f64) -> StrategyIntent {

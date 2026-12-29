@@ -343,6 +343,74 @@ impl Ledger {
             && fill.settle_ts_ms > 0
     }
 
+    #[inline]
+    pub fn is_valid_funding_settlement(fs: &FundingSettlement) -> bool {
+        !fs.settlement_id.trim().is_empty()
+            && !fs.symbol.trim().is_empty()
+            && fs.settle_ts_ms > 0
+    }
+
+    #[inline]
+    fn has_recorded_fee_conflict(
+        &self,
+        venue: Venue,
+        fill_id: &str,
+        prev_fee: FeeStatus,
+        incoming_fee: FeeStatus,
+    ) -> bool {
+        let norm = |f: FeeStatus| match f {
+            FeeStatus::Reported(v) if v.is_zero() => FeeStatus::ConfirmedZero,
+            other => other,
+        };
+        let prev_n = norm(prev_fee);
+        let inc_n = norm(incoming_fee);
+        self.fee_conflicts.iter().any(|c| {
+            c.venue == venue
+                && c.fill_id == fill_id
+                && norm(c.prev_fee) == prev_n
+                && norm(c.incoming_fee) == inc_n
+        })
+    }
+
+    /// Operator resolution for an external fill fee conflict: commits the accepted fee to SQLite,
+    /// updates in-memory totals/summaries, and removes prior conflict records for `(venue, fill_id)`.
+    pub fn resolve_fee_conflict(
+        &mut self,
+        storage: &mut Storage,
+        venue: Venue,
+        fill_id: &str,
+        accepted_fee: FeeStatus,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let vi = venue.idx();
+        let Some(orig) = self.fills[vi].get(fill_id).cloned() else {
+            return Ok(false);
+        };
+        let norm_fee = match accepted_fee {
+            FeeStatus::Reported(v) if v.is_zero() => FeeStatus::ConfirmedZero,
+            other => other,
+        };
+        let mut updated = orig.clone();
+        updated.fee_status = norm_fee;
+        updated.backfill_ts_ms = updated.backfill_ts_ms.max(now_ms);
+        let mut batch = AtomicWriteBatch::default();
+        batch.fills.push(&updated);
+        let detail = format!("{venue}:{fill_id} accepted_fee={norm_fee:?}");
+        batch
+            .risk_events
+            .push(("LEDGER_FEE_CONFLICT_RESOLVED", detail.as_str(), now_ms));
+        storage.commit_batch(&batch)?;
+
+        let old_fee = orig.fee_status.fee_usd_or_zero();
+        let new_fee = updated.fee_status.fee_usd_or_zero();
+        self.total_fees += new_fee - old_fee;
+        self.fills[vi].insert(fill_id.to_string(), updated);
+        self.fee_conflicts
+            .retain(|c| !(c.venue == venue && c.fill_id == fill_id));
+        self.recompute_all_pair_summaries();
+        Ok(true)
+    }
+
     /// Stage a single fill against current in-memory state WITHOUT mutating memory.
     fn stage_fill(existing: Option<&FillRecord>, mut incoming: FillRecord) -> StagedFill {
         if let FeeStatus::Reported(v) = incoming.fee_status {
@@ -469,11 +537,27 @@ impl Ledger {
         // Stage all valid fills WITHOUT mutating `self` first (handles intra-page duplicates cleanly too).
         let mut staged_map: FxHashMap<String, StagedFill> = FxHashMap::default();
         let mut valid_inputs: Vec<FillRecord> = Vec::with_capacity(page.fills.len());
+        let mut new_fee_conflict_ids: Vec<String> = Vec::new();
+        let mut newly_quarantined_invalid: Vec<(String, String)> = Vec::new();
 
         for mut rec in page.fills {
             rec.normalize_ids();
             if rec.venue != venue || !Self::is_valid_fill_record(&rec) {
+                if !rec.fill_id.trim().is_empty()
+                    && storage.is_quarantined_invalid_fill_resolved(venue, &rec.fill_id)?
+                {
+                    continue;
+                }
                 invalid_records += 1;
+                if !rec.fill_id.trim().is_empty() {
+                    newly_quarantined_invalid.push((
+                        rec.fill_id.clone(),
+                        format!(
+                            "invalid_fill_record:venue={}:sym={}:qty={}:px={}:ts={}",
+                            rec.venue, rec.symbol, rec.qty, rec.price, rec.settle_ts_ms
+                        ),
+                    ));
+                }
                 continue;
             }
             if rec.backfill_ts_ms == 0 {
@@ -485,16 +569,43 @@ impl Ledger {
                 .map(|s| &s.record)
                 .or_else(|| self.fills[vi].get(rec.fill_id.as_str()));
             if prev.is_some_and(|p| !Self::compatible(p, &rec)) {
+                if storage.is_quarantined_invalid_fill_resolved(venue, &rec.fill_id)? {
+                    continue;
+                }
                 invalid_records += 1;
+                newly_quarantined_invalid.push((
+                    rec.fill_id.clone(),
+                    format!("incompatible_duplicate_fill:{venue}:{}", rec.fill_id),
+                ));
                 continue;
             }
+            let prev_fee_before = prev.map(|p| p.fee_status);
             let mut st = Self::stage_fill(prev, rec.clone());
+            if st.fee_conflict {
+                let already = prev_fee_before.is_some_and(|pf| {
+                    self.has_recorded_fee_conflict(venue, &rec.fill_id, pf, rec.fee_status)
+                });
+                if already {
+                    // Exact same conflict was already conservatively recorded on a prior poll:
+                    // do not duplicate conflict records or hold the watermark indefinitely.
+                    st.fee_conflict = false;
+                    if prev.is_some_and(|p| st.record.fee_status == p.fee_status) {
+                        st.mutated = false;
+                    }
+                } else if !new_fee_conflict_ids.iter().any(|id| id == &rec.fill_id) {
+                    new_fee_conflict_ids.push(rec.fill_id.clone());
+                }
+            }
             if let Some(earlier) = staged_map.get(&rec.fill_id) {
                 st.mutated |= earlier.mutated;
                 st.fee_conflict |= earlier.fee_conflict;
             }
             staged_map.insert(rec.fill_id.clone(), st);
             valid_inputs.push(rec);
+        }
+
+        for (fid, reason) in &newly_quarantined_invalid {
+            storage.upsert_quarantined_invalid_fill(venue, fid, reason, now_ms)?;
         }
 
         let scan_cursor = storage.scan_cursor(venue)?;
@@ -598,13 +709,14 @@ impl Ledger {
         let mut fee_backfills = 0usize;
         let mut fee_conflicts = 0usize;
         for rec in valid_inputs {
+            let is_new_conflict = new_fee_conflict_ids.iter().any(|id| id == &rec.fill_id);
             let (r, _) = self.apply_fill_in_memory(rec);
             if r.is_new_fill {
                 new_fills += 1;
             } else if !r.fee_delta.is_zero() {
                 fee_backfills += 1;
             }
-            if r.fee_conflict {
+            if r.fee_conflict && is_new_conflict {
                 fee_conflicts += 1;
             }
         }
@@ -738,6 +850,12 @@ impl Ledger {
         storage: &mut Storage,
         fs: FundingSettlement,
     ) -> Result<bool, CoreError> {
+        if !Self::is_valid_funding_settlement(&fs) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid funding settlement: id='{}' sym='{}' settle_ts={}",
+                fs.settlement_id, fs.symbol, fs.settle_ts_ms
+            )));
+        }
         let vi = fs.venue.idx();
         if self.funding_ids[vi].contains(fs.settlement_id.as_str()) {
             return Ok(false);
@@ -872,13 +990,21 @@ impl Ledger {
                 self.recompute_all_pair_summaries();
             }
             if fee_conflict {
-                self.fee_conflicts.push(FeeConflictRecord {
-                    venue: fill.venue,
-                    fill_id: fill.fill_id.clone(),
+                let already = self.has_recorded_fee_conflict(
+                    fill.venue,
+                    &fill.fill_id,
                     prev_fee,
-                    incoming_fee: fill.fee_status,
-                    ts_ms: fill.backfill_ts_ms,
-                });
+                    fill.fee_status,
+                );
+                if !already {
+                    self.fee_conflicts.push(FeeConflictRecord {
+                        venue: fill.venue,
+                        fill_id: fill.fill_id.clone(),
+                        prev_fee,
+                        incoming_fee: fill.fee_status,
+                        ts_ms: fill.backfill_ts_ms,
+                    });
+                }
             }
 
             return (
