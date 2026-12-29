@@ -570,6 +570,11 @@ fn probe_09_late_fill_after_cancel_never_reopens_and_only_reduces() {
 #[test]
 fn probe_10_dual_taker_uses_correct_leg1_and_leg2_limits() {
     let (mut e, a, b) = setup(Storage::open_in_memory().unwrap());
+    for v in [Venue::Bulk, Venue::Lighter] {
+        e.risk
+            .update_venue_margin(v, Usd::from_dollars(10_000), Usd::from_dollars(8_000), T);
+    }
+    e.ems.sync_risk(&e.risk);
     let mut i = open_sol_intent("p", 1.0);
     if let StrategyIntent::OpenPair {
         ref mut mode,
@@ -1237,13 +1242,16 @@ fn scale_in_rechecks_direction_and_gross_cap() {
         e.risk.check_intent(&intent, &e.oms, &e.market, T),
         RiskDecision::Allow
     );
-    let risk = trading_core::risk::RiskManager::new(
+    let mut risk = trading_core::risk::RiskManager::new(
         trading_core::risk::RiskConfig {
             max_gross_notional: Usd::from_dollars(600),
             ..Default::default()
         },
         None,
     );
+    for v in [Venue::Bulk, Venue::Lighter] {
+        risk.update_venue_margin(v, Usd::from_dollars(10_000), Usd::from_dollars(8_000), T);
+    }
     assert_eq!(
         risk.check_intent(&intent, &e.oms, &e.market, T),
         RiskDecision::Veto("scale_exceeds_max_gross_notional".into())
@@ -1538,6 +1546,14 @@ mod round2 {
                 });
             }
             for k in 0..31 {
+                if fresh {
+                    for v in [Venue::Bulk, Venue::Lighter] {
+                        let mut fs = e.market.funding(v, "SOL").unwrap().clone();
+                        fs.recv_ms = t + k;
+                        fs.seq = (k + 10) as u64;
+                        e.market.on_funding(fs);
+                    }
+                }
                 e.on_tick(t + k).unwrap();
             }
             assert_eq!(a.placed_requests().len(), usize::from(fresh));
@@ -2311,6 +2327,11 @@ mod round3 {
                     *taker_limit_px = p(185.1);
                 }
             }
+            for v in [Venue::Bulk, Venue::Lighter] {
+                e.risk
+                    .update_venue_margin(v, Usd::from_dollars(10_000), Usd::from_dollars(8_000), T);
+            }
+            e.ems.sync_risk(&e.risk);
             e.ems
                 .execute_open_pair(&mut e.oms, &e.market, intent, false, T)
                 .unwrap();
@@ -3384,6 +3405,11 @@ mod round5_review_fixes {
         e.register_gateway(Arc::new(a.clone())).unwrap();
         e.register_gateway(Arc::new(b.clone())).unwrap();
         seed_books_and_funding(&mut e, &a, &b, "SOL", 100.01, T, 1);
+        for v in [Venue::Bulk, Venue::Lighter] {
+            e.risk
+                .update_venue_margin(v, Usd::from_dollars(100_000), Usd::from_dollars(80_000), T);
+        }
+        e.ems.sync_risk(&e.risk);
         a.set_book("SOL", p(99.99), p(100.03), q(2_000.0));
         b.set_book("SOL", p(99.99), p(100.03), q(2_000.0));
 
@@ -3637,6 +3663,11 @@ mod round5_review_fixes {
             .unwrap();
         }
 
+        for v in [Venue::Bulk, Venue::Lighter] {
+            e.risk
+                .update_venue_margin(v, Usd::from_dollars(10_000), Usd::from_dollars(8_000), T);
+        }
+        e.ems.sync_risk(&e.risk);
         e.ems
             .execute_open_pair(
                 &mut e.oms,

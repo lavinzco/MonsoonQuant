@@ -107,6 +107,23 @@ pub struct PersistedStopLoss {
     /// Persisted per-venue baseline high-water equity (`Usd::raw()`) for L2/L3 margin drawdown guards across restarts.
     #[serde(default)]
     pub venue_baseline_equities: [Option<i128>; 6],
+    /// Pending collateral transfers (`> 0` deposit, `< 0` withdrawal) recorded before the venue
+    /// account snapshot has reflected them; settled atomically as snapshots arrive.
+    #[serde(default)]
+    pub venue_pending_transfers: [i128; 6],
+    /// Last snapshot equity observed per venue (`Usd::raw()`) for transfer-delta settlement.
+    #[serde(default)]
+    pub venue_last_observed_equities: [Option<i128>; 6],
+    /// Recent unmatched snapshot equity change (`Usd::raw()`) so a transfer recorded *after* the
+    /// snapshot that already observed it is not double-counted into the baseline.
+    #[serde(default)]
+    pub venue_recent_unmatched_deltas: [i128; 6],
+    /// Portion of `venue_recent_unmatched_deltas` that already raised `venue_baseline_equities`.
+    #[serde(default)]
+    pub venue_recent_baseline_increases: [i128; 6],
+    /// Timestamp of the last unmatched snapshot delta per venue (bounded matching window).
+    #[serde(default)]
+    pub venue_recent_delta_ts_ms: [i64; 6],
 }
 
 /// Persisted intent record.
@@ -266,6 +283,15 @@ impl Storage {
                 event_type TEXT NOT NULL,
                 detail TEXT NOT NULL,
                 ts_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS quarantined_invalid_fills (
+                venue TEXT NOT NULL,
+                fill_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_ms INTEGER NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (venue, fill_id)
             );
             ",
         )
@@ -742,6 +768,98 @@ impl Storage {
             out.push(r.map_err(|e| CoreError::Storage(format!("row risk_event: {e}")))?);
         }
         Ok(out)
+    }
+
+    pub fn upsert_quarantined_invalid_fill(
+        &mut self,
+        venue: Venue,
+        fill_id: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let fid = fill_id.trim();
+        if fid.is_empty() {
+            return Ok(());
+        }
+        if self.fault_hook.should_fail_commit() {
+            return Err(CoreError::Storage(
+                "injected commit failure: upsert_quarantined_invalid_fill".into(),
+            ));
+        }
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO quarantined_invalid_fills (venue, fill_id, reason, created_ms, resolved)
+                 VALUES (?1, ?2, ?3, ?4, 0)",
+                params![venue.as_str(), fid, reason, now_ms],
+            )
+            .map_err(|e| CoreError::Storage(format!("upsert_quarantined_invalid_fill: {e}")))?;
+        Ok(())
+    }
+
+    pub fn is_quarantined_invalid_fill_resolved(
+        &self,
+        venue: Venue,
+        fill_id: &str,
+    ) -> Result<bool, CoreError> {
+        let fid = fill_id.trim();
+        if fid.is_empty() {
+            return Ok(false);
+        }
+        let resolved: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT resolved FROM quarantined_invalid_fills WHERE venue = ?1 AND fill_id = ?2",
+                params![venue.as_str(), fid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                CoreError::Storage(format!("is_quarantined_invalid_fill_resolved: {e}"))
+            })?;
+        Ok(resolved == Some(1))
+    }
+
+    pub fn resolve_quarantined_invalid_fill(
+        &mut self,
+        venue: Venue,
+        fill_id: &str,
+        operator_reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let fid = fill_id.trim();
+        if fid.is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "blank fill_id for quarantine resolution".into(),
+            ));
+        }
+        if self.fault_hook.should_fail_commit() {
+            return Err(CoreError::Storage(
+                "injected commit failure: resolve_quarantined_invalid_fill".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(format!("begin resolve_quarantined: {e}")))?;
+        tx.execute(
+            "INSERT INTO quarantined_invalid_fills (venue, fill_id, reason, created_ms, resolved)
+             VALUES (?1, ?2, ?3, ?4, 1)
+             ON CONFLICT(venue, fill_id) DO UPDATE SET resolved = 1, reason = excluded.reason",
+            params![venue.as_str(), fid, operator_reason, now_ms],
+        )
+        .map_err(|e| CoreError::Storage(format!("resolve_quarantined_invalid_fill: {e}")))?;
+        tx.execute(
+            "INSERT INTO risk_events (event_type, detail, ts_ms) VALUES (?1, ?2, ?3)",
+            params![
+                "INVALID_FILL_QUARANTINE_RESOLVED",
+                format!("{venue}:{fid} {operator_reason}"),
+                now_ms
+            ],
+        )
+        .map_err(|e| CoreError::Storage(format!("record quarantine resolve event: {e}")))?;
+        tx.commit()
+            .map_err(|e| CoreError::Storage(format!("commit resolve_quarantined: {e}")))?;
+        Ok(true)
     }
 
     pub fn record_risk_event(

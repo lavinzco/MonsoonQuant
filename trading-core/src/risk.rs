@@ -108,6 +108,8 @@ pub struct RiskConfig {
     pub l1_min_free_margin_bps: i64,
     pub l2_equity_ratio_bps: i64,
     pub l3_equity_ratio_bps: i64,
+    /// Maximum age (ms) of a venue's margin snapshot before new risk-increasing intents fail closed.
+    pub max_margin_age_ms: i64,
     /// Config-driven per-venue account execution capabilities (e.g. Lighter 300ms passive maker restriction).
     pub venue_capabilities: VenueCapabilityTable,
 }
@@ -127,6 +129,7 @@ impl Default for RiskConfig {
             l1_min_free_margin_bps: 3_500,
             l2_equity_ratio_bps: 5_600,
             l3_equity_ratio_bps: 4_000,
+            max_margin_age_ms: 60_000,
             venue_capabilities: VenueCapabilityTable::default(),
         }
     }
@@ -323,20 +326,83 @@ impl RiskManager {
 
     /// Adjust a venue's margin baseline net of an explicit deposit (`delta_usd > 0`) or
     /// withdrawal / inter-venue collateral rebalance (`delta_usd < 0`) so routine collateral
-    /// transfers do not falsely escalate L2/L3 margin guards.
+    /// transfers do not falsely escalate L2/L3 margin guards regardless of whether the transfer is
+    /// recorded before or after the corresponding account snapshot arrives.
     pub fn record_venue_collateral_transfer(&mut self, venue: Venue, delta_usd: Usd, now_ms: i64) {
+        const RECENT_DELTA_MATCH_WINDOW_MS: i64 = 300_000;
+        let d = delta_usd.raw();
+        if d == 0 {
+            return;
+        }
         let vi = venue.idx();
-        let persisted_base = self.stop_loss.venue_baseline_equities[vi].map(Usd::from_raw);
-        let cur_base = self.venue_margins[vi]
+        let persisted_base = self.stop_loss.venue_baseline_equities[vi];
+        let mut cur_base = self.venue_margins[vi]
             .as_ref()
-            .map(|m| m.baseline_equity)
+            .map(|m| m.baseline_equity.raw())
             .or(persisted_base)
-            .unwrap_or(Usd::ZERO);
-        let next_base = (cur_base + delta_usd).max(Usd::ZERO);
-        self.stop_loss.venue_baseline_equities[vi] = Some(next_base.raw());
+            .unwrap_or(0);
+
+        let recent_valid = self.stop_loss.venue_recent_delta_ts_ms[vi] > 0
+            && now_ms >= self.stop_loss.venue_recent_delta_ts_ms[vi]
+            && now_ms.saturating_sub(self.stop_loss.venue_recent_delta_ts_ms[vi])
+                <= RECENT_DELTA_MATCH_WINDOW_MS;
+        let recent = if recent_valid {
+            self.stop_loss.venue_recent_unmatched_deltas[vi]
+        } else {
+            self.stop_loss.venue_recent_unmatched_deltas[vi] = 0;
+            self.stop_loss.venue_recent_baseline_increases[vi] = 0;
+            0
+        };
+
+        if d > 0 {
+            // Deposit: first match any portion already observed by a recent snapshot rise so the
+            // high-water mark is never double-counted; keep the remaining un-landed portion pending.
+            let already_observed = if recent > 0 { d.min(recent) } else { 0 };
+            if already_observed > 0 {
+                self.stop_loss.venue_recent_unmatched_deltas[vi] = recent - already_observed;
+                let already_in_base = already_observed
+                    .min(self.stop_loss.venue_recent_baseline_increases[vi].max(0));
+                self.stop_loss.venue_recent_baseline_increases[vi] =
+                    (self.stop_loss.venue_recent_baseline_increases[vi] - already_in_base).max(0);
+                // If the account was in drawdown when the deposit landed, lift baseline only by the
+                // portion not already absorbed by `baseline.max(equity)`.
+                let extra_base = already_observed - already_in_base;
+                if extra_base > 0 {
+                    cur_base = cur_base.saturating_add(extra_base).max(0);
+                    self.stop_loss.venue_baseline_equities[vi] = Some(cur_base);
+                }
+            }
+            let unlanded = d - already_observed;
+            if unlanded > 0 {
+                self.stop_loss.venue_pending_transfers[vi] =
+                    self.stop_loss.venue_pending_transfers[vi].saturating_add(unlanded);
+            }
+        } else {
+            // Withdrawal (`w = -d > 0`): match any drop already observed in a recent snapshot and
+            // reduce baseline immediately; keep the remaining un-landed withdrawal pending so
+            // pre-withdrawal snapshots cannot ratchet the baseline back up.
+            let w = d.saturating_neg();
+            let already_observed = if recent < 0 {
+                w.min(recent.saturating_neg())
+            } else {
+                0
+            };
+            if already_observed > 0 {
+                self.stop_loss.venue_recent_unmatched_deltas[vi] = recent + already_observed;
+                cur_base = cur_base.saturating_sub(already_observed).max(0);
+                self.stop_loss.venue_baseline_equities[vi] = Some(cur_base);
+            }
+            let unlanded = w - already_observed;
+            if unlanded > 0 {
+                self.stop_loss.venue_pending_transfers[vi] =
+                    self.stop_loss.venue_pending_transfers[vi].saturating_sub(unlanded);
+            }
+        }
+
         self.margin_baseline_dirty = true;
         if let Some(mut m) = self.venue_margins[vi].take() {
-            m.baseline_equity = next_base;
+            m.baseline_equity = Usd::from_raw(cur_base);
+            m.level = self.classify_margin_level(m.baseline_equity, m.equity, m.available_margin);
             m.updated_ms = now_ms;
             self.venue_margins[vi] = Some(m);
         }
@@ -356,6 +422,10 @@ impl RiskManager {
         }
         let vi = venue.idx();
         self.stop_loss.venue_baseline_equities[vi] = Some(new_baseline.raw());
+        self.stop_loss.venue_pending_transfers[vi] = 0;
+        self.stop_loss.venue_recent_unmatched_deltas[vi] = 0;
+        self.stop_loss.venue_recent_baseline_increases[vi] = 0;
+        self.stop_loss.venue_recent_delta_ts_ms[vi] = 0;
         self.margin_baseline_dirty = true;
         if let Some(mut m) = self.venue_margins[vi].take() {
             m.baseline_equity = new_baseline;
@@ -373,18 +443,76 @@ impl RiskManager {
         available_margin: Usd,
         now_ms: i64,
     ) -> MarginGuardLevel {
+        const RECENT_DELTA_MATCH_WINDOW_MS: i64 = 300_000;
         let vi = venue.idx();
-        let persisted_base = self.stop_loss.venue_baseline_equities[vi].map(Usd::from_raw);
-        let prev_base = self.venue_margins[vi]
+        let eq = equity.raw();
+        let persisted_base = self.stop_loss.venue_baseline_equities[vi];
+        let prev_base_opt = self.venue_margins[vi]
             .as_ref()
-            .map(|m| m.baseline_equity)
+            .map(|m| m.baseline_equity.raw())
             .or(persisted_base);
-        let baseline = prev_base.map(|b| b.max(equity)).unwrap_or(equity);
-        if self.stop_loss.venue_baseline_equities[vi] != Some(baseline.raw()) {
-            self.stop_loss.venue_baseline_equities[vi] = Some(baseline.raw());
+        let prev_eq = self.stop_loss.venue_last_observed_equities[vi];
+
+        let mut base = prev_base_opt.unwrap_or(eq);
+        let mut pending = self.stop_loss.venue_pending_transfers[vi];
+        let mut unmatched_delta = prev_eq.map(|pe| eq.saturating_sub(pe)).unwrap_or(0);
+
+        if prev_eq.is_some() {
+            if pending > 0 && unmatched_delta > 0 {
+                // Pending deposit landed in this snapshot: shift baseline up by settled amount.
+                let settled = pending.min(unmatched_delta);
+                pending -= settled;
+                unmatched_delta -= settled;
+                base = base.saturating_add(settled).max(0);
+            } else if pending < 0 && unmatched_delta < 0 {
+                // Pending withdrawal landed in this snapshot: shift baseline down by settled amount.
+                let settled = pending.saturating_neg().min(unmatched_delta.saturating_neg());
+                pending += settled;
+                unmatched_delta += settled;
+                base = base.saturating_sub(settled).max(0);
+            }
+        }
+
+        let base_before_hwm = base;
+        base = base.max(eq);
+        let hwm_increase = base.saturating_sub(base_before_hwm).max(0);
+
+        if unmatched_delta != 0 {
+            let within_window = self.stop_loss.venue_recent_delta_ts_ms[vi] > 0
+                && now_ms >= self.stop_loss.venue_recent_delta_ts_ms[vi]
+                && now_ms.saturating_sub(self.stop_loss.venue_recent_delta_ts_ms[vi])
+                    <= RECENT_DELTA_MATCH_WINDOW_MS;
+            if within_window {
+                self.stop_loss.venue_recent_unmatched_deltas[vi] = self
+                    .stop_loss
+                    .venue_recent_unmatched_deltas[vi]
+                    .saturating_add(unmatched_delta);
+                self.stop_loss.venue_recent_baseline_increases[vi] = self
+                    .stop_loss
+                    .venue_recent_baseline_increases[vi]
+                    .saturating_add(hwm_increase);
+            } else {
+                self.stop_loss.venue_recent_unmatched_deltas[vi] = unmatched_delta;
+                self.stop_loss.venue_recent_baseline_increases[vi] = hwm_increase;
+            }
+            self.stop_loss.venue_recent_delta_ts_ms[vi] = now_ms;
             self.margin_baseline_dirty = true;
         }
 
+        if self.stop_loss.venue_pending_transfers[vi] != pending {
+            self.stop_loss.venue_pending_transfers[vi] = pending;
+            self.margin_baseline_dirty = true;
+        }
+        if self.stop_loss.venue_last_observed_equities[vi] != Some(eq) {
+            self.stop_loss.venue_last_observed_equities[vi] = Some(eq);
+            self.margin_baseline_dirty = true;
+        }
+        if self.stop_loss.venue_baseline_equities[vi] != Some(base) {
+            self.stop_loss.venue_baseline_equities[vi] = Some(base);
+            self.margin_baseline_dirty = true;
+        }
+
+        let baseline = Usd::from_raw(base);
         let level = self.classify_margin_level(baseline, equity, available_margin);
 
         self.venue_margins[vi] = Some(VenueMarginState {
@@ -507,6 +635,35 @@ impl RiskManager {
             gross += p.long_notional + p.short_notional;
             by_venue[p.long_venue.idx()] += p.long_notional;
             by_venue[p.short_venue.idx()] += p.short_notional;
+            // Reserve pending hedge notional on the hedge venue once an entry leg has filled but
+            // the opposite hedge leg has not yet executed.
+            if p.pending_hedge_qty.is_positive() {
+                if let Some(hv) = p.pending_hedge_venue {
+                    let pending_notional = if let Some(px) =
+                        p.pending_hedge_limit_px.filter(|px| px.is_positive())
+                    {
+                        px.mul_qty(p.pending_hedge_qty)
+                    } else if p.long_qty > p.short_qty && p.long_qty.is_positive() {
+                        Usd::from_raw(
+                            p.long_notional
+                                .raw()
+                                .saturating_mul(p.pending_hedge_qty.raw() as i128)
+                                / (p.long_qty.raw() as i128),
+                        )
+                    } else if p.short_qty > p.long_qty && p.short_qty.is_positive() {
+                        Usd::from_raw(
+                            p.short_notional
+                                .raw()
+                                .saturating_mul(p.pending_hedge_qty.raw() as i128)
+                                / (p.short_qty.raw() as i128),
+                        )
+                    } else {
+                        Usd::ZERO
+                    };
+                    by_venue[hv.idx()] += pending_notional;
+                    gross += pending_notional;
+                }
+            }
         }
 
         // Reserve remaining notional of active risk-increasing entry orders so concurrent/inflight
@@ -650,12 +807,24 @@ impl RiskManager {
                     }
                 };
                 for v in [*long_venue, *short_venue] {
-                    if let Some(ref m) = self.venue_margins[v.idx()] {
-                        if m.level != MarginGuardLevel::Normal {
-                            return RiskDecision::Veto(format!(
-                                "venue_margin_guard_{:?}_{v}",
-                                m.level
-                            ));
+                    match &self.venue_margins[v.idx()] {
+                        None => {
+                            return RiskDecision::Veto(format!("venue_margin_missing_{v}"));
+                        }
+                        Some(m) => {
+                            if self.cfg.max_margin_age_ms > 0
+                                && (now_ms < m.updated_ms
+                                    || now_ms.saturating_sub(m.updated_ms)
+                                        > self.cfg.max_margin_age_ms)
+                            {
+                                return RiskDecision::Veto(format!("venue_margin_stale_{v}"));
+                            }
+                            if m.level != MarginGuardLevel::Normal {
+                                return RiskDecision::Veto(format!(
+                                    "venue_margin_guard_{:?}_{v}",
+                                    m.level
+                                ));
+                            }
                         }
                     }
                 }
@@ -756,11 +925,22 @@ impl RiskManager {
                     .unwrap_or(*limit_px);
                 let mut add_notional = limit_px.mul_qty(*qty).max(live_px.mul_qty(*qty));
                 for v in [pos.long_venue, pos.short_venue] {
-                    if self.venue_margins[v.idx()]
-                        .as_ref()
-                        .is_some_and(|m| m.level != MarginGuardLevel::Normal)
-                    {
-                        return RiskDecision::Veto("scale_margin".into());
+                    match &self.venue_margins[v.idx()] {
+                        None => {
+                            return RiskDecision::Veto(format!("scale_venue_margin_missing_{v}"));
+                        }
+                        Some(m) => {
+                            if self.cfg.max_margin_age_ms > 0
+                                && (now_ms < m.updated_ms
+                                    || now_ms.saturating_sub(m.updated_ms)
+                                        > self.cfg.max_margin_age_ms)
+                            {
+                                return RiskDecision::Veto(format!("scale_venue_margin_stale_{v}"));
+                            }
+                            if m.level != MarginGuardLevel::Normal {
+                                return RiskDecision::Veto("scale_margin".into());
+                            }
+                        }
                     }
                     if let Some(px) = market.valuation_price(v, symbol, now_ms) {
                         add_notional = add_notional.max(px.mul_qty(*qty));
@@ -1206,6 +1386,40 @@ impl RiskManager {
                 }
             }
             return (actions, sl_dirty);
+        }
+
+        // 6b. Per-venue L2 auto-deleverage: when a venue is in `L2Deleverage` (below
+        // `l2_equity_ratio_bps` without tripping global L3 halt), proactively emit reduce-only
+        // `ClosePair` actions for open non-flat pairs with a leg on that venue.
+        for (vi, m_opt) in self.venue_margins.iter().enumerate() {
+            if m_opt
+                .as_ref()
+                .is_some_and(|m| m.level == MarginGuardLevel::L2Deleverage)
+            {
+                let venue = Venue::ALL[vi];
+                let mut pair_ids: Vec<&String> = oms
+                    .positions()
+                    .values()
+                    .filter(|pos| {
+                        !pos.is_confirmed_flat()
+                            && !pos.close_intent_active
+                            && (pos.long_venue == venue || pos.short_venue == venue)
+                    })
+                    .map(|pos| &pos.pair_id)
+                    .collect();
+                pair_ids.sort();
+                for pid in pair_ids {
+                    if !actions.iter().any(|a| {
+                        matches!(a, RiskAction::ClosePair { pair_id, .. } if pair_id == pid)
+                    }) {
+                        actions.push(RiskAction::ClosePair {
+                            pair_id: pid.clone(),
+                            urgent_ioc: false,
+                            reason: format!("venue_margin_l2_deleverage:{venue}"),
+                        });
+                    }
+                }
+            }
         }
 
         // 7. CRITICAL P0-3: Check BOTH the active risk order's venue AND its pair's hedge venue!

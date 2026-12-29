@@ -309,7 +309,13 @@ fn stale_and_suspended() {
         ],
         external_isolation: ExternalHardIsolationProof {
             isolated_owner: WriterOwner::TradingCore,
-            stopped_instance_ids: vec!["core-inst-1".into()],
+            stopped_instance_ids: {
+                let mut ids = vec!["core-inst-1".into()];
+                if let Some(h) = restart.current_lease().holder_instance_id {
+                    ids.push(h);
+                }
+                ids
+            },
             process_stopped_and_restart_disabled: true,
             write_credentials_revoked_or_egress_blocked: true,
             revocation_receipt_id: "rev-core-2".into(),
@@ -330,12 +336,15 @@ fn stale_and_suspended() {
         }
     );
 
-    // 5. Post-rollback: Core/3 is IMMEDIATELY fenced; stale `stale` coordinator CANNOT ABA-regress epoch to 2!
+    // 5. Post-rollback: Core/3 is IMMEDIATELY fenced (and its bound holder was revoked!);
+    // stale `stale` coordinator CANNOT ABA-regress epoch to 2!
+    let post_rb_err = core_gw
+        .place_order(&sample_place_req("postrollback", Venue::Bulk))
+        .unwrap_err();
     assert!(
-        core_gw
-            .place_order(&sample_place_req("postrollback", Venue::Bulk))
-            .is_err(),
-        "Core/3 MUST be rejected immediately after rollback to Legacy/4"
+        post_rb_err.to_string().contains("permanently revoked")
+            || post_rb_err.to_string().contains("WRITER_FENCE_REJECTED"),
+        "Core/3 MUST be rejected immediately after rollback to Legacy/4: {post_rb_err}"
     );
     assert!(
         stale.legacy_release_lease(1, "aba", T + 800).is_err(),
@@ -351,7 +360,9 @@ fn stale_and_suspended() {
         epochs.windows(2).all(|w| w[1] > w[0]),
         "committed audit epochs MUST be strictly monotonic: {epochs:?}"
     );
-    assert_eq!(fence.dual_write_violations(), 0);
+    // The single recorded violation on `fence` is the deliberate post-rollback attempt by the
+    // now-revoked Core/3 holder (`postrollback`), which was blocked before reaching the gateway.
+    assert_eq!(fence.dual_write_violations(), 1);
 }
 
 /// P0 FIXED (Real OS Subprocess Test): Independent child OS process commits lease release and

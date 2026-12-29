@@ -559,9 +559,10 @@ fn is_nyse_holiday(year: i32, month: u32, day: u32) -> bool {
         days_from_civil(year, month, day) == obs_days
     };
 
-    // 1. New Year's Day (Jan 1; also check next year's Jan 1 observed on Dec 31 if Saturday)
-    if matches_observed(year, 1, 1) || (month == 12 && day == 31 && matches_observed(year + 1, 1, 1))
-    {
+    // 1. New Year's Day (Jan 1; per NYSE Rule 7.2, observed on Mon Jan 2 if Jan 1 is Sunday,
+    //    NEVER on preceding Fri Dec 31 when Jan 1 is Saturday).
+    let jan1_wd = weekday_mon0(year, 1, 1);
+    if (month == 1 && day == 1 && jan1_wd < 5) || (month == 1 && day == 2 && jan1_wd == 6) {
         return true;
     }
     // 2. Martin Luther King, Jr. Day (3rd Monday of January, >= 1998)
@@ -639,8 +640,31 @@ fn is_us_eastern_dst_utc(year: i32, month: u32, day: u32, sec_of_day_utc: i64) -
     }
 }
 
-/// US equity RTH UTC check (09:30 - 16:00 America/New_York: 13:30-20:00 UTC in EDT,
-/// 14:30-21:00 UTC in EST, excluding weekends and NYSE exchange holidays).
+/// Check if a non-holiday weekday `(year, month, day)` is an NYSE 13:00 ET early-close day:
+/// - Day after Thanksgiving (Friday after 4th Thursday of November)
+/// - Christmas Eve (December 24, when weekday and not already the observed Christmas full-day holiday)
+/// - Independence Day Eve (July 3, when weekday and not already the observed July 4 full-day holiday)
+#[inline]
+fn is_nyse_early_close(year: i32, month: u32, day: u32) -> bool {
+    // Day after Thanksgiving (Friday after 4th Thursday of November; Thu=3)
+    if month == 11 && day == nth_weekday_of_month(year, 11, 3, 4) + 1 {
+        return true;
+    }
+    // Weekday December 24 (full-day Dec 25 observed holiday when Dec 25 is Saturday is already
+    // filtered out by `is_nyse_holiday` before this helper is consulted).
+    if month == 12 && day == 24 {
+        return true;
+    }
+    // Weekday July 3 (full-day July 4 observed holiday when July 4 is Saturday is already
+    // filtered out by `is_nyse_holiday` before this helper is consulted).
+    if month == 7 && day == 3 {
+        return true;
+    }
+    false
+}
+
+/// US equity RTH UTC check (09:30 - 16:00 America/New_York, or 09:30 - 13:00 on NYSE early-close
+/// days: 13:30-20:00/17:00 UTC in EDT, 14:30-21:00/18:00 UTC in EST, excluding weekends & holidays).
 #[inline]
 pub fn is_us_rth_utc(now_ms: i64) -> bool {
     let secs = now_ms.div_euclid(1_000);
@@ -655,12 +679,15 @@ pub fn is_us_rth_utc(now_ms: i64) -> bool {
     if is_nyse_holiday(year, month, day) {
         return false;
     }
+    let early_close = is_nyse_early_close(year, month, day);
     if is_us_eastern_dst_utc(year, month, day, sec_of_day) {
-        // EDT (UTC-4): 09:30-16:00 ET = 13:30-20:00 UTC (48_600..72_000)
-        (48_600..72_000).contains(&sec_of_day)
+        // EDT (UTC-4): 09:30-16:00 ET = 13:30-20:00 UTC (48_600..72_000); 13:00 ET = 17:00 UTC (61_200)
+        let end_sec = if early_close { 61_200 } else { 72_000 };
+        (48_600..end_sec).contains(&sec_of_day)
     } else {
-        // EST (UTC-5): 09:30-16:00 ET = 14:30-21:00 UTC (52_200..75_600)
-        (52_200..75_600).contains(&sec_of_day)
+        // EST (UTC-5): 09:30-16:00 ET = 14:30-21:00 UTC (52_200..75_600); 13:00 ET = 18:00 UTC (64_800)
+        let end_sec = if early_close { 64_800 } else { 75_600 };
+        (52_200..end_sec).contains(&sec_of_day)
     }
 }
 
@@ -682,13 +709,46 @@ struct BestCandidate {
     net_apr_x100: i64,
 }
 
+/// Tracks a persistence/confirmation count alongside the last counted `(recv_ms, seq)` stamp of
+/// BOTH funding legs so a single cached/frozen funding snapshot can never satisfy multi-tick
+/// persistence or exit confirmation on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FundingConfirmCounter {
+    count: u32,
+    long_stamp: (i64, u64),
+    short_stamp: (i64, u64),
+}
+
+impl FundingConfirmCounter {
+    #[inline]
+    fn new(long_stamp: (i64, u64), short_stamp: (i64, u64)) -> Self {
+        Self {
+            count: 1,
+            long_stamp,
+            short_stamp,
+        }
+    }
+
+    /// Increment only when BOTH legs have delivered a newer `(recv_ms, seq)` snapshot since the
+    /// last counted observation.
+    #[inline]
+    fn observe(&mut self, long_stamp: (i64, u64), short_stamp: (i64, u64)) -> u32 {
+        if long_stamp != self.long_stamp && short_stamp != self.short_stamp {
+            self.count = self.count.saturating_add(1);
+            self.long_stamp = long_stamp;
+            self.short_stamp = short_stamp;
+        }
+        self.count
+    }
+}
+
 /// Cross-venue Funding Arbitrage Strategy.
 pub struct FundingArbStrategy {
     pub cfg: FundingArbConfig,
     enabled_venues: SmallVec<[Venue; 6]>,
-    persistence_counts: [FxHashMap<String, u32>; 36],
-    low_carry_counts: FxHashMap<String, u32>,
-    fast_exit_counts: FxHashMap<String, u32>,
+    persistence_counts: [FxHashMap<String, FundingConfirmCounter>; 36],
+    low_carry_counts: FxHashMap<String, FundingConfirmCounter>,
+    fast_exit_counts: FxHashMap<String, FundingConfirmCounter>,
     stale_funding_since_ms: FxHashMap<String, i64>,
     last_scale_in_ms: FxHashMap<String, i64>,
     evidence_bundle: Option<VerifiedEvidenceBundle>,
@@ -797,6 +857,8 @@ impl FundingArbStrategy {
         for pos in ctx.oms.positions().values() {
             if pos.state != PairState::PairedActive || pos.close_intent_active {
                 self.stale_funding_since_ms.remove(&pos.pair_id);
+                self.fast_exit_counts.remove(&pos.pair_id);
+                self.low_carry_counts.remove(&pos.pair_id);
                 continue;
             }
 
@@ -833,8 +895,8 @@ impl FundingArbStrategy {
                 .market
                 .funding_fresh(pos.short_venue, &pos.symbol, ctx.now_ms);
             let (Some(f_long), Some(f_short)) = (f_long_opt, f_short_opt) else {
-                self.fast_exit_counts.remove(&pos.pair_id);
-                self.low_carry_counts.remove(&pos.pair_id);
+                // Pause (do NOT reset) `fast_exit_counts` / `low_carry_counts` across brief
+                // funding gaps so intermittent staleness cannot permanently defeat carry-decay exits.
                 let since = *self
                     .stale_funding_since_ms
                     .entry(pos.pair_id.clone())
@@ -855,43 +917,53 @@ impl FundingArbStrategy {
             };
             self.stale_funding_since_ms.remove(&pos.pair_id);
 
+            let long_stamp = (f_long.recv_ms, f_long.seq);
+            let short_stamp = (f_short.recv_ms, f_short.seq);
             let spread_1h: Rate = f_short.rate_1h - f_long.rate_1h;
             let gross_apr_x100 = spread_1h.apr_pct_x100();
 
-            // Fast adverse exit check
+            // Fast adverse exit check (requires distinct fresh funding snapshots on both legs)
             if gross_apr_x100 <= self.cfg.fast_exit_apr_pct_x100 {
-                let fc = self
-                    .fast_exit_counts
-                    .entry(pos.pair_id.clone())
-                    .or_insert(0);
-                *fc += 1;
-                if *fc >= self.cfg.fast_exit_confirm_ticks {
+                let fc = if let Some(entry) = self.fast_exit_counts.get_mut(&pos.pair_id) {
+                    entry.observe(long_stamp, short_stamp)
+                } else {
+                    self.fast_exit_counts.insert(
+                        pos.pair_id.clone(),
+                        FundingConfirmCounter::new(long_stamp, short_stamp),
+                    );
+                    1
+                };
+                if fc >= self.cfg.fast_exit_confirm_ticks {
                     out_intents.push(StrategyIntent::ClosePair {
                         pair_id: pos.pair_id.clone(),
                         urgent_ioc: true,
                         reason: format!("fast_adverse_carry_apr_x100={gross_apr_x100}"),
                     });
-                    *fc = 0;
+                    self.fast_exit_counts.remove(&pos.pair_id);
                     continue;
                 }
             } else if !self.fast_exit_counts.is_empty() {
                 self.fast_exit_counts.remove(&pos.pair_id);
             }
 
-            // Normal carry-decay exit check
+            // Normal carry-decay exit check (requires distinct fresh funding snapshots on both legs)
             if gross_apr_x100 < self.cfg.exit_min_apr_pct_x100 {
-                let cnt = self
-                    .low_carry_counts
-                    .entry(pos.pair_id.clone())
-                    .or_insert(0);
-                *cnt += 1;
-                if *cnt >= self.cfg.exit_confirm_ticks {
+                let cnt = if let Some(entry) = self.low_carry_counts.get_mut(&pos.pair_id) {
+                    entry.observe(long_stamp, short_stamp)
+                } else {
+                    self.low_carry_counts.insert(
+                        pos.pair_id.clone(),
+                        FundingConfirmCounter::new(long_stamp, short_stamp),
+                    );
+                    1
+                };
+                if cnt >= self.cfg.exit_confirm_ticks {
                     out_intents.push(StrategyIntent::ClosePair {
                         pair_id: pos.pair_id.clone(),
                         urgent_ioc: !self.cfg.maker_exit_enabled,
                         reason: format!("carry_decay_apr_x100={gross_apr_x100}"),
                     });
-                    *cnt = 0;
+                    self.low_carry_counts.remove(&pos.pair_id);
                     continue;
                 }
             } else if !self.low_carry_counts.is_empty() {
@@ -1366,13 +1438,17 @@ impl FundingArbStrategy {
 
                     let slot = v_long.idx() * 6 + v_short.idx();
                     if track_persistence {
+                        let long_stamp = (f_long.recv_ms, f_long.seq);
+                        let short_stamp = (f_short.recv_ms, f_short.seq);
                         passed_this_tick.insert((slot, sym_idx));
                         let pcount = if let Some(c) = self.persistence_counts[slot].get_mut(sym_str)
                         {
-                            *c += 1;
-                            *c
+                            c.observe(long_stamp, short_stamp)
                         } else {
-                            self.persistence_counts[slot].insert(sym.clone(), 1);
+                            self.persistence_counts[slot].insert(
+                                sym.clone(),
+                                FundingConfirmCounter::new(long_stamp, short_stamp),
+                            );
                             1
                         };
                         if pcount < self.cfg.min_persistence_ticks {

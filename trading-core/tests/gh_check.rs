@@ -599,6 +599,11 @@ fn lighter() {
     assert!(b.placed_requests().is_empty());
 
     // 4. Compliant DualTaker IOC path on Lighter MUST remain allowed!
+    for v in [Venue::Bulk, Venue::Lighter] {
+        e.risk
+            .update_venue_margin(v, Usd::from_dollars(10_000), Usd::from_dollars(8_000), T);
+    }
+    e.ems.sync_risk(&e.risk);
     let mut dual_taker = i.clone();
     if let StrategyIntent::OpenPair { ref mut mode, .. } = dual_taker {
         *mode = PairExecutionMode::DualTaker;
@@ -615,6 +620,11 @@ fn lighter() {
 
     // 5. Config-driven Premium 0ms capability explicitly permits Lighter passive ALO without code changes:
     let (mut e_prem, _, b_prem) = setup(Storage::open_in_memory().unwrap());
+    for v in [Venue::Bulk, Venue::Lighter] {
+        e_prem
+            .risk
+            .update_venue_margin(v, Usd::from_dollars(10_000), Usd::from_dollars(8_000), T);
+    }
     e_prem.risk.cfg.venue_capabilities.set(
         Venue::Lighter,
         VenueAccountCapability::standard_low_latency(),

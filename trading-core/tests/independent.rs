@@ -353,7 +353,13 @@ fn stale_and_suspended() {
         ],
         external_isolation: ExternalHardIsolationProof {
             isolated_owner: WriterOwner::TradingCore,
-            stopped_instance_ids: vec!["core-inst-1".into()],
+            stopped_instance_ids: {
+                let mut ids = vec!["core-inst-1".into()];
+                if let Some(h) = restart.current_lease().holder_instance_id {
+                    ids.push(h);
+                }
+                ids
+            },
             process_stopped_and_restart_disabled: true,
             write_credentials_revoked_or_egress_blocked: true,
             revocation_receipt_id: "rev-core-2".into(),
