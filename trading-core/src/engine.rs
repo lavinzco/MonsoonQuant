@@ -30,6 +30,10 @@ pub struct EngineConfig {
     pub market: MarketConfig,
     pub ems: EmsConfig,
     pub risk: RiskConfig,
+    /// Trusted enabled venues parsed from configuration (used for capability validation & cutover coverage).
+    pub configured_venues: Vec<Venue>,
+    /// Deferred fail-closed validation error if infallible TOML parsing encountered an error.
+    pub config_validation_error: Option<String>,
     /// Minimum interval between active-order query polls (`0` = every tick, e.g. for deterministic sim).
     pub order_poll_interval_ms: i64,
     /// Minimum interval between fill-history pagination polls when history is complete (`0` = every tick).
@@ -46,16 +50,47 @@ impl EngineConfig {
             market: MarketConfig::default(),
             ems: EmsConfig::default(),
             risk: RiskConfig::default(),
+            configured_venues: Vec::new(),
+            config_validation_error: None,
             order_poll_interval_ms: 1_000,
             fills_backfill_interval_ms: 2_000,
             snapshot_reconcile_interval_ms: 15_000,
         }
     }
 
-    /// Parse `[transport]`, `[strategy]`, and `[risk]` sections from `config/arb5_funding.toml`.
-    pub fn from_arb5_toml_str(toml_text: &str) -> Self {
+    /// Validate all engine, risk, EMS, and capability invariants (fail-closed on any direct bypass).
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(ref err) = self.config_validation_error {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid EngineConfig: {err}"
+            )));
+        }
+        if self.risk.venue_capabilities != self.ems.venue_capabilities {
+            return Err(CoreError::InvariantViolation(
+                "EngineConfig capability mismatch: risk.venue_capabilities != ems.venue_capabilities"
+                    .into(),
+            ));
+        }
+        if !self.risk.hourly_stop_loss_usd.is_positive()
+            || !self.risk.daily_stop_loss_usd.is_positive()
+            || !self.risk.max_unhedged_usd.is_positive()
+        {
+            return Err(CoreError::InvariantViolation(
+                "EngineConfig risk thresholds (hourly_stop_loss_usd, daily_stop_loss_usd, max_unhedged_usd) must be strictly positive"
+                    .into(),
+            ));
+        }
+        self.risk
+            .venue_capabilities
+            .validate_for_venues(&self.configured_venues)?;
+        Ok(())
+    }
+
+    /// Fallible, strictly validated parser for `config/arb5_funding.toml`.
+    pub fn try_from_arb5_toml_str(toml_text: &str) -> Result<Self, CoreError> {
         let mut cfg = Self::production_aligned();
         let mut section = String::new();
+        let mut enabled = [false; 6];
         for raw_line in toml_text.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -70,6 +105,22 @@ impl EngineConfig {
             };
             let key = k.trim();
             let val = v.trim().trim_matches('"');
+            if let Some(v_name) = section.strip_prefix("venues.") {
+                if let Some(venue) = Venue::from_str_opt(v_name) {
+                    if key == "enabled" {
+                        enabled[venue.idx()] = match val {
+                            "true" => true,
+                            "false" => false,
+                            other => {
+                                return Err(CoreError::InvariantViolation(format!(
+                                    "invalid boolean for venues.{v_name}.enabled: '{other}'"
+                                )));
+                            }
+                        };
+                    }
+                }
+                continue;
+            }
             match section.as_str() {
                 "transport" => match key {
                     "stale_book_ms" => {
@@ -193,7 +244,31 @@ impl EngineConfig {
                 _ => {}
             }
         }
-        cfg
+        let caps = crate::protocol_adapters::parse_venue_capabilities_from_toml_checked(toml_text)?;
+        cfg.configured_venues = Venue::ALL
+            .iter()
+            .copied()
+            .filter(|v| enabled[v.idx()])
+            .collect();
+        cfg.risk.venue_capabilities = caps;
+        cfg.ems.venue_capabilities = caps;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Infallible convenience parser that fails CLOSED (`VenueCapabilityTable::deny_all()` +
+    /// `config_validation_error`) on any malformed or contradictory TOML!
+    pub fn from_arb5_toml_str(toml_text: &str) -> Self {
+        match Self::try_from_arb5_toml_str(toml_text) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let mut cfg = Self::production_aligned();
+                cfg.risk.venue_capabilities = crate::model::VenueCapabilityTable::deny_all();
+                cfg.ems.venue_capabilities = crate::model::VenueCapabilityTable::deny_all();
+                cfg.config_validation_error = Some(e.to_string());
+                cfg
+            }
+        }
     }
 }
 
@@ -208,6 +283,14 @@ pub struct TradingEngine {
     last_snapshot_reconcile_ms: Option<i64>,
     clock_ms: i64,
     incomplete_history: [bool; 6],
+    /// Per-venue clean account-snapshot reconciliation status since startup or last disconnect/reconnect.
+    venue_reconciled: [bool; 6],
+    /// True after restart with persisted state until a full clean `reconcile_snapshots` completes.
+    startup_reconcile_barrier: bool,
+    /// Per-venue barrier raised on disconnect/reconnect until clean account snapshot reconciliation completes.
+    venue_reconnect_barrier: [bool; 6],
+    /// Trusted enabled venues from EngineConfig + Strategy (used by Cutover full-venue coverage union).
+    configured_venues: Vec<Venue>,
     pub market: MarketState,
     pub oms: SingleWriterOms,
     pub risk: RiskManager,
@@ -228,6 +311,31 @@ impl TradingEngine {
         strategy: Box<dyn Strategy>,
         now_ms: i64,
     ) -> Result<Self, CoreError> {
+        cfg.validate()?;
+        if let Some(err) = strategy.config_validation_error() {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid Strategy config: {err}"
+            )));
+        }
+        if let Some(strat_caps) = strategy.venue_capabilities() {
+            if strat_caps != cfg.risk.venue_capabilities {
+                return Err(CoreError::InvariantViolation(
+                    "capability table mismatch between Strategy and EngineConfig (Risk/EMS)".into(),
+                ));
+            }
+        }
+        let mut configured_venues = cfg.configured_venues.clone();
+        for v in strategy.configured_venues() {
+            if !configured_venues.contains(&v) {
+                configured_venues.push(v);
+            }
+        }
+        configured_venues.sort();
+        configured_venues.dedup();
+        cfg.risk
+            .venue_capabilities
+            .validate_for_venues(&configured_venues)?;
+
         let meta = strategy.metadata();
         if let Err(reason) = check_execution_env_gate(&meta, cfg.execution_env) {
             return Err(CoreError::InvariantViolation(reason));
@@ -238,6 +346,9 @@ impl TradingEngine {
         for v in Venue::ALL {
             incomplete_history[v.idx()] = storage.history_incomplete(v)?;
         }
+        let startup_reconcile_barrier = !loaded.positions.is_empty()
+            || !loaded.orders.is_empty()
+            || !loaded.reconcile_locks.is_empty();
         let ledger = Ledger::rebuild_from_storage(&loaded);
         let risk = RiskManager::new(cfg.risk.clone(), loaded.stop_loss);
         let mut oms = SingleWriterOms::recover(storage, now_ms)?;
@@ -246,6 +357,7 @@ impl TradingEngine {
         let market = MarketState::new(cfg.market);
         let mut ems_cfg = cfg.ems;
         ems_cfg.max_unhedged_usd = cfg.risk.max_unhedged_usd;
+        ems_cfg.venue_capabilities = cfg.risk.venue_capabilities;
         let mut ems = Ems::new(ems_cfg);
         ems.entry_risk = risk.clone();
 
@@ -259,6 +371,10 @@ impl TradingEngine {
             last_snapshot_reconcile_ms: None,
             clock_ms: now_ms,
             incomplete_history,
+            venue_reconciled: [false; 6],
+            startup_reconcile_barrier,
+            venue_reconnect_barrier: [false; 6],
+            configured_venues,
             market,
             oms,
             risk,
@@ -273,16 +389,43 @@ impl TradingEngine {
         if check_execution_env_gate(&self.strategy.metadata(), self.execution_env).is_ok()
             && gw.is_simulated()
         {
+            let v = gw.venue();
+            self.venue_reconciled[v.idx()] = false;
             self.ems.register_gateway(gw);
         }
+    }
+
+    #[inline]
+    pub fn configured_venues(&self) -> &[Venue] {
+        &self.configured_venues
+    }
+
+    #[inline]
+    pub fn is_venue_reconciled(&self, venue: Venue) -> bool {
+        self.venue_reconciled[venue.idx()] && !self.venue_reconnect_barrier[venue.idx()]
+    }
+
+    #[inline]
+    pub fn has_reconcile_barrier(&self) -> bool {
+        self.startup_reconcile_barrier
+            || self
+                .ems
+                .gateways()
+                .keys()
+                .any(|&v| !self.venue_reconciled[v.idx()] || self.venue_reconnect_barrier[v.idx()])
     }
 
     pub fn strategy_metadata(&self) -> crate::strategies::StrategyMetadata {
         self.strategy.metadata()
     }
 
-    /// Flush any newly confirmed execution fills from EMS into `Ledger` immediately.
+    /// Flush any newly confirmed execution fills & trade-reconciled cost replacements from EMS into `Ledger`.
     pub fn flush_execution_fills(&mut self) -> Result<(), CoreError> {
+        let replacements = self.ems.drain_execution_replacements();
+        for (venue, cid, exact_fills) in replacements {
+            self.ledger
+                .replace_order_execution_fills(venue, &cid, exact_fills);
+        }
         let fills = self.ems.drain_execution_fills();
         for fill in fills {
             self.ledger.publish_execution(fill);
@@ -521,6 +664,30 @@ impl TradingEngine {
         if self.incomplete_history.contains(&true) {
             return Ok(());
         }
+        // Startup & Reconnect Reconciliation Gate: block automated new-risk hedging before
+        // trusted account open-order & position reconciliation completes!
+        if self.startup_reconcile_barrier {
+            let _ = self.oms.storage_mut().record_risk_event(
+                "HEDGE_BLOCKED_STARTUP_RECONCILE_BARRIER",
+                "awaiting initial post-restart account reconciliation",
+                now,
+            );
+            return Ok(());
+        }
+        let reconnect_blocked = self.oms.positions().values().any(|p| {
+            p.pending_hedge_qty.is_positive()
+                && !p.close_intent_active
+                && (self.venue_reconnect_barrier[p.long_venue.idx()]
+                    || self.venue_reconnect_barrier[p.short_venue.idx()])
+        });
+        if reconnect_blocked {
+            let _ = self.oms.storage_mut().record_risk_event(
+                "HEDGE_BLOCKED_RECONNECT_RECONCILE_BARRIER",
+                "awaiting post-reconnect account reconciliation",
+                now,
+            );
+            return Ok(());
+        }
         self.ems
             .drive_pending_hedges(&mut self.oms, &self.market, self.risk.is_halted(), now)?;
         self.flush_execution_fills()
@@ -697,6 +864,8 @@ impl TradingEngine {
                 reason,
                 ts_ms,
             } => {
+                self.venue_reconciled[venue.idx()] = false;
+                self.venue_reconnect_barrier[venue.idx()] = true;
                 self.market.disconnect_at(venue, None, ts_ms);
                 let _ = self.oms.storage_mut().record_risk_event(
                     "VENUE_FEED_DISCONNECTED",
@@ -716,6 +885,8 @@ impl TradingEngine {
                 self.flush_execution_fills()?;
             }
             CoreEvent::VenueFeedReconnected { venue, .. } => {
+                self.venue_reconciled[venue.idx()] = false;
+                self.venue_reconnect_barrier[venue.idx()] = true;
                 self.market.on_venue_reconnect(venue);
             }
             CoreEvent::OrderUpdate(report) => {
@@ -882,6 +1053,7 @@ impl TradingEngine {
 
         let should_reconcile_snapshots = self.snapshot_reconcile_interval_ms <= 0
             || self.oms.has_reconcile_locks()
+            || self.has_reconcile_barrier()
             || self.last_snapshot_reconcile_ms.is_none_or(|last| {
                 now_ms.saturating_sub(last) >= self.snapshot_reconcile_interval_ms
             });
@@ -904,15 +1076,23 @@ impl TradingEngine {
         // 2. Re-evaluate Risk after polling (captures newly discovered fills/fees/anomalies BEFORE hedging!).
         self.evaluate_and_apply_risk(now_ms)?;
 
-        if history_ready {
-            // 3. Drive pending incremental hedges (respecting hard reconcile locks, disconnects, and StopLoss).
-            self.ems.drive_pending_hedges(
-                &mut self.oms,
-                &self.market,
-                self.risk.is_halted(),
-                now_ms,
-            )?;
-            self.flush_execution_fills()?;
+        if history_ready && !self.startup_reconcile_barrier {
+            // 3. Drive pending incremental hedges (respecting hard reconcile locks, reconnect barrier, disconnects, and StopLoss).
+            let any_reconnect_barrier = self.oms.positions().values().any(|p| {
+                p.pending_hedge_qty.is_positive()
+                    && !p.close_intent_active
+                    && (self.venue_reconnect_barrier[p.long_venue.idx()]
+                        || self.venue_reconnect_barrier[p.short_venue.idx()])
+            });
+            if !any_reconnect_barrier {
+                self.ems.drive_pending_hedges(
+                    &mut self.oms,
+                    &self.market,
+                    self.risk.is_halted(),
+                    now_ms,
+                )?;
+                self.flush_execution_fills()?;
+            }
         }
         // 4. Enforce unhedged timeouts / emergency flatten.
         self.ems
@@ -960,15 +1140,27 @@ impl TradingEngine {
             {
                 if [*long_venue, *short_venue].iter().any(|&v| {
                     !self.ems.gateway(v).is_some_and(|gw| gw.ready())
+                        || !self.is_venue_reconciled(v)
                         || self.market.funding_fresh(v, symbol, now_ms).is_none()
                 }) {
+                    continue;
+                }
+            }
+            if let StrategyIntent::ScaleIn { pair_id, .. } = &intent {
+                let pair_reconciled = self.oms.position(pair_id).is_some_and(|p| {
+                    self.is_venue_reconciled(p.long_venue)
+                        && self.is_venue_reconciled(p.short_venue)
+                });
+                if !pair_reconciled {
                     continue;
                 }
             }
             if !intent.is_risk_reducing() && self.oms.has_incomplete_terminal_order_fees() {
                 continue;
             }
-            if !intent.is_risk_reducing() && (!strategy_gate_ok || !history_ready) {
+            if !intent.is_risk_reducing()
+                && (!strategy_gate_ok || !history_ready || self.startup_reconcile_barrier)
+            {
                 continue;
             }
             if let StrategyIntent::OpenPair { ref symbol, .. }
@@ -1081,6 +1273,7 @@ impl TradingEngine {
         self.clock_ms = self.clock_ms.max(now_ms);
         let now_ms = self.clock_ms;
         let venues: Vec<Venue> = self.ems.gateways().keys().copied().collect();
+        let mut all_clean = !venues.is_empty();
         for venue in venues {
             let gw = Arc::clone(&self.ems.gateways()[&venue]);
             gw.advance_sim_clock(now_ms);
@@ -1089,6 +1282,8 @@ impl TradingEngine {
                     if snap.venue != venue
                         || !(0..=5000).contains(&now_ms.saturating_sub(snap.ts_ms)) =>
                 {
+                    self.venue_reconciled[venue.idx()] = false;
+                    all_clean = false;
                     self.oms
                         .record_snapshot_failure(venue, "stale snapshot", now_ms)?;
                 }
@@ -1097,13 +1292,24 @@ impl TradingEngine {
                         self.risk.update_venue_margin(venue, eq, free, now_ms);
                         self.ems.sync_risk(&self.risk);
                     }
-                    self.oms.reconcile_venue_snapshot(&snap, now_ms)?;
+                    let clean = self.oms.reconcile_venue_snapshot(&snap, now_ms)?;
+                    self.venue_reconciled[venue.idx()] = clean;
+                    if clean {
+                        self.venue_reconnect_barrier[venue.idx()] = false;
+                    } else {
+                        all_clean = false;
+                    }
                 }
                 Err(e) => {
+                    self.venue_reconciled[venue.idx()] = false;
+                    all_clean = false;
                     self.oms
                         .record_snapshot_failure(venue, &e.to_string(), now_ms)?;
                 }
             }
+        }
+        if all_clean && !self.oms.has_hard_reconcile_locks() {
+            self.startup_reconcile_barrier = false;
         }
         Ok(())
     }

@@ -158,7 +158,6 @@ func (r *Arb5VenueRunner) publishBook(spec protocol.Arb5MarketSpec, bids, asks [
 		Mid:       mid,
 		SpreadBps: spreadBps,
 		RecvMs:    time.Now().UnixMilli(),
-		Seq:       r.Pub.NextSeq(),
 	})
 }
 
@@ -184,7 +183,6 @@ func (r *Arb5VenueRunner) publishFunding(spec protocol.Arb5MarketSpec, rate1hDec
 		MinNotional:      spec.MinNotional,
 		GrowthMode:       spec.GrowthMode,
 		RecvMs:           time.Now().UnixMilli(),
-		Seq:              r.Pub.NextSeq(),
 	})
 }
 

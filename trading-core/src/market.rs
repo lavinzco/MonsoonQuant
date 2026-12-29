@@ -225,6 +225,13 @@ impl MarketState {
             None
         };
 
+        // If the book itself is structurally invalid (empty side / zero qty / crossed), evict any
+        // cached dirty book immediately while keeping quarantine active until clean snapshots arrive.
+        if new_mid.is_none() {
+            self.books[vi].remove(sym);
+            return result_reason;
+        }
+
         // Update in place if symbol already exists to avoid reallocating key String!
         if let Some(existing) = self.books[vi].get_mut(sym) {
             *existing = book;
@@ -330,13 +337,15 @@ impl MarketState {
         self.disconnected_venues[venue.idx()] = false;
     }
 
-    /// Symbol disconnect: isolate target symbol AND evict its cached book so stale quotes cannot be reused.
+    /// Symbol disconnect / bad-book invalidation: isolate target symbol, evict its dirty cached
+    /// book & funding (resetting seq watermark so fresh resubscribed snapshots recover cleanly).
     #[inline]
     pub fn on_symbol_disconnect(&mut self, venue: Venue, symbol: &str) {
         let vi = venue.idx();
         self.disconnected_symbols[vi].insert(symbol.to_string());
         self.books[vi].remove(symbol);
         self.fundings[vi].remove(symbol);
+        self.quarantined[vi].remove(symbol);
     }
 
     #[inline]
