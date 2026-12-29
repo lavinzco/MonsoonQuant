@@ -278,7 +278,7 @@ impl OrderRole {
 }
 
 /// Explicit three-state fee status propagated end-to-end across OMS, EMS, and Ledger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", content = "fee_raw", rename_all = "snake_case")]
 pub enum FeeStatus {
     /// Fee has not yet been reported by the exchange or backfill.
@@ -287,6 +287,50 @@ pub enum FeeStatus {
     ConfirmedZero,
     /// Fee was explicitly reported with a fixed-point USD amount (positive = paid, negative = rebate).
     Reported(Fee),
+}
+
+impl<'de> Deserialize<'de> for FeeStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FeeStatusWire {
+            kind: String,
+            #[serde(default)]
+            fee_raw: Option<Fee>,
+        }
+        let wire = FeeStatusWire::deserialize(deserializer)?;
+        match wire.kind.as_str() {
+            "missing" => {
+                if wire.fee_raw.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "FeeStatus::Missing must not carry fee_raw",
+                    ));
+                }
+                Ok(FeeStatus::Missing)
+            }
+            "confirmed_zero" => {
+                if wire.fee_raw.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "FeeStatus::ConfirmedZero must not carry fee_raw",
+                    ));
+                }
+                Ok(FeeStatus::ConfirmedZero)
+            }
+            "reported" => {
+                let fee = wire.fee_raw.ok_or_else(|| {
+                    serde::de::Error::missing_field("fee_raw")
+                })?;
+                Ok(FeeStatus::Reported(fee))
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["missing", "confirmed_zero", "reported"],
+            )),
+        }
+    }
 }
 
 impl FeeStatus {

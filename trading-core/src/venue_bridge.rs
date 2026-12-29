@@ -17,7 +17,7 @@ use std::{
 pub const ENABLED: [Venue; 4] = [Venue::Bulk, Venue::Lighter, Venue::EntropyHl, Venue::Ondo];
 const TTL: i64 = 5000;
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AccountFrame {
     pub snapshot: AccountSnapshot,
@@ -25,13 +25,13 @@ pub struct AccountFrame {
     pub funding: Vec<FundingSettlement>,
     pub pages: Vec<History>,
 }
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct History {
     pub after: Option<String>,
     pub page: FillPage,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AccountBatch {
     pub version: u8,
