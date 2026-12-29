@@ -52,9 +52,22 @@ enum Arb5WireLine {
         venue: String,
         connected: bool,
         #[serde(default)]
+        symbol: Option<String>,
+        #[serde(default)]
         reason: String,
         ws_recv_ms: i64,
     },
+}
+
+/// Returns true ONLY for explicit healthy connection status reasons when a symbol is present.
+/// Go `arb5-gateway` emits `connected: true` with non-empty `symbol` for symbol-level book
+/// invalidations (`book_invalid_or_crossed`, `book_empty_side`, `book_non_finite`, `book_invalid`,
+/// `nonce_gap_resub`, `snapshot_missing_nonce`, `sequence_gap_resub`, `book_delta_rejected`, etc.).
+fn is_healthy_symbol_status_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "" | "ok" | "healthy" | "recovered" | "book_recovered"
+    )
 }
 
 /// Summary of loaded historical stream events.
@@ -220,6 +233,7 @@ pub fn load_arb5_ndjson_events<R: BufRead>(
             Arb5WireLine::FeedStatus {
                 venue,
                 connected,
+                symbol,
                 reason,
                 ws_recv_ms,
             } => {
@@ -227,7 +241,18 @@ pub fn load_arb5_ndjson_events<R: BufRead>(
                     summary.skipped_lines += 1;
                     continue;
                 };
-                if connected {
+                if let Some(sym) = symbol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !connected || !is_healthy_symbol_status_reason(&reason) {
+                        events.push(CoreEvent::SymbolFeedDisconnected {
+                            venue: v,
+                            symbol: sym.to_string(),
+                            reason,
+                            ts_ms: ws_recv_ms,
+                        });
+                    }
+                    // If a symbol-level status carries `connected: false`, also disconnect venue only when
+                    // no symbol-only invalidation is intended; Go always sets `symbol: ""` for venue disconnects.
+                } else if connected {
                     events.push(CoreEvent::VenueFeedReconnected {
                         venue: v,
                         ts_ms: ws_recv_ms,

@@ -1,5 +1,7 @@
 package protocol
 
+import "encoding/json"
+
 // QfexBboEvent represents a normalized QFEX L2 snapshot/BBO update published over UDS.
 type QfexBboEvent struct {
 	Type        string      `json:"type"`
@@ -45,4 +47,30 @@ type FeedStatusEvent struct {
 	WsRecvMs  uint64 `json:"ws_recv_ms"`
 	Symbol    string `json:"symbol,omitempty"`
 	Reason    string `json:"reason"`
+	Seq       uint64 `json:"seq,omitempty"`
 }
+
+// AttestedV2Envelope wraps every wire frame in attested v2 mode with serialized contiguous
+// stream_seq, publisher_instance_id, snapshot boundaries, and explicit per-subscriber drop counts.
+// Field names strictly match Rust trading_core::shadow_feed::AttestedV2Envelope.
+type AttestedV2Envelope struct {
+	ProtocolVersion      uint32          `json:"protocol_version"`
+	PublisherInstanceID  string          `json:"publisher_instance_id"`
+	StreamSeq            uint64          `json:"stream_seq"`
+	Phase                string          `json:"phase"`
+	PublisherDropCount   uint64          `json:"publisher_drop_count"`
+	EmitTsMs             int64           `json:"emit_ts_ms"`
+	SnapshotWatermarkSeq *uint64         `json:"snapshot_watermark_seq,omitempty"`
+	Payload              json.RawMessage `json:"payload,omitempty"`
+}
+
+const (
+	AttestedProtocolVersion uint32 = 2
+
+	PhaseSnapshotBegin = "snapshot_begin"
+	PhaseSnapshotItem  = "snapshot_item"
+	PhaseSnapshotEnd   = "snapshot_end"
+	PhaseDelta         = "delta"
+	PhaseHeartbeat     = "heartbeat"
+	PhaseStreamEnd     = "stream_end"
+)

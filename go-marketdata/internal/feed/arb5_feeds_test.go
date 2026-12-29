@@ -25,6 +25,20 @@ type capturePublisher struct {
 func (p *capturePublisher) Publish(ev any) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	switch e := ev.(type) {
+	case protocol.Arb5BookEvent:
+		p.seq++
+		e.Seq = p.seq
+		ev = e
+	case protocol.Arb5FundingEvent:
+		p.seq++
+		e.Seq = p.seq
+		ev = e
+	case protocol.FeedStatusEvent:
+		p.seq++
+		e.Seq = p.seq
+		ev = e
+	}
 	p.events = append(p.events, ev)
 	return nil
 }
@@ -91,7 +105,7 @@ func TestArb5PublishBookInvalidatesEmptyCrossedAndZeroLevels(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected Arb5BookEvent, got %T", events[4])
 	}
-	if bk.Symbol != "MON" || math.Abs(bk.Mid-1.005) > 1e-9 || bk.Seq != 1 {
+	if bk.Symbol != "MON" || math.Abs(bk.Mid-1.005) > 1e-9 || bk.Seq != 5 {
 		t.Fatalf("unexpected book event: %+v", bk)
 	}
 }

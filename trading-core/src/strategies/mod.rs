@@ -106,6 +106,21 @@ pub trait Strategy: Send {
 
     /// Optional reset hook for deterministic replay harnesses.
     fn reset(&mut self) {}
+
+    /// Optional strategy-level capability table for cross-layer consistency verification at engine startup.
+    fn venue_capabilities(&self) -> Option<crate::model::VenueCapabilityTable> {
+        None
+    }
+
+    /// Optional strategy-level enabled venue set (used by Cutover complete-venue coverage union).
+    fn configured_venues(&self) -> Vec<crate::model::Venue> {
+        Vec::new()
+    }
+
+    /// Optional deferred config validation error (e.g. from infallible TOML constructor).
+    fn config_validation_error(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Enforce production graduation gate for a boolean `mainnet_live` flag (helper compatibility).

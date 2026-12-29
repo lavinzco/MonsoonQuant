@@ -311,6 +311,9 @@ impl ReconcileLockKey {
 #[derive(Debug, Clone)]
 pub struct OmsReportResult {
     pub execution: Option<FillRecord>,
+    /// When exact individual trade observations reconcile a VWAP-estimated order cost basis,
+    /// carries `(venue, client_order_id, replacement_fills)` to atomically update Ledger FIFO!
+    pub replaced_executions: Option<(Venue, String, Vec<FillRecord>)>,
     pub client_order_id: String,
     pub pair_id: String,
     pub venue: Venue,
@@ -1060,6 +1063,20 @@ impl SingleWriterOms {
         });
         let was_terminal_before = ord.status.is_terminal();
         let outcome = ord.apply_report(report);
+        // Strictly separate quantity accounting from trade-level cost & FIFO lot reconstruction:
+        // once individual trade observations cover `cum_filled_qty`, idempotently replace any
+        // VWAP-rounded/aggregated execution lots with exact per-trade lots (EVEN when total
+        // notional delta == 0, so FIFO realized PnL, remaining lot cost, and per-trade fees stay exact!).
+        let has_hard_anomaly_early = outcome
+            .anomalies
+            .iter()
+            .any(|a| a.is_hard_reconcile_blocker());
+        let (trades_complete, trade_cost_adjustment) =
+            if !ord.trade_observations.is_empty() && !has_hard_anomaly_early {
+                ord.reconcile_confirmed_trade_cost_detailed()
+            } else {
+                (false, None)
+            };
 
         let mut pos = self.positions.get(&ord.pair_id).cloned();
         let mut new_locks: Vec<(String, String)> = Vec::new();
@@ -1237,6 +1254,15 @@ impl SingleWriterOms {
             if !outcome.delta_fee.is_zero() {
                 p.realized_fees_usd += outcome.delta_fee;
             }
+            // Keep OMS open-leg cost basis 100% unified with Ledger FIFO remaining open lots
+            // (both when complete per-trade breakdown arrives before/after partial close AND when
+            // a reduce_only close consumes older opening lots in FIFO order!).
+            let should_sync_fifo_cost = trades_complete
+                || trade_cost_adjustment.is_some()
+                || (ord.reduce_only && outcome.delta_fill_qty.is_positive());
+            if should_sync_fifo_cost {
+                Self::recompute_pair_open_leg_fifo_notional(&self.orders, p, &ord);
+            }
             p.recompute_pending_hedge();
             pending_hedge_qty = p.pending_hedge_qty;
 
@@ -1386,6 +1412,83 @@ impl SingleWriterOms {
                 }
             }
         }
+        // Whenever confirmed individual trade observations cover `cum_filled_qty` (EVEN when total
+        // notional delta == 0 or when a late per-trade fee arrives!), atomically rebuild the order's
+        // exact per-trade execution lots (`fill_source = 'oms_exec'`) using exact `(venue, cid)`
+        // deletion — never double-counting already-reported per-trade fees and always rebuilding FIFO!
+        let replaced_executions_vec: Option<Vec<FillRecord>> = if trades_complete
+            && !ord.trade_observations.is_empty()
+            && !has_hard_anomaly
+            && !has_fee_conflict
+        {
+            let econ_pair_id = pos
+                .as_ref()
+                .map(|p| p.economic_id.clone())
+                .unwrap_or_else(|| ord.pair_id.clone());
+            let mut sorted_trades = ord.trade_observations.clone();
+            sorted_trades
+                .sort_by(|a, b| (a.settle_ts_ms, &a.fill_id).cmp(&(b.settle_ts_ms, &b.fill_id)));
+
+            // Compute residual order-level fee ONLY for trades whose individual fee is still Missing,
+            // so late per-trade fee arrivals NEVER double-count fees already present on earlier trades!
+            let all_trade_fees_known = sorted_trades.iter().all(|t| t.fee_status.is_known());
+            let mut known_trade_fee_sum = Usd::ZERO;
+            let mut last_missing_idx: Option<usize> = None;
+            for (idx, t) in sorted_trades.iter().enumerate() {
+                if t.fee_status.is_known() {
+                    known_trade_fee_sum += t.fee_status.fee_usd_or_zero();
+                } else {
+                    last_missing_idx = Some(idx);
+                }
+            }
+            let residual_order_fee: Option<FeeStatus> =
+                if !all_trade_fees_known && ord.fee_status.is_known() && !has_fee_conflict {
+                    let rem = ord.fee_status.fee_usd_or_zero() - known_trade_fee_sum;
+                    if rem.raw() >= 0 {
+                        Some(if rem.is_zero() {
+                            FeeStatus::ConfirmedZero
+                        } else {
+                            FeeStatus::Reported(rem)
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            let mut out = Vec::with_capacity(sorted_trades.len());
+            for (idx, t) in sorted_trades.into_iter().enumerate() {
+                let fee_st = if all_trade_fees_known || t.fee_status.is_known() {
+                    t.fee_status
+                } else if Some(idx) == last_missing_idx {
+                    residual_order_fee.unwrap_or(FeeStatus::Missing)
+                } else {
+                    FeeStatus::Missing
+                };
+                out.push(FillRecord {
+                    venue: ord.venue,
+                    fill_id: format!("exec:{cid}:trade:{}", t.fill_id),
+                    client_order_id: Some(cid.clone()),
+                    exchange_order_id: ord.exchange_order_id.clone().or(t.exchange_order_id),
+                    pair_id: Some(econ_pair_id.clone()),
+                    symbol: ord.symbol.clone(),
+                    side: ord.side,
+                    qty: t.qty,
+                    price: t.price,
+                    fee_status: fee_st,
+                    settle_ts_ms: t.settle_ts_ms.max(1),
+                    backfill_ts_ms: now_ms.max(1),
+                });
+            }
+            if let Some(last) = out.last() {
+                ord.last_execution = Some(last.clone());
+            }
+            Some(out)
+        } else {
+            None
+        };
+
         let mut batch = AtomicWriteBatch::default();
         batch.orders.extend(allocations.iter());
         if has_hard_anomaly && observed.is_some() {
@@ -1394,7 +1497,14 @@ impl SingleWriterOms {
             batch.replace_raw.push((ord.venue, id.as_str()));
             del_locks.push(Self::pending_key(ord.venue, id));
         }
-        batch.fills.extend(execution.iter());
+        if let Some(ref repl) = replaced_executions_vec {
+            batch
+                .replace_order_exec_fills
+                .push((ord.venue, cid.as_str()));
+            batch.fills.extend(repl.iter());
+        } else {
+            batch.fills.extend(execution.iter());
+        }
         batch.orders.push(&ord);
         if let Some(ref p) = pos {
             batch.positions.push(p);
@@ -1464,8 +1574,15 @@ impl SingleWriterOms {
             self.persistent_intents.insert(pi.intent_id.clone(), pi);
         }
 
+        let replaced_executions = replaced_executions_vec.map(|v| (venue, cid.clone(), v));
+        let execution_out = if replaced_executions.is_some() {
+            None
+        } else {
+            execution
+        };
         Ok(Some(OmsReportResult {
-            execution,
+            execution: execution_out,
+            replaced_executions,
             client_order_id: cid,
             pair_id,
             venue,
@@ -1479,6 +1596,118 @@ impl SingleWriterOms {
             pending_hedge_qty,
             late_exit_fill,
         }))
+    }
+
+    /// Recompute a pair's open-leg cost basis (`long_notional` / `short_notional`) strictly using
+    /// FIFO consumption of opening lots (matching `Ledger::recompute_fifo_for_venue_symbol` 1:1),
+    /// so OMS risk valuation and Ledger FIFO realized PnL stay permanently unified regardless of
+    /// whether trade breakdowns arrive before or after partial closes.
+    fn recompute_pair_open_leg_fifo_notional(
+        existing_orders: &FxHashMap<String, TrackedOrder>,
+        p: &mut PairPosition,
+        updated_ord: &TrackedOrder,
+    ) {
+        for is_long in [true, false] {
+            let (target_venue, target_side, open_qty) = if is_long {
+                (p.long_venue, Side::Buy, p.long_qty)
+            } else {
+                (p.short_venue, Side::Sell, p.short_qty)
+            };
+            if open_qty.is_zero() {
+                continue;
+            }
+
+            // Collect all opening lots for this leg in the current pair generation.
+            let mut lots: Vec<(i64, String, Qty, crate::fixed::Price, Usd)> = Vec::new();
+            let mut push_order_lots = |o: &TrackedOrder| {
+                if o.reduce_only
+                    || o.pair_id != p.pair_id
+                    || o.venue != target_venue
+                    || o.side != target_side
+                    || o.cum_filled_qty.is_zero()
+                    || o.created_ms < p.opened_ms
+                {
+                    return;
+                }
+                let mut t_qty = Qty::ZERO;
+                for t in &o.trade_observations {
+                    t_qty = t_qty.saturating_add(t.qty);
+                }
+                if !o.trade_observations.is_empty() && t_qty == o.cum_filled_qty {
+                    for t in &o.trade_observations {
+                        lots.push((
+                            t.settle_ts_ms.max(1),
+                            format!("exec:{}:trade:{}", o.client_order_id, t.fill_id),
+                            t.qty,
+                            t.price,
+                            t.price.mul_qty(t.qty),
+                        ));
+                    }
+                } else {
+                    let avg_px = o
+                        .cum_filled_notional
+                        .div_qty_to_price(o.cum_filled_qty)
+                        .unwrap_or(o.price);
+                    lots.push((
+                        o.updated_ms.max(1),
+                        format!("exec:{}:{}", o.client_order_id, o.cum_filled_qty.raw()),
+                        o.cum_filled_qty,
+                        avg_px,
+                        o.cum_filled_notional,
+                    ));
+                }
+            };
+
+            let mut seen_updated = false;
+            for o in existing_orders.values() {
+                if o.client_order_id == updated_ord.client_order_id {
+                    push_order_lots(updated_ord);
+                    seen_updated = true;
+                } else {
+                    push_order_lots(o);
+                }
+            }
+            if !seen_updated {
+                push_order_lots(updated_ord);
+            }
+
+            if lots.is_empty() {
+                continue;
+            }
+            lots.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            let mut total_opened = Qty::ZERO;
+            for l in &lots {
+                total_opened = total_opened.saturating_add(l.2);
+            }
+            if total_opened < open_qty {
+                // External/seeded position not fully backed by local opening orders: keep existing basis.
+                continue;
+            }
+
+            let mut to_consume = total_opened.saturating_sub(open_qty);
+            let mut remaining_notional = Usd::ZERO;
+            for (_, _, l_qty, l_px, l_notional) in lots {
+                if to_consume >= l_qty {
+                    to_consume = to_consume.saturating_sub(l_qty);
+                    continue;
+                }
+                let rem_qty = l_qty.saturating_sub(to_consume);
+                to_consume = Qty::ZERO;
+                if rem_qty == l_qty {
+                    remaining_notional += l_notional;
+                } else {
+                    remaining_notional += l_px.mul_qty(rem_qty);
+                }
+            }
+
+            if remaining_notional.is_positive() {
+                if is_long {
+                    p.long_notional = remaining_notional;
+                } else {
+                    p.short_notional = remaining_notional;
+                }
+            }
+        }
     }
 
     /// Update cancel tracking state (backoff, attempts, `PendingCancel`, `not_found` clean rounds)
