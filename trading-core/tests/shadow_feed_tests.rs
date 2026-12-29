@@ -1236,6 +1236,7 @@ fn accept57023_all_14_wire_scenarios_and_erased_gap_tamper() {
     enum Chunk {
         Bytes(Vec<u8>),
         SleepMs(u64),
+        WaitUntilDone,
     }
     let cat = |parts: &[&[u8]]| -> Vec<u8> {
         let mut v = Vec::new();
@@ -1249,7 +1250,7 @@ fn accept57023_all_14_wire_scenarios_and_erased_gap_tamper() {
         ("good", vec![Chunk::Bytes(cat(&[&st, &book(1, "BTC", None), &funding(2), &book(3, "BTC", None)]))], vec![], 3, 4, "legacy_v1_protocol_diagnostic_only"),
         ("warm", vec![Chunk::Bytes(cat(&[&st, &book(9, "BTC", None), &funding(2), &book(10, "BTC", None), &book(11, "BTC", None)]))], vec![], 3, 5, "global_time_regressions_detected"),
         ("race", vec![Chunk::Bytes(cat(&[&book(1, "BTC", None), &book(3, "ETH", None), &book(2, "BTC", None)]))], vec![], 3, 3, "global_time_regressions_detected"),
-        ("timer", vec![Chunk::Bytes(cat(&[&st, &book(1, "BTC", None)])), Chunk::SleepMs(30), Chunk::Bytes(book(2, "BTC", None)), Chunk::SleepMs(30), Chunk::Bytes(book(3, "BTC", None)), Chunk::SleepMs(200)], vec!["--max-duration-ms", "100"], 3, 4, "truncated_by_limit:max_duration_reached"),
+        ("timer", vec![Chunk::Bytes(cat(&[&st, &book(1, "BTC", None)])), Chunk::SleepMs(20), Chunk::Bytes(book(2, "BTC", None)), Chunk::SleepMs(20), Chunk::Bytes(book(3, "BTC", None)), Chunk::WaitUntilDone], vec!["--max-duration-ms", "250"], 3, 4, "truncated_by_limit:max_duration_reached"),
         ("early", vec![Chunk::Bytes(cat(&[&st, &book(1, "BTC", None)]))], vec!["--max-duration-ms", "5000"], 2, 2, "premature_eof"),
         ("lost", vec![Chunk::Bytes(cat(&[&book(1, "BTC", None), &book(3, "BTC", None)]))], vec![], 3, 2, "seq_gaps_detected(1)"),
         ("statuslost", vec![Chunk::Bytes(cat(&[&book(1, "BTC", None), &book(2, "BTC", None)]))], vec![], 3, 2, "legacy_v1_protocol_diagnostic_only"),
@@ -1266,6 +1267,7 @@ fn accept57023_all_14_wire_scenarios_and_erased_gap_tamper() {
     for (name, chunks, extra, want_code, want_lines, want_reason) in cases {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let srv = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             for c in chunks {
@@ -1274,6 +1276,9 @@ fn accept57023_all_14_wire_scenarios_and_erased_gap_tamper() {
                         let _ = sock.write_all(&b);
                     }
                     Chunk::SleepMs(ms) => thread::sleep(Duration::from_millis(ms)),
+                    Chunk::WaitUntilDone => {
+                        let _ = done_rx.recv_timeout(Duration::from_secs(10));
+                    }
                 }
             }
             let _ = sock.shutdown(std::net::Shutdown::Write);
@@ -1293,6 +1298,7 @@ fn accept57023_all_14_wire_scenarios_and_erased_gap_tamper() {
         ]);
         cmd.args(&extra);
         let output = cmd.output().unwrap();
+        let _ = done_tx.send(());
         srv.join().unwrap();
         assert_eq!(
             output.status.code(),

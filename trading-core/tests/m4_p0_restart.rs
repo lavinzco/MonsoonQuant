@@ -91,13 +91,26 @@ fn fresh_query_must_match_attempt_account_order_and_status() {
             }
         }
         a.with_faults(|f| f.push_query(QueryFault::Override(OrderQueryReceipt::Found(bad))));
-        g.query_order(&query()).unwrap();
+        let qres = g.query_order(&query());
+        if i == 3 {
+            // Valid identity + fresh timestamp with status=Unknown stays non-terminal and does NOT arm retry.
+            assert!(matches!(qres, Ok(OrderQueryReceipt::Found(_))));
+        } else {
+            // Stale/pre-attempt, wrong venue, wrong CID, or future/zero-qty Filled MUST be rejected by query_order!
+            assert!(
+                matches!(qres, Err(GatewayError::Malformed(_))),
+                "case i={i} MUST be rejected by FencedGateway::query_order, got {qres:?}"
+            );
+        }
         assert!(g.cancel_order(&cancel()).is_err());
         assert_eq!(c.fence().uncertain_write_count().unwrap(), 1);
     }
     let account = a.account_id();
     a.set_account_id(Some("wrong"));
-    g.query_order(&query()).unwrap();
+    assert!(matches!(
+        g.query_order(&query()),
+        Err(GatewayError::Malformed(_))
+    ));
     a.set_account_id(account);
     assert!(g.cancel_order(&cancel()).is_err());
     g.query_order(&query()).unwrap();
@@ -325,13 +338,16 @@ fn p0_1_cancel_binds_symbol_and_oid_enforces_post_rpc_freshness_and_terminal_fil
     ));
 
     g.advance_sim_clock(T + 600);
-    // Query with wrong symbol MUST NOT arm retry!
+    // Query with wrong symbol MUST be rejected and NOT arm retry!
     let mut wrong_sym_q = query();
     wrong_sym_q.symbol = "ETH".into();
-    g.query_order(&wrong_sym_q).unwrap();
+    assert!(matches!(
+        g.query_order(&wrong_sym_q),
+        Err(GatewayError::Malformed(_))
+    ));
     assert!(g.cancel_order(&c_with_oid).is_err());
 
-    // Query returning wrong exchange_order_id MUST NOT arm retry!
+    // Query returning wrong exchange_order_id MUST be rejected and NOT arm retry!
     let OrderQueryReceipt::Found(mut wrong_oid_rep) = a.query_order(&query()).unwrap() else {
         panic!()
     };
@@ -341,7 +357,10 @@ fn p0_1_cancel_binds_symbol_and_oid_enforces_post_rpc_freshness_and_terminal_fil
             wrong_oid_rep,
         )))
     });
-    g.query_order(&query()).unwrap();
+    assert!(matches!(
+        g.query_order(&query()),
+        Err(GatewayError::Malformed(_))
+    ));
     assert!(g.cancel_order(&c_with_oid).is_err());
 
     // Legitimate fresh query with matching symbol & exchange_order_id arms retry:
@@ -379,6 +398,7 @@ fn p0_1_cancel_binds_symbol_and_oid_enforces_post_rpc_freshness_and_terminal_fil
     };
     filled_rep.status = OrderStatus::Filled;
     filled_rep.cum_filled_qty = Qty::from_int(1).unwrap();
+    filled_rep.avg_fill_px = Price::from_int(100).unwrap();
     filled_rep.ts_ms = T + 100;
     a2.with_faults(|f| {
         f.push_query(QueryFault::Override(OrderQueryReceipt::Found(filled_rep)))
@@ -421,7 +441,10 @@ fn p0_1_cancel_binds_symbol_and_oid_enforces_post_rpc_freshness_and_terminal_fil
     };
     stale_rep.ts_ms = T;
     a3.with_faults(|f| f.push_query(QueryFault::Override(OrderQueryReceipt::Found(stale_rep))));
-    g3.query_order(&query()).unwrap();
+    assert!(matches!(
+        g3.query_order(&query()),
+        Err(GatewayError::Malformed(_))
+    ));
     g3.advance_sim_clock(T + 600);
     assert!(
         g3.cancel_order(&cancel()).is_err(),

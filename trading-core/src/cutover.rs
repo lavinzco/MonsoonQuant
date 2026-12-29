@@ -30,10 +30,12 @@
 use crate::engine::TradingEngine;
 use crate::fixed::{Qty, SignedQty};
 use crate::model::{
-    AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, CoreError, CoreEvent, FillPage,
-    GatewayError, OrderQueryReceipt, OrderQueryRequest, OrderStatus, PlaceOrderReceipt,
-    PlaceOrderRequest, Side, Venue, VenueGateway,
+    is_canonical_id, validate_order_status_qty, AccountSnapshot, CancelOrderReceipt,
+    CancelOrderRequest, CoreError, CoreEvent, FillPage, GatewayError, OrderQueryReceipt,
+    OrderQueryRequest, OrderStatus, PlaceOrderReceipt, PlaceOrderRequest, Side, Venue,
+    VenueGateway,
 };
+pub use crate::model::ProtectiveReduceProof;
 use crate::storage::StorageFaultHook;
 use rusqlite::{params, Connection, OptionalExtension};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -52,12 +54,6 @@ fn generate_non_reusable_instance_id() -> String {
         .unwrap_or(0);
     let seq = NEXT_INSTANCE_SEQ.fetch_add(1, Ordering::SeqCst);
     format!("inst:{pid}:{nanos}:{seq}")
-}
-
-/// Strict canonical identifier check: non-empty, <=256 bytes, no leading/trailing whitespace,
-/// and no ASCII/Unicode control characters.
-fn is_canonical_id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 256 && s.trim() == s && !s.chars().any(char::is_control)
 }
 
 fn parse_instance_pid(instance_id: &str) -> Option<u32> {
@@ -432,24 +428,6 @@ pub struct UncertainWriteReconcileProof {
     /// Timestamp of fill-history verification (must be `> last_possible_write_ms` and fresh).
     pub fills_verified_ts_ms: i64,
     pub fills_cursor_evidence: String,
-    pub reason: String,
-}
-
-/// Strict independent proof required to authorize a protective risk-reducing order while an
-/// unrelated venue/leg has a pending uncertain write. Bare `req.reduce_only == true` is NEVER
-/// sufficient on its own.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProtectiveReduceProof {
-    /// Fresh independent account snapshot for the target venue (bound to gateway `account_id`).
-    pub independent_snapshot: AccountSnapshot,
-    /// Quantity of any already in-flight reduce-only orders on this `(venue, symbol, side)`.
-    pub inflight_reduce_qty: Qty,
-    /// Paired/coupled `(venue, symbol)` legs that depend on this position (if any pending uncertain
-    /// write or in-flight place touches the target venue or any coupled leg, reduction is refused).
-    pub coupled_legs: Vec<(Venue, String)>,
-    /// Maximum allowed snapshot age in ms (strictly capped by `MAX_INFLIGHT_RECONCILE_EVIDENCE_AGE_MS`).
-    pub max_snapshot_age_ms: i64,
-    /// Non-empty audit reason.
     pub reason: String,
 }
 
@@ -1285,8 +1263,17 @@ impl WriterFence {
         client_order_id: &str,
         op_key: &str,
     ) -> Result<PersistentWriteGuard, GatewayError> {
-        self.begin_submission(caller, expected_epoch, client_order_id, op_key, "", None)
+        self.begin_submission(
+            caller,
+            expected_epoch,
+            client_order_id,
+            op_key,
+            "",
+            None,
+            0,
+        )
     }
+    #[allow(clippy::too_many_arguments)]
     fn begin_submission(
         self: &Arc<Self>,
         caller: WriterOwner,
@@ -1295,6 +1282,7 @@ impl WriterFence {
         op_key: &str,
         symbol: &str,
         account: Option<String>,
+        order_qty_raw: i64,
     ) -> Result<PersistentWriteGuard, GatewayError> {
         let cid = client_order_id.trim();
         let op = op_key.trim();
@@ -1442,8 +1430,8 @@ impl WriterFence {
             }
             let started_ms = wall_ms.max(lease_updated_ms).max(1);
             tx.execute(
-                "INSERT INTO submitted_write_ops (owner, epoch, op_key, instance_id, write_id, client_order_id, started_ms, outcome, account_id, symbol)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'INFLIGHT', ?8, ?9)",
+                "INSERT INTO submitted_write_ops (owner, epoch, op_key, instance_id, write_id, client_order_id, started_ms, outcome, account_id, symbol, order_qty_raw)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'INFLIGHT', ?8, ?9, ?10)",
                 params![
                     caller.as_str(),
                     expected_epoch as i64,
@@ -1453,7 +1441,8 @@ impl WriterFence {
                     cid,
                     started_ms,
                     account,
-                    symbol
+                    symbol,
+                    order_qty_raw
                 ],
             )
             .map_err(|e| CoreError::Storage(format!("insert submitted_write_ops: {e}")))?;
@@ -1921,8 +1910,8 @@ impl WriterFence {
 
             let started_ms = wall_ms.max(lease_updated_ms).max(1);
             tx.execute(
-                "INSERT INTO submitted_write_ops (owner, epoch, op_key, instance_id, write_id, client_order_id, started_ms, outcome, account_id, symbol)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'INFLIGHT', ?8, ?9)",
+                "INSERT INTO submitted_write_ops (owner, epoch, op_key, instance_id, write_id, client_order_id, started_ms, outcome, account_id, symbol, order_qty_raw)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'INFLIGHT', ?8, ?9, ?10)",
                 params![
                     caller.as_str(),
                     expected_epoch as i64,
@@ -1932,7 +1921,8 @@ impl WriterFence {
                     &req.client_order_id,
                     started_ms,
                     gw_acct,
-                    &req.symbol
+                    &req.symbol,
+                    req.qty.raw()
                 ],
             )
             .map_err(|e| CoreError::Storage(format!("insert protective_reduce op: {e}")))?;
@@ -2432,129 +2422,352 @@ impl WriterFence {
             .optional().map_err(|e|CoreError::Storage(e.to_string()))).ok().flatten()
     }
 
-    fn record_order_query_observation(
+    fn lookup_submitted_order_qty(
+        &self,
+        owner: WriterOwner,
+        epoch: u64,
+        venue: Venue,
+        client_order_id: &str,
+    ) -> Option<Qty> {
+        let place_key = format!("place:{venue}:{client_order_id}");
+        let prot_key = format!("protective_reduce:{venue}:{client_order_id}");
+        self.backend
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT order_qty_raw FROM submitted_write_ops
+                     WHERE owner = ?1 AND epoch = ?2 AND (op_key = ?3 OR op_key = ?4)
+                     LIMIT 1",
+                    params![owner.as_str(), epoch as i64, &place_key, &prot_key],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|e| CoreError::Storage(e.to_string()))
+            })
+            .ok()
+            .flatten()
+            .and_then(|raw| if raw > 0 { Qty::from_raw(raw) } else { None })
+    }
+
+    /// Unified identity, temporal, lease, and business status/qty verification for `query_order`.
+    /// Returns:
+    /// - `Ok(None)` when the report is fully valid and safe to return verbatim;
+    /// - `Ok(Some(reason))` when the report has valid identity & fresh timestamp `>= last_attempt_ms`,
+    ///   carries a credible partial fill (`0 < cum < expected_qty`), yet falsely claims a contradictory
+    ///   status (e.g. `Filled 0.5` on `1.0`) — persisted into `pending_uncertain_writes` and downgraded
+    ///   to `OrderStatus::Unknown` so callers preserve the fill while tracking the remainder;
+    /// - `Err(reason)` when the report is stale, predates a cancel attempt, is in the future,
+    ///   has mismatched identity (`venue`/`cid`/`oid`/`symbol`/`account`), or is unrecoverably
+    ///   contradictory — caller MUST NOT return `Ok(Found(report))`!
+    #[allow(clippy::too_many_arguments)]
+    fn verify_and_record_order_query_observation(
         &self,
         caller: WriterOwner,
         expected_epoch: u64,
         req: &OrderQueryRequest,
         report: &crate::model::OrderReport,
-        attempt: i64,
+        attempt: Option<i64>,
+        account: Option<String>,
         now: i64,
-    ) {
+    ) -> Result<Option<String>, String> {
         let venue = req.venue;
         let cid = &req.client_order_id;
         let obs_ts = report.ts_ms;
-        if report.venue != venue
-            || report.client_order_id != *cid
-            || obs_ts <= 0
-            || obs_ts > now
-            || now.saturating_sub(obs_ts) > MAX_INFLIGHT_RECONCILE_EVIDENCE_AGE_MS
-            || req.exchange_order_id.is_some() && req.exchange_order_id != report.exchange_order_id
-        {
-            return;
+        if report.venue != venue {
+            return Err(format!(
+                "QUERY_VENUE_MISMATCH:req={venue}:report={}",
+                report.venue
+            ));
         }
-        let _ = self.backend.with_conn(|conn| {
+        if !is_canonical_id(&report.client_order_id) || report.client_order_id != *cid {
+            return Err(format!(
+                "QUERY_CID_MISMATCH:req={cid:?}:report={:?}",
+                report.client_order_id
+            ));
+        }
+        if let Some(ref oid) = report.exchange_order_id {
+            if !is_canonical_id(oid) {
+                return Err(format!("QUERY_NON_CANONICAL_OID:{oid:?}"));
+            }
+        }
+        if let Some(ref req_oid) = req.exchange_order_id {
+            if !req_oid.starts_with("cid:")
+                && report.exchange_order_id.as_deref() != Some(req_oid.as_str())
+            {
+                return Err(format!(
+                    "QUERY_OID_MISMATCH:req={req_oid:?}:report={:?}",
+                    report.exchange_order_id
+                ));
+            }
+        }
+        if obs_ts <= 0 {
+            return Err(format!("QUERY_INVALID_TIMESTAMP:obs_ts={obs_ts}"));
+        }
+        if now > 0 && obs_ts > now {
+            return Err(format!(
+                "QUERY_FUTURE_TIMESTAMP:obs_ts={obs_ts}:now_ms={now}"
+            ));
+        }
+        if now > 0 && now.saturating_sub(obs_ts) > MAX_INFLIGHT_RECONCILE_EVIDENCE_AGE_MS {
+            return Err(format!(
+                "QUERY_EVIDENCE_STALE:obs_ts={obs_ts}:now_ms={now}:max_age_ms={MAX_INFLIGHT_RECONCILE_EVIDENCE_AGE_MS}"
+            ));
+        }
+
+        let place_key = format!("place:{venue}:{cid}");
+        let prot_key = format!("protective_reduce:{venue}:{cid}");
+        let res = self.backend.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
-            let lease_row: Option<(String, i64, String)> = tx
+
+            // 1. Cross-check against persisted place/protective_reduce metadata if recorded.
+            let place_meta: Option<(String, Option<String>, Option<String>, i64)> = tx
                 .query_row(
-                    "SELECT owner, epoch, holder_instance_id FROM writer_lease WHERE id = 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    "SELECT symbol, exchange_order_id, account_id, order_qty_raw
+                     FROM submitted_write_ops
+                     WHERE owner = ?1 AND epoch = ?2 AND (op_key = ?3 OR op_key = ?4)
+                     LIMIT 1",
+                    params![caller.as_str(), expected_epoch as i64, &place_key, &prot_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
-            let Some((owner_s, ep, holder_s)) = lease_row else {
-                return Ok(());
-            };
-            if WriterOwner::from_str_opt(&owner_s) != Some(caller)
-                || ep.max(0) as u64 != expected_epoch
-                || (!holder_s.trim().is_empty() && holder_s != self.instance_id)
-            {
-                return Ok(());
-            }
-            let current_row: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT symbol, exchange_order_id FROM cancel_attempt_state
-                     WHERE owner=?1 AND epoch=?2 AND venue=?3 AND client_order_id=?4 AND attempt_seq=?5
-                       AND state IN ('RETRYABLE_NON_TERMINAL','AMBIGUOUS_PENDING_VERIFY') AND last_attempt_ms<=?6",
-                    params![
-                        caller.as_str(),
-                        expected_epoch as i64,
-                        venue.as_str(),
-                        cid,
-                        attempt,
-                        obs_ts
-                    ],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-            let Some((stored_symbol, stored_oid)) = current_row else {
-                return Ok(());
-            };
-            if !stored_symbol.is_empty() && stored_symbol != req.symbol {
-                return Ok(());
-            }
-            if let Some(ref expected_oid) = stored_oid {
-                if report.exchange_order_id.as_deref() != Some(expected_oid.as_str()) {
-                    return Ok(());
+
+            let mut expected_qty: Option<Qty> = None;
+            if let Some((stored_symbol, stored_oid, stored_account, stored_qty_raw)) = place_meta {
+                if !stored_symbol.is_empty() && stored_symbol != req.symbol {
+                    return Ok(Err(format!(
+                        "QUERY_SYMBOL_MISMATCH:stored={stored_symbol}:req={}",
+                        req.symbol
+                    )));
+                }
+                if stored_account != account {
+                    return Ok(Err(format!(
+                        "QUERY_ACCOUNT_MISMATCH:stored={stored_account:?}:caller={account:?}"
+                    )));
+                }
+                if let Some(ref oid) = stored_oid {
+                    if !oid.trim().is_empty()
+                        && !oid.starts_with("cid:")
+                        && report.exchange_order_id.as_deref() != Some(oid.as_str())
+                    {
+                        return Ok(Err(format!(
+                            "QUERY_STORED_OID_MISMATCH:stored={oid}:report={:?}",
+                            report.exchange_order_id
+                        )));
+                    }
+                }
+                if stored_qty_raw > 0 {
+                    expected_qty = Qty::from_raw(stored_qty_raw);
                 }
             }
-            let observed_real_oid = report
-                .exchange_order_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with("cid:"));
-            if matches!(report.status,OrderStatus::Resting|OrderStatus::PartiallyFilled) {
-                // Only a fresh observation AT OR AFTER `last_attempt_ms` may unlock a backed-off retry.
-                // Deliberately keeps any `pending_uncertain_writes (op_kind='cancel')` barrier latched
-                // until a subsequent cancel/query confirms terminal state OR `resolve_uncertain_write`
-                // verifies full post-write convergence (prevents async PendingCancel races on cutover!).
-                tx.execute(
-                    "UPDATE cancel_attempt_state
-                     SET live_confirmed_for_attempt = attempt_seq,
-                         live_confirmed_ts_ms = ?1,
-                         exchange_order_id = COALESCE(exchange_order_id, ?2)
-                     WHERE owner = ?3 AND epoch = ?4 AND venue = ?5 AND client_order_id = ?6
-                       AND state IN ('RETRYABLE_NON_TERMINAL', 'AMBIGUOUS_PENDING_VERIFY')
-                       AND last_attempt_ms <= ?1",
-                    params![
-                        obs_ts,
-                        observed_real_oid,
-                        caller.as_str(),
-                        expected_epoch as i64,
-                        venue.as_str(),
-                        cid
-                    ],
-                )
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-            } else if report.status.is_terminal() {
-                tx.execute(
-                    "UPDATE cancel_attempt_state
-                     SET state = 'CONFIRMED_TERMINAL', terminal_detail = ?1
-                     WHERE owner = ?2 AND epoch = ?3 AND venue = ?4 AND client_order_id = ?5",
-                    params![
-                        format!("QUERY_TERMINAL:{:?}", report.status),
-                        caller.as_str(),
-                        expected_epoch as i64,
-                        venue.as_str(),
-                        cid
-                    ],
-                )
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-                tx.execute("UPDATE writer_lease SET last_confirmed_write_ts_ms=MAX(last_confirmed_write_ts_ms,?1) WHERE id=1",[obs_ts]).map_err(|e|CoreError::Storage(e.to_string()))?;
-                tx.execute(
-                    "DELETE FROM pending_uncertain_writes
-                     WHERE owner = ?1 AND epoch = ?2 AND venue = ?3 AND client_order_id = ?4 AND op_kind = 'cancel'",
+
+            // 2. Cross-check against any existing cancel_attempt_state (even when attempt is None!).
+            let cancel_row: Option<(i64, String, i64, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT attempt_seq, state, last_attempt_ms, symbol, exchange_order_id
+                     FROM cancel_attempt_state
+                     WHERE owner = ?1 AND epoch = ?2 AND venue = ?3 AND client_order_id = ?4",
                     params![caller.as_str(), expected_epoch as i64, venue.as_str(), cid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
+                .optional()
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+            if let Some((_, _, last_attempt_ms, ref stored_symbol, ref stored_oid)) = cancel_row {
+                if obs_ts < last_attempt_ms {
+                    return Ok(Err(format!(
+                        "QUERY_STALE_BEFORE_CANCEL_ATTEMPT:obs_ts={obs_ts}:last_attempt_ms={last_attempt_ms}"
+                    )));
+                }
+                if !stored_symbol.is_empty() && stored_symbol != &req.symbol {
+                    return Ok(Err(format!(
+                        "QUERY_CANCEL_SYMBOL_MISMATCH:stored={stored_symbol}:req={}",
+                        req.symbol
+                    )));
+                }
+                if let Some(ref oid) = stored_oid {
+                    if !oid.trim().is_empty()
+                        && !oid.starts_with("cid:")
+                        && report.exchange_order_id.as_deref() != Some(oid.as_str())
+                    {
+                        return Ok(Err(format!(
+                            "QUERY_CANCEL_OID_MISMATCH:stored={oid}:report={:?}",
+                            report.exchange_order_id
+                        )));
+                    }
+                }
+            }
+
+            // 3. Unified business status/qty invariant validation.
+            if let Err(sq_err) = validate_order_status_qty(
+                report.status,
+                report.cum_filled_qty,
+                expected_qty,
+                report.avg_fill_px,
+                report.exchange_order_id.as_deref(),
+                true,
+            ) {
+                let credible_partial_contradiction = expected_qty.is_some_and(|q| {
+                    report.cum_filled_qty.is_positive()
+                        && report.cum_filled_qty < q
+                        && report.avg_fill_px.is_positive()
+                        && report
+                            .exchange_order_id
+                            .as_deref()
+                            .is_some_and(|oid| is_canonical_id(oid) && !oid.starts_with("cid:"))
+                });
+                if credible_partial_contradiction {
+                    // Persist durable uncertain write barrier so new risk & handover stay locked,
+                    // NEVER confirm terminal/live retry, and downgrade returned report to Unknown!
+                    let wall_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let lpw = wall_ms.max(now).max(obs_ts).max(1);
+                    let ext_tok: i64 = tx
+                        .query_row(
+                            "SELECT external_fence_token FROM writer_lease WHERE id = 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let q_wid = format!("q:{}:{}:{}:{}", self.instance_id, expected_epoch, venue, cid);
+                    let q_op_key = format!("query_contradiction:{venue}:{cid}");
+                    let detail = format!(
+                        "CONTRADICTORY_STATUS_QTY:reported={:?}:cum={}:req_qty={:?}:{sq_err}",
+                        report.status, report.cum_filled_qty, expected_qty
+                    );
+                    tx.execute(
+                        "INSERT OR REPLACE INTO pending_uncertain_writes
+                         (write_id, instance_id, owner, epoch, venue, client_order_id, op_key, op_kind, reason, started_ms, last_possible_write_ms, lease_external_fence_token, symbol, exchange_order_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'place', ?8, ?9, ?10, ?11, ?12, ?13)",
+                        params![
+                            &q_wid,
+                            &self.instance_id,
+                            caller.as_str(),
+                            expected_epoch as i64,
+                            venue.as_str(),
+                            cid,
+                            &q_op_key,
+                            &detail,
+                            lpw,
+                            lpw,
+                            ext_tok,
+                            &req.symbol,
+                            report.exchange_order_id.as_deref()
+                        ],
+                    )
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+                    return Ok(Ok(Some(detail)));
+                }
+                return Ok(Err(format!("QUERY_STATUS_QTY_CONTRADICTION:{sq_err}")));
+            }
+
+            // 4. If correlated with an active cancel retry attempt, verify lease + attempt and record!
+            if let Some(attempt_seq_expected) = attempt {
+                let lease_row: Option<(String, i64, String)> = tx
+                    .query_row(
+                        "SELECT owner, epoch, holder_instance_id FROM writer_lease WHERE id = 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let Some((owner_s, ep, holder_s)) = lease_row else {
+                    return Ok(Err("QUERY_LEASE_MISSING".into()));
+                };
+                if WriterOwner::from_str_opt(&owner_s) != Some(caller)
+                    || ep.max(0) as u64 != expected_epoch
+                    || (!holder_s.trim().is_empty() && holder_s != self.instance_id)
+                {
+                    return Ok(Err(format!(
+                        "QUERY_LEASE_MISMATCH:owner={owner_s}:epoch={ep}:holder={holder_s}"
+                    )));
+                }
+
+                let Some((cur_seq, cur_state, last_attempt_ms, _, _)) = cancel_row else {
+                    return Ok(Err("QUERY_CANCEL_ATTEMPT_STATE_MISSING".into()));
+                };
+                if cur_seq != attempt_seq_expected
+                    || !matches!(
+                        cur_state.as_str(),
+                        "RETRYABLE_NON_TERMINAL" | "AMBIGUOUS_PENDING_VERIFY"
+                    )
+                {
+                    return Ok(Err(format!(
+                        "QUERY_CANCEL_ATTEMPT_MISMATCH:expected_seq={attempt_seq_expected}:cur_seq={cur_seq}:state={cur_state}"
+                    )));
+                }
+                if obs_ts < last_attempt_ms {
+                    return Ok(Err(format!(
+                        "QUERY_STALE_BEFORE_CANCEL_ATTEMPT:obs_ts={obs_ts}:last_attempt_ms={last_attempt_ms}"
+                    )));
+                }
+
+                let observed_real_oid = report
+                    .exchange_order_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with("cid:"));
+                if matches!(
+                    report.status,
+                    OrderStatus::Resting | OrderStatus::PartiallyFilled
+                ) {
+                    tx.execute(
+                        "UPDATE cancel_attempt_state
+                         SET live_confirmed_for_attempt = attempt_seq,
+                             live_confirmed_ts_ms = ?1,
+                             exchange_order_id = COALESCE(exchange_order_id, ?2)
+                         WHERE owner = ?3 AND epoch = ?4 AND venue = ?5 AND client_order_id = ?6
+                           AND state IN ('RETRYABLE_NON_TERMINAL', 'AMBIGUOUS_PENDING_VERIFY')
+                           AND last_attempt_ms <= ?1",
+                        params![
+                            obs_ts,
+                            observed_real_oid,
+                            caller.as_str(),
+                            expected_epoch as i64,
+                            venue.as_str(),
+                            cid
+                        ],
+                    )
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                } else if report.status.is_terminal() {
+                    tx.execute(
+                        "UPDATE cancel_attempt_state
+                         SET state = 'CONFIRMED_TERMINAL', terminal_detail = ?1
+                         WHERE owner = ?2 AND epoch = ?3 AND venue = ?4 AND client_order_id = ?5",
+                        params![
+                            format!("QUERY_TERMINAL:{:?}", report.status),
+                            caller.as_str(),
+                            expected_epoch as i64,
+                            venue.as_str(),
+                            cid
+                        ],
+                    )
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    tx.execute(
+                        "UPDATE writer_lease SET last_confirmed_write_ts_ms=MAX(last_confirmed_write_ts_ms,?1) WHERE id=1",
+                        [obs_ts],
+                    )
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    tx.execute(
+                        "DELETE FROM pending_uncertain_writes
+                         WHERE owner = ?1 AND epoch = ?2 AND venue = ?3 AND client_order_id = ?4 AND op_kind = 'cancel'",
+                        params![caller.as_str(), expected_epoch as i64, venue.as_str(), cid],
+                    )
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                }
             }
             tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
-            Ok(())
+            Ok(Ok(None))
         });
+        match res {
+            Ok(Ok(downgrade)) => Ok(downgrade),
+            Ok(Err(reason)) => Err(reason),
+            Err(e) => Err(format!("QUERY_VERIFY_STORAGE_ERROR:{e}")),
+        }
     }
 
     pub fn dual_write_violations(&self) -> usize {
@@ -2664,9 +2877,8 @@ impl<G: VenueGateway> FencedGateway<G> {
             .unwrap_or(0);
         match res {
             Ok(rcpt) => {
-                // P0-2: STRICTLY verify receipt identity, canonical OID, timestamp, and status/qty
-                // consistency BEFORE confirming! Foreign or contradictory receipts MUST NEVER be
-                // accepted as success or alter order identity — persist as uncertain write!
+                // P0-2: STRICTLY verify receipt identity, canonical OID, timestamp, and unified
+                // status/qty invariants BEFORE confirming!
                 let cid_matches = rcpt.client_order_id == req.client_order_id
                     && is_canonical_id(&rcpt.client_order_id);
                 let oid_canonical = rcpt
@@ -2677,18 +2889,27 @@ impl<G: VenueGateway> FencedGateway<G> {
                     Some(oid) if is_canonical_id(oid) && !oid.starts_with("cid:") => false,
                     _ => true,
                 };
-                let status_qty_consistent = rcpt.ts_ms > 0
-                    && rcpt.cum_filled_qty <= req.qty
-                    && !(rcpt.status == OrderStatus::Filled
-                        && !rcpt.cum_filled_qty.is_positive())
-                    && !(rcpt.status == OrderStatus::Rejected
-                        && rcpt.cum_filled_qty.is_positive());
+                let ts_valid = rcpt.ts_ms > 0;
+                let within_qty = rcpt.cum_filled_qty <= req.qty;
+                let zero_qty_filled =
+                    rcpt.status == OrderStatus::Filled && !rcpt.cum_filled_qty.is_positive();
+                let rejected_with_fill =
+                    rcpt.status == OrderStatus::Rejected && rcpt.cum_filled_qty.is_positive();
                 let terminal_requires_real_oid = matches!(
                     rcpt.status,
                     OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Expired
                 ) && receiptless;
+                let fill_px_ok = !rcpt.cum_filled_qty.is_positive() || rcpt.avg_fill_px.is_positive();
 
-                if !cid_matches || !oid_canonical || !status_qty_consistent || terminal_requires_real_oid {
+                if !cid_matches
+                    || !oid_canonical
+                    || !ts_valid
+                    || !within_qty
+                    || zero_qty_filled
+                    || rejected_with_fill
+                    || terminal_requires_real_oid
+                    || !fill_px_ok
+                {
                     let lpw = wall_done_ms
                         .max(guard.started_ms())
                         .max(self.effective_now_ms());
@@ -2718,6 +2939,49 @@ impl<G: VenueGateway> FencedGateway<G> {
                     guard.known_exchange_order_id = rcpt.exchange_order_id.clone();
                 }
                 self.observe_clock(rcpt.ts_ms);
+
+                // Unified business status/qty invariant check (e.g. Filled 0.5 on qty 1.0,
+                // Cancelled/Expired with full qty 1.0, Resting with fills, PartiallyFilled with 0/full qty).
+                if let Err(sq_err) = validate_order_status_qty(
+                    rcpt.status,
+                    rcpt.cum_filled_qty,
+                    Some(req.qty),
+                    rcpt.avg_fill_px,
+                    rcpt.exchange_order_id.as_deref(),
+                    true,
+                ) {
+                    let lpw = wall_done_ms
+                        .max(guard.started_ms())
+                        .max(rcpt.ts_ms)
+                        .max(self.effective_now_ms());
+                    let detail = format!(
+                        "CONTRADICTORY_STATUS_QTY:reported={:?}:cum={}:req_qty={}:{sq_err}",
+                        rcpt.status, rcpt.cum_filled_qty, req.qty
+                    );
+                    guard.mark_uncertain(
+                        "PLACE_CONTRADICTORY_STATUS_QTY",
+                        req.venue,
+                        "place",
+                        detail.clone(),
+                        lpw,
+                        0,
+                        0,
+                    );
+                    let px_within_limit = match req.side {
+                        Side::Buy => rcpt.avg_fill_px <= req.price,
+                        Side::Sell => rcpt.avg_fill_px >= req.price,
+                    };
+                    if rcpt.cum_filled_qty.is_positive() && rcpt.avg_fill_px.is_positive() && px_within_limit {
+                        // Preserve credible partial fill increment for upstream OMS/Ledger accounting
+                        // while stripping the contradictory terminal/resting status to `Unknown`!
+                        let mut sanitized = rcpt;
+                        sanitized.status = OrderStatus::Unknown;
+                        sanitized.reason = Some(detail);
+                        return Ok(sanitized);
+                    }
+                    return Err(GatewayError::Malformed(detail));
+                }
+
                 if rcpt.status.is_uncertain()
                     || rcpt.status == OrderStatus::PendingCancel
                     || (!rcpt.status.is_terminal() && receiptless)
@@ -2840,8 +3104,16 @@ impl<G: VenueGateway> VenueGateway for FencedGateway<G> {
             &op_key,
             &req.symbol,
             self.account_id(),
+            req.qty.raw(),
         )?;
         self.dispatch_and_verify_place_receipt(req, guard)
+    }
+    fn place_protective_reduce_order(
+        &self,
+        req: &PlaceOrderRequest,
+        proof: &ProtectiveReduceProof,
+    ) -> Result<PlaceOrderReceipt, GatewayError> {
+        FencedGateway::place_protective_reduce_order(self, req, proof)
     }
     fn cancel_order(&self, req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError> {
         if req.venue != self.venue()
@@ -2856,10 +3128,11 @@ impl<G: VenueGateway> VenueGateway for FencedGateway<G> {
                 "invalid cancel identity".into(),
             ));
         }
+        let epoch = self.claimed_epoch.load(Ordering::SeqCst);
         let now_before = self.effective_now_ms();
         let mut guard = self.fence.begin_cancel(
             self.owner,
-            self.claimed_epoch.load(Ordering::SeqCst),
+            epoch,
             req.venue,
             &req.client_order_id,
             &req.symbol,
@@ -2867,6 +3140,12 @@ impl<G: VenueGateway> VenueGateway for FencedGateway<G> {
             now_before,
             self.account_id(),
         )?;
+        let expected_qty = self.fence.lookup_submitted_order_qty(
+            self.owner,
+            epoch,
+            req.venue,
+            &req.client_order_id,
+        );
         let res = self.inner.cancel_order(req);
         let wall_done_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2875,10 +3154,66 @@ impl<G: VenueGateway> VenueGateway for FencedGateway<G> {
         let now_after = self.effective_now_ms();
         let retry_at = now_after.saturating_add(500);
         match &res {
-            Ok(CancelOrderReceipt::ConfirmedCancelled { .. }) => {
+            Ok(CancelOrderReceipt::ConfirmedCancelled {
+                cum_filled_qty,
+                avg_fill_px,
+                ..
+            }) => {
+                let qty_contradiction = cum_filled_qty.is_some_and(|c| {
+                    expected_qty.is_some_and(|q| c >= q)
+                        || (c.is_positive() && avg_fill_px.map_or(true, |p| !p.is_positive()))
+                });
+                if qty_contradiction {
+                    let lpw = wall_done_ms.max(guard.started_ms()).max(now_after);
+                    let detail = format!(
+                        "CANCEL_CONTRADICTORY_CONFIRMED_CANCELLED:cum={cum_filled_qty:?}:order_qty={expected_qty:?}"
+                    );
+                    guard.mark_uncertain(
+                        "CANCEL_CONTRADICTORY_RECEIPT",
+                        req.venue,
+                        "cancel",
+                        detail.clone(),
+                        lpw,
+                        now_after,
+                        retry_at,
+                    );
+                    return Err(GatewayError::Malformed(detail));
+                }
                 guard.mark_confirmed_at("CANCEL_CONFIRMED_CANCELLED", Some(now_after));
             }
-            Ok(CancelOrderReceipt::AlreadyFilled { .. }) => {
+            Ok(CancelOrderReceipt::AlreadyFilled {
+                cum_filled_qty,
+                avg_fill_px,
+                ..
+            }) => {
+                let qty_contradiction = !cum_filled_qty.is_positive()
+                    || !avg_fill_px.is_positive()
+                    || expected_qty.is_some_and(|q| *cum_filled_qty != q);
+                if qty_contradiction {
+                    let lpw = wall_done_ms.max(guard.started_ms()).max(now_after);
+                    let detail = format!(
+                        "CANCEL_CONTRADICTORY_ALREADY_FILLED:cum={cum_filled_qty}:order_qty={expected_qty:?}"
+                    );
+                    guard.mark_uncertain(
+                        "CANCEL_CONTRADICTORY_RECEIPT",
+                        req.venue,
+                        "cancel",
+                        detail.clone(),
+                        lpw,
+                        now_after,
+                        retry_at,
+                    );
+                    if cum_filled_qty.is_positive()
+                        && avg_fill_px.is_positive()
+                        && expected_qty.is_some_and(|q| *cum_filled_qty < q)
+                    {
+                        // Return the receipt so upstream EMS/OMS catches StatusQtyContradiction,
+                        // preserves the credible partial fill, keeps order Unknown, while fence
+                        // ALREADY persisted pending_uncertain_writes and refused CONFIRMED_TERMINAL!
+                        return res;
+                    }
+                    return Err(GatewayError::Malformed(detail));
+                }
                 guard.mark_confirmed_at("CANCEL_ALREADY_FILLED", Some(now_after));
             }
             Ok(CancelOrderReceipt::Rejected { reason }) => {
@@ -2976,24 +3311,47 @@ impl<G: VenueGateway> VenueGateway for FencedGateway<G> {
         res
     }
     fn query_order(&self, req: &OrderQueryRequest) -> Result<OrderQueryReceipt, GatewayError> {
+        if req.venue != self.venue()
+            || !is_canonical_id(&req.client_order_id)
+            || !is_canonical_id(&req.symbol)
+            || req
+                .exchange_order_id
+                .as_deref()
+                .is_some_and(|oid| !is_canonical_id(oid))
+        {
+            return Err(GatewayError::Malformed(
+                "QUERY_ORDER_REJECTED: invalid query request identity".into(),
+            ));
+        }
         let epoch = self.claimed_epoch();
+        let account = self.account_id();
         let attempt = self
             .fence
-            .query_attempt(self.owner, epoch, req, self.account_id());
+            .query_attempt(self.owner, epoch, req, account.clone());
         let res = self.inner.query_order(req);
-        if let (Some(seq), Ok(OrderQueryReceipt::Found(report))) = (attempt, &res) {
-            if req.venue == self.venue() {
-                self.fence.record_order_query_observation(
+        match res {
+            Ok(OrderQueryReceipt::Found(mut report)) => {
+                let now = self.effective_now_ms();
+                match self.fence.verify_and_record_order_query_observation(
                     self.owner,
                     epoch,
                     req,
-                    report,
-                    seq,
-                    self.effective_now_ms(),
-                );
+                    &report,
+                    attempt,
+                    account,
+                    now,
+                ) {
+                    Ok(None) => Ok(OrderQueryReceipt::Found(report)),
+                    Ok(Some(detail)) => {
+                        report.status = OrderStatus::Unknown;
+                        report.reason = Some(detail);
+                        Ok(OrderQueryReceipt::Found(report))
+                    }
+                    Err(reason) => Err(GatewayError::Malformed(reason)),
+                }
             }
+            other => other,
         }
-        res
     }
     fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
         // A snapshot alone cannot correlate a query with a particular cancel attempt.
@@ -3262,6 +3620,12 @@ impl CutoverCoordinator {
             "submitted_write_ops",
             "exchange_order_id",
             "exchange_order_id TEXT",
+        )?;
+        ensure_col(
+            conn,
+            "submitted_write_ops",
+            "order_qty_raw",
+            "order_qty_raw INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_col(
             conn,

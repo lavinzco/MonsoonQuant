@@ -7,8 +7,9 @@
 
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
-    AccountSnapshot, AssetCategory, CoreError, FeeStatus, FillRecord, OrderApplyOutcome,
-    OrderReport, OrderRole, OrderStatus, Side, StrategyIntent, TrackedOrder, Venue,
+    is_canonical_id, AccountSnapshot, AssetCategory, CoreError, FeeStatus, FillRecord,
+    OrderApplyOutcome, OrderReport, OrderRole, OrderStatus, Side, StrategyIntent, TrackedOrder,
+    Venue,
 };
 use crate::storage::{
     AtomicWriteBatch, PersistedIntent, PersistedStopLoss, Storage, VenueWatermark,
@@ -731,6 +732,34 @@ impl SingleWriterOms {
         total
     }
 
+    /// Sum of remaining quantities of ALL active reduce/close orders on `(venue, symbol, side)`
+    /// across ALL pairs, optionally excluding `exclude_cid` (e.g. the just-presubmitted order).
+    pub fn inflight_reduce_qty_for_venue_symbol(
+        &self,
+        venue: Venue,
+        symbol: &str,
+        side: Side,
+        exclude_cid: Option<&str>,
+    ) -> Qty {
+        let mut total = Qty::ZERO;
+        for cid in &self.active_order_ids {
+            if exclude_cid.is_some_and(|ex| ex == cid.as_str()) {
+                continue;
+            }
+            if let Some(o) = self.orders.get(cid) {
+                if o.venue == venue
+                    && o.symbol == symbol
+                    && o.side == side
+                    && o.reduce_only
+                    && o.status.is_active()
+                {
+                    total = total.saturating_add(o.remaining_qty());
+                }
+            }
+        }
+        total
+    }
+
     #[inline]
     pub fn has_reconcile_locks(&self) -> bool {
         !self.reconcile_locks.is_empty()
@@ -1026,12 +1055,20 @@ impl SingleWriterOms {
         now_ms: i64,
         observations: Option<(Vec<FillRecord>, String, bool)>,
     ) -> Result<Option<OmsReportResult>, CoreError> {
+        let cid_non_canonical = !report.client_order_id.trim().is_empty()
+            && !is_canonical_id(&report.client_order_id);
+        let oid_non_canonical = report
+            .exchange_order_id
+            .as_deref()
+            .is_some_and(|oid| !oid.trim().is_empty() && !is_canonical_id(oid));
         let by_oid = report
             .exchange_order_id
             .as_ref()
             .and_then(|oid| self.oid_index.get(&(report.venue, oid.clone())));
-        if (!report.client_order_id.trim().is_empty()
-            && by_oid.is_some_and(|id| id != &report.client_order_id))
+        if cid_non_canonical
+            || oid_non_canonical
+            || (!report.client_order_id.trim().is_empty()
+                && by_oid.is_some_and(|id| id != &report.client_order_id))
             || self
                 .orders
                 .get(&report.client_order_id)
@@ -1057,12 +1094,58 @@ impl SingleWriterOms {
         };
 
         let mut ord = self.orders[&cid].clone();
+
+        // P0-1 unified temporal & staleness defense across ALL non-trade report channels
+        // (Place ACK, Cancel ACK, query_order, WS OrderUpdate):
+        // Never allow stale, pre-creation, pre-cancel-attempt, or timestamp-regressing reports
+        // to close a live order or clobber newer state!
+        if observations.is_none() {
+            let stale_reason = if report.ts_ms <= 0 {
+                Some(format!("invalid_report_ts:ts_ms={}", report.ts_ms))
+            } else if report.ts_ms < ord.created_ms {
+                Some(format!(
+                    "report_predates_order_creation:ts_ms={}:created_ms={}",
+                    report.ts_ms, ord.created_ms
+                ))
+            } else if ord.last_cancel_attempt_ms > 0 && report.ts_ms < ord.last_cancel_attempt_ms {
+                Some(format!(
+                    "report_predates_cancel_attempt:ts_ms={}:last_cancel_attempt_ms={}",
+                    report.ts_ms, ord.last_cancel_attempt_ms
+                ))
+            } else if ord.last_report_ts_ms > 0 && report.ts_ms < ord.last_report_ts_ms {
+                Some(format!(
+                    "report_ts_regression:ts_ms={}:last_report_ts_ms={}",
+                    report.ts_ms, ord.last_report_ts_ms
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = stale_reason {
+                let detail = format!(
+                    "venue={} cid={} status={:?} {}",
+                    report.venue, cid, report.status, reason
+                );
+                let _ = self
+                    .storage
+                    .record_risk_event("STALE_ORDER_REPORT_REJECTED", &detail, now_ms);
+                return Ok(None);
+            }
+        }
+
         let observed = observations.map(|(trades, id, replace)| {
             ord.trade_observations = trades;
             (id, replace)
         });
         let was_terminal_before = ord.status.is_terminal();
         let outcome = ord.apply_report(report);
+        if observed.is_none()
+            && !outcome
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, crate::model::OrderUpdateAnomaly::OrderIdMismatch { .. }))
+        {
+            ord.last_report_ts_ms = ord.last_report_ts_ms.max(report.ts_ms);
+        }
         // Strictly separate quantity accounting from trade-level cost & FIFO lot reconstruction:
         // once individual trade observations cover `cum_filled_qty`, idempotently replace any
         // VWAP-rounded/aggregated execution lots with exact per-trade lots (EVEN when total
@@ -1086,10 +1169,16 @@ impl SingleWriterOms {
         let mut risk_events: Vec<(String, String)> = Vec::new();
 
         // Distinguish hard anomalies (block hedging & require reconciliation) vs fee-only conflicts!
+        let has_contradictory_unknown_tag = report.status == OrderStatus::Unknown
+            && report
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("CONTRADICTORY_STATUS_QTY:"));
         let has_hard_anomaly = outcome
             .anomalies
             .iter()
-            .any(|a| a.is_hard_reconcile_blocker());
+            .any(|a| a.is_hard_reconcile_blocker())
+            || has_contradictory_unknown_tag;
         let has_fee_conflict = outcome
             .anomalies
             .iter()
@@ -1106,13 +1195,31 @@ impl SingleWriterOms {
                 [crate::model::OrderUpdateAnomaly::ZeroQtyFilled]
             ) {
                 format!("zero_filled:{}:{}", ord.venue, ord.client_order_id)
+            } else if has_contradictory_unknown_tag
+                || matches!(
+                    outcome.anomalies.as_slice(),
+                    [crate::model::OrderUpdateAnomaly::StatusQtyContradiction { .. }]
+                )
+            {
+                format!(
+                    "status_qty_contradiction:{}:{}",
+                    ord.venue, ord.client_order_id
+                )
             } else {
                 lk
             };
-            let detail = format!(
-                "order {} hard anomalies: {:?}",
-                ord.client_order_id, outcome.anomalies
-            );
+            let detail = if has_contradictory_unknown_tag && outcome.anomalies.is_empty() {
+                format!(
+                    "order {} contradictory status/qty: {}",
+                    ord.client_order_id,
+                    report.reason.as_deref().unwrap_or("CONTRADICTORY_STATUS_QTY")
+                )
+            } else {
+                format!(
+                    "order {} hard anomalies: {:?}",
+                    ord.client_order_id, outcome.anomalies
+                )
+            };
             new_locks.push((lk, detail.clone()));
             risk_events.push(("ORDER_UPDATE_ANOMALY".into(), detail));
         } else if has_fee_conflict {
@@ -1129,14 +1236,19 @@ impl SingleWriterOms {
             risk_events.push(("ORDER_FEE_CONFLICT".into(), detail));
         }
 
-        // A subsequent clean real-OID observation can resolve a zero-fill status contradiction.
+        // A subsequent clean real-OID observation can resolve a zero-fill or status/qty contradiction.
         let zero_key = format!("zero_filled:{}:{}", ord.venue, ord.client_order_id);
-        if !has_hard_anomaly
-            && !ord.is_receiptless()
-            && !ord.status.is_uncertain()
-            && self.reconcile_locks.contains_key(&zero_key)
-        {
-            del_locks.push(zero_key);
+        let sq_key = format!(
+            "status_qty_contradiction:{}:{}",
+            ord.venue, ord.client_order_id
+        );
+        if !has_hard_anomaly && !ord.is_receiptless() && !ord.status.is_uncertain() {
+            if self.reconcile_locks.contains_key(&zero_key) {
+                del_locks.push(zero_key);
+            }
+            if self.reconcile_locks.contains_key(&sq_key) {
+                del_locks.push(sq_key);
+            }
         }
         // Handle receiptless / uncertain order locks.
         if ord.status.is_terminal() && !has_hard_anomaly {
@@ -1735,6 +1847,9 @@ impl SingleWriterOms {
         ord.cancel_requested = cancel_requested;
         if mark_pending_cancel {
             ord.status = OrderStatus::PendingCancel;
+        }
+        if attempts > ord.cancel_attempts {
+            ord.last_cancel_attempt_ms = ord.last_cancel_attempt_ms.max(now_ms);
         }
         ord.cancel_attempts = attempts;
         ord.cancel_backoff_until_ms = backoff_until_ms;

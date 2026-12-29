@@ -9,12 +9,14 @@
 //!   and reconciles funding on startup recovery.
 //! - Executes protective `CancelRiskOrders`/`ClosePair` even if stop-loss persistence fails.
 
-use crate::ems::{Ems, EmsConfig};
-use crate::fixed::{Qty, Usd};
+use crate::ems::{Ems, EmsConfig, ProtectiveReduceContext};
+use crate::fixed::{Price, Qty, Usd};
 use crate::ledger::{FillPageIngestOutcome, Ledger};
 use crate::market::{MarketConfig, MarketState};
-use crate::model::{CoreError, CoreEvent, StrategyIntent, Venue, VenueGateway};
-use crate::model::{FeeStatus, FillRecord, OrderReport, OrderStatus};
+use crate::model::{
+    CoreError, CoreEvent, FeeStatus, FillRecord, OrderReport, OrderRole, OrderStatus, OrderType,
+    Side, StrategyIntent, Venue, VenueGateway,
+};
 use crate::oms::SingleWriterOms;
 use crate::risk::{RiskAction, RiskConfig, RiskDecision, RiskManager};
 use crate::storage::Storage;
@@ -417,6 +419,57 @@ impl TradingEngine {
 
     pub fn strategy_metadata(&self) -> crate::strategies::StrategyMetadata {
         self.strategy.metadata()
+    }
+
+    /// Inject an externally verified independent read-only snapshot & coupling declaration so
+    /// protective risk-reducing orders routed through `TradingEngine -> Ems -> FencedGateway`
+    /// can construct a strict `ProtectiveReduceProof` without ever relaxing normal `place_order`.
+    pub fn set_protective_reduce_context(&mut self, ctx: ProtectiveReduceContext) {
+        self.ems.set_protective_reduce_context(ctx);
+    }
+
+    /// Clear any injected protective-reduce context for `venue` (fail-closed default).
+    pub fn clear_protective_reduce_context(&mut self, venue: Venue) {
+        self.ems.clear_protective_reduce_context(venue);
+    }
+
+    /// Execute an explicit protective reduction order end-to-end through
+    /// `TradingEngine -> Ems -> VenueGateway::place_protective_reduce_order`, flushing any
+    /// confirmed execution fills into `Ledger` immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_protective_reduce(
+        &mut self,
+        pair_id: &str,
+        venue: Venue,
+        symbol: &str,
+        side: Side,
+        order_type: OrderType,
+        role: OrderRole,
+        reduce_only: bool,
+        qty: Qty,
+        limit_px: Price,
+        ctx: Option<&ProtectiveReduceContext>,
+        now_ms: i64,
+    ) -> Result<String, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let res = self.ems.execute_protective_reduce(
+            &mut self.oms,
+            &self.market,
+            pair_id,
+            venue,
+            symbol,
+            side,
+            order_type,
+            role,
+            reduce_only,
+            qty,
+            limit_px,
+            ctx,
+            now_ms,
+        );
+        self.flush_execution_fills()?;
+        res
     }
 
     /// Flush any newly confirmed execution fills & trade-reconciled cost replacements from EMS into `Ledger`.

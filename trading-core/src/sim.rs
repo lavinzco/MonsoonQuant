@@ -614,10 +614,10 @@ impl VenueGateway for SimExchange {
                     st.apply_fill(&req.client_order_id, fq, fpx, false);
                 }
                 if let Some(o) = st.orders.get_mut(&req.client_order_id) {
-                    if o.cum_filled_qty >= effective_qty && effective_qty.is_positive() {
+                    if o.cum_filled_qty >= o.qty && o.qty.is_positive() {
                         o.status = OrderStatus::Filled;
                     } else if o.cum_filled_qty.is_positive() {
-                        // Partial IOC remainder expires immediately.
+                        // Partial IOC or reduce_only-clipped remainder expires/cancels immediately.
                         o.status = OrderStatus::Cancelled;
                     } else {
                         o.status = OrderStatus::Expired;

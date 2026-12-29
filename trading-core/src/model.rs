@@ -461,6 +461,123 @@ impl OrderStatus {
     }
 }
 
+/// Strict canonical identifier check: non-empty, <=256 bytes, no leading/trailing whitespace,
+/// and no ASCII/Unicode control characters.
+#[inline]
+pub fn is_canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.trim() == s && !s.chars().any(char::is_control)
+}
+
+/// Unified business invariant validator for `(status, cum_filled_qty, order_qty, avg_fill_px, oid)`.
+///
+/// Enforced consistently across `model.rs`, `cutover.rs`, `ems.rs`, `oms.rs`, and `engine.rs`:
+/// - `Filled`: `cum_filled_qty > 0`, `avg_fill_px > 0`, real non-`cid:` OID (when required),
+///   and if `order_qty` is known: `cum_filled_qty == order_qty`.
+/// - `PartiallyFilled`: `cum_filled_qty > 0`, `avg_fill_px > 0`, and if `order_qty` is known:
+///   `cum_filled_qty < order_qty`.
+/// - `Resting` / `PendingSubmit` / `Submitted` / `Rejected`: `cum_filled_qty == 0`.
+/// - `Cancelled` / `Expired`: if `cum_filled_qty > 0` then `avg_fill_px > 0`, real non-`cid:` OID
+///   (when required), and if `order_qty` is known: `cum_filled_qty < order_qty`.
+/// - `PendingCancel`: if `cum_filled_qty > 0` then `avg_fill_px > 0`, and if `order_qty` is known:
+///   `cum_filled_qty < order_qty`.
+/// - `Unknown`: if `cum_filled_qty > 0` then `avg_fill_px > 0`, and if `order_qty` is known:
+///   `cum_filled_qty <= order_qty`.
+pub fn validate_order_status_qty(
+    status: OrderStatus,
+    cum_filled_qty: Qty,
+    order_qty: Option<Qty>,
+    avg_fill_px: Price,
+    exchange_order_id: Option<&str>,
+    require_real_oid_on_terminal: bool,
+) -> Result<(), String> {
+    if let Some(oid) = exchange_order_id {
+        if !is_canonical_id(oid) {
+            return Err(format!("non_canonical_exchange_order_id:{oid:?}"));
+        }
+    }
+    if let Some(q) = order_qty {
+        if !q.is_positive() {
+            return Err(format!("invalid_order_qty:{q}"));
+        }
+        if cum_filled_qty > q {
+            return Err(format!("overfill:cum={cum_filled_qty}:qty={q}"));
+        }
+    }
+    if cum_filled_qty.is_positive() && !avg_fill_px.is_positive() {
+        return Err(format!(
+            "positive_fill_without_positive_price:status={status:?}:cum={cum_filled_qty}:px={avg_fill_px}"
+        ));
+    }
+    let has_real_oid = exchange_order_id
+        .is_some_and(|oid| is_canonical_id(oid) && !oid.starts_with("cid:"));
+    match status {
+        OrderStatus::Filled => {
+            if !cum_filled_qty.is_positive() {
+                return Err("zero_qty_filled".into());
+            }
+            if require_real_oid_on_terminal && !has_real_oid {
+                return Err(format!(
+                    "terminal_filled_without_real_oid:oid={exchange_order_id:?}"
+                ));
+            }
+            if let Some(q) = order_qty {
+                if cum_filled_qty != q {
+                    return Err(format!(
+                        "filled_qty_mismatch:cum={cum_filled_qty}:order_qty={q}"
+                    ));
+                }
+            }
+        }
+        OrderStatus::PartiallyFilled => {
+            if !cum_filled_qty.is_positive() {
+                return Err("partially_filled_with_zero_qty".into());
+            }
+            if let Some(q) = order_qty {
+                if cum_filled_qty >= q {
+                    return Err(format!(
+                        "partially_filled_not_strictly_below_qty:cum={cum_filled_qty}:order_qty={q}"
+                    ));
+                }
+            }
+        }
+        OrderStatus::Resting
+        | OrderStatus::PendingSubmit
+        | OrderStatus::Submitted
+        | OrderStatus::Rejected => {
+            if cum_filled_qty.is_positive() {
+                return Err(format!(
+                    "non_fill_status_with_positive_qty:status={status:?}:cum={cum_filled_qty}"
+                ));
+            }
+        }
+        OrderStatus::Cancelled | OrderStatus::Expired => {
+            if require_real_oid_on_terminal && !has_real_oid {
+                return Err(format!(
+                    "terminal_{status:?}_without_real_oid:oid={exchange_order_id:?}"
+                ));
+            }
+            if let Some(q) = order_qty {
+                if cum_filled_qty >= q {
+                    return Err(format!(
+                        "cancelled_or_expired_with_full_fill:status={status:?}:cum={cum_filled_qty}:order_qty={q}"
+                    ));
+                }
+            }
+        }
+        OrderStatus::PendingCancel => {
+            if let Some(q) = order_qty {
+                if cum_filled_qty >= q {
+                    return Err(format!(
+                        "pending_cancel_with_full_fill:cum={cum_filled_qty}:order_qty={q}"
+                    ));
+                }
+            }
+        }
+        OrderStatus::Unknown => {}
+    }
+    Ok(())
+}
+
 /// Anomalies intercepted by the order state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -483,6 +600,14 @@ pub enum OrderUpdateAnomaly {
     },
     /// Reported `Filled` status while cumulative filled quantity is zero.
     ZeroQtyFilled,
+    /// Reported business status contradicted cumulative filled quantity vs effective order quantity
+    /// (e.g. `Filled` with `0 < cum_filled_qty < order_qty`, `PartiallyFilled` with `0` or full qty,
+    /// `Resting`/`Rejected` with `cum > 0`, or `Cancelled`/`Expired` with `cum == order_qty`).
+    StatusQtyContradiction {
+        status: OrderStatus,
+        cum_filled_qty: Qty,
+        order_qty: Qty,
+    },
     /// Out-of-order transition attempting to move a terminal order back to a non-terminal or conflicting terminal state.
     TerminalRollback {
         current: OrderStatus,
@@ -588,6 +713,12 @@ pub struct TrackedOrder {
     pub cancel_not_found_clean_rounds: u8,
     pub cancel_attempts: u32,
     pub cancel_backoff_until_ms: i64,
+    /// Latest timestamp of an accepted non-trade order report (`OrderReport.ts_ms`) for monotonic staleness defense.
+    #[serde(default)]
+    pub last_report_ts_ms: i64,
+    /// Latest timestamp of a dispatched cancel attempt (rejects pre-attempt stale query/push evidence).
+    #[serde(default)]
+    pub last_cancel_attempt_ms: i64,
     pub created_ms: i64,
     pub updated_ms: i64,
 }
@@ -659,6 +790,8 @@ impl TrackedOrder {
             cancel_not_found_clean_rounds: 0,
             cancel_attempts: 0,
             cancel_backoff_until_ms: 0,
+            last_report_ts_ms: 0,
+            last_cancel_attempt_ms: 0,
             created_ms: now_ms,
             updated_ms: now_ms,
         })
@@ -1053,10 +1186,40 @@ impl TrackedOrder {
             }
         }
 
-        // 3. Intercept zero-qty Filled anomaly (NEVER drop live order!).
+        // 3. Intercept zero-qty Filled AND unified business status/qty contradictions!
+        //    CRITICAL P0-2: If an order of qty 1.0 reports `Filled` with `0 < cum_filled_qty < 1.0`,
+        //    Step 1 above ALREADY safely booked the credible partial increment (`delta_fill_qty`)
+        //    idempotently; here we MUST refuse terminal `Filled`, record `StatusQtyContradiction`,
+        //    and transition the live order to `OrderStatus::Unknown` so remaining_qty stays tracked!
         let zero_qty_filled = report.status == OrderStatus::Filled && self.cum_filled_qty.is_zero();
         if zero_qty_filled {
             anomalies.push(OrderUpdateAnomaly::ZeroQtyFilled);
+        }
+
+        let status_qty_contradiction = if !was_terminal && !fill_invalid && !zero_qty_filled {
+            match report.status {
+                OrderStatus::Filled => self.cum_filled_qty != self.qty,
+                OrderStatus::PartiallyFilled => {
+                    self.cum_filled_qty.is_zero() || self.cum_filled_qty >= self.qty
+                }
+                OrderStatus::Resting
+                | OrderStatus::PendingSubmit
+                | OrderStatus::Submitted
+                | OrderStatus::Rejected => self.cum_filled_qty.is_positive(),
+                OrderStatus::Cancelled | OrderStatus::Expired | OrderStatus::PendingCancel => {
+                    self.cum_filled_qty >= self.qty
+                }
+                OrderStatus::Unknown => false,
+            }
+        } else {
+            false
+        };
+        if status_qty_contradiction {
+            anomalies.push(OrderUpdateAnomaly::StatusQtyContradiction {
+                status: report.status,
+                cum_filled_qty: self.cum_filled_qty,
+                order_qty: self.qty,
+            });
         }
 
         // 4. Intercept terminal rollback / conflicting terminal status.
@@ -1072,23 +1235,31 @@ impl TrackedOrder {
             });
         }
 
-        // 5. Reset not_found clean counter on ANY live-order evidence.
-        if matches!(
-            report.status,
-            OrderStatus::Resting | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel
-        ) {
+        // 5. Reset not_found clean counter on ANY valid live-order evidence.
+        if !status_qty_contradiction
+            && matches!(
+                report.status,
+                OrderStatus::Resting | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel
+            )
+        {
             self.cancel_not_found_clean_rounds = 0;
         }
 
-        // 6. Advance order status ONLY if safe (block closing on fill regression/overfill or zero-qty Filled).
+        // 6. Advance order status ONLY if safe (block closing on fill regression/overfill,
+        //    zero-qty Filled, or status/qty contradiction; contradictory partial/full reports
+        //    force non-terminal `OrderStatus::Unknown` so remaining exposure stays tracked!).
         if !was_terminal && !fill_invalid && !zero_qty_filled {
-            let allow_status_transition = !matches!(
-                (self.status, report.status),
-                (OrderStatus::PendingCancel, OrderStatus::Submitted)
-                    | (_, OrderStatus::PendingSubmit)
-            );
-            if allow_status_transition {
-                self.status = report.status;
+            if status_qty_contradiction {
+                self.status = OrderStatus::Unknown;
+            } else {
+                let allow_status_transition = !matches!(
+                    (self.status, report.status),
+                    (OrderStatus::PendingCancel, OrderStatus::Submitted)
+                        | (_, OrderStatus::PendingSubmit)
+                );
+                if allow_status_transition {
+                    self.status = report.status;
+                }
             }
         }
 
@@ -1523,6 +1694,24 @@ pub struct SnapshotOpenOrder {
     pub remaining_qty: Qty,
 }
 
+/// Strict independent proof required to authorize a protective risk-reducing order while an
+/// unrelated venue/leg has a pending uncertain write. Bare `req.reduce_only == true` is NEVER
+/// sufficient on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectiveReduceProof {
+    /// Fresh independent account snapshot for the target venue (bound to gateway `account_id`).
+    pub independent_snapshot: AccountSnapshot,
+    /// Quantity of any already in-flight reduce-only orders on this `(venue, symbol, side)`.
+    pub inflight_reduce_qty: Qty,
+    /// Paired/coupled `(venue, symbol)` legs that depend on this position (if any pending uncertain
+    /// write or in-flight place touches the target venue or any coupled leg, reduction is refused).
+    pub coupled_legs: Vec<(Venue, String)>,
+    /// Maximum allowed snapshot age in ms (strictly capped by `MAX_INFLIGHT_RECONCILE_EVIDENCE_AGE_MS`).
+    pub max_snapshot_age_ms: i64,
+    /// Non-empty audit reason.
+    pub reason: String,
+}
+
 /// Gateway errors distinguishing transport/RPC timeouts, rate limits, and business errors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum GatewayError {
@@ -1567,6 +1756,21 @@ pub trait VenueGateway: Send + Sync {
     }
 
     fn place_order(&self, req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError>;
+
+    /// Explicitly verified protective risk-reducing order submission.
+    ///
+    /// Default implementation FAILS CLOSED (`PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED`)
+    /// so bare gateways can never bypass independent proof & native `reduce_only` verification.
+    fn place_protective_reduce_order(
+        &self,
+        _req: &PlaceOrderRequest,
+        _proof: &ProtectiveReduceProof,
+    ) -> Result<PlaceOrderReceipt, GatewayError> {
+        Err(GatewayError::BusinessError(
+            "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED: gateway does not support verified protective reduce"
+                .into(),
+        ))
+    }
 
     fn cancel_order(&self, req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError>;
 
