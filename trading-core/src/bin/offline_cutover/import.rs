@@ -158,8 +158,8 @@ impl Frozen {
             Box::new(Observer),
             T,
         )?;
-        engine.register_gateway(Arc::new(bulk));
-        engine.register_gateway(Arc::new(exchange(Venue::Lighter)));
+        engine.register_gateway(Arc::new(bulk))?;
+        engine.register_gateway(Arc::new(exchange(Venue::Lighter)))?;
         Ok(engine)
     }
     pub fn verify(

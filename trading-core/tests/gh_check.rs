@@ -184,8 +184,8 @@ fn fs() -> FundingSettlement {
 }
 
 fn attach(e: &mut TradingEngine, a: &SimExchange, b: &SimExchange) {
-    e.register_gateway(Arc::new(a.clone()));
-    e.register_gateway(Arc::new(b.clone()));
+    e.register_gateway(Arc::new(a.clone())).unwrap();
+    e.register_gateway(Arc::new(b.clone())).unwrap();
     seed_books_and_funding(e, a, b, "SOL", 185.0, T, 1);
 }
 

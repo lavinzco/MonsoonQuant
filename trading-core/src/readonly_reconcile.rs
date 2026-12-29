@@ -1482,23 +1482,33 @@ pub fn decode_lighter_order_lookup(
         .get("orders")
         .and_then(Value::as_array)
         .ok_or_else(|| GatewayError::Malformed("Lighter order lookup missing orders".into()))?;
-    let (match_by_client, target_id) = match req.exchange_order_id.as_deref() {
-        Some(eid) if eid.starts_with("cid:") => (
-            true,
-            eid.trim_start_matches("cid:")
-                .split(':')
-                .next()
-                .unwrap_or(""),
-        ),
-        Some(eid) if !eid.is_empty() => (false, eid),
-        _ => (true, req.client_order_id.as_str()),
-    };
+    let derived_client_idx;
+    let (match_by_client, target_id, allow_raw_cid_fallback) =
+        match req.exchange_order_id.as_deref() {
+            Some(eid) if eid.starts_with("cid:") => (
+                true,
+                eid.trim_start_matches("cid:")
+                    .split(':')
+                    .next()
+                    .unwrap_or(""),
+                false,
+            ),
+            Some(eid) if !eid.is_empty() => (false, eid, false),
+            _ => {
+                derived_client_idx =
+                    crate::venue_write::derive_lighter_client_order_index(&req.client_order_id)
+                        .to_string();
+                (true, derived_client_idx.as_str(), true)
+            }
+        };
 
     for o in orders {
         let cidx = scalar_id(o.get("client_order_index")).unwrap_or_default();
         let oidx = scalar_id(o.get("order_index")).unwrap_or_default();
         let matched = if match_by_client {
-            !cidx.is_empty() && cidx == target_id
+            !cidx.is_empty()
+                && (cidx == target_id
+                    || (allow_raw_cid_fallback && cidx == req.client_order_id.as_str()))
         } else {
             !oidx.is_empty() && oidx == target_id
         };
@@ -3099,7 +3109,11 @@ impl VenueGateway for ReadOnlyVenueGateway {
             ReadOnlyCredentials::Ondo {
                 account_id_label, ..
             } => {
-                if let Some(ref oid) = req.exchange_order_id {
+                if let Some(ref oid) = req
+                    .exchange_order_id
+                    .as_ref()
+                    .filter(|s| crate::venue_write::is_safe_url_path_segment(s))
+                {
                     let resp = self.ondo_get(&format!("/v1/perps/orders/{oid}"))?;
                     if resp.status != 404 {
                         let val = classify_http_json(Venue::Ondo, resp)?;

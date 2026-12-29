@@ -73,6 +73,10 @@ pub struct PersistedValuedSnapshot {
     pub prior_mtm_dd_24h_raw: i128,
     /// Sorted `(pair_id, unrealized_pnl_raw)` for all fully-valued non-flat pairs at `ts_ms`.
     pub pair_unrealized: Vec<(String, i128)>,
+    /// Last observed valid leg valuation prices `(venue, symbol, ts_ms, price_raw)` for avoiding
+    /// false single-tick `known_leg_loss` liquidations on delta-neutral pairs during brief feed blips.
+    #[serde(default)]
+    pub leg_prices: Vec<(Venue, String, i64, i64)>,
 }
 
 /// Persisted stop-loss state payload (stored as JSON blob in singleton row).
@@ -156,6 +160,10 @@ pub struct Storage {
 }
 
 impl Storage {
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        Self::open_file(path)
+    }
+
     pub fn open_file(path: &Path) -> Result<Self, CoreError> {
         let conn = Connection::open(path)
             .map_err(|e| CoreError::Storage(format!("open sqlite {}: {e}", path.display())))?;

@@ -249,38 +249,51 @@ pub fn decode_bulk_account_snapshot(
 
     let mut pos_map: rustc_hash::FxHashMap<String, SignedQty> = rustc_hash::FxHashMap::default();
     for p in positions_arr {
-        let Some(sym_raw) = p
+        let sym_raw = p
             .get("symbol")
             .or_else(|| p.get("market"))
             .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let Some(sz_f) = value_to_f64(
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                GatewayError::Malformed(format!("BULK snapshot position missing symbol: {p}"))
+            })?;
+        let sz_f = value_to_f64(
             p.get("size")
                 .or_else(|| p.get("qty"))
                 .or_else(|| p.get("szi")),
-        ) else {
-            continue;
+        )
+        .ok_or_else(|| {
+            GatewayError::Malformed(format!(
+                "BULK snapshot position missing or invalid size: {p}"
+            ))
+        })?;
+        let signed_f = match p.get("side") {
+            None | Some(Value::Null) => sz_f,
+            Some(v) => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("short" | "sell") => -sz_f.abs(),
+                Some("long" | "buy") => sz_f.abs(),
+                _ => {
+                    return Err(GatewayError::Malformed(format!(
+                        "BULK snapshot position invalid side: {p}"
+                    )));
+                }
+            },
         };
         if sz_f.abs() <= 1e-12 {
             continue;
         }
-        let signed_f = match p
-            .get("side")
-            .and_then(Value::as_str)
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("short" | "sell") => -sz_f.abs(),
-            Some("long" | "buy") => sz_f.abs(),
-            _ => sz_f,
-        };
-        if let Some(sq) = SignedQty::from_f64_lossy(signed_f) {
-            let sym = normalize_symbol(sym_raw);
-            let cur = pos_map.get(&sym).copied().unwrap_or(SignedQty::ZERO);
-            pos_map.insert(sym, cur + sq);
+        let sym = normalize_symbol(sym_raw);
+        if sym.is_empty() {
+            return Err(GatewayError::Malformed(format!(
+                "BULK snapshot position empty normalized symbol: {p}"
+            )));
         }
+        let sq = SignedQty::from_f64_lossy(signed_f).ok_or_else(|| {
+            GatewayError::Malformed(format!("BULK snapshot position size out of range: {p}"))
+        })?;
+        let cur = pos_map.get(&sym).copied().unwrap_or(SignedQty::ZERO);
+        pos_map.insert(sym, cur + sq);
     }
     let mut positions: Vec<(String, SignedQty)> =
         pos_map.into_iter().filter(|(_, q)| !q.is_zero()).collect();
@@ -288,32 +301,53 @@ pub fn decode_bulk_account_snapshot(
 
     let mut open_orders = Vec::new();
     for o in open_orders_arr {
-        let Some(oid) = scalar_id(
+        let oid = scalar_id(
             o.get("orderId")
                 .or_else(|| o.get("oid"))
                 .or_else(|| o.get("id")),
-        ) else {
-            continue;
+        )
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            GatewayError::Malformed(format!("BULK snapshot openOrder missing orderId: {o}"))
+        })?;
+        let cid = match o
+            .get("clientOrderId")
+            .or_else(|| o.get("client_order_id"))
+            .or_else(|| o.get("cloid"))
+        {
+            None | Some(Value::Null) => None,
+            Some(v) => scalar_id(Some(v)),
         };
-        let cid = scalar_id(
-            o.get("clientOrderId")
-                .or_else(|| o.get("client_order_id"))
-                .or_else(|| o.get("cloid")),
-        );
         let sym = o
             .get("symbol")
             .or_else(|| o.get("coin"))
             .and_then(Value::as_str)
             .map(normalize_symbol)
-            .unwrap_or_default();
-        let side = match o
-            .get("side")
-            .and_then(Value::as_str)
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("sell" | "short" | "ask" | "a") => Side::Sell,
-            _ => Side::Buy,
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                GatewayError::Malformed(format!("BULK snapshot openOrder missing symbol: {o}"))
+            })?;
+        let side = if let Some(is_buy) = o.get("isBuy").and_then(Value::as_bool) {
+            if is_buy {
+                Side::Buy
+            } else {
+                Side::Sell
+            }
+        } else {
+            match o
+                .get("side")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("buy" | "long" | "bid" | "b") => Side::Buy,
+                Some("sell" | "short" | "ask" | "a") => Side::Sell,
+                _ => {
+                    return Err(GatewayError::Malformed(format!(
+                        "BULK snapshot openOrder missing or invalid side: {o}"
+                    )));
+                }
+            }
         };
         let rem = value_to_f64(
             o.get("remainingSize")
@@ -321,8 +355,14 @@ pub fn decode_bulk_account_snapshot(
                 .or_else(|| o.get("size"))
                 .or_else(|| o.get("qty")),
         )
-        .and_then(|x| Qty::from_f64_lossy(x.abs()))
-        .unwrap_or(Qty::ZERO);
+        .filter(|&x| x > 0.0)
+        .and_then(Qty::from_f64_lossy)
+        .filter(|q| q.is_positive())
+        .ok_or_else(|| {
+            GatewayError::Malformed(format!(
+                "BULK snapshot openOrder missing or non-positive remainingSize: {o}"
+            ))
+        })?;
         open_orders.push(SnapshotOpenOrder {
             exchange_order_id: oid,
             client_order_id: cid,

@@ -95,8 +95,8 @@ fn replay_01_typical_funding_arb_open_funding_accrual_and_carry_decay_exit() {
         now_ms,
     )
     .unwrap();
-    engine.register_gateway(Arc::new(bulk.clone()));
-    engine.register_gateway(Arc::new(lighter.clone()));
+    engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+    engine.register_gateway(Arc::new(lighter.clone())).unwrap();
 
     // 1. Positive funding carry: Bulk -0.00005/h vs Lighter +0.00025/h => spread 0.0003/h (~262.8% APR)
     feed_pair_market(
@@ -191,8 +191,8 @@ fn replay_02_mon_basis_jump_quarantine_and_mark_px_gated_recovery() {
         now_ms,
     )
     .unwrap();
-    engine.register_gateway(Arc::new(bulk.clone()));
-    engine.register_gateway(Arc::new(lighter.clone()));
+    engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+    engine.register_gateway(Arc::new(lighter.clone())).unwrap();
 
     // Normal baseline quote at $5.00 (zero carry so no open yet)
     feed_pair_market(
@@ -335,7 +335,7 @@ fn synthetic_replay_03_cl_fill_dedup_fee_backfill_and_watermark() {
         now_ms,
     )
     .unwrap();
-    engine.register_gateway(Arc::new(bulk.clone()));
+    engine.register_gateway(Arc::new(bulk.clone())).unwrap();
 
     // First simulated fill arrived earlier with Missing fee
     engine
@@ -413,8 +413,8 @@ fn replay_04_lighter_position_mismatch_blocks_opens_but_preserves_reduce_only_ex
         now_ms,
     )
     .unwrap();
-    engine.register_gateway(Arc::new(bulk.clone()));
-    engine.register_gateway(Arc::new(lighter.clone()));
+    engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+    engine.register_gateway(Arc::new(lighter.clone())).unwrap();
 
     // Open SOL pair cleanly
     feed_pair_market(

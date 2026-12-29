@@ -134,8 +134,8 @@ fn acc_01_unknown_receipts_and_receiptless_cid_never_miss_cancel_or_hedge() {
         now_ms,
     )
     .unwrap();
-    engine.register_gateway(Arc::new(bulk.clone()));
-    engine.register_gateway(Arc::new(lighter.clone()));
+    engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+    engine.register_gateway(Arc::new(lighter.clone())).unwrap();
     seed_books_and_funding(&mut engine, &bulk, &lighter, "SOL", 185.0, now_ms, 1);
 
     // Part A: Receiptless `cid:...` Maker lands on Bulk and partially fills 0.4 SOL;
@@ -223,8 +223,8 @@ fn acc_02_fill_during_cancel_not_found_dual_source_pending_cancel_and_regression
         now_ms,
     )
     .unwrap();
-    engine.register_gateway(Arc::new(bulk.clone()));
-    engine.register_gateway(Arc::new(lighter.clone()));
+    engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+    engine.register_gateway(Arc::new(lighter.clone())).unwrap();
     seed_books_and_funding(&mut engine, &bulk, &lighter, "SOL", 185.0, now_ms, 1);
 
     engine
@@ -375,8 +375,8 @@ fn acc_03_restart_never_reopens_pending_close_and_never_double_hedges() {
             now_ms,
         )
         .unwrap();
-        engine.register_gateway(Arc::new(bulk.clone()));
-        engine.register_gateway(Arc::new(lighter.clone()));
+        engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+        engine.register_gateway(Arc::new(lighter.clone())).unwrap();
         seed_books_and_funding(&mut engine, &bulk, &lighter, "SOL", 185.0, now_ms, 1);
 
         bulk.set_auto_fill_maker(true);
@@ -406,8 +406,8 @@ fn acc_03_restart_never_reopens_pending_close_and_never_double_hedges() {
             now_ms + 5_000,
         )
         .unwrap();
-        engine.register_gateway(Arc::new(bulk.clone()));
-        engine.register_gateway(Arc::new(lighter.clone()));
+        engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+        engine.register_gateway(Arc::new(lighter.clone())).unwrap();
         seed_books_and_funding(
             &mut engine,
             &bulk,
@@ -455,8 +455,8 @@ fn acc_03_restart_never_reopens_pending_close_and_never_double_hedges() {
             now_ms + 10_000,
         )
         .unwrap();
-        engine.register_gateway(Arc::new(bulk.clone()));
-        engine.register_gateway(Arc::new(lighter.clone()));
+        engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+        engine.register_gateway(Arc::new(lighter.clone())).unwrap();
         seed_books_and_funding(
             &mut engine,
             &bulk,
@@ -511,8 +511,8 @@ fn acc_04_feed_disconnect_and_abnormal_jump_isolation() {
         now_ms,
     )
     .unwrap();
-    engine.register_gateway(Arc::new(bulk.clone()));
-    engine.register_gateway(Arc::new(lighter.clone()));
+    engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+    engine.register_gateway(Arc::new(lighter.clone())).unwrap();
 
     seed_books_and_funding(&mut engine, &bulk, &lighter, "SOL", 185.0, now_ms, 1);
     seed_books_and_funding(&mut engine, &bulk, &lighter, "BTC", 100_000.0, now_ms, 1);
@@ -681,8 +681,8 @@ fn acc_05_missing_valuation_same_basis_stop_loss_persistence_and_late_fill_reduc
             now_ms,
         )
         .unwrap();
-        engine.register_gateway(Arc::new(bulk.clone()));
-        engine.register_gateway(Arc::new(lighter.clone()));
+        engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+        engine.register_gateway(Arc::new(lighter.clone())).unwrap();
         seed_books_and_funding(&mut engine, &bulk, &lighter, "SOL", 185.0, now_ms, 1);
 
         // Resting Maker on SOL (cancel returns PendingCancel so it remains alive for late fill test!)
@@ -768,8 +768,8 @@ fn acc_05_missing_valuation_same_basis_stop_loss_persistence_and_late_fill_reduc
             now_ms + 2_000,
         )
         .unwrap();
-        engine.register_gateway(Arc::new(bulk.clone()));
-        engine.register_gateway(Arc::new(lighter.clone()));
+        engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+        engine.register_gateway(Arc::new(lighter.clone())).unwrap();
         seed_books_and_funding(
             &mut engine,
             &bulk,
@@ -828,8 +828,8 @@ fn acc_06_fee_conflicts_never_swallow_fills_and_watermark_plus_late_attribution_
         now_ms,
     )
     .unwrap();
-    engine.register_gateway(Arc::new(bulk.clone()));
-    engine.register_gateway(Arc::new(lighter.clone()));
+    engine.register_gateway(Arc::new(bulk.clone())).unwrap();
+    engine.register_gateway(Arc::new(lighter.clone())).unwrap();
     seed_books_and_funding(&mut engine, &bulk, &lighter, "SOL", 185.0, now_ms, 1);
 
     // 1. Place Maker order; partial fill 0.4 SOL with Reported($0.20) fee -> NOT fee_complete!
@@ -956,7 +956,7 @@ fn acc_06_fee_conflicts_never_swallow_fills_and_watermark_plus_late_attribution_
         now_ms + 1_000,
     )
     .unwrap();
-    engine2.register_gateway(Arc::new(bulk.clone()));
+    engine2.register_gateway(Arc::new(bulk.clone())).unwrap();
 
     let out_clean = engine2
         .backfill_fills_page(Venue::Bulk, 10, now_ms + 1_100)

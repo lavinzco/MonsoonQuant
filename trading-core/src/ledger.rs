@@ -302,6 +302,18 @@ impl Ledger {
             .or_else(|| self.pending[venue.idx()].get(fill_id))
     }
 
+    pub fn fills(&self) -> Vec<&FillRecord> {
+        let mut out: Vec<&FillRecord> = self.fills.iter().flat_map(|m| m.values()).collect();
+        out.sort_by(|a, b| {
+            (a.venue, a.settle_ts_ms, a.fill_id.as_str()).cmp(&(
+                b.venue,
+                b.settle_ts_ms,
+                b.fill_id.as_str(),
+            ))
+        });
+        out
+    }
+
     #[inline]
     pub fn watermark(&self, venue: Venue) -> Option<&VenueWatermark> {
         self.watermarks[venue.idx()].as_ref()
@@ -760,34 +772,26 @@ impl Ledger {
 
     #[inline]
     pub(crate) fn merge_fill_fee(prev: FeeStatus, incoming: FeeStatus) -> (FeeStatus, Fee, bool) {
+        let norm = |f: FeeStatus| match f {
+            FeeStatus::Reported(v) if v.is_zero() => FeeStatus::ConfirmedZero,
+            other => other,
+        };
+        let prev = norm(prev);
+        let incoming = norm(incoming);
         match (prev, incoming) {
             (p, FeeStatus::Missing) => (p, Usd::ZERO, false),
             (FeeStatus::Missing, FeeStatus::ConfirmedZero) => {
                 (FeeStatus::ConfirmedZero, Usd::ZERO, false)
             }
-            (FeeStatus::Missing, FeeStatus::Reported(v)) => {
-                if v.is_zero() {
-                    (FeeStatus::ConfirmedZero, Usd::ZERO, false)
-                } else {
-                    (FeeStatus::Reported(v), v, false)
-                }
-            }
+            (FeeStatus::Missing, FeeStatus::Reported(v)) => (FeeStatus::Reported(v), v, false),
             (FeeStatus::ConfirmedZero, FeeStatus::ConfirmedZero) => {
                 (FeeStatus::ConfirmedZero, Usd::ZERO, false)
             }
             (FeeStatus::ConfirmedZero, FeeStatus::Reported(v)) => {
-                if v.is_zero() {
-                    (FeeStatus::ConfirmedZero, Usd::ZERO, false)
-                } else {
-                    (FeeStatus::Reported(v), v, true)
-                }
+                (FeeStatus::Reported(v), v, true)
             }
             (FeeStatus::Reported(old), FeeStatus::ConfirmedZero) => {
-                if old.is_zero() {
-                    (FeeStatus::ConfirmedZero, Usd::ZERO, false)
-                } else {
-                    (FeeStatus::Reported(old), Usd::ZERO, true)
-                }
+                (FeeStatus::Reported(old), Usd::ZERO, true)
             }
             (FeeStatus::Reported(old), FeeStatus::Reported(new)) => {
                 if old == new {
@@ -804,6 +808,11 @@ impl Ledger {
     /// Returns `(FillIngestResult, mutated)`.
     fn apply_fill_in_memory(&mut self, mut fill: FillRecord) -> (FillIngestResult, bool) {
         fill.normalize_ids();
+        if let FeeStatus::Reported(v) = fill.fee_status {
+            if v.is_zero() {
+                fill.fee_status = FeeStatus::ConfirmedZero;
+            }
+        }
         let vi = fill.venue.idx();
 
         if let Some(existing) = self.fills[vi].get_mut(fill.fill_id.as_str()) {

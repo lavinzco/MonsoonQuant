@@ -2852,6 +2852,9 @@ impl<G: VenueGateway> FencedGateway<G> {
                 "invalid protective reduce identity".into(),
             ));
         }
+        let (price, qty) = self.submission_terms(req)?;
+        let normalized = PlaceOrderRequest { price, qty, ..req.clone() };
+        let req = &normalized;
         let guard = self.fence.begin_protective_reduce_submission(
             self.owner,
             self.claimed_epoch.load(Ordering::SeqCst),
@@ -3088,6 +3091,11 @@ impl<G: VenueGateway> VenueGateway for FencedGateway<G> {
     fn account_id(&self) -> Option<String> {
         self.inner.account_id()
     }
+    /// Idempotent wire terms, before OMS persistence and write fencing.
+    fn submission_terms(&self, req: &PlaceOrderRequest) -> Result<(crate::fixed::Price, Qty), GatewayError> {
+        self.inner.submission_terms(req)
+    }
+
     fn place_order(&self, req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
         if req.venue != self.venue()
             || !is_canonical_id(&req.client_order_id)
@@ -3096,6 +3104,9 @@ impl<G: VenueGateway> VenueGateway for FencedGateway<G> {
         {
             return Err(GatewayError::BusinessError("invalid place identity".into()));
         }
+        let (price, qty) = self.submission_terms(req)?;
+        let normalized = PlaceOrderRequest { price, qty, ..req.clone() };
+        let req = &normalized;
         let op_key = format!("place:{}:{}", req.venue, req.client_order_id);
         let guard = self.fence.begin_submission(
             self.owner,

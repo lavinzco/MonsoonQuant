@@ -1,9 +1,9 @@
 //! Independent Risk Management module: Risk Veto, Margin Guard, Same-Basis Stop-Loss Latch,
 //! and Known-Leg / Missing-Valuation Risk Disposal.
 
-use crate::fixed::Usd;
+use crate::fixed::{Price, Usd};
 use crate::market::MarketState;
-use crate::model::{PairExecutionMode, Side, StrategyIntent, Venue, VenueCapabilityTable};
+use crate::model::{CoreError, PairExecutionMode, Side, StrategyIntent, Venue, VenueCapabilityTable};
 use crate::oms::{PairPosition, PairState, SingleWriterOms};
 use crate::storage::{PersistedStopLoss, PersistedValuedSnapshot};
 use rustc_hash::FxHashMap;
@@ -58,7 +58,7 @@ impl RollingMaxDeque {
                 break;
             }
         }
-        let peak = self.deque.front().map(|&(_, v)| v.max(0)).unwrap_or(0);
+        let peak = self.deque.front().map(|&(_, v)| v).unwrap_or(current.raw());
         if peak > current.raw() {
             Usd::from_raw(peak - current.raw())
         } else {
@@ -202,6 +202,7 @@ pub struct RiskManager {
     venue_margins: [Option<VenueMarginState>; 6],
     margin_baseline_dirty: bool,
     missing_valuation_since_ms: FxHashMap<String, i64>,
+    last_valued_leg_prices: FxHashMap<(Venue, String), (i64, Price)>,
 }
 
 impl RiskManager {
@@ -229,6 +230,15 @@ impl RiskManager {
             partial_set_24h.push(ts, v);
         }
 
+        let mut last_valued_leg_prices = FxHashMap::default();
+        if let Some(ref snap) = stop_loss.last_valued_snapshot {
+            for (v, sym, ts, px_raw) in &snap.leg_prices {
+                if let Some(px) = Price::from_raw(*px_raw).filter(|p| p.is_positive()) {
+                    last_valued_leg_prices.insert((*v, sym.clone()), (*ts, px));
+                }
+            }
+        }
+
         Self {
             cfg,
             stop_loss,
@@ -241,6 +251,24 @@ impl RiskManager {
             venue_margins: std::array::from_fn(|_| None),
             margin_baseline_dirty: false,
             missing_valuation_since_ms: FxHashMap::default(),
+            last_valued_leg_prices,
+        }
+    }
+
+    /// Seed the starting cumulative PnL of a brand-new engine session (when no prior stop-loss
+    /// state was recovered and no open positions exist yet) so losses occurring before the first
+    /// `on_tick` (e.g. a `FundingSettlement`) are measured against the session's initial PnL
+    /// without ever clamping negative historical PnL up to 0.
+    pub fn seed_initial_session_baseline(&mut self, initial_realized: Usd, now_ms: i64) {
+        if !self.stop_loss.latched && self.stop_loss.realized_samples.is_empty() {
+            Self::push_bucketed_sample(&mut self.stop_loss.realized_samples, now_ms, initial_realized);
+            self.realized_1h.push(now_ms, initial_realized.raw());
+            self.realized_24h.push(now_ms, initial_realized.raw());
+            if self.stop_loss.mtm_samples.is_empty() {
+                Self::push_bucketed_sample(&mut self.stop_loss.mtm_samples, now_ms, initial_realized);
+                self.mtm_1h.push(now_ms, initial_realized.raw());
+                self.mtm_24h.push(now_ms, initial_realized.raw());
+            }
         }
     }
 
@@ -257,6 +285,85 @@ impl RiskManager {
     #[inline]
     pub fn stop_loss_state(&self) -> &PersistedStopLoss {
         &self.stop_loss
+    }
+
+    #[inline]
+    fn classify_margin_level(
+        &self,
+        baseline: Usd,
+        equity: Usd,
+        available_margin: Usd,
+    ) -> MarginGuardLevel {
+        if equity.is_negative() {
+            return MarginGuardLevel::L3EmergencyHalt;
+        }
+        if baseline.is_positive() {
+            let eq_ratio_bps = (equity.raw().saturating_mul(10_000) / baseline.raw()) as i64;
+            if eq_ratio_bps < self.cfg.l3_equity_ratio_bps {
+                return MarginGuardLevel::L3EmergencyHalt;
+            }
+            if eq_ratio_bps < self.cfg.l2_equity_ratio_bps {
+                return MarginGuardLevel::L2Deleverage;
+            }
+        } else {
+            // Unfunded zero-equity venue with no positive baseline: restrict opens without tripping L3
+            return MarginGuardLevel::L1RestrictOpen;
+        }
+        let free_ratio_bps = if equity.is_positive() {
+            (available_margin.raw().saturating_mul(10_000) / equity.raw()) as i64
+        } else {
+            0
+        };
+        if free_ratio_bps < self.cfg.l1_min_free_margin_bps {
+            MarginGuardLevel::L1RestrictOpen
+        } else {
+            MarginGuardLevel::Normal
+        }
+    }
+
+    /// Adjust a venue's margin baseline net of an explicit deposit (`delta_usd > 0`) or
+    /// withdrawal / inter-venue collateral rebalance (`delta_usd < 0`) so routine collateral
+    /// transfers do not falsely escalate L2/L3 margin guards.
+    pub fn record_venue_collateral_transfer(&mut self, venue: Venue, delta_usd: Usd, now_ms: i64) {
+        let vi = venue.idx();
+        let persisted_base = self.stop_loss.venue_baseline_equities[vi].map(Usd::from_raw);
+        let cur_base = self.venue_margins[vi]
+            .as_ref()
+            .map(|m| m.baseline_equity)
+            .or(persisted_base)
+            .unwrap_or(Usd::ZERO);
+        let next_base = (cur_base + delta_usd).max(Usd::ZERO);
+        self.stop_loss.venue_baseline_equities[vi] = Some(next_base.raw());
+        self.margin_baseline_dirty = true;
+        if let Some(mut m) = self.venue_margins[vi].take() {
+            m.baseline_equity = next_base;
+            m.updated_ms = now_ms;
+            self.venue_margins[vi] = Some(m);
+        }
+    }
+
+    /// Explicitly set/reset a venue's persisted margin high-water baseline (operator rebaseline).
+    pub fn rebaseline_venue_margin(
+        &mut self,
+        venue: Venue,
+        new_baseline: Usd,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        if new_baseline.is_negative() {
+            return Err(CoreError::InvariantViolation(format!(
+                "venue {venue} margin baseline cannot be negative ({new_baseline})"
+            )));
+        }
+        let vi = venue.idx();
+        self.stop_loss.venue_baseline_equities[vi] = Some(new_baseline.raw());
+        self.margin_baseline_dirty = true;
+        if let Some(mut m) = self.venue_margins[vi].take() {
+            m.baseline_equity = new_baseline;
+            m.level = self.classify_margin_level(new_baseline, m.equity, m.available_margin);
+            m.updated_ms = now_ms;
+            self.venue_margins[vi] = Some(m);
+        }
+        Ok(())
     }
 
     pub fn update_venue_margin(
@@ -278,26 +385,7 @@ impl RiskManager {
             self.margin_baseline_dirty = true;
         }
 
-        let eq_ratio_bps = if baseline.is_positive() {
-            (equity.raw().saturating_mul(10_000) / baseline.raw()) as i64
-        } else {
-            10_000
-        };
-        let free_ratio_bps = if equity.is_positive() {
-            (available_margin.raw().saturating_mul(10_000) / equity.raw()) as i64
-        } else {
-            0
-        };
-
-        let level = if eq_ratio_bps < self.cfg.l3_equity_ratio_bps {
-            MarginGuardLevel::L3EmergencyHalt
-        } else if eq_ratio_bps < self.cfg.l2_equity_ratio_bps {
-            MarginGuardLevel::L2Deleverage
-        } else if free_ratio_bps < self.cfg.l1_min_free_margin_bps {
-            MarginGuardLevel::L1RestrictOpen
-        } else {
-            MarginGuardLevel::Normal
-        };
+        let level = self.classify_margin_level(baseline, equity, available_margin);
 
         self.venue_margins[vi] = Some(VenueMarginState {
             baseline_equity: baseline,
@@ -646,6 +734,16 @@ impl RiskManager {
                 {
                     return RiskDecision::Veto("scale_venue_not_in_pair".into());
                 }
+                let hedge_venue = if *venue == pos.long_venue {
+                    pos.short_venue
+                } else {
+                    pos.long_venue
+                };
+                if !self.cfg.venue_capabilities.allows_taker(hedge_venue) {
+                    return RiskDecision::Veto(format!(
+                        "venue_capability_taker_disallowed:{hedge_venue}"
+                    ));
+                }
                 // Check BOTH legs usable before scaling in!
                 if let Err(r) = market.check_book_usable(pos.long_venue, symbol, now_ms) {
                     return RiskDecision::Veto(format!("scale_long_book_unavailable:{r:?}"));
@@ -712,6 +810,17 @@ impl RiskManager {
         self.margin_baseline_dirty = false;
 
         let val = Self::evaluate_valuations(oms.positions(), market, now_ms);
+        for pos in oms.positions().values() {
+            if pos.is_confirmed_flat() {
+                continue;
+            }
+            for v in [pos.long_venue, pos.short_venue] {
+                if let Some(sample) = market.valuation_sample(v, &pos.symbol, now_ms) {
+                    self.last_valued_leg_prices
+                        .insert((v, pos.symbol.clone()), sample);
+                }
+            }
+        }
 
         // Update missing-valuation timers cleanly (remove pairs that recovered valuation).
         if val.all_positions_valued {
@@ -788,6 +897,12 @@ impl RiskManager {
                 sl_dirty = true;
             }
 
+            let mut leg_prices: Vec<(Venue, String, i64, i64)> = self
+                .last_valued_leg_prices
+                .iter()
+                .map(|((v, sym), (ts, px))| (*v, sym.clone(), *ts, px.raw()))
+                .collect();
+            leg_prices.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
             let next_snap = PersistedValuedSnapshot {
                 ts_ms: now_ms,
                 realized_raw: realized_net_pnl.raw(),
@@ -799,6 +914,7 @@ impl RiskManager {
                     .iter()
                     .map(|(pid, u)| (pid.clone(), u.raw()))
                     .collect(),
+                leg_prices,
             };
             let should_persist_snap = match &self.stop_loss.last_valued_snapshot {
                 None => true,
@@ -885,20 +1001,20 @@ impl RiskManager {
                             .push((seed_ts, seed_24h));
                     }
                 } else {
-                    // Missing pair was NEVER observed as valued -> baseline starts at 0 (or realized peak >= 0)
+                    // Missing pair was NEVER observed as valued -> baseline starts at current realized peak
                     // so real unrealized losses on valued pairs cannot be masked by an unpriced leg!
                     let base_1h = self
                         .realized_1h
                         .deque
                         .front()
-                        .map(|&(_, v)| v.max(0))
-                        .unwrap_or(0);
+                        .map(|&(_, v)| v)
+                        .unwrap_or(realized_net_pnl.raw());
                     let base_24h = self
                         .realized_24h
                         .deque
                         .front()
-                        .map(|&(_, v)| v.max(0))
-                        .unwrap_or(0);
+                        .map(|&(_, v)| v)
+                        .unwrap_or(realized_net_pnl.raw());
                     self.partial_set_1h.push(now_ms, base_1h);
                     self.partial_set_24h.push(now_ms, base_24h);
                     self.stop_loss
@@ -950,13 +1066,66 @@ impl RiskManager {
                 reason: format!("missing_valuation:{:?}", val.missing_valuation_pairs),
             });
 
-            // CRITICAL P0-6: Independent single-leg risk disposal when a known leg alone breaches
+            // CRITICAL P0-6: Independent single-leg risk disposal when a known leg breaches
             // `max_known_leg_loss_usd` OR when missing valuation exceeds `missing_valuation_timeout_ms`!
-            // Does NOT fabricate missing leg price or falsely trip global StopLoss on profitable pairs!
+            // For a hedged two-legged pair whose unpriced leg had a fresh valuation within
+            // `missing_valuation_timeout_ms`, account for the unpriced leg's last valued PnL so a
+            // one-tick feed blip on the winning leg does NOT directionally liquidate a flat-PnL pair!
             for (pid, known_loss) in &val.partial_known_leg_losses {
                 if known_loss.abs() >= self.cfg.max_known_leg_loss_usd {
                     if let Some(pos) = oms.position(pid) {
-                        if !pos.close_intent_active || !pos.close_urgent_ioc {
+                        let effective_loss = if pos.long_qty.is_positive()
+                            && pos.short_qty.is_positive()
+                        {
+                            let missing_leg = if market
+                                .valuation_price(pos.long_venue, &pos.symbol, now_ms)
+                                .is_none()
+                            {
+                                Some((pos.long_venue, Side::Buy, pos.long_qty, pos.long_notional))
+                            } else if market
+                                .valuation_price(pos.short_venue, &pos.symbol, now_ms)
+                                .is_none()
+                            {
+                                Some((
+                                    pos.short_venue,
+                                    Side::Sell,
+                                    pos.short_qty,
+                                    pos.short_notional,
+                                ))
+                            } else {
+                                None
+                            };
+                            if let Some((mv, mside, mqty, mnotional)) = missing_leg {
+                                if let Some(&(last_ts, last_px)) = self
+                                    .last_valued_leg_prices
+                                    .get(&(mv, pos.symbol.clone()))
+                                {
+                                    if now_ms >= last_ts
+                                        && now_ms.saturating_sub(last_ts)
+                                            < self.cfg.missing_valuation_timeout_ms
+                                    {
+                                        let est_other_pnl = match mside {
+                                            Side::Buy => last_px.mul_qty(mqty) - mnotional,
+                                            Side::Sell => mnotional - last_px.mul_qty(mqty),
+                                        };
+                                        *known_loss + est_other_pnl
+                                    } else {
+                                        *known_loss
+                                    }
+                                } else {
+                                    *known_loss
+                                }
+                            } else {
+                                *known_loss
+                            }
+                        } else {
+                            *known_loss
+                        };
+
+                        if effective_loss.is_negative()
+                            && effective_loss.abs() >= self.cfg.max_known_leg_loss_usd
+                            && (!pos.close_intent_active || !pos.close_urgent_ioc)
+                        {
                             actions.push(RiskAction::ClosePair {
                                 pair_id: pid.clone(),
                                 urgent_ioc: true,

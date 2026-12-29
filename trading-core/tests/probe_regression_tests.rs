@@ -184,8 +184,8 @@ fn fs() -> FundingSettlement {
 }
 
 fn attach(e: &mut TradingEngine, a: &SimExchange, b: &SimExchange) {
-    e.register_gateway(Arc::new(a.clone()));
-    e.register_gateway(Arc::new(b.clone()));
+    e.register_gateway(Arc::new(a.clone())).unwrap();
+    e.register_gateway(Arc::new(b.clone())).unwrap();
     seed_books_and_funding(e, a, b, "SOL", 185.0, T, 1);
 }
 
@@ -1285,7 +1285,7 @@ mod round2 {
         .unwrap();
         let a = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO);
         let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
-        e.register_gateway(Arc::new(a.clone()));
+        e.register_gateway(Arc::new(a.clone())).unwrap();
         seed_books_and_funding(&mut e, &a, &b, "SOL", 185., T, 1);
         a.set_auto_fill_maker(true);
         e.on_tick(T).unwrap();
@@ -1311,7 +1311,8 @@ mod round2 {
             .market
             .check_book_usable(Venue::Lighter, "SOL", T + 60000)
             .is_err());
-        e.on_event(CoreEvent::TradeFill(trade)).unwrap();
+        // The transport received this delayed fill a minute later.
+        e.on_event_at(CoreEvent::TradeFill(trade), T + 60_000).unwrap();
         assert!(b.placed_requests().is_empty());
         assert_eq!(a.open_order_count(), 0);
     }
@@ -1495,7 +1496,7 @@ mod round2 {
         );
         drop(e);
         let (mut e, _, _) = setup(Storage::open_file(&db).unwrap());
-        e.register_gateway(Arc::new(a));
+        e.register_gateway(Arc::new(a)).unwrap();
         e.backfill_fills_page(Venue::Bulk, 1, T + 2).unwrap();
         assert_eq!(e.ledger.fill_count(), 1);
     }
@@ -1694,7 +1695,7 @@ mod round2 {
                 let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
                 a.set_auto_fill_maker(true);
                 for (ex, half) in [(&a, bulk_half), (&b, lighter_half)] {
-                    e.register_gateway(Arc::new(ex.clone()));
+                    e.register_gateway(Arc::new(ex.clone())).unwrap();
                     ex.set_book("MON", p(5. - half), p(5. + half), q(2000.));
                 }
                 // A quarantined book must recover before the persistence window starts.
@@ -2160,7 +2161,7 @@ mod round3 {
             let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
             a.set_auto_fill_maker(true);
             for (ex, h) in [(&a, x), (&b, y)] {
-                e.register_gateway(Arc::new(ex.clone()));
+                e.register_gateway(Arc::new(ex.clone())).unwrap();
                 ex.set_book(
                     "MON",
                     p(5. - h as f64 / 100000.),
@@ -3380,8 +3381,8 @@ mod round5_review_fixes {
         .unwrap();
         let a = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
         let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
-        e.register_gateway(Arc::new(a.clone()));
-        e.register_gateway(Arc::new(b.clone()));
+        e.register_gateway(Arc::new(a.clone())).unwrap();
+        e.register_gateway(Arc::new(b.clone())).unwrap();
         seed_books_and_funding(&mut e, &a, &b, "SOL", 100.01, T, 1);
         a.set_book("SOL", p(99.99), p(100.03), q(2_000.0));
         b.set_book("SOL", p(99.99), p(100.03), q(2_000.0));
@@ -3596,8 +3597,8 @@ mod round5_review_fixes {
         .unwrap();
         let a = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
         let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
-        e.register_gateway(Arc::new(a.clone()));
-        e.register_gateway(Arc::new(b.clone()));
+        e.register_gateway(Arc::new(a.clone())).unwrap();
+        e.register_gateway(Arc::new(b.clone())).unwrap();
 
         // Bulk has finer step_size = 0.01; Lighter has coarser step_size = 0.1, tick_size = 0.01.
         // Lighter best_bid = 185.03 -> raw -20 bps = 184.65994 (off-tick!).
@@ -4040,8 +4041,8 @@ mod round5_review_fixes {
         let bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
         let lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
         bulk.set_auto_fill_maker(true);
-        e.register_gateway(Arc::new(bulk.clone()));
-        e.register_gateway(Arc::new(lighter.clone()));
+        e.register_gateway(Arc::new(bulk.clone())).unwrap();
+        e.register_gateway(Arc::new(lighter.clone())).unwrap();
 
         let feed = |eng: &mut TradingEngine, r_lighter: f64, r_bulk: f64, ts: i64, seq: u64| {
             bulk.set_book("SOL", p(184.98), p(185.02), q(500.0));

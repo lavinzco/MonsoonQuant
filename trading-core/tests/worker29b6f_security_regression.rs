@@ -55,7 +55,7 @@ use trading_core::model::{
     Venue, VenueGateway,
 };
 use trading_core::oms::{PairPosition, PairState};
-use trading_core::sim::{CancelFault, PlaceFault, QueryFault, SimExchange};
+use trading_core::sim::{CancelFault, PlaceFault, SimExchange};
 use trading_core::storage::{AtomicWriteBatch, Storage};
 use trading_core::strategies::{EvidenceStatus, Strategy, StrategyContext, StrategyMetadata};
 
@@ -398,8 +398,8 @@ fn p0_1_cancel_immediate_query_and_all_channels_reject_stale_pre_attempt_future_
             c.fence(),
         ));
         g.advance_sim_clock(T);
-        e.register_gateway(g.clone());
-        e.register_gateway(Arc::new(b.clone()));
+        e.register_gateway(g.clone()).unwrap();
+        e.register_gateway(Arc::new(b.clone())).unwrap();
         seed_books_and_funding(&mut e, &a, &b, "SOL", 185.0, T, 1);
 
         e.on_tick(T).unwrap();
@@ -462,8 +462,8 @@ fn p0_1_cancel_immediate_query_and_all_channels_reject_stale_pre_attempt_future_
             inner: a.clone(),
             mode: "stale_cancelled_t",
             cancel_timeout_once: AtomicBool::new(false),
-        }));
-        e.register_gateway(Arc::new(b.clone()));
+        })).unwrap();
+        e.register_gateway(Arc::new(b.clone())).unwrap();
         seed_books_and_funding(&mut e, &a, &b, "SOL", 185.0, T, 1);
 
         e.on_tick(T).unwrap();
@@ -475,6 +475,9 @@ fn p0_1_cancel_immediate_query_and_all_channels_reject_stale_pre_attempt_future_
             .request_cancel(&mut e.oms, &e.market, &cid, "risk", true, T + 1)
             .unwrap());
 
+        // The poll also retries cancellation. Prevent a real cancellation from
+        // masking whether the stale query itself was accepted.
+        a.with_faults(|f| f.push_cancel(CancelFault::BusinessReject("retry".into())));
         // Polling active orders at T+60_000 sees stale `ts=T` Cancelled -> MUST REJECT!
         e.ems
             .poll_active_orders(&mut e.oms, &e.market, true, T + 60_000)
@@ -528,8 +531,8 @@ fn p0_1_cancel_immediate_query_and_all_channels_reject_stale_pre_attempt_future_
             c.fence(),
         ));
         g.advance_sim_clock(T);
-        e.register_gateway(g.clone());
-        e.register_gateway(Arc::new(b.clone()));
+        e.register_gateway(g.clone()).unwrap();
+        e.register_gateway(Arc::new(b.clone())).unwrap();
         seed_books_and_funding(&mut e, &a, &b, "SOL", 185.0, T, 1);
 
         e.on_tick(T).unwrap();
@@ -654,10 +657,12 @@ fn p0_2_half_filled_preserves_credible_increment_tracks_remainder_locks_fence_re
             c.fence(),
         ));
         g.advance_sim_clock(T);
-        e.register_gateway(g.clone());
-        e.register_gateway(Arc::new(b.clone()));
+        e.register_gateway(g.clone()).unwrap();
+        e.register_gateway(Arc::new(b.clone())).unwrap();
         seed_books_and_funding(&mut e, &a, &b, "SOL", 185.0, T, 1);
 
+        // Keep the remainder live despite the engine's protective cancellation.
+        a.with_faults(|f| f.push_cancel(CancelFault::BusinessReject("retry".into())));
         e.on_tick(T).unwrap();
         let cid = a.placed_requests()[0].client_order_id.clone();
         let oid = e.oms.order(&cid).unwrap().exchange_order_id.clone();
@@ -725,7 +730,13 @@ fn p0_2_half_filled_preserves_credible_increment_tracks_remainder_locks_fence_re
             assert!(!e.oms.active_order_ids().contains(&cid));
             assert_eq!(e.oms.position("p").unwrap().long_qty, q(1.0));
             assert!(!e.oms.has_hard_reconcile_locks());
-            let total_ledger_qty: i64 = e.ledger.fills().iter().map(|f| f.qty.raw()).sum();
+            // The immediate hedge is a distinct execution on Lighter.
+            let fills = e.ledger.fills();
+            let total_ledger_qty: i64 = fills.iter().filter(|f| f.venue == Venue::Bulk)
+                .map(|f| f.qty.raw()).sum();
+            let hedged: i64 = fills.iter().filter(|f| f.venue == Venue::Lighter)
+                .map(|f| f.qty.raw()).sum();
+            assert_eq!(hedged, total_ledger_qty);
             assert_eq!(total_ledger_qty, q(1.0).raw());
         } else {
             // Scenario B: remaining 0.5 confirmed cancelled -> cum=0.5, Cancelled, remainder released, locks cleared!
@@ -747,7 +758,13 @@ fn p0_2_half_filled_preserves_credible_increment_tracks_remainder_locks_fence_re
             assert!(!e.oms.active_order_ids().contains(&cid));
             assert_eq!(e.oms.position("p").unwrap().long_qty, q(0.5));
             assert!(!e.oms.has_hard_reconcile_locks());
-            let total_ledger_qty: i64 = e.ledger.fills().iter().map(|f| f.qty.raw()).sum();
+            // The immediate hedge is a distinct execution on Lighter.
+            let fills = e.ledger.fills();
+            let total_ledger_qty: i64 = fills.iter().filter(|f| f.venue == Venue::Bulk)
+                .map(|f| f.qty.raw()).sum();
+            let hedged: i64 = fills.iter().filter(|f| f.venue == Venue::Lighter)
+                .map(|f| f.qty.raw()).sum();
+            assert_eq!(hedged, total_ledger_qty);
             assert_eq!(total_ledger_qty, q(0.5).raw());
         }
     }
@@ -806,8 +823,8 @@ fn p0_2_half_filled_preserves_credible_increment_tracks_remainder_locks_fence_re
             T + 100,
         )
         .unwrap();
-        eng.register_gateway(Arc::new(a.clone()));
-        eng.register_gateway(Arc::new(b.clone()));
+        eng.register_gateway(Arc::new(a.clone())).unwrap();
+        eng.register_gateway(Arc::new(b.clone())).unwrap();
         a.set_time(T + 100);
         b.set_time(T + 100);
         let preflight = CutoverPreflightInput {
@@ -1051,17 +1068,7 @@ fn p1_e2e_protective_reduce_through_trading_engine_ems_and_fenced_gateway() {
         assert_eq!(bulk.open_order_count(), 0);
         assert_eq!(c.fence().uncertain_write_count().unwrap(), 1);
 
-        let mut eng = TradingEngine::recover(
-            EngineConfig::default(),
-            Storage::open_in_memory().unwrap(),
-            strategy,
-            T,
-        )
-        .unwrap();
-        eng.register_gateway(gw_bulk.clone());
-        eng.register_gateway(gw_lighter.clone());
-        seed_books_and_funding(&mut eng, &bulk, &lighter, "SOL", 185.0, T, 1);
-
+        let mut storage = Storage::open_in_memory().unwrap();
         // Seed standalone independent Lighter 1.0 SOL long in OMS (not coupled to Bulk!).
         let mut solo = PairPosition::new(
             "lighter_solo".into(),
@@ -1078,10 +1085,24 @@ fn p1_e2e_protective_reduce_through_trading_engine_ems_and_fenced_gateway() {
         solo.state = PairState::PairedActive;
         let mut b = AtomicWriteBatch::default();
         b.positions.push(&solo);
-        eng.oms.storage_mut().commit_batch(&b).unwrap();
-        let loaded_storage = Storage::open_in_memory().unwrap();
-        drop(loaded_storage);
-        // Re-open OMS in place isn't needed if we persist via pre-seeded storage:
+        let mut bulk_solo = solo.clone();
+        bulk_solo.pair_id = "bulk_solo".into();
+        bulk_solo.economic_id = "bulk_solo".into();
+        bulk_solo.long_venue = Venue::Bulk;
+        bulk_solo.short_venue = Venue::Bulk;
+        b.positions.push(&bulk_solo);
+        storage.commit_batch(&b).unwrap();
+        let mut eng = TradingEngine::recover(
+            EngineConfig::default(),
+            storage,
+            strategy,
+            T,
+        )
+        .unwrap();
+        eng.register_gateway(gw_bulk.clone()).unwrap();
+        eng.register_gateway(gw_lighter.clone()).unwrap();
+        seed_books_and_funding(&mut eng, &bulk, &lighter, "SOL", 185.0, T, 1);
+
         (c, bulk, lighter, gw_bulk, gw_lighter, eng)
     };
 
@@ -1416,8 +1437,8 @@ fn p1_e2e_protective_reduce_through_trading_engine_ems_and_fenced_gateway() {
             T,
         )
         .unwrap();
-        eng.register_gateway(gw_bulk.clone());
-        eng.register_gateway(gw_lighter.clone());
+        eng.register_gateway(gw_bulk.clone()).unwrap();
+        eng.register_gateway(gw_lighter.clone()).unwrap();
         seed_books_and_funding(&mut eng, &bulk, &lighter, "SOL", 185.0, T, 1);
 
         // Step 1: Without protective context, `on_tick` emits `ReduceLeg` (bare `reduce_only=true`) -> BLOCKED!
@@ -1481,8 +1502,8 @@ fn p1_e2e_protective_reduce_through_trading_engine_ems_and_fenced_gateway() {
             T + 2_000,
         )
         .unwrap();
-        eng_coupled.register_gateway(gw_bulk);
-        eng_coupled.register_gateway(gw_lighter);
+        eng_coupled.register_gateway(gw_bulk).unwrap();
+        eng_coupled.register_gateway(gw_lighter).unwrap();
         seed_books_and_funding(&mut eng_coupled, &bulk, &lighter, "SOL", 185.0, T + 2_000, 3);
         lighter.set_time(T + 2_000);
         let auto_coupled_err = eng_coupled
@@ -1547,15 +1568,26 @@ fn p1_e2e_protective_reduce_through_trading_engine_ems_and_fenced_gateway() {
         ));
         gw_l2.advance_sim_clock(T + 10);
 
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut solo = PairPosition::new(
+            "lighter_solo".into(), "SOL".into(), AssetCategory::Crypto,
+            Venue::Lighter, Venue::Lighter, Usd::from_dollars(185), Bps::ZERO, T,
+        );
+        solo.long_qty = q(1.0);
+        solo.long_notional = Usd::from_dollars(185);
+        solo.state = PairState::PairedActive;
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&solo);
+        storage.commit_batch(&batch).unwrap();
         let mut eng2 = TradingEngine::recover(
             EngineConfig::default(),
-            Storage::open_in_memory().unwrap(),
+            storage,
             Box::new(NoopStrategy),
             T + 10,
         )
         .unwrap();
-        eng2.register_gateway(Arc::new(bulk2.clone()));
-        eng2.register_gateway(gw_l2);
+        eng2.register_gateway(Arc::new(bulk2.clone())).unwrap();
+        eng2.register_gateway(gw_l2).unwrap();
         seed_books_and_funding(&mut eng2, &bulk2, &lighter2, "SOL", 185.0, T + 10, 1);
 
         let co_err = eng2

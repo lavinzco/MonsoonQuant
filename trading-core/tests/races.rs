@@ -263,8 +263,8 @@ fn stale_and_suspended() {
         T + 500,
     )
     .unwrap();
-    matched_core.register_gateway(Arc::new(sim_bulk.clone()));
-    matched_core.register_gateway(Arc::new(sim_lighter.clone()));
+    matched_core.register_gateway(Arc::new(sim_bulk.clone())).unwrap();
+    matched_core.register_gateway(Arc::new(sim_lighter.clone())).unwrap();
 
     let dec_ok = coord
         .attempt_cutover_to_core(&matched_core, &preflight_empty, T + 500)

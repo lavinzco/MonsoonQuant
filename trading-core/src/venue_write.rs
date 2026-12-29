@@ -147,7 +147,7 @@ pub fn quantize_order_for_venue(
     venue: Venue,
     spec: &VenueMarketSpec,
     side: Side,
-    order_type: OrderType,
+    _order_type: OrderType,
     price: Price,
     qty: Qty,
 ) -> Result<(Price, Qty), GatewayError> {
@@ -168,18 +168,18 @@ pub fn quantize_order_for_venue(
             spec.step_size
         )));
     }
-    let round_up = matches!(
-        (order_type, side),
-        (OrderType::Alo, Side::Sell) | (OrderType::Ioc | OrderType::Gtc, Side::Buy)
-    );
-    let mut q_px = if round_up {
-        price.quantize_ceil(spec.tick_size)
-    } else {
-        price.quantize_floor(spec.tick_size)
+    let mut q_px = match side {
+        Side::Buy => price.quantize_floor(spec.tick_size),
+        Side::Sell => price.quantize_ceil(spec.tick_size),
     };
     if venue == Venue::EntropyHl {
         let max_dec = 6u32.saturating_sub(spec.sz_decimals.min(6));
         q_px = quantize_sig_figs_price(q_px, 5, max_dec, side);
+    }
+    if q_px.quantize_floor(spec.tick_size) != q_px {
+        return Err(GatewayError::BusinessError(
+            "PRICE_PRECISION_INCOMPATIBLE_WITH_TICK".into(),
+        ));
     }
     if !q_px.is_positive() {
         return Err(GatewayError::BusinessError(format!(
@@ -888,7 +888,7 @@ impl RealProtocolWriteGateway {
             self.timeout,
         )?;
         let val = self.handle_write_http_json(Venue::Bulk, resp)?;
-        decode_bulk_place_receipt(req, &val, self.now_ms())
+        decode_bulk_place_receipt(req, q_qty, &val, self.now_ms())
     }
 
     fn bulk_cancel_order(
@@ -1201,7 +1201,7 @@ impl RealProtocolWriteGateway {
             self.timeout,
         )?;
         let val = self.handle_write_http_json(Venue::EntropyHl, resp)?;
-        decode_entropy_place_receipt(req, &val, self.now_ms())
+        decode_entropy_place_receipt(req, q_qty, &val, self.now_ms())
     }
 
     fn entropy_cancel_order(
@@ -1304,19 +1304,22 @@ impl RealProtocolWriteGateway {
             self.timeout,
         )?;
         let val = self.handle_write_http_json(Venue::Ondo, resp)?;
-        check_ondo_envelope(&val, account_id_label)?;
-        decode_ondo_place_receipt(req, &val, self.now_ms())
+        check_ondo_envelope(&val, account_id_label).map_err(|e| {
+            GatewayError::Malformed(format!("ONDO_PLACE_2XX_AMBIGUOUS_ENVELOPE: {e}"))
+        })?;
+        decode_ondo_place_receipt(req, q_qty, &val, self.now_ms())
     }
 
     fn ondo_cancel_order(
         &self,
         signer: &dyn OndoHmacSigner,
+        account_id_label: &str,
         req: &CancelOrderRequest,
     ) -> Result<CancelOrderReceipt, GatewayError> {
         let oid = req
             .exchange_order_id
             .as_deref()
-            .filter(|s| is_canonical_id(s))
+            .filter(|s| is_canonical_id(s) && is_safe_url_path_segment(s))
             .ok_or_else(|| {
                 GatewayError::BusinessError(
                     "ONDO_CANCEL_REQUIRES_CANONICAL_EXCHANGE_ORDER_ID".into(),
@@ -1341,6 +1344,12 @@ impl RealProtocolWriteGateway {
             self.timeout,
         )?;
         let status = resp.status;
+        if status == 401 || status == 403 {
+            return Err(GatewayError::BusinessError(format!(
+                "AUTH_FAILED:ondo:http={status}:body={}",
+                String::from_utf8_lossy(&resp.body)
+            )));
+        }
         if status == 429 {
             let parsed_opt = serde_json::from_slice::<Value>(&resp.body).ok();
             let retry_ms = parse_rate_limit_retry_after_ms(
@@ -1360,6 +1369,48 @@ impl RealProtocolWriteGateway {
         }
         let val: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| GatewayError::Malformed(format!("Ondo cancel malformed JSON: {e}")))?;
+        if (200..300).contains(&status) {
+            check_ondo_envelope(&val, account_id_label).map_err(|e| {
+                GatewayError::Malformed(format!("ONDO_CANCEL_2XX_ENVELOPE_MISMATCH: {e}"))
+            })?;
+            let inner = val.get("result").unwrap_or(&val);
+            if let Some(oid_val) = inner
+                .get("orderID")
+                .or_else(|| inner.get("orderId"))
+                .or_else(|| inner.get("id"))
+                .or_else(|| val.get("orderID"))
+                .or_else(|| val.get("orderId"))
+            {
+                if !oid_val.is_null() {
+                    let echoed_oid = oid_val
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| oid_val.as_u64().map(|n| n.to_string()))
+                        .unwrap_or_default();
+                    if !is_canonical_id(&echoed_oid) || echoed_oid != oid {
+                        return Err(GatewayError::Malformed(format!(
+                            "FOREIGN_OR_CONTRADICTORY_OID: req='{oid}' got='{echoed_oid}'"
+                        )));
+                    }
+                }
+            }
+            if let Some(cid_val) = inner
+                .get("clientOrderId")
+                .or_else(|| inner.get("client_order_id"))
+                .or_else(|| val.get("clientOrderId"))
+                .or_else(|| val.get("client_order_id"))
+            {
+                if !cid_val.is_null() {
+                    let echoed_cid = cid_val.as_str().unwrap_or("");
+                    if !is_canonical_id(echoed_cid) || echoed_cid != req.client_order_id {
+                        return Err(GatewayError::Malformed(format!(
+                            "FOREIGN_OR_CONTRADICTORY_CID: req='{}' got='{echoed_cid}'",
+                            req.client_order_id
+                        )));
+                    }
+                }
+            }
+        }
         self.record_http_success();
         Ok(decode_strict_cancel_response(
             Venue::Ondo,
@@ -1376,11 +1427,11 @@ impl RealProtocolWriteGateway {
     ) -> Result<Value, GatewayError> {
         match classify_http_json(venue, resp) {
             Ok(v) => {
-                // Check HTTP 200 business-layer rate-limit errors too.
-                let lower = v.to_string().to_ascii_lowercase();
-                if lower.contains("rate_limit") || lower.contains("rate limit") || lower.contains("too many requests") {
+                if let Some(err_msg) = inspect_2xx_write_error_or_rate_limit(venue, &v)? {
                     let retry_ms = parse_rate_limit_retry_after_ms(None, Some(&v));
-                    return Err(self.record_rate_limit(retry_ms, format!("{venue} business rate limit: {v}")));
+                    return Err(
+                        self.record_rate_limit(retry_ms, format!("{venue} business rate limit: {err_msg}"))
+                    );
                 }
                 self.record_http_success();
                 Ok(v)
@@ -1421,6 +1472,12 @@ impl VenueGateway for RealProtocolWriteGateway {
         Some(self.signer.account_id())
     }
 
+    /// Idempotent wire terms, before OMS persistence and write fencing.
+    fn submission_terms(&self, req: &PlaceOrderRequest) -> Result<(crate::fixed::Price, Qty), GatewayError> {
+        let (_, price, qty) = self.validate_place_request(req)?;
+        Ok((price, qty))
+    }
+
     fn place_order(&self, req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
         let (spec, q_px, q_qty) = self.validate_place_request(req)?;
         match &self.signer {
@@ -1453,7 +1510,10 @@ impl VenueGateway for RealProtocolWriteGateway {
             WriteVenueSigner::EntropyHl { signer, hip3_dex } => {
                 self.entropy_cancel_order(signer.as_ref(), hip3_dex.as_deref(), req, spec)
             }
-            WriteVenueSigner::Ondo { signer, .. } => self.ondo_cancel_order(signer.as_ref(), req),
+            WriteVenueSigner::Ondo {
+                signer,
+                account_id_label,
+            } => self.ondo_cancel_order(signer.as_ref(), account_id_label, req),
         }
     }
 
@@ -1503,8 +1563,192 @@ fn check_echoed_cid(req: &PlaceOrderRequest, echoed: Option<&str>) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn is_safe_url_path_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn is_rate_limit_error_text(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("rate_limit") || low.contains("rate limit") || low.contains("too many requests")
+}
+
+/// Inspect ONLY venue-specific error fields on an HTTP 2xx write response:
+/// - Never scans non-error metadata / quota fields / echoed IDs;
+/// - Returns `Err(Malformed)` if a 2xx body carries BOTH an explicit error and an order status/fill;
+/// - Returns `Ok(Some(msg))` ONLY when the venue explicitly returned a business error mentioning rate limits.
+fn inspect_2xx_write_error_or_rate_limit(
+    venue: Venue,
+    v: &Value,
+) -> Result<Option<String>, GatewayError> {
+    match venue {
+        Venue::Bulk => {
+            let st0 = v.pointer("/response/data/statuses/0");
+            let has_order_status = st0
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.keys().any(|k| !k.eq_ignore_ascii_case("error")))
+                || v.get("orderId").is_some_and(|x| !x.is_null())
+                || v.get("oid").is_some_and(|x| !x.is_null())
+                || v.get("executedSize").is_some_and(|x| !x.is_null())
+                || v.get("filledSize").is_some_and(|x| !x.is_null());
+            let mut err_parts = Vec::new();
+            if v.get("status").and_then(Value::as_str) == Some("error") {
+                if let Some(r) = v.get("response").or_else(|| v.get("message")) {
+                    err_parts.push(r.to_string());
+                } else {
+                    err_parts.push("status=error".to_string());
+                }
+            }
+            if let Some(e) = v.get("error").filter(|x| !x.is_null()) {
+                err_parts.push(e.to_string());
+            }
+            if let Some(e) = st0.and_then(|s| s.get("error")).filter(|x| !x.is_null()) {
+                err_parts.push(e.to_string());
+            }
+            if err_parts.is_empty() {
+                return Ok(None);
+            }
+            if has_order_status {
+                return Err(GatewayError::Malformed(format!(
+                    "Bulk contradictory 2xx write response carrying both error and order status: {v}"
+                )));
+            }
+            let joined = err_parts.join("; ");
+            if is_rate_limit_error_text(&joined) {
+                Ok(Some(joined))
+            } else {
+                Ok(None)
+            }
+        }
+        Venue::Lighter => {
+            let code = v.get("code").and_then(Value::as_i64);
+            let has_tx_or_nonce = code == Some(200)
+                || v.get("tx_hash").is_some_and(|x| !x.is_null())
+                || v.get("nonce").is_some_and(|x| !x.is_null());
+            if let Some(c) = code.filter(|&c| c != 200 && c != 0) {
+                if v.get("tx_hash").is_some_and(|x| !x.is_null()) {
+                    return Err(GatewayError::Malformed(format!(
+                        "Lighter contradictory 2xx response code={c} with tx_hash: {v}"
+                    )));
+                }
+                let msg = v
+                    .get("message")
+                    .or_else(|| v.get("error"))
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                if c == 23000 || c == 429 || is_rate_limit_error_text(&msg) {
+                    return Ok(Some(format!("code={c} {msg}")));
+                }
+            } else if !has_tx_or_nonce {
+                if let Some(e) = v.get("error").filter(|x| !x.is_null()) {
+                    let s = e.to_string();
+                    if is_rate_limit_error_text(&s) {
+                        return Ok(Some(s));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Venue::EntropyHl => {
+            let top_status = v.get("status").and_then(Value::as_str);
+            let st0 = v.pointer("/response/data/statuses/0");
+            let has_order_status = st0.is_some_and(|s| {
+                s.get("filled").is_some()
+                    || s.get("resting").is_some()
+                    || s.as_str() == Some("success")
+            });
+            let mut err_parts = Vec::new();
+            if top_status.is_some_and(|s| s != "ok") {
+                if let Some(r) = v.get("response").or_else(|| v.get("error")) {
+                    err_parts.push(r.to_string());
+                } else {
+                    err_parts.push(format!("status={top_status:?}"));
+                }
+            }
+            if let Some(e) = v.get("error").filter(|x| !x.is_null()) {
+                err_parts.push(e.to_string());
+            }
+            if let Some(e) = st0.and_then(|s| s.get("error")).filter(|x| !x.is_null()) {
+                err_parts.push(e.to_string());
+            }
+            if err_parts.is_empty() {
+                return Ok(None);
+            }
+            if has_order_status {
+                return Err(GatewayError::Malformed(format!(
+                    "EntropyHl contradictory 2xx write response carrying both error and order status: {v}"
+                )));
+            }
+            let joined = err_parts.join("; ");
+            if is_rate_limit_error_text(&joined) {
+                Ok(Some(joined))
+            } else {
+                Ok(None)
+            }
+        }
+        Venue::Ondo => {
+            let inner = v.get("result").unwrap_or(v);
+            let has_order_status = inner
+                .get("orderID")
+                .or_else(|| inner.get("orderId"))
+                .or_else(|| inner.get("id"))
+                .is_some_and(|x| !x.is_null())
+                || inner
+                    .get("filledSize")
+                    .or_else(|| inner.get("filledBaseSize"))
+                    .is_some_and(|x| !x.is_null())
+                || inner
+                    .get("status")
+                    .or_else(|| inner.get("state"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| {
+                        !s.trim().is_empty()
+                            && !matches!(
+                                s.trim().to_ascii_lowercase().as_str(),
+                                "rejected" | "failed" | "error"
+                            )
+                    });
+            let code_429 = v.get("code").and_then(Value::as_i64) == Some(429)
+                || v.get("code").and_then(Value::as_str) == Some("429");
+            let mut err_parts = Vec::new();
+            if let Some(e) = v.get("error").filter(|x| !x.is_null()) {
+                err_parts.push(e.to_string());
+            }
+            if v.get("success") == Some(&Value::Bool(false)) {
+                if let Some(m) = v.get("message").filter(|x| !x.is_null()) {
+                    err_parts.push(m.to_string());
+                }
+            }
+            if err_parts.is_empty() && !code_429 {
+                return Ok(None);
+            }
+            if has_order_status {
+                return Err(GatewayError::Malformed(format!(
+                    "Ondo contradictory 2xx write response carrying both error and order status: {v}"
+                )));
+            }
+            let joined = err_parts.join("; ");
+            if code_429 || is_rate_limit_error_text(&joined) {
+                Ok(Some(if joined.is_empty() {
+                    "code=429".into()
+                } else {
+                    joined
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 fn validate_place_receipt_consistency(
     req: &PlaceOrderRequest,
+    submitted_qty: Qty,
     rcpt: &PlaceOrderReceipt,
 ) -> Result<(), GatewayError> {
     if rcpt.client_order_id != req.client_order_id || !is_canonical_id(&rcpt.client_order_id) {
@@ -1517,9 +1761,9 @@ fn validate_place_receipt_consistency(
             )));
         }
     }
-    if rcpt.cum_filled_qty > req.qty {
+    if rcpt.cum_filled_qty > submitted_qty {
         return Err(GatewayError::Malformed(format!(
-            "RECEIPT_OVERFILL: filled={} req_qty={}",
+            "RECEIPT_OVERFILL: filled={} submitted_qty={submitted_qty} req_qty={}",
             rcpt.cum_filled_qty, req.qty
         )));
     }
@@ -1528,9 +1772,9 @@ fn validate_place_receipt_consistency(
             "RECEIPT_QTY_PRICE_MISMATCH".into(),
         ));
     }
-    if rcpt.status == OrderStatus::Filled && rcpt.cum_filled_qty != req.qty {
+    if rcpt.status == OrderStatus::Filled && rcpt.cum_filled_qty != submitted_qty {
         return Err(GatewayError::Malformed(format!(
-            "RECEIPT_FILLED_QTY_CONTRADICTION: status=Filled filled={} req_qty={}",
+            "RECEIPT_FILLED_QTY_CONTRADICTION: status=Filled filled={} submitted_qty={submitted_qty} req_qty={}",
             rcpt.cum_filled_qty, req.qty
         )));
     }
@@ -1544,6 +1788,7 @@ fn validate_place_receipt_consistency(
 
 fn decode_bulk_place_receipt(
     req: &PlaceOrderRequest,
+    submitted_qty: Qty,
     val: &Value,
     fallback_now_ms: i64,
 ) -> Result<PlaceOrderReceipt, GatewayError> {
@@ -1624,7 +1869,7 @@ fn decode_bulk_place_receipt(
         ts_ms,
         reason: None,
     };
-    validate_place_receipt_consistency(req, &rcpt)?;
+    validate_place_receipt_consistency(req, submitted_qty, &rcpt)?;
     Ok(rcpt)
 }
 
@@ -1730,6 +1975,7 @@ fn decode_lighter_send_tx_place_receipt(
 
 fn decode_entropy_place_receipt(
     req: &PlaceOrderRequest,
+    submitted_qty: Qty,
     val: &Value,
     now_ms: i64,
 ) -> Result<PlaceOrderReceipt, GatewayError> {
@@ -1788,7 +2034,7 @@ fn decode_entropy_place_receipt(
         ts_ms: now_ms,
         reason: None,
     };
-    validate_place_receipt_consistency(req, &rcpt)?;
+    validate_place_receipt_consistency(req, submitted_qty, &rcpt)?;
     Ok(rcpt)
 }
 
@@ -1824,6 +2070,7 @@ fn decode_entropy_cancel_receipt(val: &Value) -> Result<CancelOrderReceipt, Gate
 
 fn decode_ondo_place_receipt(
     req: &PlaceOrderRequest,
+    submitted_qty: Qty,
     val: &Value,
     fallback_now_ms: i64,
 ) -> Result<PlaceOrderReceipt, GatewayError> {
@@ -1901,7 +2148,7 @@ fn decode_ondo_place_receipt(
         ts_ms,
         reason: None,
     };
-    validate_place_receipt_consistency(req, &rcpt)?;
+    validate_place_receipt_consistency(req, submitted_qty, &rcpt)?;
     Ok(rcpt)
 }
 

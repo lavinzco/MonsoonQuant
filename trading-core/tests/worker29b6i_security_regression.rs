@@ -550,8 +550,8 @@ fn p0_2_foreign_or_contradictory_place_receipt_persists_uncertain_blocks_risk_re
                 T + 100,
             )
             .unwrap();
-            eng.register_gateway(Arc::new(a.clone()));
-            eng.register_gateway(Arc::new(b.clone()));
+            eng.register_gateway(Arc::new(a.clone())).unwrap();
+            eng.register_gateway(Arc::new(b.clone())).unwrap();
             a.set_time(T + 100);
             b.set_time(T + 100);
             let preflight = CutoverPreflightInput {
@@ -617,8 +617,8 @@ fn p0_2_foreign_or_contradictory_place_receipt_persists_uncertain_blocks_risk_re
         inner: a.clone(),
         inject_once: AtomicBool::new(true),
         mode: "foreign_cid",
-    }));
-    eng.register_gateway(Arc::new(b.clone()));
+    })).unwrap();
+    eng.register_gateway(Arc::new(b.clone())).unwrap();
     seed_engine_books(&mut eng, &a, &b, T);
     eng.on_tick(T).unwrap();
 
@@ -1075,8 +1075,8 @@ fn item5_send_time_recancel_evidence_refresh_and_urgent_cancel() {
             c.fence(),
         ));
         g.advance_sim_clock(T);
-        eng.register_gateway(g.clone());
-        eng.register_gateway(Arc::new(b.clone()));
+        eng.register_gateway(g.clone()).unwrap();
+        eng.register_gateway(Arc::new(b.clone())).unwrap();
         seed_engine_books(&mut eng, &a, &b, T);
 
         eng.on_tick(T).unwrap();
@@ -1169,8 +1169,8 @@ fn item5_send_time_recancel_evidence_refresh_and_urgent_cancel() {
             c.fence(),
         ));
         g.advance_sim_clock(T);
-        eng.register_gateway(g.clone());
-        eng.register_gateway(Arc::new(b.clone()));
+        eng.register_gateway(g.clone()).unwrap();
+        eng.register_gateway(Arc::new(b.clone())).unwrap();
         seed_engine_books(&mut eng, &a, &b, T);
 
         eng.on_tick(T).unwrap();

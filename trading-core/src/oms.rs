@@ -562,7 +562,9 @@ impl SingleWriterOms {
             }
         }
 
-        // 3. Recompute pending hedge shortfall on all non-flat positions.
+        // 3. Recompute pending hedge shortfall on all non-flat positions, and clear any stale
+        //    `close_intent_active` on confirmed-flat pairs that have zero active orders.
+        let mut stale_close_intents_to_delete: Vec<String> = Vec::new();
         for pos in self.positions.values_mut() {
             if !pos.is_confirmed_flat() {
                 pos.recompute_pending_hedge();
@@ -573,15 +575,33 @@ impl SingleWriterOms {
                     pos.state = PairState::Closing;
                 }
                 modified_positions.push(pos.pair_id.clone());
+            } else if pos.close_intent_active && pos.state != PairState::ReconcileRequired {
+                let has_active = self.active_order_ids.iter().any(|cid| {
+                    self.orders
+                        .get(cid)
+                        .is_some_and(|o| o.pair_id == pos.pair_id && o.status.is_active())
+                });
+                if !has_active {
+                    pos.close_intent_active = false;
+                    pos.state = PairState::Flat;
+                    stale_close_intents_to_delete.push(format!("close:{}", pos.pair_id));
+                    modified_positions.push(pos.pair_id.clone());
+                }
             }
         }
 
         modified_positions.sort();
         modified_positions.dedup();
 
-        if !modified_positions.is_empty() || !new_locks.is_empty() {
+        if !modified_positions.is_empty()
+            || !new_locks.is_empty()
+            || !stale_close_intents_to_delete.is_empty()
+        {
             for (k, v) in &new_locks {
                 self.reconcile_locks.insert(k.clone(), v.clone());
+            }
+            for ik in &stale_close_intents_to_delete {
+                self.persistent_intents.remove(ik);
             }
             let mut batch = AtomicWriteBatch::default();
             for pid in &modified_positions {
@@ -591,6 +611,9 @@ impl SingleWriterOms {
             }
             for (k, v) in &new_locks {
                 batch.upsert_locks.push((k.as_str(), v.as_str(), now_ms));
+            }
+            for ik in &stale_close_intents_to_delete {
+                batch.delete_intent_ids.push(ik.as_str());
             }
             self.storage.commit_batch(&batch)?;
         }
@@ -813,6 +836,37 @@ impl SingleWriterOms {
                 "duplicate CID or active pair".into(),
             ));
         }
+        if let Some(target_pos) = position
+            .as_ref()
+            .or_else(|| self.positions.get(&order.pair_id))
+        {
+            if order.symbol != target_pos.symbol {
+                return Err(CoreError::InvariantViolation(format!(
+                    "order {} symbol '{}' mismatches pair {} symbol '{}'",
+                    order.client_order_id, order.symbol, target_pos.pair_id, target_pos.symbol
+                )));
+            }
+            if order.venue != target_pos.long_venue && order.venue != target_pos.short_venue {
+                return Err(CoreError::InvariantViolation(format!(
+                    "order {} venue {} does not belong to pair {} ({}/{})",
+                    order.client_order_id,
+                    order.venue,
+                    target_pos.pair_id,
+                    target_pos.long_venue,
+                    target_pos.short_venue
+                )));
+            }
+            if order.reduce_only
+                && !((order.venue == target_pos.long_venue && order.side == crate::model::Side::Sell)
+                    || (order.venue == target_pos.short_venue
+                        && order.side == crate::model::Side::Buy))
+            {
+                return Err(CoreError::InvariantViolation(format!(
+                    "reduce_only order {} ({} {:?}) does not reduce pair {}",
+                    order.client_order_id, order.venue, order.side, target_pos.pair_id
+                )));
+            }
+        }
         // Invariant: NEVER open a non-reduce order on a pair with an active close intent!
         if !order.reduce_only {
             let existing_closing = position
@@ -927,6 +981,37 @@ impl SingleWriterOms {
             .get(pair_id)
             .cloned()
             .ok_or_else(|| CoreError::NotFound(format!("pair {pair_id}")))?;
+
+        let has_active_orders = self.active_order_ids.iter().any(|cid| {
+            self.orders
+                .get(cid)
+                .is_some_and(|o| o.pair_id == pair_id && o.status.is_active())
+        });
+        if pos.is_confirmed_flat()
+            && !has_active_orders
+            && pos.state != PairState::ReconcileRequired
+        {
+            let intent_key = format!("close:{pair_id}");
+            if pos.close_intent_active || self.persistent_intents.contains_key(&intent_key) {
+                pos.close_intent_active = false;
+                pos.state = PairState::Flat;
+                pos.updated_ms = now_ms;
+                let mut batch = AtomicWriteBatch::default();
+                batch.positions.push(&pos);
+                batch.delete_intent_ids.push(intent_key.as_str());
+                if let Err(e) = self.storage.commit_batch(&batch) {
+                    let lock = ReconcileLockKey::DbWriteFailure {
+                        context: format!("close_intent_clear:{pair_id}"),
+                    };
+                    self.reconcile_locks
+                        .insert(lock.as_storage_key(), format!("db commit failed: {e}"));
+                    return Err(e);
+                }
+                self.positions.insert(pair_id.to_string(), pos);
+                self.persistent_intents.remove(&intent_key);
+            }
+            return Ok(());
+        }
 
         pos.close_intent_active = true;
         pos.close_urgent_ioc |= urgent_ioc;
@@ -1099,6 +1184,7 @@ impl SingleWriterOms {
         // (Place ACK, Cancel ACK, query_order, WS OrderUpdate):
         // Never allow stale, pre-creation, pre-cancel-attempt, or timestamp-regressing reports
         // to close a live order or clobber newer state!
+        let mut effective_report = report.clone();
         if observations.is_none() {
             let stale_reason = if report.ts_ms <= 0 {
                 Some(format!("invalid_report_ts:ts_ms={}", report.ts_ms))
@@ -1121,16 +1207,59 @@ impl SingleWriterOms {
                 None
             };
             if let Some(reason) = stale_reason {
-                let detail = format!(
-                    "venue={} cid={} status={:?} {}",
-                    report.venue, cid, report.status, reason
-                );
-                let _ = self
-                    .storage
-                    .record_risk_event("STALE_ORDER_REPORT_REJECTED", &detail, now_ms);
-                return Ok(None);
+                if report.ts_ms > 0
+                    && report.ts_ms >= ord.created_ms
+                    && report.cum_filled_qty > ord.cum_filled_qty
+                {
+                    // Monotonic cumulative fill evidence (e.g. fill-during-cancel race stamped at T
+                    // arriving after cancel attempt at T+d): book the fill increment while guarding
+                    // against premature terminal status closure or status regression on remaining qty!
+                    if report.cum_filled_qty < ord.qty {
+                        effective_report.status = if ord.status.is_terminal() {
+                            ord.status
+                        } else if report.status == OrderStatus::Filled {
+                            // Keep contradictory Filled (< qty) so apply_report flags StatusQtyContradiction -> Unknown
+                            OrderStatus::Filled
+                        } else if ord.status == OrderStatus::PendingCancel {
+                            OrderStatus::PendingCancel
+                        } else if ord.status == OrderStatus::Unknown {
+                            OrderStatus::Unknown
+                        } else {
+                            OrderStatus::PartiallyFilled
+                        };
+                    } else if report.cum_filled_qty == ord.qty
+                        && ord.status.is_terminal()
+                        && report.status == OrderStatus::Filled
+                    {
+                        effective_report.status = ord.status;
+                    }
+                    let detail = format!(
+                        "venue={} cid={} status={:?}->effective={:?} cum_filled={} {}",
+                        report.venue,
+                        cid,
+                        report.status,
+                        effective_report.status,
+                        report.cum_filled_qty,
+                        reason
+                    );
+                    let _ = self.storage.record_risk_event(
+                        "STALE_ORDER_REPORT_FILL_ACCEPTED",
+                        &detail,
+                        now_ms,
+                    );
+                } else {
+                    let detail = format!(
+                        "venue={} cid={} status={:?} {}",
+                        report.venue, cid, report.status, reason
+                    );
+                    let _ = self
+                        .storage
+                        .record_risk_event("STALE_ORDER_REPORT_REJECTED", &detail, now_ms);
+                    return Ok(None);
+                }
             }
         }
+        let report = &effective_report;
 
         let observed = observations.map(|(trades, id, replace)| {
             ord.trade_observations = trades;
@@ -1144,7 +1273,12 @@ impl SingleWriterOms {
                 .iter()
                 .any(|a| matches!(a, crate::model::OrderUpdateAnomaly::OrderIdMismatch { .. }))
         {
-            ord.last_report_ts_ms = ord.last_report_ts_ms.max(report.ts_ms);
+            let bounded_report_ts = if now_ms > 0 {
+                report.ts_ms.min(now_ms.saturating_add(30_000))
+            } else {
+                report.ts_ms
+            };
+            ord.last_report_ts_ms = ord.last_report_ts_ms.max(bounded_report_ts);
         }
         // Strictly separate quantity accounting from trade-level cost & FIFO lot reconstruction:
         // once individual trade observations cover `cum_filled_qty`, idempotently replace any

@@ -115,8 +115,8 @@ fn offline_example_strategy_runs_two_full_rounds_via_adapter_contract() {
         now_ms,
     )
     .unwrap();
-    engine.register_gateway(Arc::new(risex.clone()));
-    engine.register_gateway(Arc::new(arcus.clone()));
+    engine.register_gateway(Arc::new(risex.clone())).unwrap();
+    engine.register_gateway(Arc::new(arcus.clone())).unwrap();
 
     let pid = "basis:NVDA:risex:arcus";
 

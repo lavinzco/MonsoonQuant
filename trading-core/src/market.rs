@@ -338,14 +338,19 @@ impl MarketState {
     }
 
     /// Symbol disconnect / bad-book invalidation: isolate target symbol, evict its dirty cached
-    /// book & funding (resetting seq watermark so fresh resubscribed snapshots recover cleanly).
+    /// book & funding (resetting seq watermark so fresh resubscribed snapshots recover cleanly),
+    /// while preserving any active anomaly quarantine (resetting confirmation counters to 0) so
+    /// a flapping feed can NEVER exit quarantine without fresh mark-price confirmation!
     #[inline]
     pub fn on_symbol_disconnect(&mut self, venue: Venue, symbol: &str) {
         let vi = venue.idx();
         self.disconnected_symbols[vi].insert(symbol.to_string());
         self.books[vi].remove(symbol);
         self.fundings[vi].remove(symbol);
-        self.quarantined[vi].remove(symbol);
+        if let Some(qrec) = self.quarantined[vi].get_mut(symbol) {
+            qrec.healthy_ticks = 0;
+            qrec.awaiting_mark_ticks = 0;
+        }
     }
 
     #[inline]
@@ -409,8 +414,14 @@ impl MarketState {
     /// Returns `None` if disconnected, stale, or quarantined (NEVER fabricates a price!).
     #[inline]
     pub fn valuation_price(&self, venue: Venue, symbol: &str, now_ms: i64) -> Option<Price> {
+        self.valuation_sample(venue, symbol, now_ms).map(|(_, px)| px)
+    }
+
+    pub(crate) fn valuation_sample(
+        &self, venue: Venue, symbol: &str, now_ms: i64,
+    ) -> Option<(i64, Price)> {
         if let Ok(book) = self.check_book_usable(venue, symbol, now_ms) {
-            return book.mid();
+            return book.mid().map(|px| (book.recv_ms, px));
         }
         if !self.is_symbol_disconnected(venue, symbol) && !self.is_quarantined(venue, symbol) {
             if let Some(f) = self.fundings[venue.idx()].get(symbol) {
@@ -418,7 +429,7 @@ impl MarketState {
                     && f.recv_ms <= now_ms
                     && now_ms.saturating_sub(f.recv_ms) <= self.cfg.stale_funding_ms
                 {
-                    return Some(f.mark_px);
+                    return Some((f.recv_ms, f.mark_px));
                 }
             }
         }

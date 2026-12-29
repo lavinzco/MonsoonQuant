@@ -390,13 +390,21 @@ impl FeeStatus {
             }
             // Reported(old) receiving Reported(new)
             (FeeStatus::Reported(old), FeeStatus::Reported(new)) => {
-                if new == old {
+                if old.is_zero() && new.is_zero() {
+                    (FeeStatus::ConfirmedZero, Usd::ZERO, false)
+                } else if old.is_zero() {
+                    (FeeStatus::Reported(new), new, true)
+                } else if new.is_zero() {
+                    // Regression back to zero from non-zero cumulative fee or rebate
+                    (FeeStatus::Reported(old), Usd::ZERO, true)
+                } else if new == old {
                     (FeeStatus::Reported(old), Usd::ZERO, false)
-                } else if new > old {
-                    // Monotonic cumulative fee increase across partial fills
+                } else if (old.is_positive() && new > old) || (old.is_negative() && new < old) {
+                    // Monotonic movement away from zero in the same sign:
+                    // positive cumulative fee growth OR negative cumulative maker rebate growth!
                     (FeeStatus::Reported(new), new - old, false)
                 } else {
-                    // Fee regression (new < old): keep high-water mark, book 0 delta, flag conflict!
+                    // Move back toward zero or sign flip: keep prior cumulative value, book 0 delta, flag conflict!
                     (FeeStatus::Reported(old), Usd::ZERO, true)
                 }
             }
@@ -1753,6 +1761,11 @@ pub trait VenueGateway: Send + Sync {
     /// Optional authoritative account identity / fingerprint configured for this gateway.
     fn account_id(&self) -> Option<String> {
         None
+    }
+
+    /// Idempotent wire terms, before OMS persistence and write fencing.
+    fn submission_terms(&self, req: &PlaceOrderRequest) -> Result<(crate::fixed::Price, Qty), GatewayError> {
+        Ok((req.price, req.qty))
     }
 
     fn place_order(&self, req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError>;

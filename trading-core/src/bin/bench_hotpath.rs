@@ -366,12 +366,14 @@ fn main() {
             Venue::Bulk,
             Bps::ZERO,
             Bps::from_tenths(35),
-        )));
+        )))
+        .unwrap();
         ems.register_gateway(Arc::new(SimExchange::new(
             Venue::Lighter,
             Bps::ZERO,
             Bps::ZERO,
-        )));
+        )))
+        .unwrap();
         results.push(measure_batched(
             "4_ems_populated_routing_check",
             1_000,
@@ -527,8 +529,8 @@ fn main() {
             now_ms,
         )
         .unwrap();
-        engine.register_gateway(Arc::new(bulk));
-        engine.register_gateway(Arc::new(lighter));
+        engine.register_gateway(Arc::new(bulk)).unwrap();
+        engine.register_gateway(Arc::new(lighter)).unwrap();
         engine.market = mkt;
         engine.market.cfg.stale_book_ms = i64::MAX / 4;
         engine.market.cfg.stale_funding_ms = i64::MAX / 4;
@@ -589,7 +591,7 @@ fn main() {
             Price::from_f64_lossy(100.01).unwrap(),
             Qty::from_int(100).unwrap(),
         );
-        ems.register_gateway(Arc::new(ex));
+        ems.register_gateway(Arc::new(ex)).unwrap();
     }
     results.push(measure_batched(
         "9_file_wal_sim_roundtrip",
