@@ -139,7 +139,7 @@ fn live_child_lock_refuses_clearing_and_omitted_venue_blocks_forward_and_reverse
     bulk.set_time(T);
     let hidden = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
     hidden.set_position("SOL", SignedQty::from_f64_lossy(-1.0).unwrap());
-    e.register_gateway(Arc::new(hidden));
+    e.register_gateway(Arc::new(hidden)).unwrap();
     let s = vec![bulk.query_account_snapshot().unwrap()];
 
     let omit_input = CutoverPreflightInput {

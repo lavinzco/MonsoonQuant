@@ -297,8 +297,8 @@ fn stale_and_suspended() {
         T + 500,
     )
     .unwrap();
-    matched_core.register_gateway(Arc::new(sim_bulk.clone()));
-    matched_core.register_gateway(Arc::new(sim_lighter.clone()));
+    matched_core.register_gateway(Arc::new(sim_bulk.clone())).unwrap();
+    matched_core.register_gateway(Arc::new(sim_lighter.clone())).unwrap();
     let mut mismatch = preflight_empty.clone();
     mismatch.live_snapshots[0].account_id = Some("wrong".into());
     assert!(!coord

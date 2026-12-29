@@ -397,6 +397,37 @@ impl Ems {
             );
             return Err(CoreError::Gateway(GatewayError::BusinessError(reason)));
         }
+        if !qty.is_positive() {
+            return Err(CoreError::InvariantViolation(
+                "protective reduce qty must be positive".into(),
+            ));
+        }
+        let Some(pos) = oms.position(pair_id).cloned() else {
+            return Err(CoreError::NotFound(format!("pair {pair_id}")));
+        };
+        if pos.symbol != symbol {
+            return Err(CoreError::InvariantViolation(format!(
+                "protective reduce symbol '{symbol}' does not match pair {pair_id} symbol '{}'",
+                pos.symbol
+            )));
+        }
+        let leg_qty = if venue == pos.long_venue && side == Side::Sell && pos.long_qty.is_positive()
+        {
+            pos.long_qty
+        } else if venue == pos.short_venue && side == Side::Buy && pos.short_qty.is_positive() {
+            pos.short_qty
+        } else {
+            return Err(CoreError::InvariantViolation(format!(
+                "protective reduce {venue} {side:?} does not reduce an open leg of pair {pair_id}"
+            )));
+        };
+        let inflight_pair = oms.inflight_reduce_qty(pair_id, venue, side);
+        let max_reducible = leg_qty.saturating_sub(inflight_pair);
+        if qty > max_reducible {
+            return Err(CoreError::InvariantViolation(format!(
+                "protective reduce qty {qty} exceeds pair {pair_id} reducible leg qty {max_reducible} (leg_qty={leg_qty} inflight={inflight_pair})"
+            )));
+        }
         let cap = self.cfg.venue_capabilities.get(venue);
         if order_type == OrderType::Alo && !cap.allow_passive_reduce_maker {
             return Err(CoreError::InvariantViolation(format!(
@@ -418,7 +449,7 @@ impl Ems {
         }
 
         let cid = oms.next_client_order_id("protred", now_ms);
-        let req = PlaceOrderRequest {
+        let mut req = PlaceOrderRequest {
             client_order_id: cid.clone(),
             venue,
             symbol: symbol.to_string(),
@@ -430,6 +461,7 @@ impl Ems {
             reduce_only: true,
         };
 
+        (req.price, req.qty) = gw.submission_terms(&req)?;
         let ctx_owned = ctx
             .cloned()
             .or_else(|| self.protective_reduce_contexts.get(&venue).cloned());
@@ -468,8 +500,8 @@ impl Ems {
             order_type,
             role,
             true,
-            limit_px,
-            qty,
+            req.price,
+            req.qty,
             now_ms,
         )?;
         oms.register_presubmit_order(None, ord, now_ms)?;
@@ -593,10 +625,15 @@ impl Ems {
         self.cfg.venue_capabilities = risk.cfg.venue_capabilities;
     }
 
-    pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) {
-        if gw.is_simulated() {
-            self.gateways.insert(gw.venue(), gw);
+    pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) -> Result<(), CoreError> {
+        if !gw.is_simulated() {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing non-simulated gateway registration for venue {}",
+                gw.venue()
+            )));
         }
+        self.gateways.insert(gw.venue(), gw);
+        Ok(())
     }
 
     fn executable(&self, p: &PairPosition, m: &MarketState, t: i64) -> bool {
@@ -709,6 +746,18 @@ impl Ems {
         let base = calc.min(self.cfg.cancel_backoff_max_ms);
         match hint_ms {
             Some(h) if h > base => h.min(self.cfg.cancel_backoff_max_ms),
+            _ => base,
+        }
+    }
+
+    #[inline]
+    fn compute_place_backoff_ms(&self, attempts: u32, hint_ms: Option<i64>) -> i64 {
+        const MAX_PLACE_RATE_LIMIT_BACKOFF_MS: i64 = 3_600_000;
+        let exp = 1i64.checked_shl(attempts.min(10)).unwrap_or(1024);
+        let calc = self.cfg.cancel_backoff_base_ms.saturating_mul(exp);
+        let base = calc.min(self.cfg.cancel_backoff_max_ms);
+        match hint_ms {
+            Some(h) if h > base => h.min(MAX_PLACE_RATE_LIMIT_BACKOFF_MS),
             _ => base,
         }
     }
@@ -1097,7 +1146,7 @@ impl Ems {
             return Ok(());
         }
         let pair_id_for_backoff = order.pair_id.clone();
-        let req = PlaceOrderRequest {
+        let mut req = PlaceOrderRequest {
             client_order_id: order.client_order_id.clone(),
             venue: order.venue,
             symbol: order.symbol.clone(),
@@ -1109,6 +1158,10 @@ impl Ems {
             reduce_only: order.reduce_only,
         };
 
+        (req.price, req.qty) = gw.submission_terms(&req)?;
+        let mut order = order;
+        order.price = req.price;
+        order.qty = req.qty;
         // 1. Pre-submit atomic WAL persist BEFORE touching network/gateway!
         oms.register_presubmit_order(new_position, order, now_ms)?;
 
@@ -1207,7 +1260,7 @@ impl Ems {
                 retry_after_ms,
                 message,
             }) => {
-                let wait = self.compute_backoff_ms(1, retry_after_ms);
+                let wait = self.compute_place_backoff_ms(1, retry_after_ms);
                 self.venue_place_backoff_until_ms
                     .insert(req.venue, now_ms.saturating_add(wait));
                 let report = OrderReport {
@@ -2717,8 +2770,8 @@ mod tests {
         }
 
         let mut ems = Ems::new(EmsConfig::default());
-        ems.register_gateway(Arc::new(bulk.clone()));
-        ems.register_gateway(Arc::new(lighter.clone()));
+        ems.register_gateway(Arc::new(bulk.clone())).unwrap();
+        ems.register_gateway(Arc::new(lighter.clone())).unwrap();
 
         let mut oms = SingleWriterOms::recover(Storage::open_in_memory().unwrap(), now_ms).unwrap();
         let mkt = setup_market(now_ms);
@@ -2783,8 +2836,8 @@ mod tests {
         }
 
         let mut ems = Ems::new(EmsConfig::default());
-        ems.register_gateway(Arc::new(bulk.clone()));
-        ems.register_gateway(Arc::new(lighter.clone()));
+        ems.register_gateway(Arc::new(bulk.clone())).unwrap();
+        ems.register_gateway(Arc::new(lighter.clone())).unwrap();
 
         let mut oms = SingleWriterOms::recover(Storage::open_in_memory().unwrap(), now_ms).unwrap();
         let mut mkt = setup_market(now_ms);
@@ -2883,8 +2936,8 @@ mod tests {
         bulk.with_faults(|f| f.push_place(PlaceFault::TimeoutLanded));
 
         let mut ems = Ems::new(EmsConfig::default());
-        ems.register_gateway(Arc::new(bulk.clone()));
-        ems.register_gateway(Arc::new(lighter.clone()));
+        ems.register_gateway(Arc::new(bulk.clone())).unwrap();
+        ems.register_gateway(Arc::new(lighter.clone())).unwrap();
 
         let mut oms = SingleWriterOms::recover(Storage::open_in_memory().unwrap(), now_ms).unwrap();
         let mkt = setup_market(now_ms);

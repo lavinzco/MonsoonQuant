@@ -82,6 +82,23 @@ impl EngineConfig {
                     .into(),
             ));
         }
+        if !(0..=10_000).contains(&self.risk.l1_min_free_margin_bps)
+            || !(0..=10_000).contains(&self.risk.l2_equity_ratio_bps)
+            || !(0..=10_000).contains(&self.risk.l3_equity_ratio_bps)
+        {
+            return Err(CoreError::InvariantViolation(format!(
+                "EngineConfig margin ratios must be within [0, 10000] bps (got l1={}, l2={}, l3={})",
+                self.risk.l1_min_free_margin_bps,
+                self.risk.l2_equity_ratio_bps,
+                self.risk.l3_equity_ratio_bps
+            )));
+        }
+        if self.risk.l3_equity_ratio_bps > self.risk.l2_equity_ratio_bps {
+            return Err(CoreError::InvariantViolation(format!(
+                "EngineConfig l3_equity_ratio_bps ({}) must be <= l2_equity_ratio_bps ({})",
+                self.risk.l3_equity_ratio_bps, self.risk.l2_equity_ratio_bps
+            )));
+        }
         self.risk
             .venue_capabilities
             .validate_for_venues(&self.configured_venues)?;
@@ -90,6 +107,120 @@ impl EngineConfig {
 
     /// Fallible, strictly validated parser for `config/arb5_funding.toml`.
     pub fn try_from_arb5_toml_str(toml_text: &str) -> Result<Self, CoreError> {
+        fn parse_bool(sec: &str, key: &str, val: &str) -> Result<bool, CoreError> {
+            match val {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                other => Err(CoreError::InvariantViolation(format!(
+                    "invalid boolean for [{sec}].{key}: '{other}'"
+                ))),
+            }
+        }
+        fn parse_pos_i64(sec: &str, key: &str, val: &str) -> Result<i64, CoreError> {
+            let n = val.parse::<i64>().map_err(|_| {
+                CoreError::InvariantViolation(format!(
+                    "invalid integer for [{sec}].{key}: '{val}'"
+                ))
+            })?;
+            if n <= 0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be > 0, got {n}"
+                )));
+            }
+            Ok(n)
+        }
+        fn parse_non_neg_i64(sec: &str, key: &str, val: &str) -> Result<i64, CoreError> {
+            let n = val.parse::<i64>().map_err(|_| {
+                CoreError::InvariantViolation(format!(
+                    "invalid integer for [{sec}].{key}: '{val}'"
+                ))
+            })?;
+            if n < 0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be >= 0, got {n}"
+                )));
+            }
+            Ok(n)
+        }
+        fn parse_pos_usize(sec: &str, key: &str, val: &str) -> Result<usize, CoreError> {
+            let n = val.parse::<usize>().map_err(|_| {
+                CoreError::InvariantViolation(format!(
+                    "invalid positive integer for [{sec}].{key}: '{val}'"
+                ))
+            })?;
+            if n == 0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be > 0, got 0"
+                )));
+            }
+            Ok(n)
+        }
+        fn parse_finite_f64(sec: &str, key: &str, val: &str) -> Result<f64, CoreError> {
+            let f = val.parse::<f64>().map_err(|_| {
+                CoreError::InvariantViolation(format!(
+                    "invalid number for [{sec}].{key}: '{val}'"
+                ))
+            })?;
+            if !f.is_finite() {
+                return Err(CoreError::InvariantViolation(format!(
+                    "non-finite number for [{sec}].{key}: '{val}'"
+                )));
+            }
+            Ok(f)
+        }
+        fn parse_pos_usd(sec: &str, key: &str, val: &str) -> Result<Usd, CoreError> {
+            let f = parse_finite_f64(sec, key, val)?;
+            if f <= 0.0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be > 0, got {f}"
+                )));
+            }
+            Usd::from_f64_lossy(f)
+                .filter(|u| u.is_positive())
+                .ok_or_else(|| {
+                    CoreError::InvariantViolation(format!(
+                        "out-of-range USD value for [{sec}].{key}: '{val}'"
+                    ))
+                })
+        }
+        fn parse_non_neg_bps(sec: &str, key: &str, val: &str) -> Result<crate::fixed::Bps, CoreError> {
+            let f = parse_finite_f64(sec, key, val)?;
+            if f < 0.0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be >= 0, got {f}"
+                )));
+            }
+            crate::fixed::Bps::from_f64_lossy(f).ok_or_else(|| {
+                CoreError::InvariantViolation(format!(
+                    "out-of-range bps value for [{sec}].{key}: '{val}'"
+                ))
+            })
+        }
+        fn parse_pos_bps(sec: &str, key: &str, val: &str) -> Result<crate::fixed::Bps, CoreError> {
+            let f = parse_finite_f64(sec, key, val)?;
+            if f <= 0.0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be > 0, got {f}"
+                )));
+            }
+            crate::fixed::Bps::from_f64_lossy(f)
+                .filter(|b| b.raw() > 0)
+                .ok_or_else(|| {
+                    CoreError::InvariantViolation(format!(
+                        "out-of-range bps value for [{sec}].{key}: '{val}'"
+                    ))
+                })
+        }
+        fn parse_unit_ratio_bps(sec: &str, key: &str, val: &str) -> Result<i64, CoreError> {
+            let f = parse_finite_f64(sec, key, val)?;
+            if !(0.0..=1.0).contains(&f) {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} ratio must be in [0.0, 1.0], got {f}"
+                )));
+            }
+            Ok((f * 10_000.0).round() as i64)
+        }
+
         let mut cfg = Self::production_aligned();
         let mut section = String::new();
         let mut enabled = [false; 6];
@@ -126,120 +257,69 @@ impl EngineConfig {
             match section.as_str() {
                 "transport" => match key {
                     "stale_book_ms" => {
-                        if let Ok(ms) = val.parse::<i64>() {
-                            cfg.market.stale_book_ms = ms;
-                        }
+                        cfg.market.stale_book_ms = parse_pos_i64("transport", key, val)?;
                     }
                     "stale_funding_ms" => {
-                        if let Ok(ms) = val.parse::<i64>() {
-                            cfg.market.stale_funding_ms = ms;
-                        }
+                        cfg.market.stale_funding_ms = parse_pos_i64("transport", key, val)?;
                     }
                     _ => {}
                 },
                 "strategy" => match key {
                     "maker_quote_timeout_ms" => {
-                        if let Ok(ms) = val.parse::<i64>() {
-                            cfg.ems.maker_quote_timeout_ms = ms;
-                        }
+                        cfg.ems.maker_quote_timeout_ms = parse_pos_i64("strategy", key, val)?;
                     }
                     "taker_max_slippage_bps" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(b) = crate::fixed::Bps::from_f64_lossy(f) {
-                                cfg.ems.taker_max_slippage_bps = b;
-                            }
-                        }
+                        cfg.ems.taker_max_slippage_bps = parse_non_neg_bps("strategy", key, val)?;
                     }
                     "unhedged_timeout_ms" => {
-                        if let Ok(ms) = val.parse::<i64>() {
-                            cfg.ems.unhedged_timeout_ms = ms;
-                        }
+                        cfg.ems.unhedged_timeout_ms = parse_pos_i64("strategy", key, val)?;
                     }
                     "maker_exit_enabled" => {
-                        cfg.ems.maker_exit_enabled = val == "true";
+                        cfg.ems.maker_exit_enabled = parse_bool("strategy", key, val)?;
                     }
                     "eval_interval_ms" => {
-                        if let Ok(ms) = val.parse::<i64>() {
-                            cfg.order_poll_interval_ms = ms.max(0);
-                        }
+                        cfg.order_poll_interval_ms = parse_non_neg_i64("strategy", key, val)?;
                     }
                     _ => {}
                 },
                 "risk" => match key {
                     "max_pair_notional_usd" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(u) = Usd::from_f64_lossy(f) {
-                                cfg.risk.max_pair_notional = u;
-                            }
-                        }
+                        cfg.risk.max_pair_notional = parse_pos_usd("risk", key, val)?;
                     }
                     "max_venue_notional_usd" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(u) = Usd::from_f64_lossy(f) {
-                                cfg.risk.max_venue_notional = u;
-                            }
-                        }
+                        cfg.risk.max_venue_notional = parse_pos_usd("risk", key, val)?;
                     }
                     "max_gross_notional_usd" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(u) = Usd::from_f64_lossy(f) {
-                                cfg.risk.max_gross_notional = u;
-                            }
-                        }
+                        cfg.risk.max_gross_notional = parse_pos_usd("risk", key, val)?;
                     }
                     "max_concurrent_pairs" => {
-                        if let Ok(n) = val.parse::<usize>() {
-                            cfg.risk.max_concurrent_pairs = n;
-                        }
+                        cfg.risk.max_concurrent_pairs = parse_pos_usize("risk", key, val)?;
                     }
                     "max_unhedged_usd" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(u) = Usd::from_f64_lossy(f) {
-                                cfg.risk.max_unhedged_usd = u;
-                                cfg.ems.max_unhedged_usd = u;
-                            }
-                        }
+                        let u = parse_pos_usd("risk", key, val)?;
+                        cfg.risk.max_unhedged_usd = u;
+                        cfg.ems.max_unhedged_usd = u;
                     }
                     "hourly_stop_loss_usd" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(u) = Usd::from_f64_lossy(f) {
-                                cfg.risk.hourly_stop_loss_usd = u;
-                            }
-                        }
+                        cfg.risk.hourly_stop_loss_usd = parse_pos_usd("risk", key, val)?;
                     }
                     "daily_stop_loss_usd" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(u) = Usd::from_f64_lossy(f) {
-                                cfg.risk.daily_stop_loss_usd = u;
-                            }
-                        }
+                        cfg.risk.daily_stop_loss_usd = parse_pos_usd("risk", key, val)?;
                     }
                     "max_basis_jump_bps" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(b) = crate::fixed::Bps::from_f64_lossy(f) {
-                                cfg.market.max_tick_jump_bps = b;
-                            }
-                        }
+                        cfg.market.max_tick_jump_bps = parse_pos_bps("risk", key, val)?;
                     }
                     "l1_min_free_margin_ratio" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            cfg.risk.l1_min_free_margin_bps = (f * 10_000.0).round() as i64;
-                        }
+                        cfg.risk.l1_min_free_margin_bps = parse_unit_ratio_bps("risk", key, val)?;
                     }
                     "l2_equity_ratio" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            cfg.risk.l2_equity_ratio_bps = (f * 10_000.0).round() as i64;
-                        }
+                        cfg.risk.l2_equity_ratio_bps = parse_unit_ratio_bps("risk", key, val)?;
                     }
                     "l3_equity_ratio" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            cfg.risk.l3_equity_ratio_bps = (f * 10_000.0).round() as i64;
-                        }
+                        cfg.risk.l3_equity_ratio_bps = parse_unit_ratio_bps("risk", key, val)?;
                     }
                     "margin_poll_interval_ms" => {
-                        if let Ok(ms) = val.parse::<i64>() {
-                            cfg.snapshot_reconcile_interval_ms = ms.max(0);
-                        }
+                        cfg.snapshot_reconcile_interval_ms = parse_non_neg_i64("risk", key, val)?;
                     }
                     _ => {}
                 },
@@ -351,9 +431,15 @@ impl TradingEngine {
         let startup_reconcile_barrier = !loaded.positions.is_empty()
             || !loaded.orders.is_empty()
             || !loaded.reconcile_locks.is_empty();
+        let has_recovered_stop_loss = loaded.stop_loss.is_some();
+        let has_persisted_positions = !loaded.positions.is_empty();
         let ledger = Ledger::rebuild_from_storage(&loaded);
-        let risk = RiskManager::new(cfg.risk.clone(), loaded.stop_loss);
+        let mut risk = RiskManager::new(cfg.risk.clone(), loaded.stop_loss);
         let mut oms = SingleWriterOms::recover(storage, now_ms)?;
+        if !has_recovered_stop_loss && !has_persisted_positions {
+            risk.seed_initial_session_baseline(ledger.realized_net_pnl(), now_ms);
+            oms.persist_stop_loss(risk.stop_loss_state())?;
+        }
         // Deterministically heal any split-transaction funding crash from authoritative Ledger!
         oms.reconcile_funding_from_ledger(&ledger, now_ms)?;
         let market = MarketState::new(cfg.market);
@@ -387,14 +473,48 @@ impl TradingEngine {
         })
     }
 
-    pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) {
-        if check_execution_env_gate(&self.strategy.metadata(), self.execution_env).is_ok()
-            && gw.is_simulated()
+    pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) -> Result<(), CoreError> {
+        if let Err(reason) = check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
         {
-            let v = gw.venue();
-            self.venue_reconciled[v.idx()] = false;
-            self.ems.register_gateway(gw);
+            let _ = self.oms.storage_mut().record_risk_event(
+                "GATEWAY_REGISTRATION_REJECTED",
+                &format!("venue={} env_gate_failed: {reason}", gw.venue()),
+                self.clock_ms,
+            );
+            return Err(CoreError::InvariantViolation(reason));
         }
+        if !gw.is_simulated() {
+            let msg = format!(
+                "refusing non-simulated gateway registration for venue {}",
+                gw.venue()
+            );
+            let _ = self.oms.storage_mut().record_risk_event(
+                "GATEWAY_REGISTRATION_REJECTED",
+                &msg,
+                self.clock_ms,
+            );
+            return Err(CoreError::InvariantViolation(msg));
+        }
+        let v = gw.venue();
+        self.venue_reconciled[v.idx()] = false;
+        self.ems.register_gateway(gw)
+    }
+
+    #[inline]
+    fn referenced_exposure_venues(&self) -> [bool; 6] {
+        let mut req = [false; 6];
+        for pos in self.oms.positions().values() {
+            if !pos.is_confirmed_flat() || pos.state != crate::oms::PairState::Flat {
+                req[pos.long_venue.idx()] = true;
+                req[pos.short_venue.idx()] = true;
+            }
+        }
+        for cid in self.oms.active_order_ids() {
+            if let Some(ord) = self.oms.order(cid) {
+                req[ord.venue.idx()] = true;
+            }
+        }
+        req
     }
 
     #[inline]
@@ -409,12 +529,19 @@ impl TradingEngine {
 
     #[inline]
     pub fn has_reconcile_barrier(&self) -> bool {
+        let ref_venues = self.referenced_exposure_venues();
         self.startup_reconcile_barrier
             || self
                 .ems
                 .gateways()
                 .keys()
                 .any(|&v| !self.venue_reconciled[v.idx()] || self.venue_reconnect_barrier[v.idx()])
+            || Venue::ALL.iter().copied().any(|v| {
+                ref_venues[v.idx()]
+                    && (self.ems.gateway(v).is_none()
+                        || !self.venue_reconciled[v.idx()]
+                        || self.venue_reconnect_barrier[v.idx()])
+            })
     }
 
     pub fn strategy_metadata(&self) -> crate::strategies::StrategyMetadata {
@@ -431,6 +558,47 @@ impl TradingEngine {
     /// Clear any injected protective-reduce context for `venue` (fail-closed default).
     pub fn clear_protective_reduce_context(&mut self, venue: Venue) {
         self.ems.clear_protective_reduce_context(venue);
+    }
+
+    /// Record an explicit collateral deposit (`delta_usd > 0`) or withdrawal / rebalance
+    /// (`delta_usd < 0`) on `venue`, persisting the adjusted margin baseline atomically.
+    pub fn record_venue_collateral_transfer(
+        &mut self,
+        venue: Venue,
+        delta_usd: Usd,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        self.risk
+            .record_venue_collateral_transfer(venue, delta_usd, now_ms);
+        self.ems.sync_risk(&self.risk);
+        let _ = self.oms.storage_mut().record_risk_event(
+            "VENUE_COLLATERAL_TRANSFER",
+            &format!("venue={venue} delta_usd={delta_usd}"),
+            now_ms,
+        );
+        self.oms.persist_stop_loss(self.risk.stop_loss_state())
+    }
+
+    /// Explicitly rebaseline a venue's margin guard high-water mark (persisted immediately).
+    pub fn rebaseline_venue_margin(
+        &mut self,
+        venue: Venue,
+        new_baseline: Usd,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        self.risk
+            .rebaseline_venue_margin(venue, new_baseline, now_ms)?;
+        self.ems.sync_risk(&self.risk);
+        let _ = self.oms.storage_mut().record_risk_event(
+            "VENUE_MARGIN_REBASELINED",
+            &format!("venue={venue} new_baseline={new_baseline}"),
+            now_ms,
+        );
+        self.oms.persist_stop_loss(self.risk.stop_loss_state())
     }
 
     /// Execute an explicit protective reduction order end-to-end through
@@ -823,22 +991,33 @@ impl TradingEngine {
         Ok(())
     }
 
-    /// Single-writer deterministic event ingestion.
+    /// Supply the local receive time for asynchronous private events. Exchange
+    /// timestamps describe evidence and must never age unrelated market data.
+    pub fn on_event_at(&mut self, event: CoreEvent, recv_ms: i64) -> Result<(), CoreError> {
+        self.clock_ms = self.clock_ms.max(recv_ms);
+        self.on_event(event)
+    }
+
+    /// Single-writer deterministic event ingestion at the current logical time.
     pub fn on_event(&mut self, event: CoreEvent) -> Result<(), CoreError> {
         self.ems.defer_hedges = true;
-        let observed = match &event {
-            CoreEvent::Book(x) => x.recv_ms,
-            CoreEvent::Funding(x) => x.recv_ms,
+        // Only advance `clock_ms` from local receive / tick timestamps; NEVER advance `clock_ms`
+        // from exchange-supplied timestamps (`OrderUpdate`, `FundingSettlement`, `TradeFill`).
+        let local_observed = match &event {
+            CoreEvent::Book(x) => Some(x.recv_ms),
+            CoreEvent::Funding(x) => Some(x.recv_ms),
             CoreEvent::VenueFeedReconnected { ts_ms, .. }
             | CoreEvent::SymbolFeedDisconnected { ts_ms, .. }
             | CoreEvent::VenueFeedDisconnected { ts_ms, .. }
-            | CoreEvent::CancelReceipt { ts_ms, .. } => *ts_ms,
-            CoreEvent::OrderUpdate(x) => x.ts_ms,
-            CoreEvent::FundingSettlement(x) => x.settle_ts_ms,
-            CoreEvent::TradeFill(x) => x.settle_ts_ms.max(x.backfill_ts_ms),
-            CoreEvent::TimerTick { now_ms } => *now_ms,
+            | CoreEvent::CancelReceipt { ts_ms, .. } => Some(*ts_ms),
+            CoreEvent::TimerTick { now_ms } => Some(*now_ms),
+            CoreEvent::OrderUpdate(_)
+            | CoreEvent::FundingSettlement(_)
+            | CoreEvent::TradeFill(_) => None,
         };
-        self.clock_ms = self.clock_ms.max(observed);
+        if let Some(observed) = local_observed {
+            self.clock_ms = self.clock_ms.max(observed);
+        }
         let result = self.handle_event(event);
         self.ems.defer_hedges = false;
         result
@@ -1267,14 +1446,27 @@ impl TradingEngine {
                         urgent_ioc,
                         reason,
                     } => {
-                        self.ems.execute_close_pair(
+                        match self.ems.execute_close_pair(
                             &mut self.oms,
                             &self.market,
                             &pair_id,
                             urgent_ioc,
                             reason,
                             now_ms,
-                        )?;
+                        ) {
+                            Ok(()) => {}
+                            Err(
+                                CoreError::NotFound(msg) | CoreError::InvariantViolation(msg),
+                            ) => {
+                                let _ = self.oms.storage_mut().record_risk_event(
+                                    "STRATEGY_INTENT_REJECTED",
+                                    &format!("ClosePair pair_id={pair_id}: {msg}"),
+                                    now_ms,
+                                );
+                                continue;
+                            }
+                            Err(other) => return Err(other),
+                        }
                     }
                     StrategyIntent::ReduceLeg {
                         pair_id,
@@ -1285,7 +1477,7 @@ impl TradingEngine {
                         urgent_ioc,
                         ..
                     } => {
-                        self.ems.execute_reduce_leg(
+                        match self.ems.execute_reduce_leg(
                             &mut self.oms,
                             &self.market,
                             &pair_id,
@@ -1295,21 +1487,47 @@ impl TradingEngine {
                             qty,
                             urgent_ioc,
                             now_ms,
-                        )?;
+                        ) {
+                            Ok(()) => {}
+                            Err(
+                                CoreError::NotFound(msg) | CoreError::InvariantViolation(msg),
+                            ) => {
+                                let _ = self.oms.storage_mut().record_risk_event(
+                                    "STRATEGY_INTENT_REJECTED",
+                                    &format!("ReduceLeg pair_id={pair_id}: {msg}"),
+                                    now_ms,
+                                );
+                                continue;
+                            }
+                            Err(other) => return Err(other),
+                        }
                     }
                     StrategyIntent::CancelOrder {
                         client_order_id,
                         reason,
                         ..
                     } => {
-                        let _ = self.ems.request_cancel(
+                        match self.ems.request_cancel(
                             &mut self.oms,
                             &self.market,
                             &client_order_id,
                             &reason,
                             self.risk.is_halted(),
                             now_ms,
-                        )?;
+                        ) {
+                            Ok(_) => {}
+                            Err(
+                                CoreError::NotFound(msg) | CoreError::InvariantViolation(msg),
+                            ) => {
+                                let _ = self.oms.storage_mut().record_risk_event(
+                                    "STRATEGY_INTENT_REJECTED",
+                                    &format!("CancelOrder cid={client_order_id}: {msg}"),
+                                    now_ms,
+                                );
+                                continue;
+                            }
+                            Err(other) => return Err(other),
+                        }
                     }
                 },
             }
@@ -1361,6 +1579,18 @@ impl TradingEngine {
                 }
             }
         }
+        let ref_venues = self.referenced_exposure_venues();
+        for v in Venue::ALL {
+            if ref_venues[v.idx()] && self.ems.gateway(v).is_none() {
+                self.venue_reconciled[v.idx()] = false;
+                all_clean = false;
+                let _ = self.oms.storage_mut().record_risk_event(
+                    "STARTUP_RECONCILE_MISSING_GATEWAY",
+                    &format!("venue {v} holds persisted position/active order without registered gateway"),
+                    now_ms,
+                );
+            }
+        }
         if all_clean && !self.oms.has_hard_reconcile_locks() {
             self.startup_reconcile_barrier = false;
         }
@@ -1375,6 +1605,9 @@ impl TradingEngine {
     ) -> Result<Option<FillPageIngestOutcome>, CoreError> {
         self.clock_ms = self.clock_ms.max(now_ms);
         let now_ms = self.clock_ms;
+        if self.ems.gateway(venue).is_none() {
+            return Ok(None);
+        }
         let nested = self.ems.defer_hedges;
         self.ems.defer_hedges = true;
         self.incomplete_history[venue.idx()] = true;

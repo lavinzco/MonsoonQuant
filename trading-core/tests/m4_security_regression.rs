@@ -284,8 +284,8 @@ fn m4_p0_1_cancel_outcome_classification_backoff_fresh_live_recancel_and_fill_du
             1,
             c.fence(),
         ));
-        e.register_gateway(g.clone());
-        e.register_gateway(Arc::new(b.clone()));
+        e.register_gateway(g.clone()).unwrap();
+        e.register_gateway(Arc::new(b.clone())).unwrap();
         seed_books_and_funding(&mut e, &a, &b, T);
 
         e.on_tick(T).unwrap();
@@ -634,8 +634,8 @@ fn m4_p0_2_uncertain_timeout_write_persists_across_restart_blocks_cutover_and_ro
         T + 504,
     )
     .unwrap();
-    matched_core.register_gateway(Arc::new(sim_bulk.clone()));
-    matched_core.register_gateway(Arc::new(sim_lighter.clone()));
+    matched_core.register_gateway(Arc::new(sim_bulk.clone())).unwrap();
+    matched_core.register_gateway(Arc::new(sim_lighter.clone())).unwrap();
 
     let stale_preflight = CutoverPreflightInput {
         legacy_drain: LegacyDrainStatus {

@@ -517,11 +517,11 @@ impl ShadowRunner {
     pub fn register_readonly_gateway<G: VenueGateway + 'static>(
         &mut self,
         gw: Arc<ReadOnlyShadowGateway<G>>,
-    ) {
+    ) -> Result<(), CoreError> {
         let venue = gw.venue();
-        self.shadow_gateways
-            .insert(venue, gw.clone() as Arc<dyn ShadowWriteCounter>);
-        self.engine.register_gateway(gw);
+        self.engine.register_gateway(gw.clone())?;
+        self.shadow_gateways.insert(venue, gw);
+        Ok(())
     }
 
     /// Total write calls attempted across ALL registered shadow gateways (invariant: MUST == 0).
@@ -2419,14 +2419,17 @@ pub fn inspect_legacy_arb5_sqlite_readonly(
             execution_fills_count += 1;
             bump_ts(ts_ms);
             let fee_status = match status_s.trim().to_ascii_lowercase().as_str() {
-                "reported" => {
-                    execution_fills_fee_reported_count += 1;
-                    let u = fee_opt
-                        .and_then(|f| Usd::from_f64_lossy(f.abs()))
-                        .unwrap_or(Usd::ZERO);
-                    execution_fills_fee_sum_raw += u.raw();
-                    FeeStatus::Reported(u)
-                }
+                "reported" => match fee_opt.and_then(Usd::from_f64_lossy) {
+                    Some(u) => {
+                        execution_fills_fee_reported_count += 1;
+                        execution_fills_fee_sum_raw += u.raw();
+                        FeeStatus::Reported(u)
+                    }
+                    None => {
+                        execution_fills_fee_missing_count += 1;
+                        FeeStatus::Missing
+                    }
+                },
                 "confirmed_zero" => {
                     execution_fills_fee_confirmed_zero_count += 1;
                     FeeStatus::ConfirmedZero
@@ -3120,8 +3123,8 @@ pub fn run_builtin_offline_shadow_drill_with_storage(
     lighter_sim.set_position("SOL", SignedQty::from_f64_lossy(-2.0).unwrap());
     let bulk_ro = Arc::new(ReadOnlyShadowGateway::new(bulk_sim));
     let lighter_ro = Arc::new(ReadOnlyShadowGateway::new(lighter_sim));
-    runner.register_readonly_gateway(bulk_ro.clone());
-    runner.register_readonly_gateway(lighter_ro.clone());
+    runner.register_readonly_gateway(bulk_ro.clone())?;
+    runner.register_readonly_gateway(lighter_ro.clone())?;
 
     let ndjson = r#"
 {"type":"arb5_funding","venue":"bulk","symbol":"SOL","raw_symbol":"SOL-USD","category":"crypto","rate_1h_dec":0.0,"mark_px":185.0,"index_px":185.0,"funding_interval_h":1.0,"tick_size":0.01,"step_size":0.1,"min_qty":0.1,"min_notional":10.0,"recv_ms":1700000000000,"seq":1}

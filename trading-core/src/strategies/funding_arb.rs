@@ -53,6 +53,12 @@ pub struct FundingArbConfig {
     pub execution_mode: PairExecutionMode,
     pub min_net_apr_pct_x100: i64,
     pub max_payback_hours: i64,
+    /// Sub-hour fractional payback precision parsed from TOML (in seconds) when `max_payback_hours`
+    /// was specified as a floating-point duration (e.g. `0.4` hours = `1440` seconds).
+    pub max_payback_seconds_override: Option<i64>,
+    /// Maximum duration (ms) an open `PairedActive` pair may run with a stale funding feed before
+    /// emitting a protective `ClosePair` (`<= 0` disables timeout exit).
+    pub max_open_pair_stale_funding_ms: i64,
     /// Holding horizon (hours) over which round-trip entry/exit costs are amortized into `net_apr` (default 24h).
     pub cost_amortization_hours: i64,
     pub exit_min_apr_pct_x100: i64,
@@ -99,8 +105,139 @@ impl FundingArbConfig {
         cfg
     }
 
+    /// Effective payback limit in seconds, preserving exact fractional hours parsed from TOML
+    /// while honoring direct struct mutations to `max_payback_hours`.
+    #[inline]
+    pub fn effective_max_payback_seconds(&self) -> i64 {
+        if let Some(secs) = self.max_payback_seconds_override {
+            let ceil_h = ((secs + 3_599) / 3_600).max(1);
+            if self.max_payback_hours == ceil_h {
+                return secs;
+            }
+        }
+        if self.max_payback_hours <= 0 {
+            0
+        } else {
+            self.max_payback_hours.saturating_mul(3_600)
+        }
+    }
+
     /// Fallible, strictly validated parser for `config/arb5_funding.toml`.
     pub fn try_from_arb5_toml_str(toml_text: &str) -> Result<Self, crate::model::CoreError> {
+        use crate::model::CoreError;
+        fn parse_bool(sec: &str, key: &str, val: &str) -> Result<bool, CoreError> {
+            match val {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                other => Err(CoreError::InvariantViolation(format!(
+                    "invalid boolean for [{sec}].{key}: '{other}'"
+                ))),
+            }
+        }
+        fn parse_finite_f64(sec: &str, key: &str, val: &str) -> Result<f64, CoreError> {
+            let f = val.parse::<f64>().map_err(|_| {
+                CoreError::InvariantViolation(format!(
+                    "invalid number for [{sec}].{key}: '{val}'"
+                ))
+            })?;
+            if !f.is_finite() {
+                return Err(CoreError::InvariantViolation(format!(
+                    "non-finite number for [{sec}].{key}: '{val}'"
+                )));
+            }
+            Ok(f)
+        }
+        fn parse_pos_u32(sec: &str, key: &str, val: &str) -> Result<u32, CoreError> {
+            let u = val.parse::<u32>().map_err(|_| {
+                CoreError::InvariantViolation(format!(
+                    "invalid positive integer for [{sec}].{key}: '{val}'"
+                ))
+            })?;
+            if u == 0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be >= 1, got 0"
+                )));
+            }
+            Ok(u)
+        }
+        fn parse_non_neg_i64(sec: &str, key: &str, val: &str) -> Result<i64, CoreError> {
+            let n = val.parse::<i64>().map_err(|_| {
+                CoreError::InvariantViolation(format!(
+                    "invalid integer for [{sec}].{key}: '{val}'"
+                ))
+            })?;
+            if n < 0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be >= 0, got {n}"
+                )));
+            }
+            Ok(n)
+        }
+        fn parse_pos_usd(sec: &str, key: &str, val: &str) -> Result<Usd, CoreError> {
+            let f = parse_finite_f64(sec, key, val)?;
+            if f <= 0.0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be > 0, got {f}"
+                )));
+            }
+            Usd::from_f64_lossy(f)
+                .filter(|u| u.is_positive())
+                .ok_or_else(|| {
+                    CoreError::InvariantViolation(format!(
+                        "out-of-range USD for [{sec}].{key}: '{val}'"
+                    ))
+                })
+        }
+        fn parse_non_neg_usd(sec: &str, key: &str, val: &str) -> Result<Usd, CoreError> {
+            let f = parse_finite_f64(sec, key, val)?;
+            if f < 0.0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be >= 0, got {f}"
+                )));
+            }
+            Usd::from_f64_lossy(f).ok_or_else(|| {
+                CoreError::InvariantViolation(format!(
+                    "out-of-range USD for [{sec}].{key}: '{val}'"
+                ))
+            })
+        }
+        fn parse_signed_bps(sec: &str, key: &str, val: &str) -> Result<Bps, CoreError> {
+            let f = parse_finite_f64(sec, key, val)?;
+            Bps::from_f64_lossy(f).ok_or_else(|| {
+                CoreError::InvariantViolation(format!(
+                    "out-of-range bps for [{sec}].{key}: '{val}'"
+                ))
+            })
+        }
+        fn parse_non_neg_bps(sec: &str, key: &str, val: &str) -> Result<Bps, CoreError> {
+            let f = parse_finite_f64(sec, key, val)?;
+            if f < 0.0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be >= 0, got {f}"
+                )));
+            }
+            Bps::from_f64_lossy(f).ok_or_else(|| {
+                CoreError::InvariantViolation(format!(
+                    "out-of-range bps for [{sec}].{key}: '{val}'"
+                ))
+            })
+        }
+        fn parse_pos_bps(sec: &str, key: &str, val: &str) -> Result<Bps, CoreError> {
+            let f = parse_finite_f64(sec, key, val)?;
+            if f <= 0.0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "[{sec}].{key} must be > 0, got {f}"
+                )));
+            }
+            Bps::from_f64_lossy(f)
+                .filter(|b| b.raw() > 0)
+                .ok_or_else(|| {
+                    CoreError::InvariantViolation(format!(
+                        "out-of-range bps for [{sec}].{key}: '{val}'"
+                    ))
+                })
+        }
+
         let mut cfg = Self::production_aligned();
         let mut section = String::new();
         for raw_line in toml_text.lines() {
@@ -120,111 +257,89 @@ impl FundingArbConfig {
             if section == "strategy" {
                 match key {
                     "execution_mode" => {
-                        cfg.execution_mode = if val == "dual_taker" {
-                            PairExecutionMode::DualTaker
-                        } else {
-                            PairExecutionMode::MakerTaker
+                        cfg.execution_mode = match val {
+                            "dual_taker" => PairExecutionMode::DualTaker,
+                            "maker_taker" => PairExecutionMode::MakerTaker,
+                            other => {
+                                return Err(CoreError::InvariantViolation(format!(
+                                    "invalid [strategy].execution_mode: '{other}'"
+                                )));
+                            }
                         };
                     }
                     "min_net_apr_pct" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            cfg.min_net_apr_pct_x100 = (f * 100.0).round() as i64;
-                        }
+                        let f = parse_finite_f64("strategy", key, val)?;
+                        cfg.min_net_apr_pct_x100 = (f * 100.0).round() as i64;
                     }
                     "max_payback_hours" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            cfg.max_payback_hours = f.round() as i64;
+                        let f = parse_finite_f64("strategy", key, val)?;
+                        if f <= 0.0 {
+                            return Err(CoreError::InvariantViolation(format!(
+                                "[strategy].max_payback_hours must be > 0, got {f}"
+                            )));
                         }
+                        let secs = (f * 3_600.0).round() as i64;
+                        if secs <= 0 {
+                            return Err(CoreError::InvariantViolation(format!(
+                                "[strategy].max_payback_hours too small: {f}"
+                            )));
+                        }
+                        cfg.max_payback_hours = (f.ceil() as i64).max(1);
+                        cfg.max_payback_seconds_override = Some(secs);
                     }
                     "min_bottleneck_top5_usd" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(u) = Usd::from_f64_lossy(f) {
-                                cfg.min_bottleneck_top5_usd = u;
-                            }
-                        }
+                        cfg.min_bottleneck_top5_usd = parse_non_neg_usd("strategy", key, val)?;
                     }
                     "max_rt_cost_bps" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(b) = Bps::from_f64_lossy(f) {
-                                cfg.max_rt_cost_bps = b;
-                            }
-                        }
+                        cfg.max_rt_cost_bps = parse_non_neg_bps("strategy", key, val)?;
                     }
                     "max_mid_dev_bps" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(b) = Bps::from_f64_lossy(f) {
-                                cfg.max_mid_dev_bps = b;
-                            }
-                        }
+                        cfg.max_mid_dev_bps = parse_non_neg_bps("strategy", key, val)?;
                     }
                     "min_persistence_ticks" => {
-                        if let Ok(u) = val.parse::<u32>() {
-                            cfg.min_persistence_ticks = u;
-                        }
+                        cfg.min_persistence_ticks = parse_pos_u32("strategy", key, val)?;
                     }
                     "exit_min_apr_pct" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            cfg.exit_min_apr_pct_x100 = (f * 100.0).round() as i64;
-                        }
+                        let f = parse_finite_f64("strategy", key, val)?;
+                        cfg.exit_min_apr_pct_x100 = (f * 100.0).round() as i64;
                     }
                     "exit_confirm_ticks" => {
-                        if let Ok(u) = val.parse::<u32>() {
-                            cfg.exit_confirm_ticks = u;
-                        }
+                        cfg.exit_confirm_ticks = parse_pos_u32("strategy", key, val)?;
                     }
                     "fast_exit_apr_pct" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            cfg.fast_exit_apr_pct_x100 = (f * 100.0).round() as i64;
-                        }
+                        let f = parse_finite_f64("strategy", key, val)?;
+                        cfg.fast_exit_apr_pct_x100 = (f * 100.0).round() as i64;
                     }
                     "fast_exit_confirm_ticks" => {
-                        if let Ok(u) = val.parse::<u32>() {
-                            cfg.fast_exit_confirm_ticks = u;
-                        }
+                        cfg.fast_exit_confirm_ticks = parse_pos_u32("strategy", key, val)?;
                     }
                     "rwa_rth_only" => {
-                        cfg.rwa_rth_only = val == "true";
+                        cfg.rwa_rth_only = parse_bool("strategy", key, val)?;
                     }
-                    "maker_exit_enabled" => cfg.maker_exit_enabled = val == "true",
+                    "maker_exit_enabled" => {
+                        cfg.maker_exit_enabled = parse_bool("strategy", key, val)?;
+                    }
                     "scale_in_enabled" => {
-                        cfg.scale_in_enabled = val == "true";
+                        cfg.scale_in_enabled = parse_bool("strategy", key, val)?;
                     }
                     "maker_slice_notional_usd" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(u) = Usd::from_f64_lossy(f) {
-                                cfg.max_slice_notional = u;
-                            }
-                        }
+                        cfg.max_slice_notional = parse_pos_usd("strategy", key, val)?;
                     }
                     "scale_in_cooldown_ms" => {
-                        if let Ok(ms) = val.parse::<i64>() {
-                            cfg.scale_in_cooldown_ms = ms;
-                        }
+                        cfg.scale_in_cooldown_ms = parse_non_neg_i64("strategy", key, val)?;
                     }
                     "taker_max_slippage_bps" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(b) = Bps::from_f64_lossy(f) {
-                                cfg.taker_slippage_bps = b;
-                            }
-                        }
+                        cfg.taker_slippage_bps = parse_non_neg_bps("strategy", key, val)?;
                     }
                     _ => {}
                 }
             } else if section == "risk" {
                 match key {
                     "target_pair_notional_usd" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(u) = Usd::from_f64_lossy(f) {
-                                cfg.target_pair_notional = u;
-                            }
-                        }
+                        cfg.target_pair_notional = parse_pos_usd("risk", key, val)?;
                     }
                     "max_basis_jump_bps" => {
-                        if let Ok(f) = val.parse::<f64>() {
-                            if let Some(b) = Bps::from_f64_lossy(f) {
-                                cfg.max_basis_jump_bps = b;
-                            }
-                        }
+                        cfg.max_basis_jump_bps = parse_pos_bps("risk", key, val)?;
                     }
                     _ => {}
                 }
@@ -232,34 +347,18 @@ impl FundingArbConfig {
                 if let Some(v) = Venue::from_str_opt(v_name) {
                     let sched = &mut cfg.fees[v.idx()];
                     match key {
-                        "enabled" => sched.enabled = val == "true",
+                        "enabled" => sched.enabled = parse_bool(&section, key, val)?,
                         "maker_fee_bps_crypto" => {
-                            if let Ok(f) = val.parse::<f64>() {
-                                if let Some(b) = Bps::from_f64_lossy(f) {
-                                    sched.maker_fee_bps_crypto = b;
-                                }
-                            }
+                            sched.maker_fee_bps_crypto = parse_signed_bps(&section, key, val)?;
                         }
                         "taker_fee_bps_crypto" => {
-                            if let Ok(f) = val.parse::<f64>() {
-                                if let Some(b) = Bps::from_f64_lossy(f) {
-                                    sched.taker_fee_bps_crypto = b;
-                                }
-                            }
+                            sched.taker_fee_bps_crypto = parse_non_neg_bps(&section, key, val)?;
                         }
                         "maker_fee_bps_rwa" => {
-                            if let Ok(f) = val.parse::<f64>() {
-                                if let Some(b) = Bps::from_f64_lossy(f) {
-                                    sched.maker_fee_bps_rwa = b;
-                                }
-                            }
+                            sched.maker_fee_bps_rwa = parse_signed_bps(&section, key, val)?;
                         }
                         "taker_fee_bps_rwa" => {
-                            if let Ok(f) = val.parse::<f64>() {
-                                if let Some(b) = Bps::from_f64_lossy(f) {
-                                    sched.taker_fee_bps_rwa = b;
-                                }
-                            }
+                            sched.taker_fee_bps_rwa = parse_non_neg_bps(&section, key, val)?;
                         }
                         _ => {}
                     }
@@ -277,6 +376,12 @@ impl FundingArbConfig {
         if let Some(ref err) = self.config_validation_error {
             return Err(crate::model::CoreError::InvariantViolation(format!(
                 "invalid FundingArbConfig: {err}"
+            )));
+        }
+        if self.max_payback_hours < 0 {
+            return Err(crate::model::CoreError::InvariantViolation(format!(
+                "FundingArbConfig max_payback_hours cannot be negative ({})",
+                self.max_payback_hours
             )));
         }
         let enabled: Vec<Venue> = Venue::ALL
@@ -351,6 +456,8 @@ impl FundingArbConfig {
             execution_mode: PairExecutionMode::MakerTaker,
             min_net_apr_pct_x100: 2_000,
             max_payback_hours: 24,
+            max_payback_seconds_override: None,
+            max_open_pair_stale_funding_ms: 300_000,
             cost_amortization_hours: 24,
             exit_min_apr_pct_x100: 500,
             exit_confirm_ticks: 2,
@@ -376,7 +483,164 @@ impl FundingArbConfig {
     }
 }
 
-/// US equity RTH UTC check (Mon-Fri 13:30 - 20:00 UTC, pure integer arithmetic).
+/// Convert days since Unix epoch (1970-01-01) to Gregorian `(year, month 1..=12, day 1..=31)`.
+#[inline]
+fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m, d)
+}
+
+/// Convert Gregorian `(year, month 1..=12, day 1..=31)` to days since Unix epoch (1970-01-01).
+#[inline]
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Weekday `0..=6` (`Mon=0 .. Sun=6`) for a Gregorian civil date.
+#[inline]
+fn weekday_mon0(year: i32, month: u32, day: u32) -> u32 {
+    (days_from_civil(year, month, day) + 3).rem_euclid(7) as u32
+}
+
+/// Day-of-month (`1..=31`) of the `nth` (1-indexed) occurrence of `target_weekday_mon0` in `(year, month)`.
+#[inline]
+fn nth_weekday_of_month(year: i32, month: u32, target_weekday_mon0: u32, nth: u32) -> u32 {
+    let first_wd = weekday_mon0(year, month, 1);
+    let offset = (target_weekday_mon0 + 7 - first_wd) % 7;
+    1 + offset + 7 * (nth - 1)
+}
+
+/// Gregorian Easter Sunday `(month, day)` via the exact Anonymous Gregorian algorithm.
+#[inline]
+fn easter_sunday_md(year: i32) -> (u32, u32) {
+    let a = year.rem_euclid(19);
+    let b = year / 100;
+    let c = year.rem_euclid(100);
+    let d = b / 4;
+    let e = b.rem_euclid(4);
+    let f = (b + 8) / 25;
+    let g = (b - f + 1) / 3;
+    let h = (19 * a + b - d - g + 15).rem_euclid(30);
+    let i = c / 4;
+    let k = c.rem_euclid(4);
+    let l = (32 + 2 * e + 2 * i - h - k).rem_euclid(7);
+    let m = (a + 11 * h + 22 * l) / 451;
+    let month = ((h + l - 7 * m + 114) / 31) as u32;
+    let day = ((h + l - 7 * m + 114).rem_euclid(31) + 1) as u32;
+    (month, day)
+}
+
+/// Check if a weekday `(year, month, day)` (`Mon..Fri`) is an observed NYSE full-day holiday.
+#[inline]
+fn is_nyse_holiday(year: i32, month: u32, day: u32) -> bool {
+    // Helper for fixed-date holidays observed on Fri if Sat, Mon if Sun.
+    let matches_observed = |h_year: i32, h_month: u32, h_day: u32| -> bool {
+        let wd = weekday_mon0(h_year, h_month, h_day);
+        let obs_days = match wd {
+            5 => days_from_civil(h_year, h_month, h_day) - 1, // Saturday -> preceding Friday
+            6 => days_from_civil(h_year, h_month, h_day) + 1, // Sunday -> following Monday
+            _ => days_from_civil(h_year, h_month, h_day),
+        };
+        days_from_civil(year, month, day) == obs_days
+    };
+
+    // 1. New Year's Day (Jan 1; also check next year's Jan 1 observed on Dec 31 if Saturday)
+    if matches_observed(year, 1, 1) || (month == 12 && day == 31 && matches_observed(year + 1, 1, 1))
+    {
+        return true;
+    }
+    // 2. Martin Luther King, Jr. Day (3rd Monday of January, >= 1998)
+    if year >= 1998 && month == 1 && day == nth_weekday_of_month(year, 1, 0, 3) {
+        return true;
+    }
+    // 3. Washington's Birthday / Presidents' Day (3rd Monday of February)
+    if month == 2 && day == nth_weekday_of_month(year, 2, 0, 3) {
+        return true;
+    }
+    // 4. Good Friday (2 days before Easter Sunday)
+    let (em, ed) = easter_sunday_md(year);
+    if days_from_civil(year, month, day) == days_from_civil(year, em, ed) - 2 {
+        return true;
+    }
+    // 5. Memorial Day (last Monday of May)
+    if month == 5 {
+        let last_may_wd = weekday_mon0(year, 5, 31);
+        let last_mon = 31 - last_may_wd; // Mon=0 -> 31, Tue=1 -> 30, ..., Sun=6 -> 25
+        if day == last_mon {
+            return true;
+        }
+    }
+    // 6. Juneteenth National Independence Day (June 19, >= 2022)
+    if year >= 2022 && matches_observed(year, 6, 19) {
+        return true;
+    }
+    // 7. Independence Day (July 4)
+    if matches_observed(year, 7, 4) {
+        return true;
+    }
+    // 8. Labor Day (1st Monday of September)
+    if month == 9 && day == nth_weekday_of_month(year, 9, 0, 1) {
+        return true;
+    }
+    // 9. Thanksgiving Day (4th Thursday of November; Thu=3)
+    if month == 11 && day == nth_weekday_of_month(year, 11, 3, 4) {
+        return true;
+    }
+    // 10. Christmas Day (December 25)
+    if matches_observed(year, 12, 25) {
+        return true;
+    }
+    false
+}
+
+/// US Eastern Daylight Saving Time check at exact UTC timestamp:
+/// 2nd Sunday of March 07:00 UTC (02:00 EST) to 1st Sunday of November 06:00 UTC (02:00 EDT).
+#[inline]
+fn is_us_eastern_dst_utc(year: i32, month: u32, day: u32, sec_of_day_utc: i64) -> bool {
+    match month {
+        1 | 2 | 12 => false,
+        4..=10 => true,
+        3 => {
+            let dst_start_day = nth_weekday_of_month(year, 3, 6, 2); // 2nd Sunday (Sun=6)
+            if day < dst_start_day {
+                false
+            } else if day > dst_start_day {
+                true
+            } else {
+                sec_of_day_utc >= 7 * 3_600
+            }
+        }
+        11 => {
+            let dst_end_day = nth_weekday_of_month(year, 11, 6, 1); // 1st Sunday (Sun=6)
+            if day < dst_end_day {
+                true
+            } else if day > dst_end_day {
+                false
+            } else {
+                sec_of_day_utc < 6 * 3_600
+            }
+        }
+        _ => false,
+    }
+}
+
+/// US equity RTH UTC check (09:30 - 16:00 America/New_York: 13:30-20:00 UTC in EDT,
+/// 14:30-21:00 UTC in EST, excluding weekends and NYSE exchange holidays).
 #[inline]
 pub fn is_us_rth_utc(now_ms: i64) -> bool {
     let secs = now_ms.div_euclid(1_000);
@@ -387,8 +651,17 @@ pub fn is_us_rth_utc(now_ms: i64) -> bool {
         return false; // Sat / Sun
     }
     let sec_of_day = secs.rem_euclid(86_400);
-    // 13:30 UTC = 48_600s, 20:00 UTC = 72_000s
-    (48_600..72_000).contains(&sec_of_day)
+    let (year, month, day) = civil_from_days(days_since_epoch);
+    if is_nyse_holiday(year, month, day) {
+        return false;
+    }
+    if is_us_eastern_dst_utc(year, month, day, sec_of_day) {
+        // EDT (UTC-4): 09:30-16:00 ET = 13:30-20:00 UTC (48_600..72_000)
+        (48_600..72_000).contains(&sec_of_day)
+    } else {
+        // EST (UTC-5): 09:30-16:00 ET = 14:30-21:00 UTC (52_200..75_600)
+        (52_200..75_600).contains(&sec_of_day)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -416,6 +689,7 @@ pub struct FundingArbStrategy {
     persistence_counts: [FxHashMap<String, u32>; 36],
     low_carry_counts: FxHashMap<String, u32>,
     fast_exit_counts: FxHashMap<String, u32>,
+    stale_funding_since_ms: FxHashMap<String, i64>,
     last_scale_in_ms: FxHashMap<String, i64>,
     evidence_bundle: Option<VerifiedEvidenceBundle>,
 }
@@ -434,6 +708,7 @@ impl FundingArbStrategy {
             persistence_counts: std::array::from_fn(|_| FxHashMap::default()),
             low_carry_counts: FxHashMap::default(),
             fast_exit_counts: FxHashMap::default(),
+            stale_funding_since_ms: FxHashMap::default(),
             last_scale_in_ms: FxHashMap::default(),
             evidence_bundle: None,
         }
@@ -521,33 +796,64 @@ impl FundingArbStrategy {
         }
         for pos in ctx.oms.positions().values() {
             if pos.state != PairState::PairedActive || pos.close_intent_active {
+                self.stale_funding_since_ms.remove(&pos.pair_id);
                 continue;
             }
-            if ctx
+
+            // 1. Price-based basis-jump exit MUST run independently of funding freshness so a stalled
+            //    funding channel can NEVER disable cross-venue basis divergence protection!
+            let usable_books = match (
+                ctx.market
+                    .check_book_usable(pos.long_venue, &pos.symbol, ctx.now_ms),
+                ctx.market
+                    .check_book_usable(pos.short_venue, &pos.symbol, ctx.now_ms),
+            ) {
+                (Ok(bl), Ok(bs)) => Some((bl, bs)),
+                _ => None,
+            };
+            if let Some((bl, bs)) = usable_books {
+                if let (Some(ml), Some(ms)) = (bl.mid(), bs.mid()) {
+                    if let Some(cur_basis) = ms.bps_diff_from(ml) {
+                        if (cur_basis - pos.entry_basis_bps).abs() >= self.cfg.max_basis_jump_bps {
+                            out_intents.push(StrategyIntent::ClosePair {
+                                pair_id: pos.pair_id.clone(),
+                                urgent_ioc: true,
+                                reason: format!("basis_jump_exit:cur_bps={:.2}", cur_basis.to_f64()),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let f_long_opt = ctx
                 .market
-                .funding_fresh(pos.long_venue, &pos.symbol, ctx.now_ms)
-                .is_none()
-                || ctx
-                    .market
-                    .funding_fresh(pos.short_venue, &pos.symbol, ctx.now_ms)
-                    .is_none()
-            {
+                .funding_fresh(pos.long_venue, &pos.symbol, ctx.now_ms);
+            let f_short_opt = ctx
+                .market
+                .funding_fresh(pos.short_venue, &pos.symbol, ctx.now_ms);
+            let (Some(f_long), Some(f_short)) = (f_long_opt, f_short_opt) else {
                 self.fast_exit_counts.remove(&pos.pair_id);
                 self.low_carry_counts.remove(&pos.pair_id);
-                continue;
-            }
-            let Some(f_long) = ctx
-                .market
-                .funding_fresh(pos.long_venue, &pos.symbol, ctx.now_ms)
-            else {
+                let since = *self
+                    .stale_funding_since_ms
+                    .entry(pos.pair_id.clone())
+                    .or_insert(ctx.now_ms);
+                if self.cfg.max_open_pair_stale_funding_ms > 0
+                    && ctx.now_ms.saturating_sub(since) >= self.cfg.max_open_pair_stale_funding_ms
+                {
+                    out_intents.push(StrategyIntent::ClosePair {
+                        pair_id: pos.pair_id.clone(),
+                        urgent_ioc: !self.cfg.maker_exit_enabled,
+                        reason: format!(
+                            "stale_funding_exit:elapsed_ms={}",
+                            ctx.now_ms.saturating_sub(since)
+                        ),
+                    });
+                }
                 continue;
             };
-            let Some(f_short) = ctx
-                .market
-                .funding_fresh(pos.short_venue, &pos.symbol, ctx.now_ms)
-            else {
-                continue;
-            };
+            self.stale_funding_since_ms.remove(&pos.pair_id);
 
             let spread_1h: Rate = f_short.rate_1h - f_long.rate_1h;
             let gross_apr_x100 = spread_1h.apr_pct_x100();
@@ -592,30 +898,10 @@ impl FundingArbStrategy {
                 self.low_carry_counts.remove(&pos.pair_id);
             }
 
-            // Basis jump exit ONLY when both books are fresh & non-quarantined
-            let Ok(bl) = ctx
-                .market
-                .check_book_usable(pos.long_venue, &pos.symbol, ctx.now_ms)
-            else {
-                continue;
-            };
-            let Ok(bs) = ctx
-                .market
-                .check_book_usable(pos.short_venue, &pos.symbol, ctx.now_ms)
-            else {
+            let Some((bl, bs)) = usable_books else {
                 continue;
             };
             if let (Some(ml), Some(ms)) = (bl.mid(), bs.mid()) {
-                if let Some(cur_basis) = ms.bps_diff_from(ml) {
-                    if (cur_basis - pos.entry_basis_bps).abs() >= self.cfg.max_basis_jump_bps {
-                        out_intents.push(StrategyIntent::ClosePair {
-                            pair_id: pos.pair_id.clone(),
-                            urgent_ioc: true,
-                            reason: format!("basis_jump_exit:cur_bps={:.2}", cur_basis.to_f64()),
-                        });
-                        continue;
-                    }
-                }
 
                 // Scale-in slice emission when carry remains strong & pair is below target_pair_notional!
                 if self.cfg.scale_in_enabled
@@ -720,19 +1006,30 @@ impl FundingArbStrategy {
                                 }
                                 Some(entry_cost_bps + exit_cost_bps + s)
                             })();
+                            let adverse_basis_bps = ms
+                                .bps_diff_from(ml)
+                                .map(|b| if b.raw() < 0 { -b } else { Bps::ZERO })
+                                .unwrap_or(Bps::ZERO);
+                            let payback_secs = self.cfg.effective_max_payback_seconds();
                             let spread_1h_bps = spread_1h.to_bps();
-                            let economics_ok = slip_ok.is_some_and(|rt_cost_bps| {
+                            let economics_ok = slip_ok.is_some_and(|base_rt_cost_bps| {
+                                let rt_cost_bps = base_rt_cost_bps + adverse_basis_bps;
                                 rt_cost_bps <= self.cfg.max_rt_cost_bps
                                     && spread_1h_bps.raw() > 0
-                                    && (self.cfg.max_payback_hours <= 0
-                                        || (rt_cost_bps.raw() as i128)
+                                    && (payback_secs <= 0
+                                        || (rt_cost_bps.raw() as i128).saturating_mul(3_600)
                                             <= (spread_1h_bps.raw() as i128)
-                                                .saturating_mul(self.cfg.max_payback_hours as i128))
+                                                .saturating_mul(payback_secs as i128))
                                     && gross_apr_x100
                                         .saturating_sub(self.amortize_rt_cost_apr_x100(rt_cost_bps))
                                         >= self.cfg.min_net_apr_pct_x100
                             });
                             if economics_ok {
+                                let f_maker = if maker_venue == pos.long_venue {
+                                    f_long
+                                } else {
+                                    f_short
+                                };
                                 let quote_px = match maker_side {
                                     Side::Buy => bl.best_bid().map(|bid| {
                                         match ctx.market.known_tick_size(maker_venue, &pos.symbol) {
@@ -747,7 +1044,9 @@ impl FundingArbStrategy {
                                         }
                                     }),
                                 };
-                                if let Some(limit_px) = quote_px.filter(|p| p.is_positive()) {
+                                if let Some(limit_px) = quote_px
+                                    .filter(|p| p.is_positive() && p.mul_qty(qty) >= f_maker.min_notional)
+                                {
                                     self.last_scale_in_ms
                                         .insert(pos.pair_id.clone(), ctx.now_ms);
                                     out_intents.push(StrategyIntent::ScaleIn {
@@ -900,108 +1199,22 @@ impl FundingArbStrategy {
                     if qty < f_long.min_qty || qty < f_short.min_qty || qty.is_zero() {
                         continue;
                     }
-                    let actual_notional = ref_mid.mul_qty(qty);
-                    if actual_notional < f_long.min_notional
-                        || actual_notional < f_short.min_notional
-                    {
-                        continue;
-                    }
 
-                    // Estimate VWAP entry slippage on taker leg from L2 book!
                     let (maker_book, taker_book) = if maker_venue == v_long {
                         (b_long, b_short)
                     } else {
                         (b_short, b_long)
+                    };
+                    let (f_maker, f_taker) = if maker_venue == v_long {
+                        (f_long, f_short)
+                    } else {
+                        (f_short, f_long)
                     };
                     let taker_mid = if taker_venue == v_long {
                         mid_long
                     } else {
                         mid_short
                     };
-                    let vwap_slip_bps = match taker_book.vwap_for_qty(taker_side, qty) {
-                        Some(vwap) => vwap
-                            .bps_diff_from(taker_mid)
-                            .map(|d| d.abs())
-                            .unwrap_or(Bps::ZERO),
-                        None => continue, // Insufficient L2 depth for slice qty!
-                    };
-
-                    let exit_cost_bps = fee_l.taker_bps(cat) + fee_s.taker_bps(cat);
-                    let mut slippage = vwap_slip_bps;
-                    let slip = |book: &crate::model::BookSnapshot, side, mid| {
-                        book.vwap_for_qty(side, qty)?
-                            .bps_diff_from(mid)
-                            .map(|d| d.abs())
-                    };
-                    let Some(long_exit) = slip(b_long, Side::Sell, mid_long) else {
-                        continue;
-                    };
-                    let Some(short_exit) = slip(b_short, Side::Buy, mid_short) else {
-                        continue;
-                    };
-                    slippage = slippage + long_exit + short_exit;
-                    if self.cfg.execution_mode == PairExecutionMode::DualTaker {
-                        let Some(first) = slip(
-                            maker_book,
-                            maker_side,
-                            if maker_venue == v_long {
-                                mid_long
-                            } else {
-                                mid_short
-                            },
-                        ) else {
-                            continue;
-                        };
-                        slippage = slippage + first;
-                    }
-                    if [v_long, v_short].contains(&Venue::Lighter) {
-                        slippage = slippage + self.cfg.lighter_taker_latency_cost_bps;
-                    }
-                    let rt_cost_bps = entry_cost_bps + exit_cost_bps + slippage;
-                    if rt_cost_bps > self.cfg.max_rt_cost_bps {
-                        continue;
-                    }
-
-                    // Payback hours check: rt_cost_bps / spread_1h_bps <= max_payback_hours
-                    let spread_1h_bps = spread_1h.to_bps();
-                    if spread_1h_bps.raw() <= 0 {
-                        continue;
-                    }
-                    if self.cfg.max_payback_hours > 0
-                        && (rt_cost_bps.raw() as i128)
-                            > (spread_1h_bps.raw() as i128)
-                                .saturating_mul(self.cfg.max_payback_hours as i128)
-                    {
-                        continue;
-                    }
-
-                    let rt_cost_apr_x100 = self.amortize_rt_cost_apr_x100(rt_cost_bps);
-                    let net_apr_x100 = gross_apr_x100.saturating_sub(rt_cost_apr_x100);
-                    if net_apr_x100 < self.cfg.min_net_apr_pct_x100 {
-                        continue;
-                    }
-
-                    let slot = v_long.idx() * 6 + v_short.idx();
-                    if track_persistence {
-                        passed_this_tick.insert((slot, sym_idx));
-                        let pcount = if let Some(c) = self.persistence_counts[slot].get_mut(sym_str)
-                        {
-                            *c += 1;
-                            *c
-                        } else {
-                            self.persistence_counts[slot].insert(sym.clone(), 1);
-                            1
-                        };
-                        if pcount < self.cfg.min_persistence_ticks {
-                            continue;
-                        }
-                    }
-
-                    if let Some(ref b) = best {
-                        if net_apr_x100 <= b.net_apr_x100 {
-                            continue;
-                        }
-                    }
 
                     let maker_limit_px = match self.cfg.execution_mode {
                         PairExecutionMode::MakerTaker => match maker_side {
@@ -1067,6 +1280,110 @@ impl FundingArbStrategy {
                     };
                     if !maker_limit_px.is_positive() || !taker_limit_px.is_positive() {
                         continue;
+                    }
+
+                    // Enforce each venue's `min_notional` against BOTH its own mid AND its actual
+                    // submitted order price (never rely solely on blended `ref_mid * qty`!).
+                    let actual_notional = ref_mid.mul_qty(qty);
+                    if mid_long.mul_qty(qty) < f_long.min_notional
+                        || mid_short.mul_qty(qty) < f_short.min_notional
+                        || maker_limit_px.mul_qty(qty) < f_maker.min_notional
+                        || taker_mid.min(taker_limit_px).mul_qty(qty) < f_taker.min_notional
+                    {
+                        continue;
+                    }
+
+                    // Estimate VWAP entry slippage on taker leg from L2 book!
+                    let vwap_slip_bps = match taker_book.vwap_for_qty(taker_side, qty) {
+                        Some(vwap) => vwap
+                            .bps_diff_from(taker_mid)
+                            .map(|d| d.abs())
+                            .unwrap_or(Bps::ZERO),
+                        None => continue, // Insufficient L2 depth for slice qty!
+                    };
+
+                    let exit_cost_bps = fee_l.taker_bps(cat) + fee_s.taker_bps(cat);
+                    let mut slippage = vwap_slip_bps;
+                    let slip = |book: &crate::model::BookSnapshot, side, mid| {
+                        book.vwap_for_qty(side, qty)?
+                            .bps_diff_from(mid)
+                            .map(|d| d.abs())
+                    };
+                    let Some(long_exit) = slip(b_long, Side::Sell, mid_long) else {
+                        continue;
+                    };
+                    let Some(short_exit) = slip(b_short, Side::Buy, mid_short) else {
+                        continue;
+                    };
+                    slippage = slippage + long_exit + short_exit;
+                    if self.cfg.execution_mode == PairExecutionMode::DualTaker {
+                        let Some(first) = slip(
+                            maker_book,
+                            maker_side,
+                            if maker_venue == v_long {
+                                mid_long
+                            } else {
+                                mid_short
+                            },
+                        ) else {
+                            continue;
+                        };
+                        slippage = slippage + first;
+                    }
+                    if [v_long, v_short].contains(&Venue::Lighter) {
+                        slippage = slippage + self.cfg.lighter_taker_latency_cost_bps;
+                    }
+                    // Charge adverse signed entry basis (`max(0, -basis_bps)`, i.e. buying dearer
+                    // long venue and shorting cheaper short venue) into round-trip cost, payback, and net APR!
+                    let adverse_basis_bps = if basis_bps.raw() < 0 {
+                        -basis_bps
+                    } else {
+                        Bps::ZERO
+                    };
+                    let rt_cost_bps = entry_cost_bps + exit_cost_bps + slippage + adverse_basis_bps;
+                    if rt_cost_bps > self.cfg.max_rt_cost_bps {
+                        continue;
+                    }
+
+                    // Payback check: rt_cost_bps / spread_1h_bps <= effective_max_payback_hours
+                    let spread_1h_bps = spread_1h.to_bps();
+                    if spread_1h_bps.raw() <= 0 {
+                        continue;
+                    }
+                    let payback_secs = self.cfg.effective_max_payback_seconds();
+                    if payback_secs > 0
+                        && (rt_cost_bps.raw() as i128).saturating_mul(3_600)
+                            > (spread_1h_bps.raw() as i128).saturating_mul(payback_secs as i128)
+                    {
+                        continue;
+                    }
+
+                    let rt_cost_apr_x100 = self.amortize_rt_cost_apr_x100(rt_cost_bps);
+                    let net_apr_x100 = gross_apr_x100.saturating_sub(rt_cost_apr_x100);
+                    if net_apr_x100 < self.cfg.min_net_apr_pct_x100 {
+                        continue;
+                    }
+
+                    let slot = v_long.idx() * 6 + v_short.idx();
+                    if track_persistence {
+                        passed_this_tick.insert((slot, sym_idx));
+                        let pcount = if let Some(c) = self.persistence_counts[slot].get_mut(sym_str)
+                        {
+                            *c += 1;
+                            *c
+                        } else {
+                            self.persistence_counts[slot].insert(sym.clone(), 1);
+                            1
+                        };
+                        if pcount < self.cfg.min_persistence_ticks {
+                            continue;
+                        }
+                    }
+
+                    if let Some(ref b) = best {
+                        if net_apr_x100 <= b.net_apr_x100 {
+                            continue;
+                        }
                     }
 
                     best = Some(BestCandidate {
@@ -1157,6 +1474,7 @@ impl Strategy for FundingArbStrategy {
         }
         self.low_carry_counts.clear();
         self.fast_exit_counts.clear();
+        self.stale_funding_since_ms.clear();
         self.last_scale_in_ms.clear();
     }
 

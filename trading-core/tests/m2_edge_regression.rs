@@ -132,8 +132,8 @@ fn setup(s: Storage) -> (TradingEngine, SimExchange, SimExchange) {
     let mut e = TradingEngine::recover(EngineConfig::default(), s, Box::new(Demo), T).unwrap();
     let a = SimExchange::new(Venue::Bulk, Bps::from_int(1), Bps::from_int(3));
     let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
-    e.register_gateway(Arc::new(a.clone()));
-    e.register_gateway(Arc::new(b.clone()));
+    e.register_gateway(Arc::new(a.clone())).unwrap();
+    e.register_gateway(Arc::new(b.clone())).unwrap();
     seed_books_and_funding(&mut e, &a, &b, "SOL", 185.0, T, 1);
     (e, a, b)
 }

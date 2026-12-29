@@ -193,7 +193,7 @@ fn cutover_drill_01_refuses_while_legacy_active_and_fences_core_zero_dual_writes
         T,
     )
     .unwrap();
-    core_engine.register_gateway(Arc::new(sim_bulk.clone()));
+    core_engine.register_gateway(Arc::new(sim_bulk.clone())).unwrap();
 
     let snap = sim_bulk.query_account_snapshot().unwrap();
     let input = CutoverPreflightInput {
@@ -280,8 +280,8 @@ fn cutover_drill_02_clean_handover_duplicate_idempotency_crash_recovery_and_reco
         T + 500,
     )
     .unwrap();
-    core_engine.register_gateway(Arc::new(sim_bulk.clone()));
-    core_engine.register_gateway(Arc::new(sim_lighter.clone()));
+    core_engine.register_gateway(Arc::new(sim_bulk.clone())).unwrap();
+    core_engine.register_gateway(Arc::new(sim_lighter.clone())).unwrap();
 
     let snap_b = sim_bulk.query_account_snapshot().unwrap();
     let snap_l = sim_lighter.query_account_snapshot().unwrap();
@@ -578,8 +578,8 @@ fn cutover_drill_03_fail_closed_on_empty_oms_mismatch_dangling_order_uncertain_o
     let sim_bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
     let sim_lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
     sim_lighter.set_time(T + 30);
-    clean_core.register_gateway(Arc::new(sim_bulk));
-    clean_core.register_gateway(Arc::new(sim_lighter.clone()));
+    clean_core.register_gateway(Arc::new(sim_bulk)).unwrap();
+    clean_core.register_gateway(Arc::new(sim_lighter.clone())).unwrap();
 
     let clean_snap = AccountSnapshot {
         venue: Venue::Bulk,

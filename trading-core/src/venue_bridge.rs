@@ -346,17 +346,18 @@ impl AccountBridge {
         let fence = Arc::new(Fence::default());
         let mut scripts = scripts.into_iter();
         let gateways = std::array::from_fn(|i| {
-            let g = Arc::new(Gateway {
+            Arc::new(Gateway {
                 venue: ENABLED[i],
                 id: ids[i].clone(),
                 fence: fence.clone(),
                 frame: Mutex::new(None),
                 script: Mutex::new(scripts.next().unwrap()),
                 attempted: Mutex::default(),
-            });
-            engine.register_gateway(g.clone());
-            g
+            })
         });
+        for gateway in &gateways {
+            engine.register_gateway(gateway.clone())?;
+        }
         if engine.ems.gateways().len() != 4 {
             return Err(malformed());
         }
@@ -452,10 +453,10 @@ impl AccountBridge {
                 {
                     return Err(malformed());
                 }
-                e.on_event(CoreEvent::OrderUpdate(r))?;
+                e.on_event_at(CoreEvent::OrderUpdate(r), now)?;
             }
             for f in a.funding {
-                e.on_event(CoreEvent::FundingSettlement(f))?
+                e.on_event_at(CoreEvent::FundingSettlement(f), now)?
             }
             if !e
                 .backfill_fills_page(v, 256, now)?
