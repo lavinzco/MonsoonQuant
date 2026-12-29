@@ -133,7 +133,6 @@ func RunArb5Sim(ctx context.Context, pub publisher.Publisher, seed int64, tickIn
 						Mid:       round8(venueMid),
 						SpreadBps: spreadBps,
 						RecvMs:    nowMs,
-						Seq:       pub.NextSeq(),
 					})
 
 					if step%2 == 1 {
@@ -155,7 +154,6 @@ func RunArb5Sim(ctx context.Context, pub publisher.Publisher, seed int64, tickIn
 							MinNotional:      10.0,
 							GrowthMode:       v == protocol.VenueEntropyHL,
 							RecvMs:           nowMs,
-							Seq:              pub.NextSeq(),
 						})
 					}
 				}

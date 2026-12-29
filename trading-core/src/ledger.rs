@@ -184,6 +184,76 @@ impl Ledger {
         self.total_fill_count
     }
 
+    /// Recompute exact 3-state `FeeStatus` counts `(missing, confirmed_zero, reported)` directly
+    /// from the final authoritative deduplicated fills in memory (never stale after fee upgrades!).
+    pub fn fee_status_counts(&self) -> (usize, usize, usize) {
+        let mut missing = 0usize;
+        let mut confirmed_zero = 0usize;
+        let mut reported = 0usize;
+        for venue_map in &self.fills {
+            for rec in venue_map.values() {
+                match rec.fee_status {
+                    FeeStatus::Missing => missing += 1,
+                    FeeStatus::ConfirmedZero => confirmed_zero += 1,
+                    FeeStatus::Reported(_) => reported += 1,
+                }
+            }
+        }
+        (missing, confirmed_zero, reported)
+    }
+
+    /// Atomically replace all prior OMS execution fills (`oms_exec`) for exact `(venue, client_order_id)`
+    /// with exact trade-reconciled execution fills, recomputing BOTH already-closed FIFO realized PnL
+    /// AND remaining open lot cost basis deterministically. Uses exact `client_order_id` equality
+    /// (never substring/wildcard prefix matching!).
+    pub(crate) fn replace_order_execution_fills(
+        &mut self,
+        venue: Venue,
+        client_order_id: &str,
+        new_fills: Vec<FillRecord>,
+    ) {
+        let vi = venue.idx();
+        let old_keys: Vec<String> = self.fills[vi]
+            .iter()
+            .filter(|(k, rec)| {
+                k.starts_with("exec:") && rec.client_order_id.as_deref() == Some(client_order_id)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        let mut affected_symbols: FxHashSet<String> = FxHashSet::default();
+        for k in old_keys {
+            if let Some(old_rec) = self.fills[vi].remove(&k) {
+                self.total_fill_count = self.total_fill_count.saturating_sub(1);
+                let old_fee = old_rec.fee_status.fee_usd_or_zero();
+                if !old_fee.is_zero() {
+                    self.total_fees -= old_fee;
+                }
+                if let Some(ref oid) = old_rec.exchange_order_id {
+                    if let Some(list) = self.oid_fills_index[vi].get_mut(oid) {
+                        list.retain(|fid| fid != &k);
+                        if list.is_empty() {
+                            self.oid_fills_index[vi].remove(oid);
+                        }
+                    }
+                }
+                self.fee_conflicts
+                    .retain(|c| !(c.venue == venue && c.fill_id == k));
+                affected_symbols.insert(old_rec.symbol);
+            }
+        }
+
+        for nf in new_fills {
+            affected_symbols.insert(nf.symbol.clone());
+            self.apply_fill_in_memory(nf);
+        }
+
+        for sym in affected_symbols {
+            self.recompute_fifo_for_venue_symbol(venue, &sym);
+        }
+        self.recompute_all_pair_summaries();
+    }
+
     #[inline]
     pub(crate) fn publish_pending(&mut self, mut f: FillRecord) {
         f.normalize_ids();

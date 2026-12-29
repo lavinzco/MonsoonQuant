@@ -3,9 +3,9 @@
 
 use crate::fixed::Usd;
 use crate::market::MarketState;
-use crate::model::{Side, StrategyIntent, Venue};
+use crate::model::{PairExecutionMode, Side, StrategyIntent, Venue, VenueCapabilityTable};
 use crate::oms::{PairPosition, PairState, SingleWriterOms};
-use crate::storage::PersistedStopLoss;
+use crate::storage::{PersistedStopLoss, PersistedValuedSnapshot};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -65,6 +65,30 @@ impl RollingMaxDeque {
             Usd::ZERO
         }
     }
+
+    /// Exact signed same-valuation-set peak-to-trough drawdown (does NOT clamp negative subset baselines up to 0).
+    #[inline]
+    fn drawdown_signed(&mut self, now_ms: i64, current: Usd) -> Usd {
+        let cutoff = now_ms.saturating_sub(self.window_ms);
+        while let Some(&(front_ts, _)) = self.deque.front() {
+            if front_ts < cutoff {
+                self.deque.pop_front();
+            } else {
+                break;
+            }
+        }
+        let peak = self.deque.front().map(|&(_, v)| v).unwrap_or(current.raw());
+        if peak > current.raw() {
+            Usd::from_raw(peak - current.raw())
+        } else {
+            Usd::ZERO
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.deque.clear();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +108,8 @@ pub struct RiskConfig {
     pub l1_min_free_margin_bps: i64,
     pub l2_equity_ratio_bps: i64,
     pub l3_equity_ratio_bps: i64,
+    /// Config-driven per-venue account execution capabilities (e.g. Lighter 300ms passive maker restriction).
+    pub venue_capabilities: VenueCapabilityTable,
 }
 
 impl Default for RiskConfig {
@@ -101,6 +127,7 @@ impl Default for RiskConfig {
             l1_min_free_margin_bps: 3_500,
             l2_equity_ratio_bps: 5_600,
             l3_equity_ratio_bps: 4_000,
+            venue_capabilities: VenueCapabilityTable::default(),
         }
     }
 }
@@ -150,6 +177,8 @@ pub enum RiskAction {
 pub struct ValuationSnapshot {
     /// Unrealized PnL summed strictly over pairs where ALL non-zero legs have real prices.
     pub fully_valued_unrealized_pnl: Usd,
+    /// Sorted `(pair_id, unrealized_pnl)` for every fully-valued non-flat pair (exact valuation set identity).
+    pub valued_pair_pnls: Vec<(String, Usd)>,
     /// True ONLY when every single non-flat pair has complete, fresh, non-quarantined prices.
     pub all_positions_valued: bool,
     /// Pairs with at least one non-zero leg missing valuation.
@@ -168,8 +197,8 @@ pub struct RiskManager {
     realized_24h: RollingMaxDeque,
     mtm_1h: RollingMaxDeque,
     mtm_24h: RollingMaxDeque,
-    partial_floor_1h: RollingMaxDeque,
-    partial_floor_24h: RollingMaxDeque,
+    partial_set_1h: RollingMaxDeque,
+    partial_set_24h: RollingMaxDeque,
     venue_margins: [Option<VenueMarginState>; 6],
     margin_baseline_dirty: bool,
     missing_valuation_since_ms: FxHashMap<String, i64>,
@@ -182,8 +211,8 @@ impl RiskManager {
         let mut realized_24h = RollingMaxDeque::new(ONE_DAY_MS);
         let mut mtm_1h = RollingMaxDeque::new(ONE_HOUR_MS);
         let mut mtm_24h = RollingMaxDeque::new(ONE_DAY_MS);
-        let mut partial_floor_1h = RollingMaxDeque::new(ONE_HOUR_MS);
-        let mut partial_floor_24h = RollingMaxDeque::new(ONE_DAY_MS);
+        let mut partial_set_1h = RollingMaxDeque::new(ONE_HOUR_MS);
+        let mut partial_set_24h = RollingMaxDeque::new(ONE_DAY_MS);
 
         for &(ts, v) in &stop_loss.realized_samples {
             realized_1h.push(ts, v);
@@ -193,14 +222,11 @@ impl RiskManager {
             mtm_1h.push(ts, v);
             mtm_24h.push(ts, v);
         }
-        let floor_src = if !stop_loss.partial_floor_samples.is_empty() {
-            &stop_loss.partial_floor_samples
-        } else {
-            &stop_loss.realized_samples
-        };
-        for &(ts, v) in floor_src {
-            partial_floor_1h.push(ts, v);
-            partial_floor_24h.push(ts, v);
+        for &(ts, v) in &stop_loss.partial_set_samples_1h {
+            partial_set_1h.push(ts, v);
+        }
+        for &(ts, v) in &stop_loss.partial_set_samples_24h {
+            partial_set_24h.push(ts, v);
         }
 
         Self {
@@ -210,8 +236,8 @@ impl RiskManager {
             realized_24h,
             mtm_1h,
             mtm_24h,
-            partial_floor_1h,
-            partial_floor_24h,
+            partial_set_1h,
+            partial_set_24h,
             venue_margins: std::array::from_fn(|_| None),
             margin_baseline_dirty: false,
             missing_valuation_since_ms: FxHashMap::default(),
@@ -290,6 +316,7 @@ impl RiskManager {
         now_ms: i64,
     ) -> ValuationSnapshot {
         let mut fully_valued_unrealized_pnl = Usd::ZERO;
+        let mut valued_pair_pnls = Vec::new();
         let mut missing_valuation_pairs = Vec::new();
         let mut partial_known_leg_losses = Vec::new();
 
@@ -302,7 +329,10 @@ impl RiskManager {
             let mut any_priced = false;
 
             if pos.long_qty.is_positive() {
-                match market.valuation_price(pos.long_venue, &pos.symbol, now_ms) {
+                match market
+                    .valuation_price(pos.long_venue, &pos.symbol, now_ms)
+                    .filter(|_| pos.long_notional.is_positive())
+                {
                     Some(px) => {
                         pair_unrealized += px.mul_qty(pos.long_qty) - pos.long_notional;
                         any_priced = true;
@@ -311,7 +341,10 @@ impl RiskManager {
                 }
             }
             if pos.short_qty.is_positive() {
-                match market.valuation_price(pos.short_venue, &pos.symbol, now_ms) {
+                match market
+                    .valuation_price(pos.short_venue, &pos.symbol, now_ms)
+                    .filter(|_| pos.short_notional.is_positive())
+                {
                     Some(px) => {
                         pair_unrealized += pos.short_notional - px.mul_qty(pos.short_qty);
                         any_priced = true;
@@ -322,6 +355,7 @@ impl RiskManager {
 
             if complete {
                 fully_valued_unrealized_pnl += pair_unrealized;
+                valued_pair_pnls.push((pos.pair_id.clone(), pair_unrealized));
             } else {
                 missing_valuation_pairs.push(pos.pair_id.clone());
                 if any_priced && pair_unrealized.is_negative() {
@@ -329,9 +363,12 @@ impl RiskManager {
                 }
             }
         }
+        valued_pair_pnls.sort_by(|a, b| a.0.cmp(&b.0));
+        missing_valuation_pairs.sort();
 
         ValuationSnapshot {
             fully_valued_unrealized_pnl,
+            valued_pair_pnls,
             all_positions_valued: missing_valuation_pairs.is_empty(),
             missing_valuation_pairs,
             partial_known_leg_losses,
@@ -349,16 +386,18 @@ impl RiskManager {
                 continue;
             }
             if pos.long_qty.is_positive()
-                && market
-                    .valuation_price(pos.long_venue, &pos.symbol, now_ms)
-                    .is_none()
+                && (!pos.long_notional.is_positive()
+                    || market
+                        .valuation_price(pos.long_venue, &pos.symbol, now_ms)
+                        .is_none())
             {
                 return true;
             }
             if pos.short_qty.is_positive()
-                && market
-                    .valuation_price(pos.short_venue, &pos.symbol, now_ms)
-                    .is_none()
+                && (!pos.short_notional.is_positive()
+                    || market
+                        .valuation_price(pos.short_venue, &pos.symbol, now_ms)
+                        .is_none())
             {
                 return true;
             }
@@ -448,12 +487,42 @@ impl RiskManager {
                 maker_side,
                 taker_venue,
                 taker_side,
+                mode,
                 target_notional,
                 qty,
                 maker_limit_px,
                 taker_limit_px,
                 ..
             } => {
+                // Venue/account capability enforcement (e.g. Lighter 300ms passive maker restriction).
+                match mode {
+                    PairExecutionMode::MakerTaker => {
+                        let maker_cap = self.cfg.venue_capabilities.get(*maker_venue);
+                        if !maker_cap.allow_passive_maker {
+                            return RiskDecision::Veto(format!(
+                                "venue_capability_passive_maker_disallowed:{maker_venue}:latency_ms={}",
+                                maker_cap.order_latency_ms
+                            ));
+                        }
+                        if !self.cfg.venue_capabilities.allows_taker(*taker_venue) {
+                            return RiskDecision::Veto(format!(
+                                "venue_capability_taker_disallowed:{taker_venue}"
+                            ));
+                        }
+                    }
+                    PairExecutionMode::DualTaker => {
+                        if !self.cfg.venue_capabilities.allows_taker(*maker_venue) {
+                            return RiskDecision::Veto(format!(
+                                "venue_capability_taker_disallowed:{maker_venue}"
+                            ));
+                        }
+                        if !self.cfg.venue_capabilities.allows_taker(*taker_venue) {
+                            return RiskDecision::Veto(format!(
+                                "venue_capability_taker_disallowed:{taker_venue}"
+                            ));
+                        }
+                    }
+                }
                 // Structural & identity invariants (P0-4)
                 if long_venue == short_venue {
                     return RiskDecision::Veto("invalid_same_long_short_venue".into());
@@ -551,6 +620,13 @@ impl RiskManager {
                 limit_px,
                 ..
             } => {
+                let cap = self.cfg.venue_capabilities.get(*venue);
+                if !cap.allow_passive_maker {
+                    return RiskDecision::Veto(format!(
+                        "venue_capability_passive_maker_disallowed:{venue}:latency_ms={}",
+                        cap.order_latency_ms
+                    ));
+                }
                 if !qty.is_positive() || !limit_px.is_positive() {
                     return RiskDecision::Veto("scale_invalid_qty_or_price".into());
                 }
@@ -680,21 +756,15 @@ impl RiskManager {
             ));
         }
 
-        // 3. Same-basis Full MTM peak comparison ONLY when all open positions have real prices!
-        // Also maintain `partial_floor` = `min(realized, mtm)` when fully valued (`realized` otherwise),
-        // so hedged legs with positive realized PnL + offsetting unrealized loss never falsely inflate
-        // partial-valuation drawdown when an unrelated symbol loses its book!
+        // 3. Same-Valuation-Set Stop-Loss comparison:
+        //    - When ALL open positions have real prices: track Full MTM rolling peak-to-trough AND
+        //      record the per-pair valuation vector so any future leg outage reconstructs the EXACT
+        //      same valuation set peak without fabricating drawdown from a missing winning pair!
+        //    - When some pair(s) lose valuation: compare `combined_valued` strictly against the peak
+        //      of the SAME valued subset `V`, carrying over any pre-outage full-MTM drawdown so
+        //      losing a winning pair NEVER causes false stop-loss while real losses on valued pairs
+        //      ALWAYS trip hard stop-loss (including across crash/restart!).
         let combined_valued = realized_net_pnl + val.fully_valued_unrealized_pnl;
-        let partial_floor_val = Usd::from_raw(realized_net_pnl.raw().min(combined_valued.raw()));
-        self.partial_floor_1h.push(now_ms, partial_floor_val.raw());
-        self.partial_floor_24h.push(now_ms, partial_floor_val.raw());
-        if Self::push_bucketed_sample(
-            &mut self.stop_loss.partial_floor_samples,
-            now_ms,
-            partial_floor_val,
-        ) {
-            sl_dirty = true;
-        }
 
         if val.all_positions_valued {
             self.mtm_1h.push(now_ms, combined_valued.raw());
@@ -705,6 +775,43 @@ impl RiskManager {
             }
             let mtm_dd_1h = self.mtm_1h.drawdown(now_ms, combined_valued);
             let mtm_dd_24h = self.mtm_24h.drawdown(now_ms, combined_valued);
+
+            // Clear any prior partial valuation-set state once full valuation is restored.
+            if !self.stop_loss.active_partial_set_key.is_empty()
+                || !self.stop_loss.partial_set_samples_1h.is_empty()
+            {
+                self.stop_loss.active_partial_set_key.clear();
+                self.stop_loss.partial_set_samples_1h.clear();
+                self.stop_loss.partial_set_samples_24h.clear();
+                self.partial_set_1h.clear();
+                self.partial_set_24h.clear();
+                sl_dirty = true;
+            }
+
+            let next_snap = PersistedValuedSnapshot {
+                ts_ms: now_ms,
+                realized_raw: realized_net_pnl.raw(),
+                all_mtm_raw: combined_valued.raw(),
+                prior_mtm_dd_1h_raw: mtm_dd_1h.raw(),
+                prior_mtm_dd_24h_raw: mtm_dd_24h.raw(),
+                pair_unrealized: val
+                    .valued_pair_pnls
+                    .iter()
+                    .map(|(pid, u)| (pid.clone(), u.raw()))
+                    .collect(),
+            };
+            let should_persist_snap = match &self.stop_loss.last_valued_snapshot {
+                None => true,
+                Some(prev) => {
+                    prev.pair_unrealized != next_snap.pair_unrealized
+                        || prev.realized_raw != next_snap.realized_raw
+                        || prev.ts_ms / 1_000 != now_ms / 1_000
+                }
+            };
+            if should_persist_snap {
+                self.stop_loss.last_valued_snapshot = Some(next_snap);
+                sl_dirty = true;
+            }
 
             if trip_reason.is_none() && mtm_dd_1h >= self.cfg.hourly_stop_loss_usd {
                 trip_reason = Some(format!(
@@ -718,16 +825,121 @@ impl RiskManager {
                 ));
             }
         } else {
-            let conservative_dd_1h = self.partial_floor_1h.drawdown(now_ms, combined_valued);
-            let conservative_dd_24h = self.partial_floor_24h.drawdown(now_ms, combined_valued);
-            if trip_reason.is_none() && conservative_dd_1h >= self.cfg.hourly_stop_loss_usd {
+            let current_set_key: Vec<String> = val
+                .valued_pair_pnls
+                .iter()
+                .map(|(pid, _)| pid.clone())
+                .collect();
+
+            // If we just transitioned into a new partial valuation set (or recovered without one),
+            // seed the same-valuation-set peak tracker cleanly from the last wider valued snapshot!
+            let set_changed = self.stop_loss.active_partial_set_key != current_set_key
+                || self.stop_loss.partial_set_samples_1h.is_empty();
+            if set_changed {
+                self.partial_set_1h.clear();
+                self.partial_set_24h.clear();
+                self.stop_loss.partial_set_samples_1h.clear();
+                self.stop_loss.partial_set_samples_24h.clear();
+                self.stop_loss.active_partial_set_key = current_set_key.clone();
+
+                // Check if any currently missing pair was previously valued in `last_valued_snapshot`.
+                let seeded_from_prev =
+                    self.stop_loss
+                        .last_valued_snapshot
+                        .as_ref()
+                        .and_then(|prev| {
+                            let missing_was_valued = val
+                                .missing_valuation_pairs
+                                .iter()
+                                .any(|mp| prev.pair_unrealized.iter().any(|(pid, _)| pid == mp));
+                            if !missing_was_valued {
+                                return None;
+                            }
+                            let mut prev_subset_raw = prev.realized_raw;
+                            for pid in &current_set_key {
+                                if let Some((_, u_raw)) =
+                                    prev.pair_unrealized.iter().find(|(p, _)| p == pid)
+                                {
+                                    prev_subset_raw = prev_subset_raw.saturating_add(*u_raw);
+                                }
+                            }
+                            // Carry over exact pre-outage drawdown without attributing missing pair's gain as loss!
+                            let seed_1h =
+                                prev_subset_raw.saturating_add(prev.prior_mtm_dd_1h_raw.max(0));
+                            let seed_24h =
+                                prev_subset_raw.saturating_add(prev.prior_mtm_dd_24h_raw.max(0));
+                            Some((prev.ts_ms, seed_1h, seed_24h))
+                        });
+
+                if let Some((seed_ts, seed_1h, seed_24h)) = seeded_from_prev {
+                    if now_ms.saturating_sub(seed_ts) <= ONE_HOUR_MS {
+                        self.partial_set_1h.push(seed_ts, seed_1h);
+                        self.stop_loss
+                            .partial_set_samples_1h
+                            .push((seed_ts, seed_1h));
+                    }
+                    if now_ms.saturating_sub(seed_ts) <= ONE_DAY_MS {
+                        self.partial_set_24h.push(seed_ts, seed_24h);
+                        self.stop_loss
+                            .partial_set_samples_24h
+                            .push((seed_ts, seed_24h));
+                    }
+                } else {
+                    // Missing pair was NEVER observed as valued -> baseline starts at 0 (or realized peak >= 0)
+                    // so real unrealized losses on valued pairs cannot be masked by an unpriced leg!
+                    let base_1h = self
+                        .realized_1h
+                        .deque
+                        .front()
+                        .map(|&(_, v)| v.max(0))
+                        .unwrap_or(0);
+                    let base_24h = self
+                        .realized_24h
+                        .deque
+                        .front()
+                        .map(|&(_, v)| v.max(0))
+                        .unwrap_or(0);
+                    self.partial_set_1h.push(now_ms, base_1h);
+                    self.partial_set_24h.push(now_ms, base_24h);
+                    self.stop_loss
+                        .partial_set_samples_1h
+                        .push((now_ms, base_1h));
+                    self.stop_loss
+                        .partial_set_samples_24h
+                        .push((now_ms, base_24h));
+                }
+                sl_dirty = true;
+            }
+
+            self.partial_set_1h.push(now_ms, combined_valued.raw());
+            self.partial_set_24h.push(now_ms, combined_valued.raw());
+            if Self::push_bucketed_sample(
+                &mut self.stop_loss.partial_set_samples_1h,
+                now_ms,
+                combined_valued,
+            ) {
+                sl_dirty = true;
+            }
+            if Self::push_bucketed_sample(
+                &mut self.stop_loss.partial_set_samples_24h,
+                now_ms,
+                combined_valued,
+            ) {
+                sl_dirty = true;
+            }
+
+            let same_set_dd_1h = self.partial_set_1h.drawdown_signed(now_ms, combined_valued);
+            let same_set_dd_24h = self
+                .partial_set_24h
+                .drawdown_signed(now_ms, combined_valued);
+            if trip_reason.is_none() && same_set_dd_1h >= self.cfg.hourly_stop_loss_usd {
                 trip_reason = Some(format!(
-                    "hourly_partial_valued_stop_loss:dd={conservative_dd_1h} >= limit={}",
+                    "hourly_same_valuation_set_stop_loss:dd={same_set_dd_1h} >= limit={}",
                     self.cfg.hourly_stop_loss_usd
                 ));
-            } else if trip_reason.is_none() && conservative_dd_24h >= self.cfg.daily_stop_loss_usd {
+            } else if trip_reason.is_none() && same_set_dd_24h >= self.cfg.daily_stop_loss_usd {
                 trip_reason = Some(format!(
-                    "daily_partial_valued_stop_loss:dd={conservative_dd_24h} >= limit={}",
+                    "daily_same_valuation_set_stop_loss:dd={same_set_dd_24h} >= limit={}",
                     self.cfg.daily_stop_loss_usd
                 ));
             }

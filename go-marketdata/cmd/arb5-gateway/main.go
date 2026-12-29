@@ -25,6 +25,7 @@ func main() {
 		discoverySecs  = flag.Int("discovery-secs", 300, "Periodic market re-discovery interval in seconds")
 		simSeed        = flag.Int64("sim-seed", 42, "Deterministic RNG seed in sim mode")
 		simDurationSec = flag.Int("sim-duration-secs", 0, "Optional auto-exit duration in sim mode (0 = run until signal)")
+		attestedV2     = flag.Bool("attested-v2", false, "Emit attested v2 envelopes with publisher instance ID, snapshot watermarks, contiguous all-frame stream_seq, and non-silent drop handling")
 	)
 	flag.Parse()
 
@@ -52,6 +53,9 @@ func main() {
 			os.Exit(1)
 		}
 		slog.Info("arb5-gateway listening on UDS", "uds", *udsPath, "mode", *mode)
+	}
+	if *attestedV2 {
+		pub.SetAttestedV2(true)
 	}
 	defer func() { _ = pub.Close() }()
 

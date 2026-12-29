@@ -72,6 +72,127 @@ impl Venue {
     }
 }
 
+/// Config-driven per-venue account execution capability and physical latency profile.
+///
+/// Enforces venue physical constraints (such as Lighter Standard 0-fee 300ms order/cancel delay
+/// where passive ALO Maker quoting suffers severe adverse selection) uniformly across Strategy,
+/// Risk, and EMS without hardcoded bypasses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VenueAccountCapability {
+    /// Whether passive post-only ALO Maker orders are allowed for risk-increasing entries/scale-ins.
+    pub allow_passive_maker: bool,
+    /// Whether passive post-only ALO Maker orders are allowed for reduce-only exits.
+    pub allow_passive_reduce_maker: bool,
+    /// Whether marketable IOC Taker orders are allowed on this account.
+    pub allow_taker: bool,
+    /// Fixed exchange-imposed order/cancel latency in milliseconds (e.g. 300ms on Lighter Standard).
+    pub order_latency_ms: u32,
+}
+
+impl VenueAccountCapability {
+    pub const fn standard_low_latency() -> Self {
+        Self {
+            allow_passive_maker: true,
+            allow_passive_reduce_maker: true,
+            allow_taker: true,
+            order_latency_ms: 0,
+        }
+    }
+
+    /// Lighter Standard 0-fee account profile: fixed 300ms order/cancel delay -> passive ALO banned,
+    /// compliant IOC Taker path preserved (Playbook §2.1).
+    pub const fn delayed_300ms_taker_only() -> Self {
+        Self {
+            allow_passive_maker: false,
+            allow_passive_reduce_maker: false,
+            allow_taker: true,
+            order_latency_ms: 300,
+        }
+    }
+
+    /// Fail-closed capability profile disallowing all execution (used when config parsing fails).
+    pub const fn deny_all() -> Self {
+        Self {
+            allow_passive_maker: false,
+            allow_passive_reduce_maker: false,
+            allow_taker: false,
+            order_latency_ms: 0,
+        }
+    }
+}
+
+/// Per-venue account capability table indexed by `Venue::idx()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VenueCapabilityTable {
+    entries: [VenueAccountCapability; 6],
+}
+
+impl Default for VenueCapabilityTable {
+    fn default() -> Self {
+        let mut entries = [VenueAccountCapability::standard_low_latency(); 6];
+        // Playbook §2.1 default: Lighter Standard 0-fee account has 300ms fixed order/cancel latency.
+        entries[Venue::Lighter.idx()] = VenueAccountCapability::delayed_300ms_taker_only();
+        Self { entries }
+    }
+}
+
+impl VenueCapabilityTable {
+    /// Fail-closed table denying both passive maker and taker on all venues.
+    pub const fn deny_all() -> Self {
+        Self {
+            entries: [VenueAccountCapability::deny_all(); 6],
+        }
+    }
+
+    /// Validate physical latency safety and enabled-venue execution feasibility across all venues.
+    pub fn validate_for_venues(&self, enabled_venues: &[Venue]) -> Result<(), CoreError> {
+        for v in Venue::ALL {
+            let cap = self.get(v);
+            if cap.order_latency_ms >= 300
+                && (cap.allow_passive_maker || cap.allow_passive_reduce_maker)
+            {
+                return Err(CoreError::InvariantViolation(format!(
+                    "unsafe capability config: venue {v} has order_latency_ms={} >= 300ms with passive maker enabled",
+                    cap.order_latency_ms
+                )));
+            }
+        }
+        for &v in enabled_venues {
+            let cap = self.get(v);
+            if !cap.allow_passive_maker && !cap.allow_taker {
+                return Err(CoreError::InvariantViolation(format!(
+                    "contradictory capability config: venue {v} is enabled but disallows both passive maker and taker"
+                )));
+            }
+        }
+        Ok(())
+    }
+    #[inline]
+    pub const fn get(&self, venue: Venue) -> VenueAccountCapability {
+        self.entries[venue.idx()]
+    }
+
+    #[inline]
+    pub fn set(&mut self, venue: Venue, cap: VenueAccountCapability) {
+        self.entries[venue.idx()] = cap;
+    }
+
+    #[inline]
+    pub const fn allows_passive_maker(&self, venue: Venue) -> bool {
+        self.entries[venue.idx()].allow_passive_maker
+    }
+
+    #[inline]
+    pub const fn allows_passive_reduce_maker(&self, venue: Venue) -> bool {
+        self.entries[venue.idx()].allow_passive_reduce_maker
+    }
+
+    #[inline]
+    pub const fn allows_taker(&self, venue: Venue) -> bool {
+        self.entries[venue.idx()].allow_taker
+    }
+}
+
 impl fmt::Display for Venue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -296,6 +417,123 @@ impl OrderStatus {
     }
 }
 
+/// Strict canonical identifier check: non-empty, <=256 bytes, no leading/trailing whitespace,
+/// and no ASCII/Unicode control characters.
+#[inline]
+pub fn is_canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.trim() == s && !s.chars().any(char::is_control)
+}
+
+/// Unified business invariant validator for `(status, cum_filled_qty, order_qty, avg_fill_px, oid)`.
+///
+/// Enforced consistently across `model.rs`, `cutover.rs`, `ems.rs`, `oms.rs`, and `engine.rs`:
+/// - `Filled`: `cum_filled_qty > 0`, `avg_fill_px > 0`, real non-`cid:` OID (when required),
+///   and if `order_qty` is known: `cum_filled_qty == order_qty`.
+/// - `PartiallyFilled`: `cum_filled_qty > 0`, `avg_fill_px > 0`, and if `order_qty` is known:
+///   `cum_filled_qty < order_qty`.
+/// - `Resting` / `PendingSubmit` / `Submitted` / `Rejected`: `cum_filled_qty == 0`.
+/// - `Cancelled` / `Expired`: if `cum_filled_qty > 0` then `avg_fill_px > 0`, real non-`cid:` OID
+///   (when required), and if `order_qty` is known: `cum_filled_qty < order_qty`.
+/// - `PendingCancel`: if `cum_filled_qty > 0` then `avg_fill_px > 0`, and if `order_qty` is known:
+///   `cum_filled_qty < order_qty`.
+/// - `Unknown`: if `cum_filled_qty > 0` then `avg_fill_px > 0`, and if `order_qty` is known:
+///   `cum_filled_qty <= order_qty`.
+pub fn validate_order_status_qty(
+    status: OrderStatus,
+    cum_filled_qty: Qty,
+    order_qty: Option<Qty>,
+    avg_fill_px: Price,
+    exchange_order_id: Option<&str>,
+    require_real_oid_on_terminal: bool,
+) -> Result<(), String> {
+    if let Some(oid) = exchange_order_id {
+        if !is_canonical_id(oid) {
+            return Err(format!("non_canonical_exchange_order_id:{oid:?}"));
+        }
+    }
+    if let Some(q) = order_qty {
+        if !q.is_positive() {
+            return Err(format!("invalid_order_qty:{q}"));
+        }
+        if cum_filled_qty > q {
+            return Err(format!("overfill:cum={cum_filled_qty}:qty={q}"));
+        }
+    }
+    if cum_filled_qty.is_positive() && !avg_fill_px.is_positive() {
+        return Err(format!(
+            "positive_fill_without_positive_price:status={status:?}:cum={cum_filled_qty}:px={avg_fill_px}"
+        ));
+    }
+    let has_real_oid = exchange_order_id
+        .is_some_and(|oid| is_canonical_id(oid) && !oid.starts_with("cid:"));
+    match status {
+        OrderStatus::Filled => {
+            if !cum_filled_qty.is_positive() {
+                return Err("zero_qty_filled".into());
+            }
+            if require_real_oid_on_terminal && !has_real_oid {
+                return Err(format!(
+                    "terminal_filled_without_real_oid:oid={exchange_order_id:?}"
+                ));
+            }
+            if let Some(q) = order_qty {
+                if cum_filled_qty != q {
+                    return Err(format!(
+                        "filled_qty_mismatch:cum={cum_filled_qty}:order_qty={q}"
+                    ));
+                }
+            }
+        }
+        OrderStatus::PartiallyFilled => {
+            if !cum_filled_qty.is_positive() {
+                return Err("partially_filled_with_zero_qty".into());
+            }
+            if let Some(q) = order_qty {
+                if cum_filled_qty >= q {
+                    return Err(format!(
+                        "partially_filled_not_strictly_below_qty:cum={cum_filled_qty}:order_qty={q}"
+                    ));
+                }
+            }
+        }
+        OrderStatus::Resting
+        | OrderStatus::PendingSubmit
+        | OrderStatus::Submitted
+        | OrderStatus::Rejected => {
+            if cum_filled_qty.is_positive() {
+                return Err(format!(
+                    "non_fill_status_with_positive_qty:status={status:?}:cum={cum_filled_qty}"
+                ));
+            }
+        }
+        OrderStatus::Cancelled | OrderStatus::Expired => {
+            if require_real_oid_on_terminal && !has_real_oid {
+                return Err(format!(
+                    "terminal_{status:?}_without_real_oid:oid={exchange_order_id:?}"
+                ));
+            }
+            if let Some(q) = order_qty {
+                if cum_filled_qty >= q {
+                    return Err(format!(
+                        "cancelled_or_expired_with_full_fill:status={status:?}:cum={cum_filled_qty}:order_qty={q}"
+                    ));
+                }
+            }
+        }
+        OrderStatus::PendingCancel => {
+            if let Some(q) = order_qty {
+                if cum_filled_qty >= q {
+                    return Err(format!(
+                        "pending_cancel_with_full_fill:cum={cum_filled_qty}:order_qty={q}"
+                    ));
+                }
+            }
+        }
+        OrderStatus::Unknown => {}
+    }
+    Ok(())
+}
+
 /// Anomalies intercepted by the order state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -318,6 +556,14 @@ pub enum OrderUpdateAnomaly {
     },
     /// Reported `Filled` status while cumulative filled quantity is zero.
     ZeroQtyFilled,
+    /// Reported business status contradicted cumulative filled quantity vs effective order quantity
+    /// (e.g. `Filled` with `0 < cum_filled_qty < order_qty`, `PartiallyFilled` with `0` or full qty,
+    /// `Resting`/`Rejected` with `cum > 0`, or `Cancelled`/`Expired` with `cum == order_qty`).
+    StatusQtyContradiction {
+        status: OrderStatus,
+        cum_filled_qty: Qty,
+        order_qty: Qty,
+    },
     /// Out-of-order transition attempting to move a terminal order back to a non-terminal or conflicting terminal state.
     TerminalRollback {
         current: OrderStatus,
@@ -393,6 +639,18 @@ pub struct TrackedOrder {
     pub status: OrderStatus,
     pub cum_filled_qty: Qty,
     pub cum_filled_notional: Usd,
+    /// Last exchange-reported cumulative VWAP average fill price (tracked separately from booked cost basis).
+    #[serde(default)]
+    pub last_reported_avg_px: Price,
+    /// Cumulative fill quantity confirmed by exact individual trade observations (`trade_observations`).
+    #[serde(default)]
+    pub confirmed_trade_qty: Qty,
+    /// Exact cumulative notional confirmed by `trade_observations` (strictly separated from estimated VWAP cost).
+    #[serde(default)]
+    pub confirmed_trade_notional: Usd,
+    /// True while booked cost basis relies on rounded cumulative `avg_fill_px` reports awaiting trade confirmation.
+    #[serde(default)]
+    pub cost_estimated: bool,
     pub hedged_qty: Qty,
     pub fee_status: FeeStatus,
     /// Cumulative filled quantity explicitly covered by a known fee status (`ConfirmedZero` / `Reported`).
@@ -411,6 +669,12 @@ pub struct TrackedOrder {
     pub cancel_not_found_clean_rounds: u8,
     pub cancel_attempts: u32,
     pub cancel_backoff_until_ms: i64,
+    /// Latest timestamp of an accepted non-trade order report (`OrderReport.ts_ms`) for monotonic staleness defense.
+    #[serde(default)]
+    pub last_report_ts_ms: i64,
+    /// Latest timestamp of a dispatched cancel attempt (rejects pre-attempt stale query/push evidence).
+    #[serde(default)]
+    pub last_cancel_attempt_ms: i64,
     pub created_ms: i64,
     pub updated_ms: i64,
 }
@@ -468,6 +732,10 @@ impl TrackedOrder {
             status: OrderStatus::PendingSubmit,
             cum_filled_qty: Qty::ZERO,
             cum_filled_notional: Usd::ZERO,
+            last_reported_avg_px: Price::ZERO,
+            confirmed_trade_qty: Qty::ZERO,
+            confirmed_trade_notional: Usd::ZERO,
+            cost_estimated: false,
             hedged_qty: Qty::ZERO,
             fee_status: FeeStatus::Missing,
             fee_covered_qty: Qty::ZERO,
@@ -478,6 +746,8 @@ impl TrackedOrder {
             cancel_not_found_clean_rounds: 0,
             cancel_attempts: 0,
             cancel_backoff_until_ms: 0,
+            last_report_ts_ms: 0,
+            last_cancel_attempt_ms: 0,
             created_ms: now_ms,
             updated_ms: now_ms,
         })
@@ -499,6 +769,82 @@ impl TrackedOrder {
             None => true,
             Some(id) => id.trim().is_empty() || id.starts_with("cid:"),
         }
+    }
+
+    /// Infer conservative reporting price quantum (in `Price` raw 1e-8 units) from reported prices
+    /// and order limit, accounting for both coarse decimal tick rounding and 5-significant-figure formatting.
+    fn infer_reporting_quantum(prev_px: Price, new_px: Price, limit_px: Price) -> i64 {
+        const DECIMAL_STEPS: [i64; 9] = [
+            100_000_000, // 1.0
+            10_000_000,  // 0.1
+            1_000_000,   // 0.01
+            100_000,     // 0.001
+            10_000,      // 0.0001
+            1_000,       // 0.00001
+            100,         // 0.000001
+            10,          // 0.0000001
+            1,           // 0.00000001
+        ];
+        // Cap decimal quantum at 2% of `new_px` so e.g. `$1.00` never gets a `$1.00` quantum.
+        let max_quantum = (new_px.raw() / 50).max(1);
+        let mut decimal_q = 1i64;
+        for &step in &DECIMAL_STEPS {
+            if step > max_quantum {
+                continue;
+            }
+            let prev_ok = !prev_px.is_positive() || prev_px.raw() % step == 0;
+            let new_ok = new_px.raw() % step == 0;
+            let lim_ok = !limit_px.is_positive() || limit_px.raw() % step == 0;
+            if prev_ok && new_ok && lim_ok {
+                decimal_q = step;
+                break;
+            }
+        }
+        // Also cover 5-sig-fig exchange formatting (e.g. 100.04 -> quantum 0.01) + 2.5bp VWAP drift.
+        let mut sig5_q = 1i64;
+        let mut threshold = 10_000i64;
+        while threshold <= new_px.raw() && sig5_q < max_quantum {
+            sig5_q = sig5_q.saturating_mul(10);
+            if let Some(next) = threshold.checked_mul(10) {
+                threshold = next;
+            } else {
+                break;
+            }
+        }
+        let bps_tol = (new_px.raw() / 4_000).max(1); // 2.5 bps
+        decimal_q.max(sig5_q).max(bps_tol).min(max_quantum)
+    }
+
+    /// Idempotently reconcile booked order cost basis from exact individual `trade_observations`
+    /// once they cover `cum_filled_qty`. Strictly separates quantity accounting from cost correction
+    /// (never mutates `cum_filled_qty`). Returns `Some(notional_delta)` if cost basis was corrected.
+    pub fn reconcile_confirmed_trade_cost(&mut self) -> Option<Usd> {
+        self.reconcile_confirmed_trade_cost_detailed().1
+    }
+
+    /// Detailed variant returning `(trades_complete, Option<notional_delta>)` where `trades_complete`
+    /// is `true` whenever confirmed per-trade fills cover `cum_filled_qty` — EVEN when
+    /// `notional_delta == 0` — so FIFO lot reconstruction and per-trade fee updates always run.
+    pub fn reconcile_confirmed_trade_cost_detailed(&mut self) -> (bool, Option<Usd>) {
+        if self.trade_observations.is_empty() || self.cum_filled_qty.is_zero() {
+            return (false, None);
+        }
+        let mut t_qty = Qty::ZERO;
+        let mut t_notional = Usd::ZERO;
+        for t in &self.trade_observations {
+            t_qty = t_qty.saturating_add(t.qty);
+            t_notional += t.price.mul_qty(t.qty);
+        }
+        self.confirmed_trade_qty = t_qty;
+        self.confirmed_trade_notional = t_notional;
+        if t_qty == self.cum_filled_qty {
+            let delta = t_notional - self.cum_filled_notional;
+            self.cum_filled_notional = t_notional;
+            self.cost_estimated = false;
+            let delta_opt = if delta.is_zero() { None } else { Some(delta) };
+            return (true, delta_opt);
+        }
+        (false, None)
     }
 
     /// Unified strict state-machine transition for Place ACK, Cancel ACK, Poll, and WS updates.
@@ -577,16 +923,27 @@ impl TrackedOrder {
                 };
             }
             delta_fill_qty = report.cum_filled_qty.saturating_sub(self.cum_filled_qty);
+            let prev_qty = self.cum_filled_qty;
+            let new_qty = report.cum_filled_qty;
             let effective_avg_px = report.avg_fill_px;
-            let raw_cum_notional = effective_avg_px.mul_qty(report.cum_filled_qty);
-            // Exchanges format cumulative `avgPx` rounded/truncated to tick size or 5 sig figs,
-            // which multiplied by large `cum_filled_qty` can dip slightly below `cum_filled_notional`
-            // on a small tail fill (or equal it on sub-1e-8 dust). Allow up to max($0.01, 5 bps)
-            // VWAP rounding tolerance while still intercepting genuinely corrupted execution prices.
-            let vwap_round_tol = Usd::from_cents(1).max(Usd::from_raw(
-                (self.cum_filled_notional.raw().max(0)) / 2_000,
-            ));
-            if raw_cum_notional + vwap_round_tol < self.cum_filled_notional {
+            let prev_avg_px = if self.last_reported_avg_px.is_positive() {
+                self.last_reported_avg_px
+            } else {
+                self.cum_filled_notional
+                    .div_qty_to_price(prev_qty)
+                    .unwrap_or(effective_avg_px)
+            };
+
+            // Derive conservative price-reporting quantum covering both positive & negative rounding/truncation.
+            let eps_raw = Self::infer_reporting_quantum(prev_avg_px, effective_avg_px, self.price);
+            let eps_px = Price::from_raw(eps_raw).unwrap_or(Price::ZERO);
+
+            // Check directional limit bound on reported cumulative `avg_fill_px` (Buy <= limit + eps, Sell >= limit - eps).
+            let avg_violates_limit = match self.side {
+                Side::Buy => effective_avg_px.raw() > self.price.raw().saturating_add(eps_raw),
+                Side::Sell => effective_avg_px.raw().saturating_add(eps_raw) < self.price.raw(),
+            };
+            if avg_violates_limit {
                 anomalies.push(OrderUpdateAnomaly::InvalidExecutionPrice);
                 return OrderApplyOutcome {
                     delta_fill_qty: Qty::ZERO,
@@ -597,20 +954,157 @@ impl TrackedOrder {
                     anomalies,
                 };
             }
-            let (new_cum_notional, derived_px) = if raw_cum_notional > self.cum_filled_notional {
-                let delta_notional = raw_cum_notional.saturating_sub(self.cum_filled_notional);
-                let px = delta_notional
-                    .div_qty_to_price(delta_fill_qty)
-                    .filter(|p| p.is_positive())
-                    .unwrap_or(effective_avg_px);
-                (raw_cum_notional, px)
+
+            // Compute exact feasible cumulative notional intervals [N_1_min, N_1_max] and [N_2_min, N_2_max]
+            // under directional limit bounds + reporting quantum, then intersect [N_2 - N_1] with valid
+            // incremental execution notional for `delta_fill_qty`.
+            let (n1_min, n1_max) = if prev_qty.is_zero() {
+                (Usd::ZERO, Usd::ZERO)
             } else {
-                let fallback_delta = effective_avg_px.mul_qty(delta_fill_qty);
-                (self.cum_filled_notional + fallback_delta, effective_avg_px)
+                let p1_lo = match self.side {
+                    Side::Buy => Price::from_raw(prev_avg_px.raw().saturating_sub(eps_raw).max(1))
+                        .unwrap_or(Price::ZERO),
+                    Side::Sell => Price::from_raw(
+                        prev_avg_px
+                            .raw()
+                            .saturating_sub(eps_raw)
+                            .max(self.price.raw()),
+                    )
+                    .unwrap_or(self.price),
+                };
+                let p1_hi = match self.side {
+                    Side::Buy => Price::from_raw(
+                        prev_avg_px
+                            .raw()
+                            .saturating_add(eps_raw)
+                            .min(self.price.raw()),
+                    )
+                    .unwrap_or(self.price),
+                    Side::Sell => Price::from_raw(prev_avg_px.raw().saturating_add(eps_raw))
+                        .unwrap_or(prev_avg_px),
+                };
+                let (lo_px, hi_px) = if p1_lo <= p1_hi {
+                    (p1_lo, p1_hi)
+                } else {
+                    (p1_hi, p1_lo)
+                };
+                (lo_px.mul_qty(prev_qty), hi_px.mul_qty(prev_qty))
             };
+
+            let p2_lo = match self.side {
+                Side::Buy => Price::from_raw(effective_avg_px.raw().saturating_sub(eps_raw).max(1))
+                    .unwrap_or(Price::ZERO),
+                Side::Sell => Price::from_raw(
+                    effective_avg_px
+                        .raw()
+                        .saturating_sub(eps_raw)
+                        .max(self.price.raw()),
+                )
+                .unwrap_or(self.price),
+            };
+            let p2_hi = match self.side {
+                Side::Buy => Price::from_raw(
+                    effective_avg_px
+                        .raw()
+                        .saturating_add(eps_raw)
+                        .min(self.price.raw()),
+                )
+                .unwrap_or(self.price),
+                Side::Sell => Price::from_raw(effective_avg_px.raw().saturating_add(eps_raw))
+                    .unwrap_or(effective_avg_px),
+            };
+            let (p2_lo, p2_hi) = if p2_lo <= p2_hi {
+                (p2_lo, p2_hi)
+            } else {
+                (p2_hi, p2_lo)
+            };
+            let n2_min = p2_lo.mul_qty(new_qty);
+            let n2_max = p2_hi.mul_qty(new_qty);
+
+            // Feasible incremental notional interval: [n2_min - n1_max, n2_max - n1_min].
+            let dn_lo = n2_min - n1_max;
+            let dn_hi = n2_max - n1_min;
+
+            // Valid incremental notional under order limit price:
+            // Buy: (0, delta_qty * limit_px]; Sell: [delta_qty * limit_px, +inf).
+            let limit_delta_notional = self.price.mul_qty(delta_fill_qty);
+            let feasible = match self.side {
+                Side::Buy => dn_hi.raw() > 0 && dn_lo <= limit_delta_notional,
+                Side::Sell => dn_hi >= limit_delta_notional,
+            };
+            if !feasible {
+                anomalies.push(OrderUpdateAnomaly::InvalidExecutionPrice);
+                return OrderApplyOutcome {
+                    delta_fill_qty: Qty::ZERO,
+                    delta_fill_px: self.price,
+                    delta_fee: Usd::ZERO,
+                    newly_terminal: false,
+                    still_active: self.status.is_active(),
+                    anomalies,
+                };
+            }
+
+            // Compute unbiased, limit-respecting incremental execution price.
+            // Never let tiny-delta VWAP rounding noise invent out-of-limit or negative fill prices!
+            let raw_prev_notional = if prev_qty.is_zero() {
+                Usd::ZERO
+            } else {
+                prev_avg_px.mul_qty(prev_qty)
+            };
+            let raw_cum_notional = effective_avg_px.mul_qty(new_qty);
+            let clamped_avg = match self.side {
+                Side::Buy => effective_avg_px.min(self.price),
+                Side::Sell => effective_avg_px.max(self.price),
+            };
+
+            let mut used_estimate = !prev_qty.is_zero();
+            let derived_px = if prev_qty.is_zero() {
+                used_estimate = false;
+                clamped_avg
+            } else if raw_cum_notional > raw_prev_notional {
+                let raw_delta_notional = raw_cum_notional - raw_prev_notional;
+                match raw_delta_notional.div_qty_to_price(delta_fill_qty) {
+                    Some(px) if px.is_positive() => {
+                        let within_limit = match self.side {
+                            Side::Buy => px <= self.price,
+                            Side::Sell => px >= self.price,
+                        };
+                        // Also guard against positive/negative VWAP rounding amplification when
+                        // `new_qty * eps / delta_qty` dominates `delta_px` (e.g. 1000@100 -> 1000.1@100.01).
+                        let rounding_noise_px = eps_px
+                            .mul_qty(new_qty)
+                            .div_qty_to_price(delta_fill_qty)
+                            .unwrap_or(Price::ZERO);
+                        let amplification_excessive =
+                            rounding_noise_px.raw() > effective_avg_px.raw() / 20;
+                        if within_limit && !amplification_excessive {
+                            px
+                        } else {
+                            used_estimate = true;
+                            clamped_avg
+                        }
+                    }
+                    _ => {
+                        used_estimate = true;
+                        clamped_avg
+                    }
+                }
+            } else {
+                // Negative or zero raw VWAP delta within rounding interval (e.g. coarse tick rounding):
+                // preserve exact delta_fill_qty and use limit-respecting reported avg price!
+                used_estimate = true;
+                clamped_avg
+            };
+
             delta_fill_px = derived_px;
-            self.cum_filled_qty = report.cum_filled_qty;
-            self.cum_filled_notional = new_cum_notional;
+            self.cum_filled_qty = new_qty;
+            self.last_reported_avg_px = effective_avg_px;
+            // Book exact sum of incremental execution lots so order & position notionals never drift;
+            // individual trade observations will idempotently reconcile exact cost when available.
+            self.cum_filled_notional += delta_fill_px.mul_qty(delta_fill_qty);
+            if used_estimate || self.confirmed_trade_qty < self.cum_filled_qty {
+                self.cost_estimated = true;
+            }
             // Live fill evidence immediately resets not_found clean rounds!
             self.cancel_not_found_clean_rounds = 0;
         }
@@ -648,10 +1142,40 @@ impl TrackedOrder {
             }
         }
 
-        // 3. Intercept zero-qty Filled anomaly (NEVER drop live order!).
+        // 3. Intercept zero-qty Filled AND unified business status/qty contradictions!
+        //    CRITICAL P0-2: If an order of qty 1.0 reports `Filled` with `0 < cum_filled_qty < 1.0`,
+        //    Step 1 above ALREADY safely booked the credible partial increment (`delta_fill_qty`)
+        //    idempotently; here we MUST refuse terminal `Filled`, record `StatusQtyContradiction`,
+        //    and transition the live order to `OrderStatus::Unknown` so remaining_qty stays tracked!
         let zero_qty_filled = report.status == OrderStatus::Filled && self.cum_filled_qty.is_zero();
         if zero_qty_filled {
             anomalies.push(OrderUpdateAnomaly::ZeroQtyFilled);
+        }
+
+        let status_qty_contradiction = if !was_terminal && !fill_invalid && !zero_qty_filled {
+            match report.status {
+                OrderStatus::Filled => self.cum_filled_qty != self.qty,
+                OrderStatus::PartiallyFilled => {
+                    self.cum_filled_qty.is_zero() || self.cum_filled_qty >= self.qty
+                }
+                OrderStatus::Resting
+                | OrderStatus::PendingSubmit
+                | OrderStatus::Submitted
+                | OrderStatus::Rejected => self.cum_filled_qty.is_positive(),
+                OrderStatus::Cancelled | OrderStatus::Expired | OrderStatus::PendingCancel => {
+                    self.cum_filled_qty >= self.qty
+                }
+                OrderStatus::Unknown => false,
+            }
+        } else {
+            false
+        };
+        if status_qty_contradiction {
+            anomalies.push(OrderUpdateAnomaly::StatusQtyContradiction {
+                status: report.status,
+                cum_filled_qty: self.cum_filled_qty,
+                order_qty: self.qty,
+            });
         }
 
         // 4. Intercept terminal rollback / conflicting terminal status.
@@ -667,23 +1191,31 @@ impl TrackedOrder {
             });
         }
 
-        // 5. Reset not_found clean counter on ANY live-order evidence.
-        if matches!(
-            report.status,
-            OrderStatus::Resting | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel
-        ) {
+        // 5. Reset not_found clean counter on ANY valid live-order evidence.
+        if !status_qty_contradiction
+            && matches!(
+                report.status,
+                OrderStatus::Resting | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel
+            )
+        {
             self.cancel_not_found_clean_rounds = 0;
         }
 
-        // 6. Advance order status ONLY if safe (block closing on fill regression/overfill or zero-qty Filled).
+        // 6. Advance order status ONLY if safe (block closing on fill regression/overfill,
+        //    zero-qty Filled, or status/qty contradiction; contradictory partial/full reports
+        //    force non-terminal `OrderStatus::Unknown` so remaining exposure stays tracked!).
         if !was_terminal && !fill_invalid && !zero_qty_filled {
-            let allow_status_transition = !matches!(
-                (self.status, report.status),
-                (OrderStatus::PendingCancel, OrderStatus::Submitted)
-                    | (_, OrderStatus::PendingSubmit)
-            );
-            if allow_status_transition {
-                self.status = report.status;
+            if status_qty_contradiction {
+                self.status = OrderStatus::Unknown;
+            } else {
+                let allow_status_transition = !matches!(
+                    (self.status, report.status),
+                    (OrderStatus::PendingCancel, OrderStatus::Submitted)
+                        | (_, OrderStatus::PendingSubmit)
+                );
+                if allow_status_transition {
+                    self.status = report.status;
+                }
             }
         }
 
@@ -1097,6 +1629,9 @@ pub enum OrderQueryReceipt {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSnapshot {
     pub venue: Venue,
+    /// Optional authoritative account identity / fingerprint bound to this venue snapshot.
+    #[serde(default)]
+    pub account_id: Option<String>,
     /// Net signed positions by symbol (`+` long, `-` short).
     pub positions: Vec<(String, SignedQty)>,
     /// Live open order exchange IDs and optional client order IDs.
@@ -1113,6 +1648,24 @@ pub struct SnapshotOpenOrder {
     pub symbol: String,
     pub side: Side,
     pub remaining_qty: Qty,
+}
+
+/// Strict independent proof required to authorize a protective risk-reducing order while an
+/// unrelated venue/leg has a pending uncertain write. Bare `req.reduce_only == true` is NEVER
+/// sufficient on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectiveReduceProof {
+    /// Fresh independent account snapshot for the target venue (bound to gateway `account_id`).
+    pub independent_snapshot: AccountSnapshot,
+    /// Quantity of any already in-flight reduce-only orders on this `(venue, symbol, side)`.
+    pub inflight_reduce_qty: Qty,
+    /// Paired/coupled `(venue, symbol)` legs that depend on this position (if any pending uncertain
+    /// write or in-flight place touches the target venue or any coupled leg, reduction is refused).
+    pub coupled_legs: Vec<(Venue, String)>,
+    /// Maximum allowed snapshot age in ms (strictly capped by `MAX_INFLIGHT_RECONCILE_EVIDENCE_AGE_MS`).
+    pub max_snapshot_age_ms: i64,
+    /// Non-empty audit reason.
+    pub reason: String,
 }
 
 /// Gateway errors distinguishing transport/RPC timeouts, rate limits, and business errors.
@@ -1146,10 +1699,34 @@ pub trait VenueGateway: Send + Sync {
     fn ready(&self) -> bool {
         false
     }
+    /// True ONLY if this gateway/venue enforces native exchange-level `reduce_only` clipping and
+    /// position-reversal prevention. Defaults to `false` (fail-closed for unknown gateways).
+    fn supports_native_reduce_only(&self) -> bool {
+        false
+    }
     fn advance_sim_clock(&self, _now_ms: i64) {}
     fn venue(&self) -> Venue;
+    /// Optional authoritative account identity / fingerprint configured for this gateway.
+    fn account_id(&self) -> Option<String> {
+        None
+    }
 
     fn place_order(&self, req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError>;
+
+    /// Explicitly verified protective risk-reducing order submission.
+    ///
+    /// Default implementation FAILS CLOSED (`PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED`)
+    /// so bare gateways can never bypass independent proof & native `reduce_only` verification.
+    fn place_protective_reduce_order(
+        &self,
+        _req: &PlaceOrderRequest,
+        _proof: &ProtectiveReduceProof,
+    ) -> Result<PlaceOrderReceipt, GatewayError> {
+        Err(GatewayError::BusinessError(
+            "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED: gateway does not support verified protective reduce"
+                .into(),
+        ))
+    }
 
     fn cancel_order(&self, req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError>;
 

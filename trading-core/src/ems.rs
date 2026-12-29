@@ -14,9 +14,11 @@
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::market::MarketState;
 use crate::model::{
-    CancelOrderReceipt, CancelOrderRequest, CoreError, FeeStatus, FillRecord, GatewayError,
-    OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderRole, OrderStatus, OrderType,
-    PairExecutionMode, PlaceOrderRequest, Side, StrategyIntent, TrackedOrder, Venue, VenueGateway,
+    is_canonical_id, validate_order_status_qty, AccountSnapshot, CancelOrderReceipt,
+    CancelOrderRequest, CoreError, FeeStatus, FillRecord, GatewayError, OrderQueryReceipt,
+    OrderQueryRequest, OrderReport, OrderRole, OrderStatus, OrderType, PairExecutionMode,
+    PlaceOrderRequest, ProtectiveReduceProof, Side, StrategyIntent, TrackedOrder, Venue,
+    VenueCapabilityTable, VenueGateway,
 };
 use crate::oms::{OmsReportResult, PairPosition, PairState, SingleWriterOms};
 use rustc_hash::FxHashMap;
@@ -32,6 +34,8 @@ pub struct EmsConfig {
     pub unhedged_timeout_ms: i64,
     pub maker_exit_enabled: bool,
     pub max_unhedged_usd: Usd,
+    /// Config-driven per-venue account execution capabilities (e.g. Lighter 300ms passive maker restriction).
+    pub venue_capabilities: VenueCapabilityTable,
 }
 
 impl Default for EmsConfig {
@@ -45,8 +49,25 @@ impl Default for EmsConfig {
             unhedged_timeout_ms: 5_000,
             maker_exit_enabled: true,
             max_unhedged_usd: Usd::from_dollars(500),
+            venue_capabilities: VenueCapabilityTable::default(),
         }
     }
+}
+
+/// Maximum freshness window (ms) for query_order and protective-reduce evidence (matches `cutover.rs`).
+pub const MAX_ORDER_EVIDENCE_AGE_MS: i64 = 30_000;
+
+/// Externally verified read-only independent account snapshot and coupling declaration injected
+/// into `TradingEngine` / `Ems` to authorize constructing a `ProtectiveReduceProof` when a
+/// risk-reducing order encounters a global uncertain-write fence lock.
+///
+/// Never used for risk-increasing orders and never relaxes standard `place_order`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectiveReduceContext {
+    pub independent_snapshot: AccountSnapshot,
+    pub coupled_legs: Vec<(Venue, String)>,
+    pub max_snapshot_age_ms: i64,
+    pub reason: String,
 }
 
 /// Execution Management System coordinating gateways with single-writer OMS.
@@ -55,10 +76,13 @@ pub struct Ems {
     pub(crate) entry_risk: crate::risk::RiskManager,
     pub cfg: EmsConfig,
     gateways: FxHashMap<Venue, Arc<dyn VenueGateway>>,
+    protective_reduce_contexts: FxHashMap<Venue, ProtectiveReduceContext>,
     venue_place_backoff_until_ms: FxHashMap<Venue, i64>,
     pair_reject_backoff_until_ms: FxHashMap<(String, Venue), i64>,
     /// Execution fills & fee upgrades synthesized from confirmed order reports for immediate Ledger sync.
     pending_ledger_fills: Vec<FillRecord>,
+    /// Trade-reconciled execution fill replacements `(venue, client_order_id, exact_fills)` for Ledger FIFO repair.
+    pending_ledger_replacements: Vec<(Venue, String, Vec<FillRecord>)>,
     /// Prevents accumulating two `not_found` clean rounds on the same order within the same timestamp.
     last_not_found_verify_ms: FxHashMap<String, i64>,
 }
@@ -69,6 +93,7 @@ impl Ems {
             entry_risk: crate::risk::RiskManager::new(
                 crate::risk::RiskConfig {
                     max_unhedged_usd: cfg.max_unhedged_usd,
+                    venue_capabilities: cfg.venue_capabilities,
                     ..Default::default()
                 },
                 None,
@@ -76,16 +101,496 @@ impl Ems {
             cfg,
             defer_hedges: false,
             gateways: FxHashMap::default(),
+            protective_reduce_contexts: FxHashMap::default(),
             venue_place_backoff_until_ms: FxHashMap::default(),
             pair_reject_backoff_until_ms: FxHashMap::default(),
             pending_ledger_fills: Vec::with_capacity(16),
+            pending_ledger_replacements: Vec::new(),
             last_not_found_verify_ms: FxHashMap::default(),
         }
+    }
+
+    /// Inject an externally verified independent read-only snapshot & coupling context for
+    /// protective risk reduction on `ctx.independent_snapshot.venue`.
+    pub fn set_protective_reduce_context(&mut self, ctx: ProtectiveReduceContext) {
+        self.protective_reduce_contexts
+            .insert(ctx.independent_snapshot.venue, ctx);
+    }
+
+    /// Clear any injected protective-reduce context for `venue` (fail-closed default).
+    pub fn clear_protective_reduce_context(&mut self, venue: Venue) {
+        self.protective_reduce_contexts.remove(&venue);
+    }
+
+    /// Clear all injected protective-reduce contexts.
+    pub fn clear_all_protective_reduce_contexts(&mut self) {
+        self.protective_reduce_contexts.clear();
+    }
+
+    /// Validate identity, freshness, and temporal monotonicity of a `query_order` report.
+    fn validate_query_report(
+        ord: &TrackedOrder,
+        report: &OrderReport,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        if report.venue != ord.venue {
+            return Err(format!(
+                "query_venue_mismatch:ord={}:report={}",
+                ord.venue, report.venue
+            ));
+        }
+        if !is_canonical_id(&report.client_order_id)
+            || report.client_order_id != ord.client_order_id
+        {
+            return Err(format!(
+                "query_cid_mismatch:ord={}:report={:?}",
+                ord.client_order_id, report.client_order_id
+            ));
+        }
+        if let Some(ref oid) = report.exchange_order_id {
+            if !is_canonical_id(oid) {
+                return Err(format!("query_non_canonical_oid:{oid:?}"));
+            }
+        }
+        if let Some(ref ord_oid) = ord.exchange_order_id {
+            if !ord_oid.trim().is_empty()
+                && !ord_oid.starts_with("cid:")
+                && report.exchange_order_id.as_deref() != Some(ord_oid.as_str())
+            {
+                return Err(format!(
+                    "query_oid_mismatch:ord={ord_oid}:report={:?}",
+                    report.exchange_order_id
+                ));
+            }
+        }
+        if report.ts_ms <= 0 {
+            return Err(format!("query_invalid_ts:ts_ms={}", report.ts_ms));
+        }
+        if report.ts_ms > now_ms {
+            return Err(format!(
+                "query_future_ts:ts_ms={}:now_ms={now_ms}",
+                report.ts_ms
+            ));
+        }
+        if now_ms.saturating_sub(report.ts_ms) > MAX_ORDER_EVIDENCE_AGE_MS {
+            return Err(format!(
+                "query_stale_ts:ts_ms={}:now_ms={now_ms}:max_age_ms={MAX_ORDER_EVIDENCE_AGE_MS}",
+                report.ts_ms
+            ));
+        }
+        if report.ts_ms < ord.created_ms {
+            return Err(format!(
+                "query_predates_order_creation:ts_ms={}:created_ms={}",
+                report.ts_ms, ord.created_ms
+            ));
+        }
+        if ord.last_cancel_attempt_ms > 0 && report.ts_ms < ord.last_cancel_attempt_ms {
+            return Err(format!(
+                "query_predates_cancel_attempt:ts_ms={}:last_cancel_attempt_ms={}",
+                report.ts_ms, ord.last_cancel_attempt_ms
+            ));
+        }
+        if ord.last_report_ts_ms > 0 && report.ts_ms < ord.last_report_ts_ms {
+            return Err(format!(
+                "query_ts_regression:ts_ms={}:last_report_ts_ms={}",
+                report.ts_ms, ord.last_report_ts_ms
+            ));
+        }
+        Ok(())
+    }
+
+    /// Strictly construct a `ProtectiveReduceProof` from an explicit `ProtectiveReduceContext`,
+    /// OMS active orders/pair coupling, and gateway capabilities. Fails closed with an explicit
+    /// `PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED` / `PROTECTIVE_REDUCE_REJECTED` error on
+    /// any missing, stale, mismatched, non-native, or over-sized evidence.
+    fn build_protective_reduce_proof_from_context(
+        oms: &SingleWriterOms,
+        gw: &Arc<dyn VenueGateway>,
+        req: &PlaceOrderRequest,
+        ctx: &ProtectiveReduceContext,
+        now_ms: i64,
+    ) -> Result<ProtectiveReduceProof, String> {
+        if !req.reduce_only || !req.role.requires_reduce_only() || !req.qty.is_positive() {
+            return Err(
+                "PROTECTIVE_REDUCE_REJECTED: request must be positive risk-reducing reduce_only"
+                    .into(),
+            );
+        }
+        if !gw.supports_native_reduce_only() {
+            return Err(
+                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED: gateway lacks native reduce_only guarantee"
+                    .into(),
+            );
+        }
+        let Some(gw_acct) = gw.account_id() else {
+            return Err(
+                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED: missing gateway account_id".into(),
+            );
+        };
+        if !is_canonical_id(&gw_acct) {
+            return Err("PROTECTIVE_REDUCE_REJECTED: non-canonical gateway account_id".into());
+        }
+        let snap = &ctx.independent_snapshot;
+        if snap.venue != req.venue {
+            return Err(format!(
+                "PROTECTIVE_REDUCE_REJECTED: snapshot venue {} != request venue {}",
+                snap.venue, req.venue
+            ));
+        }
+        let snap_acct = snap.account_id.as_deref().unwrap_or("");
+        if !is_canonical_id(snap_acct) || snap_acct != gw_acct {
+            return Err(format!(
+                "PROTECTIVE_REDUCE_REJECTED: snapshot account_id '{snap_acct}' != gateway account_id '{gw_acct}'"
+            ));
+        }
+        if ctx.max_snapshot_age_ms <= 0 || ctx.max_snapshot_age_ms > MAX_ORDER_EVIDENCE_AGE_MS {
+            return Err("PROTECTIVE_REDUCE_REJECTED: invalid max_snapshot_age_ms".into());
+        }
+        if snap.ts_ms <= 0
+            || snap.ts_ms > now_ms
+            || now_ms.saturating_sub(snap.ts_ms) > ctx.max_snapshot_age_ms
+        {
+            return Err(format!(
+                "PROTECTIVE_REDUCE_REJECTED: stale_or_future_independent_snapshot:snap_ts={}:now={now_ms}:max_age={}",
+                snap.ts_ms, ctx.max_snapshot_age_ms
+            ));
+        }
+        if ctx.reason.trim().is_empty() {
+            return Err("PROTECTIVE_REDUCE_REJECTED: missing audit reason".into());
+        }
+        let mut net_pos_opt: Option<SignedQty> = None;
+        for (sym, sq) in &snap.positions {
+            if !is_canonical_id(sym) {
+                return Err(
+                    "PROTECTIVE_REDUCE_REJECTED: non-canonical position symbol in snapshot".into(),
+                );
+            }
+            if sym == &req.symbol {
+                if net_pos_opt.is_some() {
+                    return Err(
+                        "PROTECTIVE_REDUCE_REJECTED: duplicate position entry for target symbol"
+                            .into(),
+                    );
+                }
+                net_pos_opt = Some(*sq);
+            }
+        }
+        let Some(net_pos) = net_pos_opt.filter(|q| !q.is_zero()) else {
+            return Err(format!(
+                "PROTECTIVE_REDUCE_REJECTED: no independent non-zero position for {}:{}",
+                req.venue, req.symbol
+            ));
+        };
+        let dir_ok = (net_pos.raw() > 0 && req.side == Side::Sell)
+            || (net_pos.raw() < 0 && req.side == Side::Buy);
+        if !dir_ok {
+            return Err(format!(
+                "PROTECTIVE_REDUCE_REJECTED: wrong direction side={:?} for net_pos={net_pos}",
+                req.side
+            ));
+        }
+
+        let inflight_reduce_qty = oms.inflight_reduce_qty_for_venue_symbol(
+            req.venue,
+            &req.symbol,
+            req.side,
+            Some(&req.client_order_id),
+        );
+        let mut snap_open_same_side_raw: i64 = 0;
+        for open in &snap.open_orders {
+            if open.symbol == req.symbol && open.side == req.side {
+                snap_open_same_side_raw =
+                    snap_open_same_side_raw.saturating_add(open.remaining_qty.raw().max(0));
+            }
+        }
+        let effective_inflight_raw = inflight_reduce_qty.raw().max(snap_open_same_side_raw);
+        if req
+            .qty
+            .raw()
+            .checked_add(effective_inflight_raw)
+            .is_none_or(|tot| tot > net_pos.abs_qty().raw())
+        {
+            return Err(format!(
+                "PROTECTIVE_REDUCE_REJECTED: qty({}) + inflight({}) exceeds independent net_pos({})",
+                req.qty,
+                Qty::from_raw(effective_inflight_raw).unwrap_or(Qty::ZERO),
+                net_pos.abs_qty()
+            ));
+        }
+
+        // Union explicitly declared coupled legs with any active/exposed opposite legs in OMS
+        // so paired positions can NEVER hide a coupled uncertain leg.
+        let mut coupled_legs = ctx.coupled_legs.clone();
+        for pos in oms.positions().values() {
+            if pos.symbol != req.symbol || pos.state == PairState::Flat {
+                continue;
+            }
+            let other_opt = if pos.long_venue == req.venue && pos.short_venue != req.venue {
+                let other_exposed = pos.short_qty.is_positive()
+                    || oms
+                        .active_orders_for_pair(&pos.pair_id)
+                        .iter()
+                        .any(|o| o.venue == pos.short_venue);
+                if other_exposed {
+                    Some((pos.short_venue, pos.symbol.clone()))
+                } else {
+                    None
+                }
+            } else if pos.short_venue == req.venue && pos.long_venue != req.venue {
+                let other_exposed = pos.long_qty.is_positive()
+                    || oms
+                        .active_orders_for_pair(&pos.pair_id)
+                        .iter()
+                        .any(|o| o.venue == pos.long_venue);
+                if other_exposed {
+                    Some((pos.long_venue, pos.symbol.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(leg) = other_opt {
+                if !coupled_legs.contains(&leg) {
+                    coupled_legs.push(leg);
+                }
+            }
+        }
+
+        Ok(ProtectiveReduceProof {
+            independent_snapshot: snap.clone(),
+            inflight_reduce_qty,
+            coupled_legs,
+            max_snapshot_age_ms: ctx.max_snapshot_age_ms,
+            reason: ctx.reason.clone(),
+        })
+    }
+
+    /// Execute an explicit, end-to-end verified protective reduction order through
+    /// `EMS -> VenueGateway::place_protective_reduce_order` (returning the client order ID on
+    /// success or an explicit fail-closed error when proof/fence/gateway checks reject).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_protective_reduce(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        pair_id: &str,
+        venue: Venue,
+        symbol: &str,
+        side: Side,
+        order_type: OrderType,
+        role: OrderRole,
+        reduce_only: bool,
+        qty: Qty,
+        limit_px: Price,
+        ctx: Option<&ProtectiveReduceContext>,
+        now_ms: i64,
+    ) -> Result<String, CoreError> {
+        if !reduce_only || !role.requires_reduce_only() {
+            let reason = format!(
+                "PROTECTIVE_REDUCE_REJECTED: invalid role={role:?} reduce_only={reduce_only}"
+            );
+            let _ = oms.storage_mut().record_risk_event(
+                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED",
+                &reason,
+                now_ms,
+            );
+            return Err(CoreError::Gateway(GatewayError::BusinessError(reason)));
+        }
+        let cap = self.cfg.venue_capabilities.get(venue);
+        if order_type == OrderType::Alo && !cap.allow_passive_reduce_maker {
+            return Err(CoreError::InvariantViolation(format!(
+                "venue {venue} account capability disallows passive ALO protective reduce"
+            )));
+        }
+        if order_type == OrderType::Ioc && !cap.allow_taker {
+            return Err(CoreError::InvariantViolation(format!(
+                "venue {venue} account capability disallows IOC taker order"
+            )));
+        }
+        let Some(gw) = self.gateways.get(&venue).cloned() else {
+            return Err(CoreError::NotFound(format!("gateway {venue}")));
+        };
+        if !gw.ready() {
+            return Err(CoreError::Gateway(GatewayError::BusinessError(format!(
+                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED: gateway {venue} not ready"
+            ))));
+        }
+
+        let cid = oms.next_client_order_id("protred", now_ms);
+        let req = PlaceOrderRequest {
+            client_order_id: cid.clone(),
+            venue,
+            symbol: symbol.to_string(),
+            side,
+            order_type,
+            role,
+            price: limit_px,
+            qty,
+            reduce_only: true,
+        };
+
+        let ctx_owned = ctx
+            .cloned()
+            .or_else(|| self.protective_reduce_contexts.get(&venue).cloned());
+        let Some(ref active_ctx) = ctx_owned else {
+            let reason =
+                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED: missing verified independent snapshot context"
+                    .to_string();
+            let _ = oms.storage_mut().record_risk_event(
+                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED",
+                &reason,
+                now_ms,
+            );
+            return Err(CoreError::Gateway(GatewayError::BusinessError(reason)));
+        };
+
+        let proof = match Self::build_protective_reduce_proof_from_context(
+            oms, &gw, &req, active_ctx, now_ms,
+        ) {
+            Ok(p) => p,
+            Err(reason) => {
+                let _ = oms.storage_mut().record_risk_event(
+                    "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED",
+                    &reason,
+                    now_ms,
+                );
+                return Err(CoreError::Gateway(GatewayError::BusinessError(reason)));
+            }
+        };
+
+        let ord = TrackedOrder::new_pending(
+            cid.clone(),
+            pair_id.to_string(),
+            venue,
+            symbol.to_string(),
+            side,
+            order_type,
+            role,
+            true,
+            limit_px,
+            qty,
+            now_ms,
+        )?;
+        oms.register_presubmit_order(None, ord, now_ms)?;
+        gw.advance_sim_clock(now_ms);
+        match gw.place_protective_reduce_order(&req, &proof) {
+            Ok(receipt) => {
+                let _ = oms.storage_mut().record_risk_event(
+                    "PROTECTIVE_REDUCE_EXECUTED",
+                    &format!(
+                        "venue={} sym={} cid={} qty={} reason={}",
+                        venue, symbol, cid, qty, proof.reason
+                    ),
+                    now_ms,
+                );
+                self.handle_place_receipt(oms, market, &req, receipt, true, now_ms)?;
+                Ok(cid)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = oms.storage_mut().record_risk_event(
+                    "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED",
+                    &format!("venue={} sym={} cid={} err={msg}", venue, symbol, cid),
+                    now_ms,
+                );
+                match &e {
+                    GatewayError::BusinessError(_) | GatewayError::RateLimited { .. } => {
+                        let report = OrderReport {
+                            venue: req.venue,
+                            client_order_id: req.client_order_id.clone(),
+                            exchange_order_id: None,
+                            status: OrderStatus::Rejected,
+                            cum_filled_qty: Qty::ZERO,
+                            avg_fill_px: Price::ZERO,
+                            fee_status: FeeStatus::ConfirmedZero,
+                            ts_ms: now_ms,
+                            reason: Some(msg),
+                        };
+                        let _ = self.process_order_report(oms, market, &report, true, now_ms)?;
+                    }
+                    GatewayError::TimeoutUnknown(m)
+                    | GatewayError::Transport(m)
+                    | GatewayError::Malformed(m) => {
+                        oms.mark_order_unknown(&req.client_order_id, m, now_ms)?;
+                    }
+                }
+                Err(CoreError::Gateway(e))
+            }
+        }
+    }
+
+    fn handle_place_receipt(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        req: &PlaceOrderRequest,
+        receipt: crate::model::PlaceOrderReceipt,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let cid_ok =
+            receipt.client_order_id == req.client_order_id && is_canonical_id(&receipt.client_order_id);
+        let oid_ok = receipt
+            .exchange_order_id
+            .as_deref()
+            .map_or(true, is_canonical_id);
+        let receiptless = match receipt.exchange_order_id.as_deref() {
+            Some(o) if is_canonical_id(o) && !o.starts_with("cid:") => false,
+            _ => true,
+        };
+        let terminal_missing_oid = matches!(
+            receipt.status,
+            OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Expired
+        ) && receiptless;
+        let ts_ok = receipt.ts_ms > 0
+            && receipt.ts_ms <= now_ms
+            && now_ms.saturating_sub(receipt.ts_ms) <= MAX_ORDER_EVIDENCE_AGE_MS;
+        let basic_qty_ok = receipt.cum_filled_qty <= req.qty
+            && !(receipt.status == OrderStatus::Filled && !receipt.cum_filled_qty.is_positive())
+            && !(receipt.status == OrderStatus::Rejected && receipt.cum_filled_qty.is_positive())
+            && (!receipt.cum_filled_qty.is_positive() || receipt.avg_fill_px.is_positive());
+        if !cid_ok || !oid_ok || !ts_ok || !basic_qty_ok || terminal_missing_oid {
+            oms.mark_order_unknown(
+                &req.client_order_id,
+                &format!(
+                    "contradictory_or_foreign_place_receipt:req_cid={}:rcpt_cid={}:oid={:?}:status={:?}:filled={}:req_qty={}:ts={}:now={now_ms}",
+                    req.client_order_id,
+                    receipt.client_order_id,
+                    receipt.exchange_order_id,
+                    receipt.status,
+                    receipt.cum_filled_qty,
+                    req.qty,
+                    receipt.ts_ms
+                ),
+                now_ms,
+            )?;
+            return Ok(());
+        }
+        // NOTE: If `receipt.status == OrderStatus::Filled` with `0 < cum_filled_qty < req.qty`
+        // (or any other status/qty contradiction with credible fills), pass through
+        // `process_order_report` -> `TrackedOrder::apply_report` so the credible fill increment
+        // is safely booked, status is forced to non-terminal `Unknown`, remaining qty stays
+        // tracked, and hard reconcile locks block new risk/hedging!
+        let report = OrderReport {
+            venue: req.venue,
+            client_order_id: req.client_order_id.clone(),
+            exchange_order_id: receipt.exchange_order_id,
+            status: receipt.status,
+            cum_filled_qty: receipt.cum_filled_qty,
+            avg_fill_px: receipt.avg_fill_px,
+            fee_status: receipt.fee_status,
+            ts_ms: receipt.ts_ms.max(now_ms),
+            reason: receipt.reason,
+        };
+        self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+        Ok(())
     }
 
     #[inline]
     pub fn sync_risk(&mut self, risk: &crate::risk::RiskManager) {
         self.entry_risk = risk.clone();
+        self.cfg.venue_capabilities = risk.cfg.venue_capabilities;
     }
 
     pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) {
@@ -190,6 +695,11 @@ impl Ems {
     /// Drain execution fills queued by confirmed order reports for immediate `Ledger` ingestion.
     pub fn drain_execution_fills(&mut self) -> Vec<FillRecord> {
         std::mem::take(&mut self.pending_ledger_fills)
+    }
+
+    /// Drain trade-reconciled execution replacement batches for immediate `Ledger` FIFO repair.
+    pub fn drain_execution_replacements(&mut self) -> Vec<(Venue, String, Vec<FillRecord>)> {
+        std::mem::take(&mut self.pending_ledger_replacements)
     }
 
     #[inline]
@@ -389,7 +899,14 @@ impl Ems {
             _ => target_qty,
         };
 
-        let (order_type, limit_px) = if urgent_ioc {
+        // If passive ALO reduce is disallowed by venue account capability (e.g. Lighter 300ms),
+        // automatically upgrade protective reduction to compliant IOC Taker so risk disposal stays live.
+        let effective_urgent_ioc = urgent_ioc
+            || !self
+                .cfg
+                .venue_capabilities
+                .allows_passive_reduce_maker(venue);
+        let (order_type, limit_px) = if effective_urgent_ioc {
             let px = match side {
                 Side::Buy => match book.best_ask() {
                     Some(ask) => market.quantize_taker_limit_px(
@@ -483,6 +1000,34 @@ impl Ems {
         risk_halted: bool,
         now_ms: i64,
     ) -> Result<(), CoreError> {
+        // Hard venue/account capability enforcement at the execution boundary (cannot be bypassed).
+        let cap = self.cfg.venue_capabilities.get(order.venue);
+        if order.order_type == OrderType::Alo {
+            let allowed = if order.reduce_only {
+                cap.allow_passive_reduce_maker
+            } else {
+                cap.allow_passive_maker
+            };
+            if !allowed {
+                let _ = oms.storage_mut().record_risk_event(
+                    "VENUE_CAPABILITY_PASSIVE_MAKER_BLOCKED",
+                    &format!(
+                        "venue={} cid={} role={:?} latency_ms={}",
+                        order.venue, order.client_order_id, order.role, cap.order_latency_ms
+                    ),
+                    now_ms,
+                );
+                return Err(CoreError::InvariantViolation(format!(
+                    "venue {} account capability disallows passive ALO order (latency_ms={})",
+                    order.venue, cap.order_latency_ms
+                )));
+            }
+        } else if order.order_type == OrderType::Ioc && !cap.allow_taker {
+            return Err(CoreError::InvariantViolation(format!(
+                "venue {} account capability disallows IOC taker order",
+                order.venue
+            )));
+        }
         if let Some(p) = new_position
             .as_ref()
             .or_else(|| oms.position(&order.pair_id))
@@ -568,21 +1113,95 @@ impl Ems {
         oms.register_presubmit_order(new_position, order, now_ms)?;
 
         gw.advance_sim_clock(now_ms);
-        // 2. Dispatch to gateway.
-        match gw.place_order(&req) {
+        // 2. Dispatch to gateway (standard `place_order` is NEVER relaxed!).
+        let dispatch_res = match gw.place_order(&req) {
+            Err(GatewayError::BusinessError(ref msg))
+                if msg.contains("UNCERTAIN_WRITE_PENDING_OR_CANCEL_ONLY") =>
+            {
+                // P1 end-to-end protective reduce routing: ONLY for explicit risk-reducing orders
+                // backed by a freshly verified external independent snapshot context!
+                if req.reduce_only && req.role.requires_reduce_only() {
+                    let ctx_opt = self.protective_reduce_contexts.get(&req.venue).cloned();
+                    match ctx_opt {
+                        Some(ref ctx) => {
+                            match Self::build_protective_reduce_proof_from_context(
+                                oms, &gw, &req, ctx, now_ms,
+                            ) {
+                                Ok(proof) => {
+                                    gw.advance_sim_clock(now_ms);
+                                    let res = gw.place_protective_reduce_order(&req, &proof);
+                                    match &res {
+                                        Ok(_) => {
+                                            let _ = oms.storage_mut().record_risk_event(
+                                                "PROTECTIVE_REDUCE_EXECUTED",
+                                                &format!(
+                                                    "venue={} sym={} cid={} qty={} reason={}",
+                                                    req.venue,
+                                                    req.symbol,
+                                                    req.client_order_id,
+                                                    req.qty,
+                                                    proof.reason
+                                                ),
+                                                now_ms,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let _ = oms.storage_mut().record_risk_event(
+                                                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED",
+                                                &format!(
+                                                    "venue={} sym={} cid={} err={e}",
+                                                    req.venue, req.symbol, req.client_order_id
+                                                ),
+                                                now_ms,
+                                            );
+                                        }
+                                    }
+                                    res
+                                }
+                                Err(reason) => {
+                                    let _ = oms.storage_mut().record_risk_event(
+                                        "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED",
+                                        &format!(
+                                            "venue={} sym={} cid={} err={reason}",
+                                            req.venue, req.symbol, req.client_order_id
+                                        ),
+                                        now_ms,
+                                    );
+                                    Err(GatewayError::BusinessError(reason))
+                                }
+                            }
+                        }
+                        None => {
+                            let reason = "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED: missing verified independent snapshot context".to_string();
+                            let _ = oms.storage_mut().record_risk_event(
+                                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED",
+                                &format!(
+                                    "venue={} sym={} cid={} err={reason}",
+                                    req.venue, req.symbol, req.client_order_id
+                                ),
+                                now_ms,
+                            );
+                            Err(GatewayError::BusinessError(reason))
+                        }
+                    }
+                } else {
+                    let _ = oms.storage_mut().record_risk_event(
+                        "ORDER_BLOCKED_BY_UNCERTAIN_WRITE_FENCE",
+                        &format!(
+                            "venue={} sym={} cid={} role={:?} reduce_only={}",
+                            req.venue, req.symbol, req.client_order_id, req.role, req.reduce_only
+                        ),
+                        now_ms,
+                    );
+                    Err(GatewayError::BusinessError(msg.clone()))
+                }
+            }
+            other => other,
+        };
+
+        match dispatch_res {
             Ok(receipt) => {
-                let report = OrderReport {
-                    venue: req.venue,
-                    client_order_id: receipt.client_order_id,
-                    exchange_order_id: receipt.exchange_order_id,
-                    status: receipt.status,
-                    cum_filled_qty: receipt.cum_filled_qty,
-                    avg_fill_px: receipt.avg_fill_px,
-                    fee_status: receipt.fee_status,
-                    ts_ms: receipt.ts_ms.max(now_ms),
-                    reason: receipt.reason,
-                };
-                self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+                self.handle_place_receipt(oms, market, &req, receipt, risk_halted, now_ms)?;
             }
             Err(GatewayError::RateLimited {
                 retry_after_ms,
@@ -605,10 +1224,15 @@ impl Ems {
                 self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
             }
             Err(GatewayError::BusinessError(msg)) => {
+                let is_local_fence_reject = msg.contains("UNCERTAIN_WRITE_PENDING_OR_CANCEL_ONLY")
+                    || msg.contains("WRITER_FENCE_REJECTED")
+                    || msg.contains("PROTECTIVE_REDUCE_")
+                    || msg.contains("DUPLICATE_WRITE_OP_REJECTED");
                 let lower = msg.to_ascii_lowercase();
-                if lower.contains("timeout")
-                    || lower.contains("unknown")
-                    || lower.contains("pending")
+                if !is_local_fence_reject
+                    && (lower.contains("timeout")
+                        || lower.contains("unknown")
+                        || lower.contains("pending"))
                 {
                     oms.mark_order_unknown(&req.client_order_id, &msg, now_ms)?;
                 } else {
@@ -667,17 +1291,25 @@ impl Ems {
         if res.outcome.newly_terminal || !res.outcome.still_active {
             self.last_not_found_verify_ms.remove(&res.client_order_id);
         }
-        if let Some(ref execution) = res.execution {
+        if let Some(ref repl) = res.replaced_executions {
+            self.pending_ledger_replacements.push(repl.clone());
+        } else if let Some(ref execution) = res.execution {
             self.pending_ledger_fills.push(execution.clone());
         }
 
-        // If a HARD anomaly occurred (e.g. Overfill, OrderIdMismatch, FillQtyRegression, ZeroQtyFilled),
+        // If a HARD anomaly occurred (e.g. Overfill, OrderIdMismatch, FillQtyRegression,
+        // ZeroQtyFilled, StatusQtyContradiction, or downgraded CONTRADICTORY_STATUS_QTY),
         // cancel any remaining risk-increasing orders on this pair and NEVER auto-hedge!
         let has_hard_anomaly = res
             .outcome
             .anomalies
             .iter()
-            .any(|a| a.is_hard_reconcile_blocker());
+            .any(|a| a.is_hard_reconcile_blocker())
+            || (report.status == OrderStatus::Unknown
+                && report
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("CONTRADICTORY_STATUS_QTY:")));
         if has_hard_anomaly {
             let to_cancel: Vec<String> = oms
                 .active_orders_for_pair(&res.pair_id)
@@ -783,7 +1415,130 @@ impl Ems {
         };
 
         let next_attempts = ord.cancel_attempts.saturating_add(1);
-        match gw.cancel_order(&req) {
+        gw.advance_sim_clock(now_ms);
+        let cancel_res = match gw.cancel_order(&req) {
+            Err(GatewayError::BusinessError(ref msg))
+                if msg.contains("CANCEL_RETRY_LIVE_EVIDENCE_STALE")
+                    || msg.contains("CANCEL_RETRY_REQUIRES_FRESH_LIVE_ORDER_EVIDENCE") =>
+            {
+                // Emergency/retry cancel hit an expired send-time live observation: perform ONE
+                // immediate fresh query_order refresh so urgent risk cancels are never stalled
+                // indefinitely, while still strictly refusing blind re-cancels without fresh proof.
+                let qreq = OrderQueryRequest {
+                    venue: ord.venue,
+                    symbol: ord.symbol.clone(),
+                    client_order_id: ord.client_order_id.clone(),
+                    exchange_order_id: ord.exchange_order_id.clone(),
+                };
+                gw.advance_sim_clock(now_ms);
+                match gw.query_order(&qreq) {
+                    Ok(OrderQueryReceipt::Found(report)) => {
+                        if let Err(err_reason) =
+                            Self::validate_query_report(&ord, &report, now_ms)
+                        {
+                            let _ = oms.storage_mut().record_risk_event(
+                                "QUERY_REPORT_REJECTED",
+                                &format!(
+                                    "ctx=cancel_refresh venue={} cid={} {}",
+                                    ord.venue, ord.client_order_id, err_reason
+                                ),
+                                now_ms,
+                            );
+                            Err(GatewayError::Malformed(err_reason))
+                        } else if report.status.is_terminal() {
+                            if let Err(sq_err) = validate_order_status_qty(
+                                report.status,
+                                report.cum_filled_qty,
+                                Some(ord.qty),
+                                report.avg_fill_px,
+                                report.exchange_order_id.as_deref(),
+                                true,
+                            ) {
+                                // Still feed credible partial fill through OMS so StatusQtyContradiction
+                                // preserves the increment and locks order as Unknown (NEVER terminal)!
+                                let _ = oms.storage_mut().record_risk_event(
+                                    "QUERY_REPORT_CONTRADICTION",
+                                    &format!(
+                                        "ctx=cancel_refresh venue={} cid={} {}",
+                                        ord.venue, ord.client_order_id, sq_err
+                                    ),
+                                    now_ms,
+                                );
+                                let _ = self.process_order_report(
+                                    oms,
+                                    market,
+                                    &report,
+                                    risk_halted,
+                                    now_ms,
+                                )?;
+                                return Ok(false);
+                            }
+                            let res = self.process_order_report(
+                                oms,
+                                market,
+                                &report,
+                                risk_halted,
+                                now_ms,
+                            )?;
+                            let actually_terminal = res
+                                .map(|r| {
+                                    !r.outcome.still_active
+                                        && !r
+                                            .outcome
+                                            .anomalies
+                                            .iter()
+                                            .any(|a| a.is_hard_reconcile_blocker())
+                                })
+                                .unwrap_or(false);
+                            return Ok(actually_terminal);
+                        } else if matches!(
+                            report.status,
+                            OrderStatus::Resting | OrderStatus::PartiallyFilled
+                        ) {
+                            if let Err(sq_err) = validate_order_status_qty(
+                                report.status,
+                                report.cum_filled_qty,
+                                Some(ord.qty),
+                                report.avg_fill_px,
+                                report.exchange_order_id.as_deref(),
+                                false,
+                            ) {
+                                let _ = self.process_order_report(
+                                    oms,
+                                    market,
+                                    &report,
+                                    risk_halted,
+                                    now_ms,
+                                )?;
+                                Err(GatewayError::Malformed(sq_err))
+                            } else {
+                                self.process_order_report(
+                                    oms,
+                                    market,
+                                    &report,
+                                    risk_halted,
+                                    now_ms,
+                                )?;
+                                gw.advance_sim_clock(now_ms);
+                                gw.cancel_order(&req)
+                            }
+                        } else {
+                            let _ = self.process_order_report(
+                                oms,
+                                market,
+                                &report,
+                                risk_halted,
+                                now_ms,
+                            )?;
+                            Err(GatewayError::BusinessError(msg.clone()))
+                        }
+                    }
+                    _ => Err(GatewayError::BusinessError(msg.clone())),
+                }
+            }
+            other => other,
+        };
+        match cancel_res {
             Ok(receipt) => self.handle_cancel_receipt(
                 oms,
                 market,
@@ -979,8 +1734,29 @@ impl Ems {
             client_order_id: ord.client_order_id.clone(),
             exchange_order_id: ord.exchange_order_id.clone(),
         };
+        gw.advance_sim_clock(now_ms);
         match gw.query_order(&qreq) {
             Ok(OrderQueryReceipt::Found(report)) => {
+                if let Err(err_reason) = Self::validate_query_report(&ord, &report, now_ms) {
+                    let _ = oms.storage_mut().record_risk_event(
+                        "QUERY_REPORT_REJECTED",
+                        &format!(
+                            "ctx=not_found_verify venue={} cid={} {}",
+                            ord.venue, ord.client_order_id, err_reason
+                        ),
+                        now_ms,
+                    );
+                    oms.update_cancel_state(
+                        &ord.client_order_id,
+                        true,
+                        false,
+                        ord.cancel_attempts,
+                        ord.cancel_backoff_until_ms,
+                        0,
+                        now_ms,
+                    )?;
+                    return Ok(false);
+                }
                 let is_live = report.status.is_active();
                 let res = self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
                 if is_live {
@@ -1162,9 +1938,21 @@ impl Ems {
             };
 
             let mut ran_not_found_verify = false;
+            gw.advance_sim_clock(now_ms);
             match gw.query_order(&qreq) {
                 Ok(OrderQueryReceipt::Found(report)) => {
-                    self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+                    if let Err(err_reason) = Self::validate_query_report(&ord, &report, now_ms) {
+                        let _ = oms.storage_mut().record_risk_event(
+                            "QUERY_REPORT_REJECTED",
+                            &format!(
+                                "ctx=poll_active venue={} cid={} {}",
+                                ord.venue, ord.client_order_id, err_reason
+                            ),
+                            now_ms,
+                        );
+                    } else {
+                        self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
+                    }
                 }
                 Ok(OrderQueryReceipt::NotFound) => {
                     if ord.cancel_requested || ord.is_receiptless() || ord.status.is_uncertain() {
@@ -1293,7 +2081,10 @@ impl Ems {
                 continue;
             };
 
-            if !self.gateway(hedge_venue).is_some_and(|gw| gw.ready()) {
+            let Some(hedge_gw) = self.gateway(hedge_venue).cloned() else {
+                continue;
+            };
+            if !hedge_gw.ready() {
                 continue;
             }
             if [pos.long_venue, pos.short_venue]
@@ -1301,6 +2092,42 @@ impl Ems {
                 .any(|v| market.check_book_usable(*v, &pos.symbol, now_ms).is_err())
             {
                 continue;
+            }
+            // Guard 3b (CRITICAL P0): Before dispatching any non-reduce hedge on `hedge_venue`,
+            // verify the hedge venue's live account snapshot (positions + open orders). If there is
+            // any discrepancy (e.g. already externally hedged/closed) or snapshot error, lock OMS
+            // immediately and NEVER double-sell / over-hedge!
+            hedge_gw.advance_sim_clock(now_ms);
+            match hedge_gw.query_account_snapshot() {
+                Ok(snap)
+                    if snap.venue == hedge_venue
+                        && (0..=5_000).contains(&now_ms.saturating_sub(snap.ts_ms)) =>
+                {
+                    let clean = oms.reconcile_venue_snapshot(&snap, now_ms)?;
+                    if !clean || oms.has_hard_reconcile_locks() {
+                        let _ = oms.storage_mut().record_risk_event(
+                            "HEDGE_BLOCKED_BY_PRE_HEDGE_RECONCILE",
+                            &format!(
+                                "pair={} venue={} pending_qty={}",
+                                pid, hedge_venue, pos.pending_hedge_qty
+                            ),
+                            now_ms,
+                        );
+                        continue;
+                    }
+                }
+                Ok(_) => {
+                    oms.record_snapshot_failure(hedge_venue, "stale pre-hedge snapshot", now_ms)?;
+                    continue;
+                }
+                Err(e) => {
+                    oms.record_snapshot_failure(
+                        hedge_venue,
+                        &format!("pre-hedge snapshot failed: {e}"),
+                        now_ms,
+                    )?;
+                    continue;
+                }
             }
             // Guard 4: Require fresh, connected, non-quarantined book on hedge venue!
             let Ok(book) = market.check_book_usable(hedge_venue, &pos.symbol, now_ms) else {
@@ -1552,7 +2379,8 @@ impl Ems {
                 continue;
             }
             // 2. Passive Maker-Taker exit path when non-urgent & `maker_exit_enabled` & paired!
-            // Respects `preferred_maker_venue` and avoids passive ALO Maker quotes on Lighter 300ms accounts.
+            // Strictly driven by `venue_capabilities.allows_passive_reduce_maker(v)` (e.g. avoids
+            // passive ALO Maker quotes on Lighter 300ms accounts and falls through to IOC if neither allows).
             if !pos.close_urgent_ioc
                 && self.cfg.maker_exit_enabled
                 && pos.long_qty.is_positive()
@@ -1562,71 +2390,84 @@ impl Ems {
                 let inflight_long = oms.inflight_reduce_qty(&pid, pos.long_venue, Side::Sell);
                 let inflight_short = oms.inflight_reduce_qty(&pid, pos.short_venue, Side::Buy);
                 if inflight_long.is_zero() && inflight_short.is_zero() {
-                    let close_maker_venue = pos
+                    let close_maker_venue_opt = pos
                         .preferred_maker_venue
                         .filter(|&v| {
                             (v == pos.long_venue || v == pos.short_venue)
-                                && (v != Venue::Lighter
-                                    || (pos.long_venue == Venue::Lighter
-                                        && pos.short_venue == Venue::Lighter))
+                                && self.cfg.venue_capabilities.allows_passive_reduce_maker(v)
                         })
-                        .unwrap_or_else(|| {
-                            if pos.long_venue == Venue::Lighter && pos.short_venue != Venue::Lighter
+                        .or_else(|| {
+                            if self
+                                .cfg
+                                .venue_capabilities
+                                .allows_passive_reduce_maker(pos.long_venue)
                             {
-                                pos.short_venue
+                                Some(pos.long_venue)
+                            } else if self
+                                .cfg
+                                .venue_capabilities
+                                .allows_passive_reduce_maker(pos.short_venue)
+                            {
+                                Some(pos.short_venue)
                             } else {
-                                pos.long_venue
+                                None
                             }
                         });
-                    let (close_side, leg_qty) = if close_maker_venue == pos.long_venue {
-                        (Side::Sell, pos.long_qty)
-                    } else {
-                        (Side::Buy, pos.short_qty)
-                    };
-                    if let Ok(book) =
-                        market.check_book_usable(close_maker_venue, &pos.symbol, now_ms)
-                    {
-                        let quote_px = match close_side {
-                            Side::Sell => book.best_ask().map(|ask| {
-                                match market.known_tick_size(close_maker_venue, &pos.symbol) {
-                                    Some(tick) => ask.quantize_ceil(tick),
-                                    None => ask,
-                                }
-                            }),
-                            Side::Buy => book.best_bid().map(|bid| {
-                                match market.known_tick_size(close_maker_venue, &pos.symbol) {
-                                    Some(tick) => bid.quantize_floor(tick),
-                                    None => bid,
-                                }
-                            }),
+                    if let Some(close_maker_venue) = close_maker_venue_opt {
+                        let (close_side, leg_qty) = if close_maker_venue == pos.long_venue {
+                            (Side::Sell, pos.long_qty)
+                        } else {
+                            (Side::Buy, pos.short_qty)
                         };
-                        if let Some(px) = quote_px.filter(|p| p.is_positive()) {
-                            let submit_qty =
-                                match market.known_step_size(close_maker_venue, &pos.symbol) {
-                                    Some(step) if leg_qty >= step => {
-                                        leg_qty.quantize_floor(step).max(step)
+                        if let Ok(book) =
+                            market.check_book_usable(close_maker_venue, &pos.symbol, now_ms)
+                        {
+                            let quote_px = match close_side {
+                                Side::Sell => book.best_ask().map(|ask| {
+                                    match market.known_tick_size(close_maker_venue, &pos.symbol) {
+                                        Some(tick) => ask.quantize_ceil(tick),
+                                        None => ask,
                                     }
-                                    _ => leg_qty,
-                                };
-                            let cid = oms.next_client_order_id("closemk", now_ms);
-                            let mk_close = TrackedOrder::new_pending(
-                                cid,
-                                pid.clone(),
-                                close_maker_venue,
-                                pos.symbol.clone(),
-                                close_side,
-                                OrderType::Alo,
-                                OrderRole::CloseMaker,
-                                true,
-                                px,
-                                submit_qty,
-                                now_ms,
-                            )?;
-                            self.submit_tracked_order(oms, market, None, mk_close, true, now_ms)?;
+                                }),
+                                Side::Buy => book.best_bid().map(|bid| {
+                                    match market.known_tick_size(close_maker_venue, &pos.symbol) {
+                                        Some(tick) => bid.quantize_floor(tick),
+                                        None => bid,
+                                    }
+                                }),
+                            };
+                            if let Some(px) = quote_px.filter(|p| p.is_positive()) {
+                                let submit_qty =
+                                    match market.known_step_size(close_maker_venue, &pos.symbol) {
+                                        Some(step) if leg_qty >= step => {
+                                            leg_qty.quantize_floor(step).max(step)
+                                        }
+                                        _ => leg_qty,
+                                    };
+                                let cid = oms.next_client_order_id("closemk", now_ms);
+                                let mk_close = TrackedOrder::new_pending(
+                                    cid,
+                                    pid.clone(),
+                                    close_maker_venue,
+                                    pos.symbol.clone(),
+                                    close_side,
+                                    OrderType::Alo,
+                                    OrderRole::CloseMaker,
+                                    true,
+                                    px,
+                                    submit_qty,
+                                    now_ms,
+                                )?;
+                                self.submit_tracked_order(
+                                    oms, market, None, mk_close, true, now_ms,
+                                )?;
+                            }
                         }
+                        continue;
                     }
+                } else {
+                    continue;
                 }
-                continue;
             }
 
             // 3. Urgent IOC or imbalanced residual close: reduce each non-zero leg via reduce_only IOC!
