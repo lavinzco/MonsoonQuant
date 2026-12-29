@@ -637,6 +637,69 @@ impl Ems {
         Ok(())
     }
 
+    /// Explicitly register a live non-simulated gateway wrapped in `FencedGateway<G>` after
+    /// verifying dual-switch mainnet write authorization, active `TradingCore` lease epoch,
+    /// and canonical account identity.
+    pub fn register_live_fenced_gateway<G: VenueGateway + 'static>(
+        &mut self,
+        gw: Arc<crate::cutover::FencedGateway<G>>,
+        auth: &crate::venue_write::MainnetWriteAuthorization,
+    ) -> Result<(), CoreError> {
+        if !auth.is_authorized() {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing live gateway registration for venue {}: dual-switch mainnet authorization required",
+                gw.venue()
+            )));
+        }
+        if gw.owner() != crate::cutover::WriterOwner::TradingCore {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing live gateway registration for venue {}: FencedGateway owner must be TradingCore (got {:?})",
+                gw.venue(),
+                gw.owner()
+            )));
+        }
+        let claimed = gw.claimed_epoch();
+        if claimed == 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing live gateway registration for venue {}: claimed_epoch must be > 0",
+                gw.venue()
+            )));
+        }
+        let lease = gw.fence().current_lease()?;
+        if lease.owner != crate::cutover::WriterOwner::TradingCore || lease.epoch != claimed {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing live gateway registration for venue {}: lease=({:?}, epoch={}) != claimed=(TradingCore, epoch={claimed})",
+                gw.venue(),
+                lease.owner,
+                lease.epoch
+            )));
+        }
+        if !gw.account_id().as_deref().is_some_and(is_canonical_id) {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing live gateway registration for venue {}: missing or non-canonical account_id",
+                gw.venue()
+            )));
+        }
+        self.gateways.insert(gw.venue(), gw);
+        Ok(())
+    }
+
+    /// Register a strictly read-only real-protocol gateway (physically blocks all writes) for
+    /// live account/margin/fill reconciliation in Paper or Shadow observation modes.
+    pub fn register_readonly_gateway(
+        &mut self,
+        gw: Arc<crate::readonly_reconcile::ReadOnlyVenueGateway>,
+    ) -> Result<(), CoreError> {
+        if !gw.account_id().as_deref().is_some_and(is_canonical_id) {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing readonly gateway registration for venue {}: missing or non-canonical account_id",
+                gw.venue()
+            )));
+        }
+        self.gateways.insert(gw.venue(), gw);
+        Ok(())
+    }
+
     fn executable(&self, p: &PairPosition, m: &MarketState, t: i64) -> bool {
         self.pair_ready(p)
             && [p.long_venue, p.short_venue]

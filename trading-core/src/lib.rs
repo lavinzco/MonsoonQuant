@@ -5,6 +5,8 @@ pub mod ems;
 pub mod engine;
 pub mod fixed;
 pub mod ledger;
+#[cfg(feature = "live-gateway")]
+pub mod live_signers;
 pub mod market;
 pub mod model;
 pub mod oms;

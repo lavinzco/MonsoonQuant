@@ -536,21 +536,29 @@ pub struct ReadOnlyEndpointPolicy {
 }
 
 impl ReadOnlyEndpointPolicy {
-    /// Parses `http://host:port` (or `https://...` if `allow_mainnet == true`) and rejects any
-    /// non-loopback host unless `allow_mainnet` is explicitly authorized.
-    pub fn parse_http_host_port(&self, raw_url: &str) -> Result<(String, u16, String), GatewayError> {
+    /// Parses `http://host:port` (or `https://host[:port][/path]` when `allow_mainnet == true`
+    /// and the `live-gateway` feature is enabled), rejecting non-loopback hosts unless authorized.
+    pub fn parse_endpoint(&self, raw_url: &str) -> Result<(String, u16, String, bool), GatewayError> {
         let trimmed = raw_url.trim().trim_end_matches('/');
-        let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-            r
-        } else if trimmed.starts_with("https://") {
+        let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r)
+        } else if let Some(r) = trimmed.strip_prefix("https://") {
             if !self.allow_mainnet {
                 return Err(GatewayError::BusinessError(format!(
                     "READONLY_MAINNET_ENDPOINT_FORBIDDEN: {trimmed}"
                 )));
             }
-            return Err(GatewayError::Transport(
-                "TLS transport is delegated to Go/mainnet layer; Rust loopback client supports http://127.0.0.1 only".into(),
-            ));
+            #[cfg(not(feature = "live-gateway"))]
+            {
+                let _ = r;
+                return Err(GatewayError::Transport(
+                    "TLS transport requires `--features live-gateway`; Rust loopback client supports http://127.0.0.1 only".into(),
+                ));
+            }
+            #[cfg(feature = "live-gateway")]
+            {
+                (true, r)
+            }
         } else {
             return Err(GatewayError::Malformed(format!(
                 "unsupported url scheme: {trimmed}"
@@ -561,13 +569,24 @@ impl ReadOnlyEndpointPolicy {
             Some((a, p)) => (a, format!("/{p}")),
             None => (rest, String::new()),
         };
-        let (host, port_str) = authority.rsplit_once(':').ok_or_else(|| {
-            GatewayError::Malformed(format!("missing explicit port in url: {trimmed}"))
-        })?;
-        let host_clean = host.trim_start_matches('[').trim_end_matches(']');
-        let port: u16 = port_str
-            .parse()
-            .map_err(|_| GatewayError::Malformed(format!("invalid port in url: {trimmed}")))?;
+        let (host_raw, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+            let p: u16 = p_str
+                .parse()
+                .map_err(|_| GatewayError::Malformed(format!("invalid port in url: {trimmed}")))?;
+            (h, p)
+        } else if use_tls {
+            (authority, 443u16)
+        } else {
+            return Err(GatewayError::Malformed(format!(
+                "missing explicit port in url: {trimmed}"
+            )));
+        };
+        let host_clean = host_raw.trim_start_matches('[').trim_end_matches(']');
+        if host_clean.is_empty()
+            || host_clean.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(GatewayError::Malformed(format!("invalid host in url: {trimmed}")));
+        }
 
         if !self.allow_mainnet {
             let is_loopback = host_clean.eq_ignore_ascii_case("localhost")
@@ -580,8 +599,19 @@ impl ReadOnlyEndpointPolicy {
                 )));
             }
         }
-        Ok((host_clean.to_string(), port, base_path))
+        Ok((host_clean.to_string(), port, base_path, use_tls))
     }
+
+    /// Backwards-compatible loopback HTTP endpoint parser.
+    pub fn parse_http_host_port(&self, raw_url: &str) -> Result<(String, u16, String), GatewayError> {
+        let (host, port, base_path, _tls) = self.parse_endpoint(raw_url)?;
+        Ok((host, port, base_path))
+    }
+}
+
+/// Optional dynamic Lighter auth token provider (e.g. `lighter-go` `CreateAuthToken` FFI on mainnet).
+pub trait LighterAuthTokenProvider: Send + Sync {
+    fn create_auth_token(&self, deadline_sec: i64) -> Result<String, GatewayError>;
 }
 
 /// Explicit, isolated read-only credentials per venue. Never reads `.env` or process env vars.
@@ -2516,6 +2546,104 @@ pub(crate) struct RawHttpResponse {
     pub(crate) body: Vec<u8>,
 }
 
+pub(crate) fn http_request(
+    use_tls: bool,
+    host: &str,
+    port: u16,
+    method: &str,
+    path_with_query: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<RawHttpResponse, GatewayError> {
+    if !use_tls {
+        return loopback_http_request(host, port, method, path_with_query, headers, body, timeout);
+    }
+    #[cfg(not(feature = "live-gateway"))]
+    {
+        let _ = (host, port, method, path_with_query, headers, body, timeout);
+        Err(GatewayError::Transport(
+            "TLS transport requires `--features live-gateway`".into(),
+        ))
+    }
+    #[cfg(feature = "live-gateway")]
+    {
+        tls_http_request(host, port, method, path_with_query, headers, body, timeout)
+    }
+}
+
+#[cfg(feature = "live-gateway")]
+fn tls_http_request(
+    host: &str,
+    port: u16,
+    method: &str,
+    path_with_query: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<RawHttpResponse, GatewayError> {
+    use std::sync::OnceLock;
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .pool_max_idle_per_host(8)
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|e| format!("init rustls blocking http client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| GatewayError::Transport(e.clone()))?;
+
+    let url = if port == 443 {
+        format!("https://{host}{path_with_query}")
+    } else {
+        format!("https://{host}:{port}{path_with_query}")
+    };
+    let req_method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|e| GatewayError::Malformed(format!("invalid HTTP method '{method}': {e}")))?;
+    let mut builder = client.request(req_method, &url).timeout(timeout);
+    for (k, v) in headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    if let Some(b) = body {
+        builder = builder.body(b.to_vec());
+    }
+    let resp = builder.send().map_err(|e| {
+        if e.is_timeout() {
+            GatewayError::TimeoutUnknown(format!("https timeout {method} {url}: {e}"))
+        } else {
+            GatewayError::Transport(format!("https transport {method} {url}: {e}"))
+        }
+    })?;
+    let status = resp.status().as_u16();
+    let mut resp_headers = FxHashMap::default();
+    for (k, v) in resp.headers() {
+        if let Ok(vs) = v.to_str() {
+            resp_headers.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+        }
+    }
+    let mut raw = Vec::new();
+    let mut limited = resp.take((MAX_READONLY_HTTP_BYTES + 1) as u64);
+    limited.read_to_end(&mut raw).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
+            GatewayError::TimeoutUnknown(format!("https read timeout {url}: {e}"))
+        } else {
+            GatewayError::Transport(format!("https read error {url}: {e}"))
+        }
+    })?;
+    if raw.len() > MAX_READONLY_HTTP_BYTES {
+        return Err(GatewayError::Malformed(
+            "https response exceeded MAX_READONLY_HTTP_BYTES".into(),
+        ));
+    }
+    Ok(RawHttpResponse {
+        status,
+        headers: resp_headers,
+        body: raw,
+    })
+}
+
 pub(crate) fn loopback_http_request(
     host: &str,
     port: u16,
@@ -2673,7 +2801,9 @@ pub struct ReadOnlyVenueGateway {
     host: String,
     port: u16,
     base_path: String,
+    use_tls: bool,
     creds: ReadOnlyCredentials,
+    lighter_auth_provider: Option<std::sync::Arc<dyn LighterAuthTokenProvider>>,
     timeout: Duration,
     clock_ms: AtomicI64,
     nonce_seq: AtomicU64,
@@ -2688,16 +2818,28 @@ impl ReadOnlyVenueGateway {
         initial_now_ms: i64,
     ) -> Result<Self, GatewayError> {
         creds.validate()?;
-        let (host, port, base_path) = policy.parse_http_host_port(rest_url)?;
+        let (host, port, base_path, use_tls) = policy.parse_endpoint(rest_url)?;
         Ok(Self {
             host,
             port,
             base_path,
+            use_tls,
             creds,
+            lighter_auth_provider: None,
             timeout,
             clock_ms: AtomicI64::new(initial_now_ms),
             nonce_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Attach a dynamic Lighter auth-token provider (e.g. `RealLighterFfiSigner` using
+    /// `CreateAuthToken` FFI on mainnet).
+    pub fn with_lighter_auth_token_provider(
+        mut self,
+        provider: std::sync::Arc<dyn LighterAuthTokenProvider>,
+    ) -> Self {
+        self.lighter_auth_provider = Some(provider);
+        self
     }
 
     pub fn set_clock_ms(&self, now_ms: i64) {
@@ -2744,7 +2886,8 @@ impl ReadOnlyVenueGateway {
             ("X-BULK-NONCE".into(), nonce),
             ("X-BULK-SIGNATURE".into(), sig),
         ];
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.use_tls,
             &self.host,
             self.port,
             "POST",
@@ -2770,8 +2913,11 @@ impl ReadOnlyVenueGateway {
         let mut headers = Vec::new();
         let full_query = if authed {
             let deadline = (self.now_ms() / 1000) + (*token_ttl_sec).max(60);
-            let tok =
-                sign_lighter_readonly_token(token_secret, deadline, *account_index, *api_key_index);
+            let tok = if let Some(ref provider) = self.lighter_auth_provider {
+                provider.create_auth_token(deadline)?
+            } else {
+                sign_lighter_readonly_token(token_secret, deadline, *account_index, *api_key_index)
+            };
             headers.push(("Authorization".into(), tok.clone()));
             if query.is_empty() {
                 format!("auth={tok}")
@@ -2782,7 +2928,8 @@ impl ReadOnlyVenueGateway {
             query.to_string()
         };
         let target = format!("{}?{full_query}", self.full_path(path));
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.use_tls,
             &self.host,
             self.port,
             "GET",
@@ -2813,7 +2960,8 @@ impl ReadOnlyVenueGateway {
             headers.push(("X-HL-TIMESTAMP".into(), ts.to_string()));
             headers.push(("X-HL-DIGEST".into(), digest));
         }
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.use_tls,
             &self.host,
             self.port,
             "POST",
@@ -2843,7 +2991,8 @@ impl ReadOnlyVenueGateway {
             ("ONDO-SIGN".into(), sig),
             ("User-Agent".into(), "fhft-arb5-readonly/1.0".into()),
         ];
-        loopback_http_request(
+        http_request(
+            self.use_tls,
             &self.host,
             self.port,
             "GET",
