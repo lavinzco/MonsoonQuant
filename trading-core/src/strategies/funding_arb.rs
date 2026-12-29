@@ -11,7 +11,9 @@
 //!   via `VerifiedEvidenceBundle` before `TradingEngine` allows `MainnetLive`).
 
 use crate::fixed::{Bps, Price, Qty, Rate, Usd};
-use crate::model::{AssetCategory, PairExecutionMode, Side, StrategyIntent, Venue};
+use crate::model::{
+    AssetCategory, PairExecutionMode, Side, StrategyIntent, Venue, VenueCapabilityTable,
+};
 use crate::oms::PairState;
 use crate::strategies::{
     EvidenceStatus, Strategy, StrategyContext, StrategyMetadata, VerifiedEvidenceBundle,
@@ -72,6 +74,10 @@ pub struct FundingArbConfig {
     pub scale_in_enabled: bool,
     pub scale_in_cooldown_ms: i64,
     pub fees: [VenueFeeSchedule; 6],
+    /// Config-driven per-venue account execution capabilities (e.g. Lighter 300ms passive maker restriction).
+    pub venue_capabilities: VenueCapabilityTable,
+    /// Deferred fail-closed validation error populated if infallible TOML parsing encountered an error.
+    pub config_validation_error: Option<String>,
 }
 
 impl FundingArbConfig {
@@ -93,8 +99,8 @@ impl FundingArbConfig {
         cfg
     }
 
-    /// Lightweight offline parser for `config/arb5_funding.toml` (zero extra crate dependencies).
-    pub fn from_arb5_toml_str(toml_text: &str) -> Self {
+    /// Fallible, strictly validated parser for `config/arb5_funding.toml`.
+    pub fn try_from_arb5_toml_str(toml_text: &str) -> Result<Self, crate::model::CoreError> {
         let mut cfg = Self::production_aligned();
         let mut section = String::new();
         for raw_line in toml_text.lines() {
@@ -260,7 +266,40 @@ impl FundingArbConfig {
                 }
             }
         }
-        cfg
+        cfg.venue_capabilities =
+            crate::protocol_adapters::parse_venue_capabilities_from_toml_checked(toml_text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate strategy configuration invariants (including capability table vs enabled venues).
+    pub fn validate(&self) -> Result<(), crate::model::CoreError> {
+        if let Some(ref err) = self.config_validation_error {
+            return Err(crate::model::CoreError::InvariantViolation(format!(
+                "invalid FundingArbConfig: {err}"
+            )));
+        }
+        let enabled: Vec<Venue> = Venue::ALL
+            .iter()
+            .copied()
+            .filter(|v| self.fees[v.idx()].enabled)
+            .collect();
+        self.venue_capabilities.validate_for_venues(&enabled)?;
+        Ok(())
+    }
+
+    /// Infallible convenience wrapper that fails CLOSED (`VenueCapabilityTable::deny_all()` +
+    /// `config_validation_error`) on any invalid/contradictory TOML rather than silently allowing execution.
+    pub fn from_arb5_toml_str(toml_text: &str) -> Self {
+        match Self::try_from_arb5_toml_str(toml_text) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let mut cfg = Self::production_aligned();
+                cfg.venue_capabilities = VenueCapabilityTable::deny_all();
+                cfg.config_validation_error = Some(e.to_string());
+                cfg
+            }
+        }
     }
 }
 
@@ -331,6 +370,8 @@ impl FundingArbConfig {
             scale_in_enabled: false,
             scale_in_cooldown_ms: 5_000,
             fees,
+            venue_capabilities: VenueCapabilityTable::default(),
+            config_validation_error: None,
         }
     }
 }
@@ -423,14 +464,16 @@ impl FundingArbStrategy {
         let cost_long_maker = fee_l.maker_bps(cat) + fee_s.taker_bps(cat);
         let cost_short_maker = fee_s.maker_bps(cat) + fee_l.taker_bps(cat);
 
-        // Playbook §2.1: Never rest passive ALO Maker quotes on Lighter 300ms Standard accounts
-        // when paired against a 0ms-cancel counterparty venue.
+        // Config-driven capability check (Playbook §2.1: never rest passive ALO Maker quotes on
+        // venues whose account capability disallows passive making, e.g. Lighter 300ms Standard).
+        let long_can_make = self.cfg.venue_capabilities.allows_passive_maker(v_long);
+        let short_can_make = self.cfg.venue_capabilities.allows_passive_maker(v_short);
         let force_short_maker = self.cfg.execution_mode == PairExecutionMode::MakerTaker
-            && v_long == Venue::Lighter
-            && v_short != Venue::Lighter;
+            && !long_can_make
+            && short_can_make;
         let force_long_maker = self.cfg.execution_mode == PairExecutionMode::MakerTaker
-            && v_short == Venue::Lighter
-            && v_long != Venue::Lighter;
+            && !short_can_make
+            && long_can_make;
 
         let (maker_venue, maker_side, taker_venue, taker_side, mut entry_cost_bps) =
             if force_short_maker {
@@ -630,9 +673,7 @@ impl FundingArbStrategy {
                                 .preferred_maker_venue
                                 .filter(|&v| {
                                     (v == pos.long_venue || v == pos.short_venue)
-                                        && (v != Venue::Lighter
-                                            || (pos.long_venue == Venue::Lighter
-                                                && pos.short_venue == Venue::Lighter))
+                                        && self.cfg.venue_capabilities.allows_passive_maker(v)
                                 })
                                 .unwrap_or(default_mk);
                             let (maker_side, taker_venue, taker_side) =
@@ -641,6 +682,14 @@ impl FundingArbStrategy {
                                 } else {
                                     (Side::Sell, pos.long_venue, Side::Buy)
                                 };
+                            if !self
+                                .cfg
+                                .venue_capabilities
+                                .allows_passive_maker(maker_venue)
+                                || !self.cfg.venue_capabilities.allows_taker(taker_venue)
+                            {
+                                continue;
+                            }
                             let _ = (default_mk_side, default_tk, default_tk_side);
                             let taker_book = if taker_venue == pos.long_venue {
                                 &bl
@@ -827,6 +876,22 @@ impl FundingArbStrategy {
                     let fee_s = self.cfg.fees[v_short.idx()];
                     let (maker_venue, maker_side, taker_venue, taker_side, entry_cost_bps) =
                         self.select_maker_taker_legs(v_long, v_short, cat);
+                    // Strictly honor VenueCapabilityTable in Strategy layer (consistent with Risk & EMS):
+                    let legs_capable = match self.cfg.execution_mode {
+                        PairExecutionMode::MakerTaker => {
+                            self.cfg
+                                .venue_capabilities
+                                .allows_passive_maker(maker_venue)
+                                && self.cfg.venue_capabilities.allows_taker(taker_venue)
+                        }
+                        PairExecutionMode::DualTaker => {
+                            self.cfg.venue_capabilities.allows_taker(v_long)
+                                && self.cfg.venue_capabilities.allows_taker(v_short)
+                        }
+                    };
+                    if !legs_capable {
+                        continue;
+                    }
 
                     let common_step = Qty::common_step(f_long.step_size, f_short.step_size);
                     let ref_mid = Price::midpoint(mid_long, mid_short);
@@ -1079,6 +1144,9 @@ impl Strategy for FundingArbStrategy {
     }
 
     fn on_tick(&mut self, ctx: &StrategyContext<'_>, out_intents: &mut Vec<StrategyIntent>) {
+        if self.cfg.validate().is_err() {
+            return;
+        }
         self.evaluate_exits_and_scale_in(ctx, out_intents);
         self.evaluate_entries(ctx, out_intents);
     }
@@ -1090,5 +1158,17 @@ impl Strategy for FundingArbStrategy {
         self.low_carry_counts.clear();
         self.fast_exit_counts.clear();
         self.last_scale_in_ms.clear();
+    }
+
+    fn venue_capabilities(&self) -> Option<VenueCapabilityTable> {
+        Some(self.cfg.venue_capabilities)
+    }
+
+    fn configured_venues(&self) -> Vec<Venue> {
+        self.enabled_venues.iter().copied().collect()
+    }
+
+    fn config_validation_error(&self) -> Option<&str> {
+        self.cfg.config_validation_error.as_deref()
     }
 }

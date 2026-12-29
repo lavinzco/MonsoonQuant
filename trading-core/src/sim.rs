@@ -154,7 +154,9 @@ struct SimBook {
 #[derive(Debug)]
 struct SimState {
     ready: bool,
+    native_reduce_only: bool,
     venue: Venue,
+    account_id: Option<String>,
     maker_fee_bps: Bps,
     taker_fee_bps: Bps,
     auto_fill_maker: bool,
@@ -304,7 +306,9 @@ impl SimExchange {
         Self {
             inner: Arc::new(Mutex::new(SimState {
                 ready: true,
+                native_reduce_only: true,
                 venue,
+                account_id: Some(format!("sim:{}", venue.as_str())),
                 maker_fee_bps,
                 taker_fee_bps,
                 auto_fill_maker: false,
@@ -331,6 +335,14 @@ impl SimExchange {
 
     pub fn set_ready(&self, ready: bool) {
         self.inner.lock().unwrap().ready = ready;
+    }
+
+    pub fn set_native_reduce_only(&self, supported: bool) {
+        self.inner.lock().unwrap().native_reduce_only = supported;
+    }
+
+    pub fn set_account_id(&self, account_id: Option<impl Into<String>>) {
+        self.inner.lock().unwrap().account_id = account_id.map(Into::into);
     }
     pub fn set_auto_fill_maker(&self, auto: bool) {
         self.inner.lock().unwrap().auto_fill_maker = auto;
@@ -443,6 +455,9 @@ impl VenueGateway for SimExchange {
     fn ready(&self) -> bool {
         self.inner.lock().unwrap().ready
     }
+    fn supports_native_reduce_only(&self) -> bool {
+        self.inner.lock().unwrap().native_reduce_only
+    }
     fn is_simulated(&self) -> bool {
         true
     }
@@ -451,6 +466,10 @@ impl VenueGateway for SimExchange {
     }
     fn venue(&self) -> Venue {
         self.inner.lock().unwrap().venue
+    }
+
+    fn account_id(&self) -> Option<String> {
+        self.inner.lock().unwrap().account_id.clone()
     }
 
     fn place_order(&self, req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
@@ -775,7 +794,12 @@ impl VenueGateway for SimExchange {
         };
 
         match cid.and_then(|c| st.orders.get(&c)) {
-            Some(ord) => Ok(OrderQueryReceipt::Found(ord.to_report(st.venue))),
+            Some(ord) => {
+                // This is a fresh query observation, even if the order hasn't changed.
+                let mut report = ord.to_report(st.venue);
+                report.ts_ms = st.now_ms;
+                Ok(OrderQueryReceipt::Found(report))
+            }
             None => Ok(OrderQueryReceipt::NotFound),
         }
     }
@@ -819,6 +843,7 @@ impl VenueGateway for SimExchange {
 
         Ok(AccountSnapshot {
             venue: st.venue,
+            account_id: st.account_id.clone(),
             positions,
             open_orders,
             equity_usd: Some(st.equity_usd),

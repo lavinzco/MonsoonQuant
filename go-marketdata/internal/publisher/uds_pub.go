@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,9 +22,17 @@ import (
 )
 
 const (
-	defaultSubscriberBuf = 2048
-	writeDeadline        = 2 * time.Second
+	defaultSubscriberBuf     = 2048
+	maxAttestedSnapshotItems = 2048
+	writeDeadline            = 2 * time.Second
 )
+
+var pubInstanceSeq atomic.Uint64
+
+func nextPublisherInstanceID() string {
+	id := pubInstanceSeq.Add(1)
+	return fmt.Sprintf("go-pub:%d:%d:%d", os.Getpid(), time.Now().UnixNano(), id)
+}
 
 // Publisher defines the interface used by market data feeds to publish normalized events.
 type Publisher interface {
@@ -32,26 +41,42 @@ type Publisher interface {
 }
 
 type subscriber struct {
-	id   uint64
-	conn net.Conn
-	ch   chan []byte
+	id        uint64
+	conn      net.Conn
+	ch        chan []byte
+	streamSeq uint64
+	dropCount uint64
+	closed    bool
 }
 
-// UDSPublisher broadcasts NDJSON market data frames to all connected Unix Domain Socket clients,
-// with non-blocking drop-oldest backpressure per subscriber and optional gzipped tape recording.
+// UDSPublisher broadcasts NDJSON market data frames to all connected Unix Domain Socket (or local TCP)
+// clients. All Publish calls are strictly serialized under p.mu so wire delivery order and global
+// sequence numbers are strictly contiguous across concurrent venue goroutines.
+//
+// In Attested V2 mode (SetAttestedV2(true) or NewAttested*Publisher), every wire frame is wrapped
+// in protocol.AttestedV2Envelope with publisher_instance_id, bounded snapshot_begin/snapshot_item/
+// snapshot_end watermarks, contiguous per-subscriber stream_seq covering all frames (including
+// feed_status and symbol invalidations), explicit non-silent drop attestation + disconnect on slow
+// consumers, and a clean stream_end frame on Close().
 type UDSPublisher struct {
-	socketPath string
-	listener   net.Listener
-	seq        atomic.Uint64
-	subIDGen   atomic.Uint64
-	dropped    atomic.Uint64
-	published  atomic.Uint64
+	instanceID       string
+	socketPath       string
+	listener         net.Listener
+	seq              atomic.Uint64
+	subIDGen         atomic.Uint64
+	dropped          atomic.Uint64
+	published        atomic.Uint64
+	lastEmitTsMs     int64
+	attestedV2       bool
+	disconnectOnDrop bool
+	subscriberBuf    int
 
-	mu   sync.RWMutex
+	mu   sync.Mutex
 	subs map[uint64]*subscriber
+	wg   sync.WaitGroup
 
-	cacheMu      sync.RWMutex
 	venueStatus  map[string][]byte
+	symbolStatus map[string][]byte
 	qfexBooks    map[string][]byte
 	lighterBooks map[string][]byte
 	arb5Books    map[string][]byte
@@ -61,6 +86,45 @@ type UDSPublisher struct {
 	tapeFile *os.File
 	tapeGz   *gzip.Writer
 	tapeBuf  *bufio.Writer
+}
+
+func newPublisher(socketPath string, ln net.Listener, tapePath string, attestedV2 bool) (*UDSPublisher, error) {
+	p := &UDSPublisher{
+		instanceID:       nextPublisherInstanceID(),
+		socketPath:       socketPath,
+		listener:         ln,
+		attestedV2:       attestedV2,
+		disconnectOnDrop: attestedV2,
+		subscriberBuf:    defaultSubscriberBuf,
+		subs:             make(map[uint64]*subscriber),
+		venueStatus:      make(map[string][]byte, 8),
+		symbolStatus:     make(map[string][]byte, 64),
+		qfexBooks:        make(map[string][]byte, 8),
+		lighterBooks:     make(map[string][]byte, 8),
+		arb5Books:        make(map[string][]byte, 128),
+		arb5Fundings:     make(map[string][]byte, 128),
+	}
+
+	if strings.TrimSpace(tapePath) != "" {
+		if err := os.MkdirAll(filepath.Dir(tapePath), 0o755); err != nil {
+			_ = ln.Close()
+			return nil, fmt.Errorf("mkdir tape dir: %w", err)
+		}
+		f, err := os.OpenFile(tapePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			_ = ln.Close()
+			return nil, fmt.Errorf("open tape %s: %w", tapePath, err)
+		}
+		p.tapeFile = f
+		if strings.HasSuffix(strings.ToLower(tapePath), ".gz") {
+			p.tapeGz = gzip.NewWriter(f)
+			p.tapeBuf = bufio.NewWriterSize(p.tapeGz, 64*1024)
+		} else {
+			p.tapeBuf = bufio.NewWriterSize(f, 64*1024)
+		}
+	}
+
+	return p, nil
 }
 
 func NewUDSPublisher(socketPath, tapePath string) (*UDSPublisher, error) {
@@ -78,37 +142,16 @@ func NewUDSPublisher(socketPath, tapePath string) (*UDSPublisher, error) {
 		_ = ln.Close()
 		return nil, fmt.Errorf("chmod socket %s: %w", socketPath, err)
 	}
+	return newPublisher(socketPath, ln, tapePath, false)
+}
 
-	p := &UDSPublisher{
-		socketPath:   socketPath,
-		listener:     ln,
-		subs:         make(map[uint64]*subscriber),
-		venueStatus:  make(map[string][]byte, 8),
-		qfexBooks:    make(map[string][]byte, 8),
-		lighterBooks: make(map[string][]byte, 8),
-		arb5Books:    make(map[string][]byte, 128),
-		arb5Fundings: make(map[string][]byte, 128),
+// NewAttestedUDSPublisher creates a 0600 UDS publisher emitting Attested V2 envelopes.
+func NewAttestedUDSPublisher(socketPath, tapePath string) (*UDSPublisher, error) {
+	p, err := NewUDSPublisher(socketPath, tapePath)
+	if err != nil {
+		return nil, err
 	}
-
-	if strings.TrimSpace(tapePath) != "" {
-		if err := os.MkdirAll(filepath.Dir(tapePath), 0o755); err != nil {
-			_ = ln.Close()
-			return nil, fmt.Errorf("mkdir tape dir: %w", err)
-		}
-		f, err := os.OpenFile(tapePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-		if err != nil {
-			_ = ln.Close()
-			return nil, fmt.Errorf("open tape %s: %w", tapePath, err)
-		}
-		p.tapeFile = f
-		if strings.HasSuffix(strings.ToLower(tapePath), ".gz") {
-			p.tapeGz = gzip.NewWriter(f)
-			p.tapeBuf = bufio.NewWriterSize(p.tapeGz, 64*1024)
-		} else {
-			p.tapeBuf = bufio.NewWriterSize(f, 64*1024)
-		}
-	}
-
+	p.SetAttestedV2(true)
 	return p, nil
 }
 
@@ -118,46 +161,224 @@ func NewTCPPublisher(tcpAddr, tapePath string) (*UDSPublisher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen tcp %s: %w", tcpAddr, err)
 	}
-	p := &UDSPublisher{
-		socketPath:   "",
-		listener:     ln,
-		subs:         make(map[uint64]*subscriber),
-		venueStatus:  make(map[string][]byte, 8),
-		qfexBooks:    make(map[string][]byte, 8),
-		lighterBooks: make(map[string][]byte, 8),
-		arb5Books:    make(map[string][]byte, 128),
-		arb5Fundings: make(map[string][]byte, 128),
+	return newPublisher("", ln, tapePath, false)
+}
+
+// NewAttestedTCPPublisher creates a localhost TCP publisher emitting Attested V2 envelopes.
+func NewAttestedTCPPublisher(tcpAddr, tapePath string) (*UDSPublisher, error) {
+	p, err := NewTCPPublisher(tcpAddr, tapePath)
+	if err != nil {
+		return nil, err
 	}
-	if strings.TrimSpace(tapePath) != "" {
-		if err := os.MkdirAll(filepath.Dir(tapePath), 0o755); err != nil {
-			_ = ln.Close()
-			return nil, fmt.Errorf("mkdir tape dir: %w", err)
-		}
-		f, err := os.OpenFile(tapePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-		if err != nil {
-			_ = ln.Close()
-			return nil, fmt.Errorf("open tape %s: %w", tapePath, err)
-		}
-		p.tapeFile = f
-		if strings.HasSuffix(strings.ToLower(tapePath), ".gz") {
-			p.tapeGz = gzip.NewWriter(f)
-			p.tapeBuf = bufio.NewWriterSize(p.tapeGz, 64*1024)
-		} else {
-			p.tapeBuf = bufio.NewWriterSize(f, 64*1024)
-		}
-	}
+	p.SetAttestedV2(true)
 	return p, nil
 }
 
 func (p *UDSPublisher) SocketPath() string { return p.socketPath }
 
+func (p *UDSPublisher) Addr() net.Addr {
+	if p.listener == nil {
+		return nil
+	}
+	return p.listener.Addr()
+}
+
+func (p *UDSPublisher) InstanceID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.instanceID == "" {
+		p.instanceID = nextPublisherInstanceID()
+	}
+	return p.instanceID
+}
+
+// SetAttestedV2 enables or disables Attested V2 wire envelopes and strict non-silent slow-consumer handling.
+func (p *UDSPublisher) SetAttestedV2(enabled bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.attestedV2 = enabled
+	if enabled {
+		p.disconnectOnDrop = true
+	}
+}
+
+// SetDisconnectOnDrop controls whether slow subscribers are disconnected on queue overflow rather than silently dropping frames.
+func (p *UDSPublisher) SetDisconnectOnDrop(enabled bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.disconnectOnDrop = enabled
+}
+
+// SetSubscriberBuffer overrides the minimum per-subscriber channel capacity (useful for slow-consumer tests).
+func (p *UDSPublisher) SetSubscriberBuffer(size int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if size > 0 {
+		p.subscriberBuf = size
+	}
+}
+
 func (p *UDSPublisher) NextSeq() uint64 { return p.seq.Add(1) }
 
 func (p *UDSPublisher) Stats() (published, dropped uint64, subscribers int) {
-	p.mu.RLock()
+	p.mu.Lock()
 	n := len(p.subs)
-	p.mu.RUnlock()
+	p.mu.Unlock()
 	return p.published.Load(), p.dropped.Load(), n
+}
+
+func (p *UDSPublisher) ensureInitLocked() {
+	if p.instanceID == "" {
+		p.instanceID = nextPublisherInstanceID()
+	}
+	if p.subscriberBuf <= 0 {
+		p.subscriberBuf = defaultSubscriberBuf
+	}
+	if p.subs == nil {
+		p.subs = make(map[uint64]*subscriber)
+	}
+	if p.venueStatus == nil {
+		p.venueStatus = make(map[string][]byte, 8)
+	}
+	if p.symbolStatus == nil {
+		p.symbolStatus = make(map[string][]byte, 64)
+	}
+	if p.qfexBooks == nil {
+		p.qfexBooks = make(map[string][]byte, 8)
+	}
+	if p.lighterBooks == nil {
+		p.lighterBooks = make(map[string][]byte, 8)
+	}
+	if p.arb5Books == nil {
+		p.arb5Books = make(map[string][]byte, 128)
+	}
+	if p.arb5Fundings == nil {
+		p.arb5Fundings = make(map[string][]byte, 128)
+	}
+}
+
+func (p *UDSPublisher) monotonicEmitTsLocked(minTsMs int64) int64 {
+	now := time.Now().UnixMilli()
+	if now <= 0 {
+		now = 1
+	}
+	if minTsMs > now {
+		now = minTsMs
+	}
+	if now < p.lastEmitTsMs {
+		now = p.lastEmitTsMs
+	}
+	p.lastEmitTsMs = now
+	return now
+}
+
+func payloadEventTsMs(raw []byte) int64 {
+	var ts struct {
+		RecvMs   int64 `json:"recv_ms"`
+		WsRecvMs int64 `json:"ws_recv_ms"`
+	}
+	if json.Unmarshal(raw, &ts) == nil {
+		if ts.RecvMs > ts.WsRecvMs {
+			return ts.RecvMs
+		}
+		return ts.WsRecvMs
+	}
+	return 0
+}
+
+func (p *UDSPublisher) nextGlobalSeqLocked(provided uint64) uint64 {
+	if provided > 0 {
+		for {
+			cur := p.seq.Load()
+			if provided <= cur {
+				return p.seq.Add(1)
+			}
+			if p.seq.CompareAndSwap(cur, provided) {
+				return provided
+			}
+		}
+	}
+	return p.seq.Add(1)
+}
+
+func (p *UDSPublisher) stampSequenceLocked(event any) (any, uint64) {
+	switch ev := event.(type) {
+	case protocol.Arb5BookEvent:
+		ev.Seq = p.nextGlobalSeqLocked(ev.Seq)
+		return ev, ev.Seq
+	case *protocol.Arb5BookEvent:
+		if ev != nil {
+			cp := *ev
+			cp.Seq = p.nextGlobalSeqLocked(cp.Seq)
+			return cp, cp.Seq
+		}
+	case protocol.Arb5FundingEvent:
+		ev.Seq = p.nextGlobalSeqLocked(ev.Seq)
+		return ev, ev.Seq
+	case *protocol.Arb5FundingEvent:
+		if ev != nil {
+			cp := *ev
+			cp.Seq = p.nextGlobalSeqLocked(cp.Seq)
+			return cp, cp.Seq
+		}
+	case protocol.QfexBboEvent:
+		ev.Seq = p.nextGlobalSeqLocked(ev.Seq)
+		return ev, ev.Seq
+	case *protocol.QfexBboEvent:
+		if ev != nil {
+			cp := *ev
+			cp.Seq = p.nextGlobalSeqLocked(cp.Seq)
+			return cp, cp.Seq
+		}
+	case protocol.LighterBookEvent:
+		ev.Seq = p.nextGlobalSeqLocked(ev.Seq)
+		return ev, ev.Seq
+	case *protocol.LighterBookEvent:
+		if ev != nil {
+			cp := *ev
+			cp.Seq = p.nextGlobalSeqLocked(cp.Seq)
+			return cp, cp.Seq
+		}
+	case protocol.FeedStatusEvent:
+		ev.Seq = p.nextGlobalSeqLocked(ev.Seq)
+		return ev, ev.Seq
+	case *protocol.FeedStatusEvent:
+		if ev != nil {
+			cp := *ev
+			cp.Seq = p.nextGlobalSeqLocked(cp.Seq)
+			return cp, cp.Seq
+		}
+	}
+	return event, p.seq.Load()
+}
+
+func (p *UDSPublisher) marshalEnvelopeLocked(sub *subscriber, phase string, payload []byte, watermark *uint64) ([]byte, error) {
+	sub.streamSeq++
+	var minTs int64
+	if len(payload) > 0 {
+		minTs = payloadEventTsMs(payload)
+	}
+	env := protocol.AttestedV2Envelope{
+		ProtocolVersion:      protocol.AttestedProtocolVersion,
+		PublisherInstanceID:  p.instanceID,
+		StreamSeq:            sub.streamSeq,
+		Phase:                phase,
+		PublisherDropCount:   sub.dropCount,
+		EmitTsMs:             p.monotonicEmitTsLocked(minTs),
+		SnapshotWatermarkSeq: watermark,
+	}
+	if len(payload) > 0 {
+		trimmed := payload
+		if trimmed[len(trimmed)-1] == '\n' {
+			trimmed = trimmed[:len(trimmed)-1]
+		}
+		env.Payload = json.RawMessage(trimmed)
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
 }
 
 // Serve accepts subscriber connections until ctx is canceled.
@@ -176,23 +397,68 @@ func (p *UDSPublisher) Serve(ctx context.Context) {
 			slog.Warn("uds accept error", "err", err)
 			continue
 		}
+
+		// Atomically capture deterministic snapshot + watermark AND register subscriber under p.mu
+		// so no Publish() can be missed, reordered, or silently skipped on >2048 cached items.
+		p.mu.Lock()
+		p.ensureInitLocked()
+		snap := p.snapshotFramesLocked()
+		watermark := p.seq.Load()
+
+		bufCap := p.subscriberBuf
+		needed := len(snap) + 4
+		if p.attestedV2 {
+			needed += 4 // snapshot_begin + snapshot_end + heartbeat/stream_end headroom
+		}
+		if needed > bufCap {
+			bufCap = needed
+		}
+
 		sub := &subscriber{
 			id:   p.subIDGen.Add(1),
 			conn: conn,
-			ch:   make(chan []byte, defaultSubscriberBuf),
+			ch:   make(chan []byte, bufCap),
 		}
-		// Atomically capture snapshot AND register subscriber under p.mu so no Publish()
-		// (e.g. feed_status connected:false) can be missed between snapshot and registration.
-		p.mu.Lock()
-		for _, frame := range p.SnapshotFrames() {
-			select {
-			case sub.ch <- frame:
-			default:
+
+		if p.attestedV2 {
+			if len(snap) > maxAttestedSnapshotItems {
+				// Fail closed on snapshot overflow (>2048 bounded snapshot contract): never silently skip!
+				p.dropped.Add(uint64(len(snap) - maxAttestedSnapshotItems))
+				sub.dropCount += uint64(len(snap) - maxAttestedSnapshotItems)
+				if hb, err := p.marshalEnvelopeLocked(sub, protocol.PhaseHeartbeat, nil, nil); err == nil {
+					sub.ch <- hb
+				}
+				sub.closed = true
+				close(sub.ch)
+				p.wg.Add(1)
+				p.mu.Unlock()
+				slog.Warn("attested v2 snapshot exceeded bound; disconnecting subscriber with drop attestation", "sub_id", sub.id, "snapshot_items", len(snap))
+				go p.writeLoop(ctx, sub)
+				continue
+			}
+			// SnapshotBegin carries no watermark; SnapshotEnd carries last preceding stream_seq (== end.StreamSeq - 1).
+			if beginFrame, err := p.marshalEnvelopeLocked(sub, protocol.PhaseSnapshotBegin, nil, nil); err == nil {
+				sub.ch <- beginFrame
+			}
+			for _, frame := range snap {
+				if itemFrame, err := p.marshalEnvelopeLocked(sub, protocol.PhaseSnapshotItem, frame, nil); err == nil {
+					sub.ch <- itemFrame
+				}
+			}
+			wm := sub.streamSeq
+			if endFrame, err := p.marshalEnvelopeLocked(sub, protocol.PhaseSnapshotEnd, nil, &wm); err == nil {
+				sub.ch <- endFrame
+			}
+		} else {
+			for _, frame := range snap {
+				sub.ch <- frame
 			}
 		}
+
 		p.subs[sub.id] = sub
+		p.wg.Add(1)
 		p.mu.Unlock()
-		slog.Info("marketdata subscriber connected", "sub_id", sub.id)
+		slog.Info("marketdata subscriber connected", "sub_id", sub.id, "attested_v2", p.attestedV2, "snapshot_items", len(snap), "watermark_seq", watermark)
 		go p.writeLoop(ctx, sub)
 	}
 }
@@ -200,16 +466,18 @@ func (p *UDSPublisher) Serve(ctx context.Context) {
 func (p *UDSPublisher) writeLoop(ctx context.Context, sub *subscriber) {
 	defer func() {
 		p.mu.Lock()
-		delete(p.subs, sub.id)
+		if cur, ok := p.subs[sub.id]; ok && cur == sub {
+			delete(p.subs, sub.id)
+		}
+		sub.closed = true
 		p.mu.Unlock()
 		_ = sub.conn.Close()
+		p.wg.Done()
 		slog.Info("marketdata subscriber disconnected", "sub_id", sub.id)
 	}()
 
 	for {
 		select {
-		case <-ctx.Done():
-			return
 		case frame, ok := <-sub.ch:
 			if !ok {
 				return
@@ -221,70 +489,156 @@ func (p *UDSPublisher) writeLoop(ctx context.Context, sub *subscriber) {
 				}
 				return
 			}
+		case <-ctx.Done():
+			// Drain any already-enqueued terminal frames (e.g. stream_end) without blocking.
+			for {
+				select {
+				case frame, ok := <-sub.ch:
+					if !ok {
+						return
+					}
+					_ = sub.conn.SetWriteDeadline(time.Now().Add(writeDeadline))
+					if _, err := sub.conn.Write(frame); err != nil {
+						return
+					}
+				default:
+					return
+				}
+			}
 		}
 	}
 }
 
-// Publish marshals event as a single newline-terminated JSON frame and fans it out to all subscribers.
+// PublishHeartbeat emits an attested v2 heartbeat frame to all subscribers (no-op in legacy v1 mode).
+func (p *UDSPublisher) PublishHeartbeat() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ensureInitLocked()
+	if !p.attestedV2 {
+		return nil
+	}
+	for id, sub := range p.subs {
+		frame, err := p.marshalEnvelopeLocked(sub, protocol.PhaseHeartbeat, nil, nil)
+		if err != nil {
+			continue
+		}
+		p.enqueueLocked(id, sub, frame)
+	}
+	return nil
+}
+
+// Publish strictly serializes sequence assignment, cache update, tape write, and subscriber fan-out
+// under p.mu so concurrent feed goroutines can never deliver out-of-order sequence numbers.
 func (p *UDSPublisher) Publish(event any) error {
-	raw, err := json.Marshal(event)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ensureInitLocked()
+
+	stamped, _ := p.stampSequenceLocked(event)
+	raw, err := json.Marshal(stamped)
 	if err != nil {
 		return fmt.Errorf("marshal event: %w", err)
 	}
 	frame := append(raw, '\n')
 	p.published.Add(1)
+
 	if p.tapeBuf != nil {
 		p.tapeMu.Lock()
 		_, _ = p.tapeBuf.Write(frame)
 		p.tapeMu.Unlock()
 	}
 
-	// Lock order is strictly p.mu -> p.cacheMu (matches Serve) so cache update + fan-out is atomic vs new subscribers.
-	p.mu.RLock()
-	p.updateCache(event, frame)
-	for _, sub := range p.subs {
-		select {
-		case sub.ch <- frame:
-		default:
-			// Drop oldest queued frame so slow consumers never block fresh market data.
-			select {
-			case <-sub.ch:
-				p.dropped.Add(1)
-			default:
+	p.updateCacheLocked(stamped, frame)
+
+	for id, sub := range p.subs {
+		outFrame := frame
+		if p.attestedV2 {
+			envFrame, err := p.marshalEnvelopeLocked(sub, protocol.PhaseDelta, raw, nil)
+			if err != nil {
+				continue
 			}
-			select {
-			case sub.ch <- frame:
-			default:
-				p.dropped.Add(1)
-			}
+			outFrame = envFrame
 		}
+		p.enqueueLocked(id, sub, outFrame)
 	}
-	p.mu.RUnlock()
 	return nil
 }
 
-func (p *UDSPublisher) updateCache(event any, frame []byte) {
-	p.cacheMu.Lock()
-	defer p.cacheMu.Unlock()
+func (p *UDSPublisher) enqueueLocked(id uint64, sub *subscriber, frame []byte) {
+	if sub.closed {
+		return
+	}
+	select {
+	case sub.ch <- frame:
+		return
+	default:
+	}
 
+	// Queue full: account for drop explicitly.
+	p.dropped.Add(1)
+	sub.dropCount++
+
+	if p.attestedV2 || p.disconnectOnDrop {
+		// NEVER silently drop frames while pretending the stream is lossless:
+		// emit a final loss-attested heartbeat if room can be made, then disconnect the slow consumer.
+		if p.attestedV2 {
+			select {
+			case <-sub.ch:
+			default:
+			}
+			if hb, err := p.marshalEnvelopeLocked(sub, protocol.PhaseHeartbeat, nil, nil); err == nil {
+				select {
+				case sub.ch <- hb:
+				default:
+				}
+			}
+		}
+		sub.closed = true
+		delete(p.subs, id)
+		close(sub.ch)
+		return
+	}
+
+	// Legacy v1 compatibility path: drop oldest queued frame and enqueue latest.
+	select {
+	case <-sub.ch:
+	default:
+	}
+	select {
+	case sub.ch <- frame:
+	default:
+		p.dropped.Add(1)
+		sub.dropCount++
+	}
+}
+
+func (p *UDSPublisher) updateCacheLocked(event any, frame []byte) {
 	switch ev := event.(type) {
 	case protocol.QfexBboEvent:
 		p.qfexBooks[ev.Symbol] = frame
+		delete(p.symbolStatus, "qfex_mds|"+ev.Symbol)
 	case *protocol.QfexBboEvent:
 		if ev != nil {
 			p.qfexBooks[ev.Symbol] = frame
+			delete(p.symbolStatus, "qfex_mds|"+ev.Symbol)
 		}
 	case protocol.LighterBookEvent:
 		p.lighterBooks[ev.Symbol] = frame
+		delete(p.symbolStatus, "lighter|"+ev.Symbol)
 	case *protocol.LighterBookEvent:
 		if ev != nil {
 			p.lighterBooks[ev.Symbol] = frame
+			delete(p.symbolStatus, "lighter|"+ev.Symbol)
 		}
 	case protocol.Arb5BookEvent:
-		p.arb5Books[ev.Venue+"|"+ev.Symbol] = frame
+		key := ev.Venue + "|" + ev.Symbol
+		p.arb5Books[key] = frame
+		delete(p.symbolStatus, key)
 	case *protocol.Arb5BookEvent:
 		if ev != nil {
-			p.arb5Books[ev.Venue+"|"+ev.Symbol] = frame
+			key := ev.Venue + "|" + ev.Symbol
+			p.arb5Books[key] = frame
+			delete(p.symbolStatus, key)
 		}
 	case protocol.Arb5FundingEvent:
 		p.arb5Fundings[ev.Venue+"|"+ev.Symbol] = frame
@@ -293,15 +647,15 @@ func (p *UDSPublisher) updateCache(event any, frame []byte) {
 			p.arb5Fundings[ev.Venue+"|"+ev.Symbol] = frame
 		}
 	case protocol.FeedStatusEvent:
-		p.updateStatusCache(ev, frame)
+		p.updateStatusCacheLocked(ev, frame)
 	case *protocol.FeedStatusEvent:
 		if ev != nil {
-			p.updateStatusCache(*ev, frame)
+			p.updateStatusCacheLocked(*ev, frame)
 		}
 	}
 }
 
-func (p *UDSPublisher) updateStatusCache(ev protocol.FeedStatusEvent, frame []byte) {
+func (p *UDSPublisher) updateStatusCacheLocked(ev protocol.FeedStatusEvent, frame []byte) {
 	if ev.Symbol == "" {
 		p.venueStatus[ev.Venue] = frame
 		if !ev.Connected {
@@ -322,6 +676,11 @@ func (p *UDSPublisher) updateStatusCache(ev protocol.FeedStatusEvent, frame []by
 					delete(p.arb5Fundings, k)
 				}
 			}
+			for k := range p.symbolStatus {
+				if strings.HasPrefix(k, prefix) {
+					delete(p.symbolStatus, k)
+				}
+			}
 		}
 		return
 	}
@@ -331,51 +690,98 @@ func (p *UDSPublisher) updateStatusCache(ev protocol.FeedStatusEvent, frame []by
 	case "lighter":
 		delete(p.lighterBooks, ev.Symbol)
 	}
-	delete(p.arb5Books, ev.Venue+"|"+ev.Symbol)
+	key := ev.Venue + "|" + ev.Symbol
+	delete(p.arb5Books, key)
+	p.symbolStatus[key] = frame
 }
 
-// SnapshotFrames returns the ordered cached frames (venue statuses followed by valid BBOs)
-// to bootstrap late-joining or reconnecting subscribers.
-func (p *UDSPublisher) SnapshotFrames() [][]byte {
-	p.cacheMu.RLock()
-	defer p.cacheMu.RUnlock()
+func appendSortedMapFrames(out [][]byte, m map[string][]byte) [][]byte {
+	if len(m) == 0 {
+		return out
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, m[k])
+	}
+	return out
+}
 
-	out := make([][]byte, 0, len(p.venueStatus)+len(p.qfexBooks)+len(p.lighterBooks)+len(p.arb5Books)+len(p.arb5Fundings))
+func (p *UDSPublisher) snapshotFramesLocked() [][]byte {
+	out := make([][]byte, 0, len(p.venueStatus)+len(p.symbolStatus)+len(p.qfexBooks)+len(p.lighterBooks)+len(p.arb5Books)+len(p.arb5Fundings))
 	seen := make(map[string]struct{}, len(p.venueStatus))
-	for _, venue := range []string{"qfex_mds", "lighter", "bulk", "arcus", "entropy_hl", "risex"} {
+	for _, venue := range []string{"qfex_mds", "lighter", "bulk", "arcus", "entropy_hl", "risex", "ondo"} {
 		if f, ok := p.venueStatus[venue]; ok {
 			out = append(out, f)
 			seen[venue] = struct{}{}
 		}
 	}
-	for venue, f := range p.venueStatus {
+	extraVenues := make([]string, 0, len(p.venueStatus))
+	for venue := range p.venueStatus {
 		if _, ok := seen[venue]; !ok {
-			out = append(out, f)
+			extraVenues = append(extraVenues, venue)
 		}
 	}
-	for _, f := range p.qfexBooks {
-		out = append(out, f)
+	sort.Strings(extraVenues)
+	for _, venue := range extraVenues {
+		out = append(out, p.venueStatus[venue])
 	}
-	for _, f := range p.lighterBooks {
-		out = append(out, f)
-	}
-	for _, f := range p.arb5Books {
-		out = append(out, f)
-	}
-	for _, f := range p.arb5Fundings {
-		out = append(out, f)
-	}
+	out = appendSortedMapFrames(out, p.symbolStatus)
+	out = appendSortedMapFrames(out, p.qfexBooks)
+	out = appendSortedMapFrames(out, p.lighterBooks)
+	out = appendSortedMapFrames(out, p.arb5Books)
+	out = appendSortedMapFrames(out, p.arb5Fundings)
 	return out
 }
 
-func (p *UDSPublisher) Close() error {
-	_ = p.listener.Close()
+// SnapshotFrames returns deterministically ordered cached frames (venue statuses, symbol
+// invalidations, then books and fundings) to bootstrap late-joining or reconnecting subscribers.
+func (p *UDSPublisher) SnapshotFrames() [][]byte {
 	p.mu.Lock()
-	for _, sub := range p.subs {
-		_ = sub.conn.Close()
+	defer p.mu.Unlock()
+	p.ensureInitLocked()
+	return p.snapshotFramesLocked()
+}
+
+// Close gracefully terminates the publisher. In Attested V2 mode, emits stream_end and drains
+// queued frames before closing subscriber connections so clean captures complete with StreamEnd.
+func (p *UDSPublisher) Close() error {
+	if p.listener != nil {
+		_ = p.listener.Close()
 	}
-	clear(p.subs)
+
+	p.mu.Lock()
+	for id, sub := range p.subs {
+		if !sub.closed {
+			if p.attestedV2 {
+				if endFrame, err := p.marshalEnvelopeLocked(sub, protocol.PhaseStreamEnd, nil, nil); err == nil {
+					select {
+					case sub.ch <- endFrame:
+					default:
+						select {
+						case <-sub.ch:
+							p.dropped.Add(1)
+							sub.dropCount++
+						default:
+						}
+						select {
+						case sub.ch <- endFrame:
+						default:
+						}
+					}
+				}
+			}
+			sub.closed = true
+			close(sub.ch)
+		}
+		delete(p.subs, id)
+	}
 	p.mu.Unlock()
+
+	p.wg.Wait()
 
 	p.tapeMu.Lock()
 	if p.tapeBuf != nil {

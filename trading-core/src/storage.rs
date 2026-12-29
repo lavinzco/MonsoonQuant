@@ -60,6 +60,21 @@ pub struct VenueWatermark {
     pub updated_ms: i64,
 }
 
+/// Persisted snapshot of per-pair unrealized PnL at the last tick where open pairs were valued.
+/// Used for exact same-valuation-set drawdown reconstruction when a pair loses valuation or across restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedValuedSnapshot {
+    pub ts_ms: i64,
+    pub realized_raw: i128,
+    pub all_mtm_raw: i128,
+    /// Pre-disconnect 1h full-MTM drawdown already accumulated at `ts_ms` (`>= 0`).
+    pub prior_mtm_dd_1h_raw: i128,
+    /// Pre-disconnect 24h full-MTM drawdown already accumulated at `ts_ms` (`>= 0`).
+    pub prior_mtm_dd_24h_raw: i128,
+    /// Sorted `(pair_id, unrealized_pnl_raw)` for all fully-valued non-flat pairs at `ts_ms`.
+    pub pair_unrealized: Vec<(String, i128)>,
+}
+
 /// Persisted stop-loss state payload (stored as JSON blob in singleton row).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedStopLoss {
@@ -70,9 +85,21 @@ pub struct PersistedStopLoss {
     pub realized_samples: Vec<(i64, i128)>,
     /// Rolling full mark-to-market equity samples `(ts_ms, mtm_usd_raw)` — only recorded when valuation is complete.
     pub mtm_samples: Vec<(i64, i128)>,
-    /// Same-basis lower-bound peak samples `min(realized, mtm)` used during partial missing valuation.
+    /// Legacy lower-bound floor samples retained for backwards-compatible deserialization.
     #[serde(default)]
     pub partial_floor_samples: Vec<(i64, i128)>,
+    /// Last fully-valued (or wider-set) per-pair valuation snapshot for same-valuation-set peak reconstruction.
+    #[serde(default)]
+    pub last_valued_snapshot: Option<PersistedValuedSnapshot>,
+    /// Active partial valuation set key (sorted `pair_id`s currently valued) while missing valuation is active.
+    #[serde(default)]
+    pub active_partial_set_key: Vec<String>,
+    /// Rolling 1h same-valuation-set equity samples `(ts_ms, valued_equity_raw)` for `active_partial_set_key`.
+    #[serde(default)]
+    pub partial_set_samples_1h: Vec<(i64, i128)>,
+    /// Rolling 24h same-valuation-set equity samples `(ts_ms, valued_equity_raw)` for `active_partial_set_key`.
+    #[serde(default)]
+    pub partial_set_samples_24h: Vec<(i64, i128)>,
     /// Persisted per-venue baseline high-water equity (`Usd::raw()`) for L2/L3 margin drawdown guards across restarts.
     #[serde(default)]
     pub venue_baseline_equities: [Option<i128>; 6],
@@ -98,6 +125,9 @@ pub struct AtomicWriteBatch<'a> {
     pub delete_locks: Vec<&'a str>,
     pub fills: Vec<&'a FillRecord>,
     pub replace_raw: Vec<(Venue, &'a str)>,
+    /// Atomic exact-key deletion `(venue, client_order_id)` for replacing OMS execution fills
+    /// (`fill_source = 'oms_exec'`) with exact trade-reconciled fills. Never uses SQL `LIKE`!
+    pub replace_order_exec_fills: Vec<(Venue, &'a str)>,
     pub funding_settlements: Vec<&'a FundingSettlement>,
     pub history_state: Option<(Venue, bool)>,
     pub scan_step: Option<(Venue, Option<&'a str>)>,
@@ -197,6 +227,7 @@ impl Storage {
                 exchange_order_id TEXT,
                 pair_id TEXT,
                 symbol TEXT NOT NULL,
+                fill_source TEXT NOT NULL DEFAULT 'raw',
                 json TEXT NOT NULL,
                 settle_ts_ms INTEGER NOT NULL,
                 backfill_ts_ms INTEGER NOT NULL,
@@ -231,6 +262,34 @@ impl Storage {
             ",
         )
         .map_err(|e| CoreError::Storage(format!("init schema: {e}")))?;
+
+        // Idempotent migration for pre-existing DBs created before `fills.fill_source` existed.
+        let mut has_fill_source = false;
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(fills)")
+                .map_err(|e| CoreError::Storage(format!("pragma table_info(fills): {e}")))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| CoreError::Storage(format!("read fills cols: {e}")))?;
+            for c in cols {
+                if c.map_err(|e| CoreError::Storage(e.to_string()))? == "fill_source" {
+                    has_fill_source = true;
+                }
+            }
+        }
+        if !has_fill_source {
+            conn.execute_batch(
+                "ALTER TABLE fills ADD COLUMN fill_source TEXT NOT NULL DEFAULT 'raw';
+                 UPDATE fills SET fill_source = 'oms_exec' WHERE substr(fill_id, 1, 5) = 'exec:';",
+            )
+            .map_err(|e| CoreError::Storage(format!("migrate fills.fill_source: {e}")))?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fills_venue_cid_source ON fills(venue, client_order_id, fill_source)",
+            [],
+        )
+        .map_err(|e| CoreError::Storage(format!("create idx_fills_venue_cid_source: {e}")))?;
 
         Ok(Self { conn, fault_hook })
     }
@@ -331,6 +390,13 @@ impl Storage {
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
+        for (venue, cid) in &batch.replace_order_exec_fills {
+            tx.execute(
+                "DELETE FROM fills WHERE venue = ?1 AND client_order_id = ?2 AND fill_source = 'oms_exec'",
+                params![venue.as_str(), cid],
+            )
+            .map_err(|e| CoreError::Storage(format!("delete replaced order exec fills: {e}")))?;
+        }
         for original in &batch.fills {
             let mut fill = (*original).clone();
             fill.normalize_ids();
@@ -361,15 +427,21 @@ impl Storage {
                     }
                 }
             }
+            let fill_source = if fill.fill_id.starts_with("exec:") {
+                "oms_exec"
+            } else {
+                "raw"
+            };
             let json = serde_json::to_string(&fill)
                 .map_err(|e| CoreError::Storage(format!("serialize fill: {e}")))?;
             tx.execute(
-                "INSERT INTO fills (venue, fill_id, client_order_id, exchange_order_id, pair_id, symbol, json, settle_ts_ms, backfill_ts_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO fills (venue, fill_id, client_order_id, exchange_order_id, pair_id, symbol, fill_source, json, settle_ts_ms, backfill_ts_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(venue, fill_id) DO UPDATE SET
                    client_order_id = COALESCE(excluded.client_order_id, NULLIF(TRIM(fills.client_order_id), '')),
                    exchange_order_id = COALESCE(excluded.exchange_order_id, NULLIF(TRIM(fills.exchange_order_id), '')),
                    pair_id = COALESCE(excluded.pair_id, NULLIF(TRIM(fills.pair_id), '')),
+                   fill_source = excluded.fill_source,
                    json = excluded.json,
                    backfill_ts_ms = excluded.backfill_ts_ms",
                 params![
@@ -379,6 +451,7 @@ impl Storage {
                     fill.exchange_order_id.as_deref(),
                     fill.pair_id.as_deref(),
                     fill.symbol,
+                    fill_source,
                     json,
                     fill.settle_ts_ms,
                     fill.backfill_ts_ms,

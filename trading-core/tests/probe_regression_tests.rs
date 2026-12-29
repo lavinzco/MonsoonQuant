@@ -2285,6 +2285,13 @@ mod round3 {
             let (mut e, a, b) = setup(Storage::open_file(&db).unwrap());
             let mut intent = open_sol_intent("p", 1.);
             if !long {
+                // Explicitly opt into 0ms Premium maker capability on Lighter for the short-leg maker branch
+                // (default Lighter Standard 300ms capability disallows passive ALO maker orders).
+                e.risk.cfg.venue_capabilities.set(
+                    Venue::Lighter,
+                    trading_core::model::VenueAccountCapability::standard_low_latency(),
+                );
+                e.ems.sync_risk(&e.risk);
                 if let StrategyIntent::OpenPair {
                     maker_venue,
                     maker_side,
