@@ -85,6 +85,7 @@ struct UnhedgedReconcileAlertState {
 
 /// Execution Management System coordinating gateways with single-writer OMS.
 pub struct Ems {
+    pub(crate) wall_clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     pub(crate) defer_hedges: bool,
     pub(crate) entry_risk: crate::risk::RiskManager,
     pub cfg: EmsConfig,
@@ -117,6 +118,7 @@ impl Ems {
                 None,
             ),
             cfg,
+            wall_clock: None,
             defer_hedges: false,
             gateways: FxHashMap::default(),
             protective_reduce_contexts: FxHashMap::default(),
@@ -590,6 +592,12 @@ impl Ems {
         }
     }
 
+    // A venue can acknowledge the order after the tick that sent it. Never
+    // extend this bound using an exchange timestamp or a guessed tolerance.
+    fn response_ms(&self, request_ms: i64) -> i64 {
+        self.wall_clock.as_ref().map_or(request_ms, |clock| clock().max(request_ms))
+    }
+
     fn handle_place_receipt(
         &mut self,
         oms: &mut SingleWriterOms,
@@ -599,6 +607,7 @@ impl Ems {
         risk_halted: bool,
         now_ms: i64,
     ) -> Result<(), CoreError> {
+        let now_ms = self.response_ms(now_ms);
         let cid_ok =
             receipt.client_order_id == req.client_order_id && is_canonical_id(&receipt.client_order_id);
         let oid_ok = receipt
@@ -1633,6 +1642,7 @@ impl Ems {
                 gw.advance_sim_clock(now_ms);
                 match gw.query_order(&qreq) {
                     Ok(OrderQueryReceipt::Found(report)) => {
+                        let now_ms = self.response_ms(now_ms);
                         if let Err(err_reason) =
                             Self::validate_query_report(&ord, &report, now_ms)
                         {
@@ -1939,6 +1949,7 @@ impl Ems {
         gw.advance_sim_clock(now_ms);
         match gw.query_order(&qreq) {
             Ok(OrderQueryReceipt::Found(report)) => {
+                let now_ms = self.response_ms(now_ms);
                 if let Err(err_reason) = Self::validate_query_report(&ord, &report, now_ms) {
                     let _ = oms.storage_mut().record_risk_event(
                         "QUERY_REPORT_REJECTED",
@@ -2145,6 +2156,7 @@ impl Ems {
             gw.advance_sim_clock(now_ms);
             match gw.query_order(&qreq) {
                 Ok(OrderQueryReceipt::Found(report)) => {
+                    let now_ms = self.response_ms(now_ms);
                     if let Err(err_reason) = Self::validate_query_report(&ord, &report, now_ms) {
                         let _ = oms.storage_mut().record_risk_event(
                             "QUERY_REPORT_REJECTED",
@@ -3172,6 +3184,28 @@ mod tests {
     use crate::sim::{CancelFault, PlaceFault, SimExchange};
     use crate::storage::Storage;
     use smallvec::smallvec;
+
+    #[test]
+    fn bulk_response_is_bounded_by_receive_time_not_tick_start() {
+        let tick = 1_798_607_879_350;
+        let mut ems = Ems::new(EmsConfig::default());
+        assert_eq!(ems.response_ms(tick), tick);
+        ems.wall_clock = Some(Arc::new(move || tick + 380));
+        let ord = TrackedOrder::new_pending(
+            "close-test".into(), "p".into(), Venue::Bulk, "NEAR".into(), Side::Sell,
+            OrderType::Alo, OrderRole::CloseMaker, true, Price::from_int(2).unwrap(),
+            Qty::from_int(110).unwrap(), tick,
+        ).unwrap();
+        let mut report = OrderReport {
+            venue: Venue::Bulk, client_order_id: "close-test".into(),
+            exchange_order_id: Some("real-oid".into()), status: OrderStatus::Resting,
+            cum_filled_qty: Qty::ZERO, avg_fill_px: Price::ZERO, fee_status: FeeStatus::Missing,
+            ts_ms: tick + 368, ts_precision: Default::default(), reason: None,
+        };
+        assert!(Ems::validate_query_report(&ord, &report, ems.response_ms(tick)).is_ok());
+        report.ts_ms = tick + 381;
+        assert!(Ems::validate_query_report(&ord, &report, ems.response_ms(tick)).is_err());
+    }
 
     fn seed_rate(mkt: &mut MarketState, venue: Venue, recv_ms: i64) {
         mkt.on_funding(crate::model::FundingSnapshot {

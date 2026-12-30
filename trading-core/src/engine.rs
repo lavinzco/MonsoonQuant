@@ -629,6 +629,7 @@ impl TradingEngine {
     /// Attach a live wall-clock provider (used by `live_runner` so snapshot requests issued after
     /// slow earlier steps in a tick measure request/response time accurately instead of tick start).
     pub fn with_wall_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.ems.wall_clock = Some(clock.clone());
         self.wall_clock = Some(clock);
         self
     }

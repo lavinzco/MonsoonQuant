@@ -406,6 +406,7 @@ fn build_venue_gateways(
                 now_ms,
             )
             .map_err(|e| format!("init Lighter readonly gateway: {e}"))?;
+            ro_inner = ro_inner.with_max_concurrency(1).with_endpoint_backoff(30_000, 300_000);
             if let Some(ref ffi_signer) = ffi_signer_opt {
                 ro_inner = ro_inner.with_lighter_auth_token_provider(ffi_signer.clone());
             }

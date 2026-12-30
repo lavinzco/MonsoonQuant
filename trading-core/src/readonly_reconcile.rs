@@ -3246,22 +3246,30 @@ impl ReadOnlyVenueGateway {
     where
         F: FnOnce() -> Result<RawHttpResponse, GatewayError>,
     {
+        let (_permit, max_seen) = self.concurrency.acquire();
         let now = self.now_ms();
         {
             let mut guard = self
                 .endpoint_health
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // Lighter WAF can affect all authenticated reads. Recheck after acquiring
+            // the permit so a queued request also observes the previous response.
+            let until = if self.venue() == Venue::Lighter {
+                guard.iter().map(|s| s.backoff_until_ms).max().unwrap_or(0)
+            } else {
+                guard[endpoint.idx()].backoff_until_ms
+            };
             let st = &mut guard[endpoint.idx()];
-            if now < st.backoff_until_ms {
+            if now < until {
                 st.requests_skipped_backoff = st.requests_skipped_backoff.saturating_add(1);
-                let rem = st.backoff_until_ms.saturating_sub(now);
+                let rem = until.saturating_sub(now);
                 return Err(GatewayError::RateLimited {
                     retry_after_ms: Some(rem),
                     message: format!(
                         "{} endpoint={endpoint:?} backed_off_until={} remaining_ms={rem} consecutive_405={} consecutive_429={}",
                         self.venue(),
-                        st.backoff_until_ms,
+                        until,
                         st.consecutive_405,
                         st.consecutive_429
                     ),
@@ -3269,7 +3277,6 @@ impl ReadOnlyVenueGateway {
             }
         }
 
-        let (_permit, max_seen) = self.concurrency.acquire();
         {
             let mut guard = self
                 .endpoint_health
@@ -3340,7 +3347,8 @@ impl ReadOnlyVenueGateway {
                 let jitter =
                     deterministic_backoff_jitter_ms(self.venue(), endpoint, attempt, now, honored);
                 let wait = honored.saturating_add(jitter).min(self.backoff_max_ms);
-                st.backoff_until_ms = now.saturating_add(wait);
+                let wait = wait.max(retry_after_ms.unwrap_or(0));
+                st.backoff_until_ms = self.now_ms().max(now).saturating_add(wait);
             }
             Err(_) => {
                 st.other_errors = st.other_errors.saturating_add(1);

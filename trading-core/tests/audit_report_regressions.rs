@@ -3659,6 +3659,10 @@ fn arb5_live_p1_lighter_405_backoff_probe_recovery_and_entropy_429_isolation() {
         .as_deref()
         .is_some_and(|w| w.contains("x-amzn-waf-action=challenge")));
 
+    // A different Lighter endpoint must not issue another request during a WAF cooldown.
+    assert!(matches!(gw.query_account_snapshot(), Err(GatewayError::RateLimited { .. })));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    gw.set_clock_ms(T0 + 9_000);
     // Empty 200 response on snapshot endpoint MUST fail closed (never treated as flat/zero position!)
     *mode.lock().unwrap() = "empty_200".into();
     let empty_err = gw.query_account_snapshot().unwrap_err();
