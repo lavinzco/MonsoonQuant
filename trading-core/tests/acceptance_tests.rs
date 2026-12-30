@@ -276,6 +276,7 @@ fn acc_02_fill_during_cancel_not_found_dual_source_pending_cancel_and_regression
             avg_fill_px: Price::ZERO,
             fee_status: FeeStatus::Missing,
             ts_ms: now_ms + 200,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -354,6 +355,7 @@ fn acc_02_fill_during_cancel_not_found_dual_source_pending_cancel_and_regression
             avg_fill_px: Price::from_f64_lossy(184.98).unwrap(),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: now_ms + 10_100,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -863,6 +865,7 @@ fn acc_06_fee_conflicts_never_swallow_fills_and_watermark_plus_late_attribution_
             avg_fill_px: Price::from_f64_lossy(184.98).unwrap(),
             fee_status: FeeStatus::Reported(Usd::from_cents(20)),
             ts_ms: now_ms + 100,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -887,6 +890,7 @@ fn acc_06_fee_conflicts_never_swallow_fills_and_watermark_plus_late_attribution_
             avg_fill_px: Price::from_f64_lossy(184.98).unwrap(),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: now_ms + 200,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();

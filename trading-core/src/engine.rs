@@ -14,8 +14,9 @@ use crate::fixed::{Price, Qty, Usd};
 use crate::ledger::{FillPageIngestOutcome, Ledger};
 use crate::market::{MarketConfig, MarketState};
 use crate::model::{
-    CoreError, CoreEvent, FeeStatus, FillRecord, OrderReport, OrderRole, OrderStatus, OrderType,
-    Side, StrategyIntent, Venue, VenueGateway,
+    validate_snapshot_observation, CoreError, CoreEvent, FeeStatus, FillRecord, GatewayError,
+    OrderReport, OrderRole, OrderStatus, OrderType, Side, SnapshotTiming, StrategyIntent,
+    TimestampPrecision, Venue, VenueGateway,
 };
 use crate::oms::SingleWriterOms;
 use crate::risk::{RiskAction, RiskConfig, RiskDecision, RiskManager};
@@ -42,6 +43,8 @@ pub struct EngineConfig {
     pub fills_backfill_interval_ms: i64,
     /// Minimum interval between full-account snapshot reconciliations when clean (`0` = every tick).
     pub snapshot_reconcile_interval_ms: i64,
+    /// Minimum interval between account funding settlement polls (`0` = every tick).
+    pub funding_backfill_interval_ms: i64,
 }
 
 impl EngineConfig {
@@ -57,6 +60,7 @@ impl EngineConfig {
             order_poll_interval_ms: 1_000,
             fills_backfill_interval_ms: 2_000,
             snapshot_reconcile_interval_ms: 15_000,
+            funding_backfill_interval_ms: 60_000,
         }
     }
 
@@ -485,9 +489,19 @@ pub struct TradingEngine {
     order_poll_interval_ms: i64,
     fills_backfill_interval_ms: i64,
     snapshot_reconcile_interval_ms: i64,
+    funding_backfill_interval_ms: i64,
     last_order_poll_ms: Option<i64>,
-    last_fills_backfill_ms: Option<i64>,
-    last_snapshot_reconcile_ms: Option<i64>,
+    last_fills_backfill_ms: [Option<i64>; 6],
+    last_snapshot_reconcile_ms: [Option<i64>; 6],
+    last_funding_backfill_ms: [Option<i64>; 6],
+    venue_fills_backoff_until_ms: [i64; 6],
+    venue_snapshot_backoff_until_ms: [i64; 6],
+    venue_funding_backoff_until_ms: [i64; 6],
+    venue_fills_failures: [u32; 6],
+    venue_snapshot_failures: [u32; 6],
+    venue_funding_failures: [u32; 6],
+    last_snapshot_timing: [Option<SnapshotTiming>; 6],
+    wall_clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     clock_ms: i64,
     incomplete_history: [bool; 6],
     /// Per-venue clean account-snapshot reconciliation status since startup or last disconnect/reconnect.
@@ -573,14 +587,24 @@ impl TradingEngine {
         let mut ems = Ems::new(ems_cfg);
         ems.entry_risk = risk.clone();
 
-        Ok(Self {
+        let mut engine = Self {
             execution_env: cfg.execution_env,
             order_poll_interval_ms: cfg.order_poll_interval_ms,
             fills_backfill_interval_ms: cfg.fills_backfill_interval_ms,
             snapshot_reconcile_interval_ms: cfg.snapshot_reconcile_interval_ms,
+            funding_backfill_interval_ms: cfg.funding_backfill_interval_ms,
             last_order_poll_ms: None,
-            last_fills_backfill_ms: None,
-            last_snapshot_reconcile_ms: None,
+            last_fills_backfill_ms: [None; 6],
+            last_snapshot_reconcile_ms: [None; 6],
+            last_funding_backfill_ms: [None; 6],
+            venue_fills_backoff_until_ms: [0; 6],
+            venue_snapshot_backoff_until_ms: [0; 6],
+            venue_funding_backoff_until_ms: [0; 6],
+            venue_fills_failures: [0; 6],
+            venue_snapshot_failures: [0; 6],
+            venue_funding_failures: [0; 6],
+            last_snapshot_timing: [None; 6],
+            wall_clock: None,
             clock_ms: now_ms,
             incomplete_history,
             venue_reconciled: [false; 6],
@@ -594,7 +618,87 @@ impl TradingEngine {
             ems,
             strategy,
             intent_buf: Vec::with_capacity(16),
-        })
+        };
+        // Idempotently repair any already-ingested unowned raw fills that verifiably belong to
+        // tracked OMS orders (e.g., Lighter numeric `client_order_index` fills persisted before
+        // order-ID mapping existed), without issuing any orders/cancels or double-counting fills.
+        engine.reconcile_unowned_ledger_fills(now_ms)?;
+        Ok(engine)
+    }
+
+    /// Attach a live wall-clock provider (used by `live_runner` so snapshot requests issued after
+    /// slow earlier steps in a tick measure request/response time accurately instead of tick start).
+    pub fn with_wall_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.wall_clock = Some(clock);
+        self
+    }
+
+    #[inline]
+    fn current_local_ms(&self, floor_ms: i64) -> i64 {
+        let base = self.clock_ms.max(floor_ms);
+        match self.wall_clock.as_ref() {
+            Some(clk) => (clk)().max(base),
+            None => base,
+        }
+    }
+
+    /// Return the latest separated `(request_ts_ms, response_ts_ms, exchange_ts_ms)` observed for `venue`.
+    pub fn last_snapshot_timing(&self, venue: Venue) -> Option<SnapshotTiming> {
+        self.last_snapshot_timing[venue.idx()]
+    }
+
+    /// Compute an exact, non-overlapping PnL decomposition strictly for `[window_start_ms, window_end_ms]`.
+    pub fn window_pnl_report(
+        &self,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        start_unrealized_pnl: Usd,
+        end_unrealized_pnl: Usd,
+    ) -> crate::ledger::WindowPnlReport {
+        self.ledger.window_pnl_report(
+            window_start_ms,
+            window_end_ms,
+            start_unrealized_pnl,
+            end_unrealized_pnl,
+        )
+    }
+
+    fn compute_venue_endpoint_backoff_ms(
+        venue: Venue,
+        channel_tag: u8,
+        attempts: u32,
+        now_ms: i64,
+        retry_after_ms: Option<i64>,
+    ) -> i64 {
+        const BASE_MS: i64 = 2_000;
+        const MAX_MS: i64 = 60_000;
+        let exp = 1i64.checked_shl(attempts.saturating_sub(1).min(5)).unwrap_or(32);
+        let exp_wait = BASE_MS.saturating_mul(exp).min(MAX_MS);
+        let honored = match retry_after_ms {
+            Some(h) if h > exp_wait => h.min(MAX_MS),
+            _ => exp_wait,
+        };
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in [venue.idx() as u8, channel_tag, (attempts & 0xff) as u8]
+            .into_iter()
+            .chain(now_ms.to_le_bytes())
+        {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let max_jitter = (honored / 4).max(1) as u64;
+        let jitter = (h % (max_jitter + 1)) as i64;
+        now_ms.saturating_add(honored.saturating_add(jitter).min(MAX_MS))
+    }
+
+    fn is_backoff_worthy_error(err: &GatewayError) -> (bool, Option<i64>) {
+        match err {
+            GatewayError::RateLimited { retry_after_ms, .. } => (true, *retry_after_ms),
+            GatewayError::Transport(msg) if msg.contains("http=405") || msg.contains("http=429") => {
+                (true, None)
+            }
+            _ => (false, None),
+        }
     }
 
     pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) -> Result<(), CoreError> {
@@ -876,16 +980,94 @@ impl TradingEngine {
         }
         result
     }
+    /// Idempotently scan already-ingested raw unowned fills (`pair_id == None`, non-`exec:`) in
+    /// `Ledger` and attribute any fill whose verified order identifiers unambiguously resolve to a
+    /// tracked OMS order. Ambiguous/colliding fills keep reconcile locks held and record the reason.
+    ///
+    /// Safe to invoke repeatedly (e.g. on startup recovery or replay): produces zero orders/cancels
+    /// and never double-counts economic fills or fees.
+    pub fn reconcile_unowned_ledger_fills(&mut self, now_ms: i64) -> Result<usize, CoreError> {
+        let candidates: Vec<FillRecord> = self
+            .ledger
+            .fills()
+            .into_iter()
+            .filter(|f| {
+                !f.fill_id.starts_with("exec:")
+                    && f.pair_id.is_none()
+                    && self.oms.trade_owner(f.venue, &f.fill_id).is_none()
+                    && Ledger::is_valid_fill_record(f)
+            })
+            .cloned()
+            .collect();
+
+        let prev_defer = self.ems.defer_hedges;
+        self.ems.defer_hedges = true;
+        let mut repaired = 0usize;
+        for fill in candidates {
+            match self.oms.resolve_order_identity(
+                fill.venue,
+                Some(&fill.symbol),
+                Some(fill.side),
+                fill.client_order_id.as_deref(),
+                fill.exchange_order_id.as_deref(),
+            ) {
+                crate::oms::OrderIdentityResolution::NotFound => continue,
+                crate::oms::OrderIdentityResolution::Resolved(ref cid) => {
+                    if let Some(ord) = self.oms.order(cid) {
+                        if ord.created_ms > 0 && fill.settle_ts_ms < ord.created_ms {
+                            let reason = format!(
+                                "historical_fill_predates_order_creation:venue={}:fill_id={}:cid={cid}:settle_ts_ms={}:created_ms={}",
+                                fill.venue, fill.fill_id, fill.settle_ts_ms, ord.created_ms
+                            );
+                            let _ = self.oms.storage_mut().record_risk_event(
+                                "UNOWNED_FILL_PREDATES_ORDER_CREATION",
+                                &reason,
+                                now_ms,
+                            );
+                            continue;
+                        }
+                    }
+                    match self.observe_trade(&fill, now_ms) {
+                        Ok(true) => repaired += 1,
+                        Ok(false) => {}
+                        Err(CoreError::InvariantViolation(_)) => {
+                            self.incomplete_history[fill.venue.idx()] = true;
+                        }
+                        Err(other) => {
+                            self.ems.defer_hedges = prev_defer;
+                            return Err(other);
+                        }
+                    }
+                }
+                crate::oms::OrderIdentityResolution::Ambiguous { reason, .. } => {
+                    let _ = self.oms.dispute_trade_with_reason(&fill, &reason, now_ms)?;
+                    self.incomplete_history[fill.venue.idx()] = true;
+                }
+            }
+        }
+        self.ems.defer_hedges = prev_defer;
+        Ok(repaired)
+    }
+
     fn merge_trade(&mut self, fill: &FillRecord, now: i64) -> Result<bool, CoreError> {
         if !Ledger::is_valid_fill_record(fill) || fill.fill_id.starts_with("exec:") {
             return Err(CoreError::InvariantViolation("invalid trade".into()));
         }
         let known = self.oms.trade_owner(fill.venue, &fill.fill_id);
-        let resolved = self.oms.resolve_client_order_id(
+        let resolved = match self.oms.resolve_order_identity(
             fill.venue,
-            fill.client_order_id.as_deref().unwrap_or(""),
+            Some(&fill.symbol),
+            Some(fill.side),
+            fill.client_order_id.as_deref(),
             fill.exchange_order_id.as_deref(),
-        );
+        ) {
+            crate::oms::OrderIdentityResolution::Resolved(cid) => Some(cid),
+            crate::oms::OrderIdentityResolution::NotFound => None,
+            crate::oms::OrderIdentityResolution::Ambiguous { reason, .. } => {
+                self.oms.dispute_trade_with_reason(fill, &reason, now)?;
+                return Err(CoreError::InvariantViolation(reason));
+            }
+        };
         if known.is_some_and(|o| resolved.as_ref().is_some_and(|id| id != o)) {
             return Err(CoreError::InvariantViolation(
                 "trade ID reused across orders".into(),
@@ -904,10 +1086,10 @@ impl TradingEngine {
                             && o.venue == fill.venue
                             && o.symbol == fill.symbol
                             && o.side == fill.side
-                            && fill
-                                .client_order_id
-                                .as_ref()
-                                .is_none_or(|id| id == &o.client_order_id)
+                            && fill.client_order_id.as_ref().is_none_or(|id| {
+                                id == &o.client_order_id
+                                    || self.oms.matches_lighter_client_order_index(o, id)
+                            })
                             && (fill.exchange_order_id.is_none()
                                 || o.is_receiptless()
                                 || o.exchange_order_id == fill.exchange_order_id)
@@ -962,9 +1144,26 @@ impl TradingEngine {
             normalized.fee_status = fee;
         }
         let fill = &normalized;
+        let cid_matches = fill.client_order_id.as_ref().is_none_or(|x| {
+            x == &cid || self.oms.matches_lighter_client_order_index(o, x)
+        });
+        let matched_via_lighter_numeric_cidx = o.venue == Venue::Lighter
+            && fill
+                .client_order_id
+                .as_deref()
+                .is_some_and(|x| x != cid.as_str() && self.oms.matches_lighter_client_order_index(o, x));
+        if (merge_raw || matched_via_lighter_numeric_cidx)
+            && o.created_ms > 0
+            && fill.settle_ts_ms < o.created_ms
+        {
+            return Err(CoreError::InvariantViolation(format!(
+                "trade_predates_order_creation:venue={}:fill_id={}:cid={cid}:settle_ts_ms={}:created_ms={}",
+                fill.venue, fill.fill_id, fill.settle_ts_ms, o.created_ms
+            )));
+        }
         if o.symbol != fill.symbol
             || o.side != fill.side
-            || fill.client_order_id.as_ref().is_some_and(|x| x != &cid)
+            || !cid_matches
             || fill.pair_id.as_ref().is_some_and(|x| {
                 x != &o.pair_id
                     && !self
@@ -1033,6 +1232,7 @@ impl TradingEngine {
                 .ok_or_else(|| CoreError::InvariantViolation("invalid trade price".into()))?,
             fee_status,
             ts_ms: fill.settle_ts_ms,
+            ts_precision: TimestampPrecision::Milliseconds,
             reason: None,
         };
         let result = self.ems.process_observation(
@@ -1545,38 +1745,72 @@ impl TradingEngine {
             self.flush_execution_fills()?;
         }
 
-        let mut history_ready = !self.incomplete_history.contains(&true);
-        let should_backfill = self.fills_backfill_interval_ms <= 0
-            || !history_ready
-            || self.ledger.pending_count() > 0
-            || self.oms.has_incomplete_terminal_order_fees()
-            || self
-                .last_fills_backfill_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= self.fills_backfill_interval_ms);
-        if should_backfill {
-            self.last_fills_backfill_ms = Some(now_ms);
-            history_ready = true;
-            for venue in Venue::ALL {
-                if self.ems.gateway(venue).is_some()
-                    && !self
-                        .backfill_fills_page(venue, 256, now_ms)?
-                        .is_some_and(|page| page.complete)
+        let mut history_ready = true;
+        for venue in Venue::ALL {
+            if self.ems.gateway(venue).is_none() {
+                continue;
+            }
+            let vi = venue.idx();
+            let venue_due = self.fills_backfill_interval_ms <= 0
+                || self.incomplete_history[vi]
+                || self.ledger.venue_pending(venue)
+                || self.oms.has_incomplete_terminal_order_fees()
+                || self.last_fills_backfill_ms[vi].is_none_or(|last| {
+                    now_ms.saturating_sub(last) >= self.fills_backfill_interval_ms
+                });
+            if venue_due && now_ms >= self.venue_fills_backoff_until_ms[vi] {
+                self.last_fills_backfill_ms[vi] = Some(now_ms);
+                if !self
+                    .backfill_fills_page(venue, 256, now_ms)?
+                    .is_some_and(|page| page.complete)
                 {
                     history_ready = false;
                 }
             }
-            history_ready &= !self.incomplete_history.contains(&true);
+            if self.incomplete_history[vi] {
+                history_ready = false;
+            }
         }
 
-        let should_reconcile_snapshots = self.snapshot_reconcile_interval_ms <= 0
-            || self.oms.has_reconcile_locks()
-            || self.has_reconcile_barrier()
-            || self.last_snapshot_reconcile_ms.is_none_or(|last| {
-                now_ms.saturating_sub(last) >= self.snapshot_reconcile_interval_ms
-            });
-        if should_reconcile_snapshots {
-            self.last_snapshot_reconcile_ms = Some(now_ms);
-            self.reconcile_snapshots(now_ms)?;
+        // Per-venue snapshot reconciliation: one venue's lock or 405/429 backoff NEVER forces
+        // unrelated healthy venues into 1s polling storms or blocks their reconciliation!
+        let mut any_snapshot_attempted = false;
+        let registered_venues: Vec<Venue> = self.ems.gateways().keys().copied().collect();
+        for venue in registered_venues {
+            let vi = venue.idx();
+            let venue_needs_reconcile = self.snapshot_reconcile_interval_ms <= 0
+                || (self.startup_reconcile_barrier && !self.venue_reconciled[vi])
+                || self.venue_reconnect_barrier[vi]
+                || self.oms.has_reconcile_lock_for_venue(venue)
+                || self.last_snapshot_reconcile_ms[vi].is_none_or(|last| {
+                    now_ms.saturating_sub(last) >= self.snapshot_reconcile_interval_ms
+                });
+            if venue_needs_reconcile && now_ms >= self.venue_snapshot_backoff_until_ms[vi] {
+                self.last_snapshot_reconcile_ms[vi] = Some(now_ms);
+                self.reconcile_single_venue_snapshot(venue, now_ms)?;
+                any_snapshot_attempted = true;
+            }
+        }
+        if any_snapshot_attempted {
+            self.refresh_startup_reconcile_barrier(now_ms);
+        }
+
+        // Per-venue funding settlement backfill (idempotent by `(venue, settlement_id)`).
+        for venue in Venue::ALL {
+            if self.ems.gateway(venue).is_none() {
+                continue;
+            }
+            let vi = venue.idx();
+            let has_resume = self.oms.storage().funding_scan_progress(venue)?.is_some();
+            let funding_due = self.funding_backfill_interval_ms <= 0
+                || has_resume
+                || self.last_funding_backfill_ms[vi].is_none_or(|last| {
+                    now_ms.saturating_sub(last) >= self.funding_backfill_interval_ms
+                });
+            if funding_due && now_ms >= self.venue_funding_backoff_until_ms[vi] {
+                self.last_funding_backfill_ms[vi] = Some(now_ms);
+                let _ = self.backfill_funding_settlements(venue, 100, now_ms)?;
+            }
         }
         if !history_ready || self.ledger.pending_count() != 0 {
             self.ems.cancel_risk_orders(
@@ -1825,30 +2059,37 @@ impl TradingEngine {
         Ok(())
     }
 
-    pub fn reconcile_snapshots(&mut self, now_ms: i64) -> Result<(), CoreError> {
-        self.clock_ms = self.clock_ms.max(now_ms);
-        let now_ms = self.clock_ms;
-        let venues: Vec<Venue> = self.ems.gateways().keys().copied().collect();
-        let mut all_clean = !venues.is_empty();
-        for venue in venues {
-            let gw = Arc::clone(&self.ems.gateways()[&venue]);
-            gw.advance_sim_clock(now_ms);
-            match gw.query_account_snapshot() {
-                Ok(snap)
-                    if snap.venue != venue
-                        || !(0..=5000).contains(&now_ms.saturating_sub(snap.ts_ms)) =>
-                {
-                    self.venue_reconciled[venue.idx()] = false;
-                    all_clean = false;
+    fn reconcile_single_venue_snapshot(
+        &mut self,
+        venue: Venue,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let Some(gw) = self.ems.gateway(venue).cloned() else {
+            return Ok(false);
+        };
+        let vi = venue.idx();
+        let req_ts = self.current_local_ms(now_ms);
+        gw.advance_sim_clock(req_ts);
+        match gw.query_account_snapshot_observed(req_ts) {
+            Ok(obs) => {
+                self.last_snapshot_timing[vi] = Some(obs.timing());
+                // Advance engine local clock ONLY from local response receipt time, NEVER exchange time!
+                self.clock_ms = self.clock_ms.max(obs.response_ts_ms);
+                let check_now = self.clock_ms;
+                self.venue_snapshot_failures[vi] = 0;
+                self.venue_snapshot_backoff_until_ms[vi] = 0;
+
+                if let Err(clock_err) = validate_snapshot_observation(venue, &obs, 5_000) {
+                    self.venue_reconciled[vi] = false;
                     self.oms
-                        .record_snapshot_failure(venue, "stale snapshot", now_ms)?;
+                        .record_snapshot_failure(venue, &clock_err, check_now)?;
+                    return Ok(false);
                 }
-                Ok(snap)
-                    if gw.account_id().is_some()
-                        && snap.account_id.as_deref() != gw.account_id().as_deref() =>
+                let snap = obs.snapshot;
+                if gw.account_id().is_some()
+                    && snap.account_id.as_deref() != gw.account_id().as_deref()
                 {
-                    self.venue_reconciled[venue.idx()] = false;
-                    all_clean = false;
+                    self.venue_reconciled[vi] = false;
                     self.oms.record_snapshot_failure(
                         venue,
                         &format!(
@@ -1856,39 +2097,58 @@ impl TradingEngine {
                             snap.account_id,
                             gw.account_id()
                         ),
-                        now_ms,
+                        check_now,
                     )?;
+                    return Ok(false);
                 }
-                Ok(snap) => {
-                    let (Some(eq), Some(free)) = (snap.equity_usd, snap.available_margin_usd)
-                    else {
-                        self.venue_reconciled[venue.idx()] = false;
-                        all_clean = false;
-                        self.oms.record_snapshot_failure(
+                let (Some(eq), Some(free)) = (snap.equity_usd, snap.available_margin_usd) else {
+                    self.venue_reconciled[vi] = false;
+                    self.oms.record_snapshot_failure(
+                        venue,
+                        "snapshot missing equity_usd or available_margin_usd",
+                        check_now,
+                    )?;
+                    return Ok(false);
+                };
+                self.risk.update_venue_margin(venue, eq, free, snap.ts_ms);
+                self.ems.sync_risk(&self.risk);
+                let clean = self.oms.reconcile_venue_snapshot(&snap, check_now)?;
+                self.venue_reconciled[vi] = clean;
+                if clean {
+                    self.venue_reconnect_barrier[vi] = false;
+                }
+                Ok(clean)
+            }
+            Err(e) => {
+                self.venue_reconciled[vi] = false;
+                let check_now = self.current_local_ms(now_ms);
+                self.clock_ms = self.clock_ms.max(check_now);
+                let (should_backoff, retry_after_ms) = Self::is_backoff_worthy_error(&e);
+                if should_backoff {
+                    self.venue_snapshot_failures[vi] =
+                        self.venue_snapshot_failures[vi].saturating_add(1);
+                    self.venue_snapshot_backoff_until_ms[vi] =
+                        Self::compute_venue_endpoint_backoff_ms(
                             venue,
-                            "snapshot missing equity_usd or available_margin_usd",
-                            now_ms,
-                        )?;
-                        continue;
-                    };
-                    self.risk.update_venue_margin(venue, eq, free, snap.ts_ms);
-                    self.ems.sync_risk(&self.risk);
-                    let clean = self.oms.reconcile_venue_snapshot(&snap, now_ms)?;
-                    self.venue_reconciled[venue.idx()] = clean;
-                    if clean {
-                        self.venue_reconnect_barrier[venue.idx()] = false;
-                    } else {
-                        all_clean = false;
-                    }
+                            1,
+                            self.venue_snapshot_failures[vi],
+                            check_now,
+                            retry_after_ms,
+                        );
                 }
-                Err(e) => {
-                    self.venue_reconciled[venue.idx()] = false;
-                    all_clean = false;
-                    self.oms
-                        .record_snapshot_failure(venue, &e.to_string(), now_ms)?;
-                }
+                self.oms
+                    .record_snapshot_failure(venue, &e.to_string(), check_now)?;
+                Ok(false)
             }
         }
+    }
+
+    fn refresh_startup_reconcile_barrier(&mut self, now_ms: i64) {
+        let venues: Vec<Venue> = self.ems.gateways().keys().copied().collect();
+        let mut all_clean = !venues.is_empty()
+            && venues
+                .iter()
+                .all(|v| self.venue_reconciled[v.idx()]);
         let ref_venues = self.referenced_exposure_venues();
         for v in Venue::ALL {
             if ref_venues[v.idx()] && self.ems.gateway(v).is_none() {
@@ -1904,7 +2164,252 @@ impl TradingEngine {
         if all_clean && !self.oms.has_hard_reconcile_locks() {
             self.startup_reconcile_barrier = false;
         }
+    }
+
+    pub fn reconcile_snapshots(&mut self, now_ms: i64) -> Result<(), CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let venues: Vec<Venue> = self.ems.gateways().keys().copied().collect();
+        for venue in venues {
+            self.last_snapshot_reconcile_ms[venue.idx()] = Some(now_ms);
+            let _ = self.reconcile_single_venue_snapshot(venue, now_ms)?;
+        }
+        self.refresh_startup_reconcile_barrier(self.clock_ms);
         Ok(())
+    }
+
+    /// Fetch and atomically ingest paginated funding settlements for `venue`, persisting a
+    /// per-venue funding watermark and overlapping 5 minutes on restart/disconnect so no boundary
+    /// settlement is ever skipped while `(venue, settlement_id)` deduplication guarantees once-only
+    /// booking in OMS and Ledger.
+    pub fn backfill_funding_settlements(
+        &mut self,
+        venue: Venue,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<usize, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let Some(gw) = self.ems.gateway(venue).cloned() else {
+            return Ok(0);
+        };
+        let vi = venue.idx();
+        let prev_wm = self.ledger.funding_watermark(venue).cloned();
+        let prev_scan = self.oms.storage().funding_scan_progress(venue)?;
+        let since_ms = prev_scan
+            .as_ref()
+            .map(|s| s.since_ms)
+            .unwrap_or_else(|| {
+                prev_wm
+                    .as_ref()
+                    .map(|w| {
+                        w.last_settle_ts_ms
+                            .saturating_sub(
+                                crate::readonly_reconcile::FUNDING_PAGINATION_CUTOFF_SLACK_MS,
+                            )
+                            .max(0)
+                    })
+                    .unwrap_or_else(|| {
+                        self.oms
+                            .positions()
+                            .values()
+                            .filter(|p| p.long_venue == venue || p.short_venue == venue)
+                            .map(|p| p.opened_ms)
+                            .min()
+                            .unwrap_or(0)
+                            .max(0)
+                    })
+            });
+
+        let mut cursor: Option<String> = prev_scan.as_ref().map(|s| s.resume_cursor.clone());
+        let mut seen_cursors: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+        if let Some(ref c) = cursor {
+            seen_cursors.insert(c.clone());
+        }
+        let mut ingested = 0usize;
+        let mut max_settle_ts = prev_wm
+            .as_ref()
+            .map(|w| w.last_settle_ts_ms)
+            .unwrap_or(0)
+            .max(
+                prev_scan
+                    .as_ref()
+                    .map(|s| s.pending_max_settle_ts_ms)
+                    .unwrap_or(0),
+            );
+        let mut final_cursor = prev_wm.and_then(|w| w.cursor);
+
+        let mut pagination_complete = false;
+        for _ in 0..32 {
+            gw.advance_sim_clock(now_ms);
+            let page = match gw.fetch_funding_settlements_page(since_ms, cursor.as_deref(), limit) {
+                Ok(p) => {
+                    self.venue_funding_failures[vi] = 0;
+                    self.venue_funding_backoff_until_ms[vi] = 0;
+                    p
+                }
+                Err(e) => {
+                    let (should_backoff, retry_after_ms) = Self::is_backoff_worthy_error(&e);
+                    if should_backoff {
+                        self.venue_funding_failures[vi] =
+                            self.venue_funding_failures[vi].saturating_add(1);
+                        self.venue_funding_backoff_until_ms[vi] =
+                            Self::compute_venue_endpoint_backoff_ms(
+                                venue,
+                                2,
+                                self.venue_funding_failures[vi],
+                                now_ms,
+                                retry_after_ms,
+                            );
+                    }
+                    if let Some(ref resume_c) = cursor {
+                        let prog = crate::storage::FundingScanProgress {
+                            venue,
+                            resume_cursor: resume_c.clone(),
+                            since_ms,
+                            pending_max_settle_ts_ms: max_settle_ts,
+                            updated_ms: now_ms,
+                        };
+                        let batch = crate::storage::AtomicWriteBatch {
+                            funding_scan_step: Some((venue, Some(&prog))),
+                            ..Default::default()
+                        };
+                        let _ = self.oms.storage_mut().commit_batch(&batch);
+                    }
+                    let _ = self.oms.storage_mut().record_risk_event(
+                        "FUNDING_BACKFILL_ERROR",
+                        &format!("{venue}: {e}"),
+                        now_ms,
+                    );
+                    return Ok(ingested);
+                }
+            };
+            if page.has_missing_fields {
+                if let Some(ref resume_c) = cursor {
+                    let prog = crate::storage::FundingScanProgress {
+                        venue,
+                        resume_cursor: resume_c.clone(),
+                        since_ms,
+                        pending_max_settle_ts_ms: max_settle_ts,
+                        updated_ms: now_ms,
+                    };
+                    let batch = crate::storage::AtomicWriteBatch {
+                        funding_scan_step: Some((venue, Some(&prog))),
+                        ..Default::default()
+                    };
+                    let _ = self.oms.storage_mut().commit_batch(&batch);
+                }
+                let _ = self.oms.storage_mut().record_risk_event(
+                    "FUNDING_BACKFILL_MISSING_FIELDS",
+                    &format!("{venue}: funding page flagged has_missing_fields"),
+                    now_ms,
+                );
+                return Ok(ingested);
+            }
+            for mut fs in page.settlements {
+                if fs.venue != venue || !Ledger::is_valid_funding_settlement(&fs) {
+                    continue;
+                }
+                max_settle_ts = max_settle_ts.max(fs.settle_ts_ms);
+                if !self
+                    .ledger
+                    .has_funding_settlement(fs.venue, &fs.settlement_id)
+                {
+                    fs.pair_id = self.oms.commit_funding_settlement_atomic(&fs, now_ms)?;
+                    if self.ledger.publish_committed_funding_settlement(&fs) {
+                        ingested += 1;
+                    }
+                }
+            }
+            if let Some(ref nc) = page.next_cursor {
+                final_cursor = Some(nc.clone());
+            }
+            if !page.has_more {
+                pagination_complete = true;
+                break;
+            }
+            let Some(next) = page.next_cursor.filter(|s| !s.trim().is_empty()) else {
+                let batch = crate::storage::AtomicWriteBatch {
+                    funding_scan_step: Some((venue, None)),
+                    ..Default::default()
+                };
+                let _ = self.oms.storage_mut().commit_batch(&batch);
+                let _ = self.oms.storage_mut().record_risk_event(
+                    "FUNDING_BACKFILL_BROKEN_CURSOR",
+                    &format!("{venue}: has_more=true without next_cursor"),
+                    now_ms,
+                );
+                return Ok(ingested);
+            };
+            if !seen_cursors.insert(next.clone()) {
+                let batch = crate::storage::AtomicWriteBatch {
+                    funding_scan_step: Some((venue, None)),
+                    ..Default::default()
+                };
+                let _ = self.oms.storage_mut().commit_batch(&batch);
+                let _ = self.oms.storage_mut().record_risk_event(
+                    "FUNDING_BACKFILL_CURSOR_LOOP",
+                    &format!("{venue}: cursor loop at '{next}'"),
+                    now_ms,
+                );
+                return Ok(ingested);
+            }
+            cursor = Some(next);
+        }
+
+        if !pagination_complete {
+            if let Some(resume_cursor) = cursor {
+                let prog = crate::storage::FundingScanProgress {
+                    venue,
+                    resume_cursor,
+                    since_ms,
+                    pending_max_settle_ts_ms: max_settle_ts,
+                    updated_ms: now_ms,
+                };
+                let detail = format!(
+                    "{venue}: funding backfill reached max_pages=32 with has_more=true; resume_cursor={} watermark held",
+                    prog.resume_cursor
+                );
+                let mut batch = crate::storage::AtomicWriteBatch {
+                    funding_scan_step: Some((venue, Some(&prog))),
+                    ..Default::default()
+                };
+                batch
+                    .risk_events
+                    .push(("FUNDING_BACKFILL_PAGINATION_INCOMPLETE", &detail, now_ms));
+                self.oms.storage_mut().commit_batch(&batch)?;
+            } else {
+                let _ = self.oms.storage_mut().record_risk_event(
+                    "FUNDING_BACKFILL_PAGINATION_INCOMPLETE",
+                    &format!("{venue}: funding backfill reached max_pages=32 with has_more=true; watermark held"),
+                    now_ms,
+                );
+            }
+            return Ok(ingested);
+        }
+
+        if max_settle_ts > 0 {
+            let wm = crate::storage::VenueWatermark {
+                venue,
+                cursor: final_cursor,
+                last_settle_ts_ms: max_settle_ts,
+                updated_ms: now_ms,
+            };
+            let batch = crate::storage::AtomicWriteBatch {
+                funding_watermark: Some(&wm),
+                funding_scan_step: Some((venue, None)),
+                ..Default::default()
+            };
+            self.oms.storage_mut().commit_batch(&batch)?;
+            self.ledger.publish_funding_watermark(wm);
+        } else if prev_scan.is_some() {
+            let batch = crate::storage::AtomicWriteBatch {
+                funding_scan_step: Some((venue, None)),
+                ..Default::default()
+            };
+            self.oms.storage_mut().commit_batch(&batch)?;
+        }
+        Ok(ingested)
     }
 
     pub fn backfill_fills_page(
@@ -1958,8 +2463,26 @@ impl TradingEngine {
                 .clone()
                 .or_else(|| self.ledger.watermark(venue).and_then(|w| w.cursor.clone()));
             let mut page = match gw.fetch_fills_page(cursor.as_deref(), limit) {
-                Ok(p) => p,
+                Ok(p) => {
+                    self.venue_fills_failures[venue.idx()] = 0;
+                    self.venue_fills_backoff_until_ms[venue.idx()] = 0;
+                    p
+                }
                 Err(e) => {
+                    let (should_backoff, retry_after_ms) = Self::is_backoff_worthy_error(&e);
+                    if should_backoff {
+                        let vi = venue.idx();
+                        self.venue_fills_failures[vi] =
+                            self.venue_fills_failures[vi].saturating_add(1);
+                        self.venue_fills_backoff_until_ms[vi] =
+                            Self::compute_venue_endpoint_backoff_ms(
+                                venue,
+                                0,
+                                self.venue_fills_failures[vi],
+                                now_ms,
+                                retry_after_ms,
+                            );
+                    }
                     self.oms.storage_mut().record_risk_event(
                         "BACKFILL_PAGE_ERROR_WATERMARK_HELD",
                         &format!("{venue}: {e}"),

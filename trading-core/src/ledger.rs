@@ -62,6 +62,26 @@ pub struct FillPageIngestOutcome {
     pub watermark_advanced: bool,
 }
 
+/// Explicit window-scoped PnL decomposition separating window realized trade PnL,
+/// end-vs-start unrealized PnL change, funding settlements, and fees (with missing-fee status).
+///
+/// Historical cumulative realized trade PnL settled before `window_start_ms` is strictly excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPnlReport {
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub window_realized_trade_pnl: Usd,
+    pub start_unrealized_pnl: Usd,
+    pub end_unrealized_pnl: Usd,
+    pub unrealized_pnl_delta: Usd,
+    pub window_funding_usd: Usd,
+    pub window_fees_usd: Fee,
+    pub window_fill_count: usize,
+    pub missing_fee_fill_count: usize,
+    pub fee_verification_pending: bool,
+    pub net_window_pnl: Usd,
+}
+
 /// Staged pre-commit representation of a fill update so DB commit happens strictly BEFORE memory publish.
 struct StagedFill {
     record: FillRecord,
@@ -79,6 +99,10 @@ pub struct Ledger {
     oid_fills_index: [FxHashMap<String, Vec<String>>; 6],
     /// Deduplicated funding settlements keyed by `settlement_id` per venue.
     funding_ids: [FxHashSet<String>; 6],
+    /// Stored deduplicated funding settlement records per venue (for window PnL decomposition).
+    funding_settlements: [FxHashMap<String, FundingSettlement>; 6],
+    /// Per-venue funding settlement backfill watermarks.
+    funding_watermarks: [Option<VenueWatermark>; 6],
     /// Per-venue per-symbol FIFO inventory queue.
     fifo_lots: [FxHashMap<String, VecDeque<FifoLot>>; 6],
     /// Per-venue per-symbol realized trade PnL (enables exact single-symbol recompute on out-of-order fills).
@@ -105,6 +129,8 @@ impl Ledger {
             total_fill_count: 0,
             oid_fills_index: std::array::from_fn(|_| FxHashMap::default()),
             funding_ids: std::array::from_fn(|_| FxHashSet::default()),
+            funding_settlements: std::array::from_fn(|_| FxHashMap::default()),
+            funding_watermarks: std::array::from_fn(|_| None),
             fifo_lots: std::array::from_fn(|_| FxHashMap::default()),
             symbol_realized_pnl: std::array::from_fn(|_| FxHashMap::default()),
             last_fifo_order: std::array::from_fn(|_| FxHashMap::default()),
@@ -122,6 +148,9 @@ impl Ledger {
         let mut ledger = Self::new();
         for wm in &recovered.watermarks {
             ledger.watermarks[wm.venue.idx()] = Some(wm.clone());
+        }
+        for fwm in &recovered.funding_watermarks {
+            ledger.funding_watermarks[fwm.venue.idx()] = Some(fwm.clone());
         }
         let locks: FxHashSet<_> = recovered
             .reconcile_locks
@@ -317,6 +346,156 @@ impl Ledger {
     #[inline]
     pub fn watermark(&self, venue: Venue) -> Option<&VenueWatermark> {
         self.watermarks[venue.idx()].as_ref()
+    }
+
+    #[inline]
+    pub fn funding_watermark(&self, venue: Venue) -> Option<&VenueWatermark> {
+        self.funding_watermarks[venue.idx()].as_ref()
+    }
+
+    pub fn set_funding_watermark(
+        &mut self,
+        storage: &mut Storage,
+        wm: VenueWatermark,
+    ) -> Result<(), CoreError> {
+        let batch = AtomicWriteBatch {
+            funding_watermark: Some(&wm),
+            ..Default::default()
+        };
+        storage.commit_batch(&batch)?;
+        self.publish_funding_watermark(wm);
+        Ok(())
+    }
+
+    pub(crate) fn publish_funding_watermark(&mut self, wm: VenueWatermark) {
+        let vi = wm.venue.idx();
+        self.funding_watermarks[vi] = Some(wm);
+    }
+
+    pub fn funding_settlements(&self) -> Vec<&FundingSettlement> {
+        let mut out: Vec<&FundingSettlement> = self
+            .funding_settlements
+            .iter()
+            .flat_map(|m| m.values())
+            .collect();
+        out.sort_by(|a, b| {
+            (a.venue, a.settle_ts_ms, a.settlement_id.as_str()).cmp(&(
+                b.venue,
+                b.settle_ts_ms,
+                b.settlement_id.as_str(),
+            ))
+        });
+        out
+    }
+
+    /// Compute an exact, non-overlapping PnL report strictly scoped to `[window_start_ms, window_end_ms]`.
+    ///
+    /// - Replays full FIFO lots chronologically so positions carried into the window keep exact
+    ///   entry basis, while accumulating `window_realized_trade_pnl` ONLY from fills settled inside
+    ///   `[window_start_ms, window_end_ms]` (historical cumulative realized PnL is strictly excluded).
+    /// - Computes `unrealized_pnl_delta = end_unrealized_pnl - start_unrealized_pnl`.
+    /// - Sums deduplicated funding settlements inside `[window_start_ms, window_end_ms]`.
+    /// - Sums deduplicated fees inside `[window_start_ms, window_end_ms]` once and flags
+    ///   `fee_verification_pending = true` if any fill in the window has `FeeStatus::Missing`.
+    pub fn window_pnl_report(
+        &self,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        start_unrealized_pnl: Usd,
+        end_unrealized_pnl: Usd,
+    ) -> WindowPnlReport {
+        let mut window_realized_trade_pnl = Usd::ZERO;
+        let mut window_fees_usd = Usd::ZERO;
+        let mut window_fill_count = 0usize;
+        let mut missing_fee_fill_count = 0usize;
+
+        for vi in 0..6 {
+            let mut by_sym: FxHashMap<&str, Vec<&FillRecord>> = FxHashMap::default();
+            for rec in self.fills[vi].values() {
+                if rec.settle_ts_ms <= window_end_ms {
+                    by_sym.entry(rec.symbol.as_str()).or_default().push(rec);
+                }
+            }
+            for mut sym_fills in by_sym.into_values() {
+                sym_fills.sort_by(|a, b| {
+                    (a.settle_ts_ms, a.fill_id.as_str()).cmp(&(b.settle_ts_ms, b.fill_id.as_str()))
+                });
+                let mut lots: VecDeque<FifoLot> = VecDeque::new();
+                for rec in sym_fills {
+                    let mut remaining = rec.qty;
+                    let mut realized_step = Usd::ZERO;
+                    while remaining.is_positive() {
+                        let Some(front) = lots.front_mut() else {
+                            break;
+                        };
+                        if front.side == rec.side {
+                            break;
+                        }
+                        let matched = remaining.min(front.qty);
+                        let diff_raw = match front.side {
+                            Side::Buy => rec.price.raw() - front.price.raw(),
+                            Side::Sell => front.price.raw() - rec.price.raw(),
+                        };
+                        let pnl_raw = (diff_raw as i128 * matched.raw() as i128)
+                            / crate::fixed::SCALE_I128;
+                        realized_step += Usd::from_raw(pnl_raw);
+                        front.qty = front.qty.saturating_sub(matched);
+                        remaining = remaining.saturating_sub(matched);
+                        if front.qty.is_zero() {
+                            lots.pop_front();
+                        }
+                    }
+                    if remaining.is_positive() {
+                        lots.push_back(FifoLot {
+                            side: rec.side,
+                            qty: remaining,
+                            price: rec.price,
+                        });
+                    }
+                    if rec.settle_ts_ms >= window_start_ms && rec.settle_ts_ms <= window_end_ms {
+                        window_realized_trade_pnl += realized_step;
+                        window_fill_count += 1;
+                        match rec.fee_status {
+                            FeeStatus::Missing => missing_fee_fill_count += 1,
+                            FeeStatus::ConfirmedZero => {}
+                            FeeStatus::Reported(f) => window_fees_usd += f,
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut window_funding_usd = Usd::ZERO;
+        for vi in 0..6 {
+            for fs in self.funding_settlements[vi].values() {
+                if fs.settle_ts_ms >= window_start_ms && fs.settle_ts_ms <= window_end_ms {
+                    window_funding_usd += fs.amount_usd;
+                }
+            }
+        }
+
+        let unrealized_pnl_delta = end_unrealized_pnl - start_unrealized_pnl;
+        let net_window_pnl = Usd::from_raw(
+            window_realized_trade_pnl
+                .raw()
+                .saturating_add(unrealized_pnl_delta.raw())
+                .saturating_add(window_funding_usd.raw())
+                .saturating_sub(window_fees_usd.raw()),
+        );
+        WindowPnlReport {
+            window_start_ms,
+            window_end_ms,
+            window_realized_trade_pnl,
+            start_unrealized_pnl,
+            end_unrealized_pnl,
+            unrealized_pnl_delta,
+            window_funding_usd,
+            window_fees_usd,
+            window_fill_count,
+            missing_fee_fill_count,
+            fee_verification_pending: missing_fee_fill_count > 0,
+            net_window_pnl,
+        }
     }
 
     #[inline]
@@ -882,6 +1061,7 @@ impl Ledger {
         if !self.funding_ids[vi].insert(fs.settlement_id.clone()) {
             return;
         }
+        self.funding_settlements[vi].insert(fs.settlement_id.clone(), fs.clone());
         self.total_funding += fs.amount_usd;
         if let Some(ref pid) = fs.pair_id {
             self.pair_pnls.entry(pid.clone()).or_default().total_funding += fs.amount_usd;

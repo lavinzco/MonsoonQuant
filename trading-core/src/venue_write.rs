@@ -793,6 +793,17 @@ impl RealProtocolWriteGateway {
             )));
         }
         let (host, port, base_path, is_mainnet) = cfg.policy.parse_write_host_port(&cfg.rest_url)?;
+        if venue == Venue::Lighter {
+            let mut mid_map = FxHashMap::default();
+            for (sym, spec) in &cfg.markets {
+                if !spec.market_id.trim().is_empty() {
+                    mid_map.insert(spec.market_id.clone(), sym.clone());
+                }
+            }
+            if !mid_map.is_empty() {
+                cfg.readonly.register_lighter_market_symbols(&mid_map);
+            }
+        }
         Ok(Self {
             host,
             port,
@@ -1683,8 +1694,25 @@ impl VenueGateway for RealProtocolWriteGateway {
         self.readonly.query_account_snapshot()
     }
 
+    fn query_account_snapshot_observed(
+        &self,
+        request_ts_ms: i64,
+    ) -> Result<crate::model::SnapshotObservation, GatewayError> {
+        self.readonly.query_account_snapshot_observed(request_ts_ms)
+    }
+
     fn fetch_fills_page(&self, cursor: Option<&str>, limit: usize) -> Result<FillPage, GatewayError> {
         self.readonly.fetch_fills_page(cursor, limit)
+    }
+
+    fn fetch_funding_settlements_page(
+        &self,
+        since_ms: i64,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::model::FundingSettlementPage, GatewayError> {
+        self.readonly
+            .fetch_funding_settlements_page(since_ms, cursor, limit)
     }
 }
 

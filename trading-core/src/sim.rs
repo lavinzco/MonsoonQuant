@@ -139,6 +139,7 @@ impl SimOrder {
             avg_fill_px: self.avg_px(),
             fee_status: self.fee_status,
             ts_ms: self.updated_ms,
+            ts_precision: Default::default(),
             reason: None,
         }
     }
@@ -944,6 +945,7 @@ mod tests {
                     avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
                     fee_status: FeeStatus::ConfirmedZero,
                     ts_ms: now_ms + 100,
+                    ts_precision: Default::default(),
                     reason: None,
                 },
                 now_ms + 100,

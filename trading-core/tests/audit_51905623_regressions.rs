@@ -869,6 +869,7 @@ fn f15_identity_lock_auto_clears_and_operator_can_resolve_locks() {
         avg_fill_px: Price::ZERO,
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1_100,
+        ts_precision: Default::default(),
         reason: None,
     };
     e.oms.apply_order_report(&bad_report, T + 1_100).unwrap();
@@ -890,6 +891,7 @@ fn f15_identity_lock_auto_clears_and_operator_can_resolve_locks() {
         avg_fill_px: Price::ZERO,
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1_200,
+        ts_precision: Default::default(),
         reason: None,
     };
     e.oms.apply_order_report(&clean_report, T + 1_200).unwrap();
@@ -931,6 +933,7 @@ fn f15_identity_lock_auto_clears_and_operator_can_resolve_locks() {
         avg_fill_px: Price::ZERO,
         fee_status: FeeStatus::Missing,
         ts_ms: T + 6_100,
+        ts_precision: Default::default(),
         reason: None,
     };
     // Trigger an identity lock with non-canonical leading/trailing whitespace

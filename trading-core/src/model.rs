@@ -637,6 +637,17 @@ impl OrderUpdateAnomaly {
     }
 }
 
+/// Original unit/precision of an exchange-reported timestamp prior to ms normalization.
+/// Preserved explicitly on `OrderReport` so an exact millisecond timestamp landing on `.000`
+/// is never mistaken for a second-truncated timestamp.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimestampPrecision {
+    #[default]
+    Milliseconds,
+    Seconds,
+}
+
 /// Unified order report ingested from Place ACK, Cancel ACK, `query_order`, or WS push.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderReport {
@@ -648,6 +659,8 @@ pub struct OrderReport {
     pub avg_fill_px: Price,
     pub fee_status: FeeStatus,
     pub ts_ms: i64,
+    #[serde(default)]
+    pub ts_precision: TimestampPrecision,
     pub reason: Option<String>,
 }
 
@@ -1473,6 +1486,83 @@ impl FillPage {
     }
 }
 
+/// Paginated funding settlements response from `VenueGateway::fetch_funding_settlements_page`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingSettlementPage {
+    pub has_more: bool,
+    pub settlements: Vec<FundingSettlement>,
+    pub next_cursor: Option<String>,
+    pub has_missing_fields: bool,
+}
+
+/// Separate request, response, and exchange clock timestamps for an observed account snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotTiming {
+    pub request_ts_ms: i64,
+    pub response_ts_ms: i64,
+    pub exchange_ts_ms: i64,
+}
+
+/// Live account snapshot paired with explicit local request/response and exchange timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotObservation {
+    pub snapshot: AccountSnapshot,
+    pub request_ts_ms: i64,
+    pub response_ts_ms: i64,
+    pub exchange_ts_ms: i64,
+}
+
+impl SnapshotObservation {
+    #[inline]
+    pub const fn timing(&self) -> SnapshotTiming {
+        SnapshotTiming {
+            request_ts_ms: self.request_ts_ms,
+            response_ts_ms: self.response_ts_ms,
+            exchange_ts_ms: self.exchange_ts_ms,
+        }
+    }
+}
+
+/// Validate a `SnapshotObservation` using separated request, response, and exchange timestamps.
+///
+/// - Normal slow network responses (`request_ts_ms <= exchange_ts_ms <= response_ts_ms` with
+///   `response_ts_ms - exchange_ts_ms <= max_age_ms`) are accepted instead of falsely rejected
+///   against the earlier tick-start clock.
+/// - Genuinely stale snapshots (`response_ts_ms - exchange_ts_ms > max_age_ms`) are rejected.
+/// - Future exchange clock skew (`exchange_ts_ms > response_ts_ms`) is rejected fail-closed.
+pub fn validate_snapshot_observation(
+    expected_venue: Venue,
+    obs: &SnapshotObservation,
+    max_age_ms: i64,
+) -> Result<(), String> {
+    if obs.snapshot.venue != expected_venue {
+        return Err(format!(
+            "stale snapshot venue_mismatch:expected={expected_venue}:got={}",
+            obs.snapshot.venue
+        ));
+    }
+    if obs.exchange_ts_ms <= 0 || obs.response_ts_ms < obs.request_ts_ms {
+        return Err(format!(
+            "stale snapshot invalid_clock:req_ts={}:resp_ts={}:exch_ts={}",
+            obs.request_ts_ms, obs.response_ts_ms, obs.exchange_ts_ms
+        ));
+    }
+    if obs.exchange_ts_ms > obs.response_ts_ms {
+        return Err(format!(
+            "future_snapshot_clock_skew:stale snapshot:req_ts={}:resp_ts={}:exch_ts={}",
+            obs.request_ts_ms, obs.response_ts_ms, obs.exchange_ts_ms
+        ));
+    }
+    let age_ms = obs.response_ts_ms.saturating_sub(obs.exchange_ts_ms);
+    if age_ms > max_age_ms {
+        return Err(format!(
+            "stale snapshot:req_ts={}:resp_ts={}:exch_ts={}:age_ms={age_ms}:max_age_ms={max_age_ms}",
+            obs.request_ts_ms, obs.response_ts_ms, obs.exchange_ts_ms
+        ));
+    }
+    Ok(())
+}
+
 /// Funding settlement event for exact deduplicated cashflow accounting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingSettlement {
@@ -1791,11 +1881,36 @@ pub trait VenueGateway: Send + Sync {
 
     fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError>;
 
+    /// Query account snapshot while capturing explicit local request/response and exchange timestamps.
+    fn query_account_snapshot_observed(
+        &self,
+        request_ts_ms: i64,
+    ) -> Result<SnapshotObservation, GatewayError> {
+        let snapshot = self.query_account_snapshot()?;
+        let exchange_ts_ms = snapshot.ts_ms;
+        Ok(SnapshotObservation {
+            snapshot,
+            request_ts_ms,
+            response_ts_ms: request_ts_ms,
+            exchange_ts_ms,
+        })
+    }
+
     fn fetch_fills_page(
         &self,
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<FillPage, GatewayError>;
+
+    /// Fetch a page of account funding settlements since `since_ms` (default: empty/unsupported).
+    fn fetch_funding_settlements_page(
+        &self,
+        _since_ms: i64,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<FundingSettlementPage, GatewayError> {
+        Ok(FundingSettlementPage::default())
+    }
 }
 
 /// Unified error type for `trading-core`.
@@ -1886,6 +2001,7 @@ mod tests {
             avg_fill_px: Price::ZERO,
             fee_status: FeeStatus::Missing,
             ts_ms: 1_100,
+            ts_precision: Default::default(),
             reason: None,
         });
         assert!(zero_fill.still_active);
@@ -1904,6 +2020,7 @@ mod tests {
             avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
             fee_status: FeeStatus::Reported(Usd::from_cents(10)),
             ts_ms: 1_200,
+            ts_precision: Default::default(),
             reason: None,
         });
         assert_eq!(pf.delta_fill_qty, Qty::from_f64_lossy(0.4).unwrap());
@@ -1920,6 +2037,7 @@ mod tests {
             avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
             fee_status: FeeStatus::Reported(Usd::from_cents(10)),
             ts_ms: 1_300,
+            ts_precision: Default::default(),
             reason: None,
         });
         assert!(reg.still_active);
@@ -1940,6 +2058,7 @@ mod tests {
             avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
             fee_status: FeeStatus::Reported(Usd::from_cents(5)),
             ts_ms: 1_400,
+            ts_precision: Default::default(),
             reason: None,
         });
         assert_eq!(fee_conf.delta_fill_qty, Qty::from_f64_lossy(0.3).unwrap());
@@ -1959,6 +2078,7 @@ mod tests {
             avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
             fee_status: FeeStatus::Reported(Usd::from_cents(25)),
             ts_ms: 1_500,
+            ts_precision: Default::default(),
             reason: None,
         });
         assert!(done.newly_terminal);
@@ -1974,6 +2094,7 @@ mod tests {
             avg_fill_px: Price::from_f64_lossy(185.0).unwrap(),
             fee_status: FeeStatus::Reported(Usd::from_cents(25)),
             ts_ms: 1_600,
+            ts_precision: Default::default(),
             reason: None,
         });
         assert!(matches!(

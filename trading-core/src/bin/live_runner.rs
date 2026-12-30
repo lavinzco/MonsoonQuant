@@ -409,6 +409,17 @@ fn build_venue_gateways(
             if let Some(ref ffi_signer) = ffi_signer_opt {
                 ro_inner = ro_inner.with_lighter_auth_token_provider(ffi_signer.clone());
             }
+            if let Some(m) = markets {
+                let mut mid_map = FxHashMap::default();
+                for (sym, spec) in m {
+                    if !spec.market_id.trim().is_empty() {
+                        mid_map.insert(spec.market_id.clone(), sym.clone());
+                    }
+                }
+                if !mid_map.is_empty() {
+                    ro_inner = ro_inner.with_lighter_market_symbols(mid_map);
+                }
+            }
             let ro = Arc::new(ro_inner);
             let wr = if mode == RunMode::MainnetLive {
                 let ffi_signer = ffi_signer_opt.unwrap();
@@ -820,7 +831,8 @@ fn run() -> Result<(), String> {
     }
     let start_ms = now_epoch_ms();
     let mut engine = TradingEngine::recover(engine_cfg, storage, strategy, start_ms)
-        .map_err(|e| format!("recover TradingEngine: {e}"))?;
+        .map_err(|e| format!("recover TradingEngine: {e}"))?
+        .with_wall_clock(Arc::new(now_epoch_ms));
 
     let enabled_venues: Vec<Venue> = engine.configured_venues().to_vec();
     if enabled_venues.is_empty() {

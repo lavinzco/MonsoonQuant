@@ -546,6 +546,7 @@ fn probe_09_late_fill_after_cancel_never_reopens_and_only_reduces() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::ConfirmedZero,
         ts_ms: T + 2,
+        ts_precision: Default::default(),
         reason: None,
     };
     for _ in 0..2 {
@@ -621,6 +622,7 @@ fn probe_11_serde_rejects_negative_and_overfill_or_wrong_oid_blocked() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::ConfirmedZero,
         ts_ms: T + 2,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();
@@ -642,6 +644,7 @@ fn probe_11_serde_rejects_negative_and_overfill_or_wrong_oid_blocked() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::ConfirmedZero,
         ts_ms: T + 3,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();
@@ -720,6 +723,7 @@ fn probe_13_partial_fee_then_missing_terminal_never_marks_fee_complete() {
             avg_fill_px: p(184.98),
             fee_status: fee,
             ts_ms: T + 1,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -1060,6 +1064,7 @@ fn fee_only_terminal_upgrade_books_only_uncovered_delta() {
             avg_fill_px: p(184.98),
             fee_status: fee,
             ts_ms: T + 1,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -1104,6 +1109,7 @@ fn old_generation_late_fill_does_not_close_reopened_pair() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::ConfirmedZero,
         ts_ms: T + 3,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();
@@ -1661,6 +1667,7 @@ mod round2 {
             avg_fill_px: p(184.98),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T + 1,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -3023,6 +3030,7 @@ mod round4 {
                 avg_fill_px: f.price,
                 fee_status: f.fee_status,
                 ts_ms: T + 1,
+                ts_precision: Default::default(),
                 reason: None,
             }))
             .unwrap();
@@ -3453,6 +3461,7 @@ mod round5_review_fixes {
             avg_fill_px: p(100.04),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T + 10,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -3469,6 +3478,7 @@ mod round5_review_fixes {
             avg_fill_px: p(100.01),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T + 20,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -3503,6 +3513,7 @@ mod round5_review_fixes {
             avg_fill_px: p(185.0),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T + 1,
+            ts_precision: Default::default(),
             reason: None,
         });
         let bad_out = ord_bad.apply_report(&OrderReport {
@@ -3514,6 +3525,7 @@ mod round5_review_fixes {
             avg_fill_px: p(10.0),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T + 2,
+            ts_precision: Default::default(),
             reason: None,
         });
         assert_eq!(bad_out.delta_fill_qty, Qty::ZERO);
@@ -3709,6 +3721,7 @@ mod round5_review_fixes {
             avg_fill_px: p(185.03),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T + 10,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -3729,6 +3742,7 @@ mod round5_review_fixes {
             avg_fill_px: p(185.03),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T + 20,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();

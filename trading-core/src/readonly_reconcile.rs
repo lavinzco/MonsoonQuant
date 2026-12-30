@@ -24,9 +24,9 @@ use crate::cutover::{
 use crate::fixed::{Price, Qty, SignedQty, Usd, SCALE_I128};
 use crate::model::{
     AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, CoreError, FeeStatus, FillPage,
-    FillRecord, FundingSettlement, GatewayError, OrderQueryReceipt, OrderQueryRequest, OrderReport,
-    OrderStatus, PlaceOrderReceipt, PlaceOrderRequest, Side, SnapshotOpenOrder, Venue,
-    VenueGateway,
+    FillRecord, FundingSettlement, FundingSettlementPage, GatewayError, OrderQueryReceipt,
+    OrderQueryRequest, OrderReport, OrderStatus, PlaceOrderReceipt, PlaceOrderRequest, Side,
+    SnapshotObservation, SnapshotOpenOrder, TimestampPrecision, Venue, VenueGateway,
 };
 use crate::protocol_adapters::{
     normalize_symbol, normalize_ts_to_ms, parse_rate_limit_retry_after_ms,
@@ -38,7 +38,8 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 /// Maximum response body size accepted by the loopback read-only HTTP client (4 MiB).
 pub const MAX_READONLY_HTTP_BYTES: usize = 4 * 1024 * 1024;
@@ -244,6 +245,19 @@ fn optional_canonical_id(v: Option<&Value>, label: &str) -> Result<Option<String
             Ok(Some(s))
         }
     }
+}
+
+fn normalize_ts_with_precision(raw: i64) -> Option<(i64, TimestampPrecision)> {
+    let ms = normalize_ts_to_ms(raw);
+    if ms <= 0 {
+        return None;
+    }
+    let prec = if (1_000_000_000..=9_999_999_999).contains(&raw) {
+        TimestampPrecision::Seconds
+    } else {
+        TimestampPrecision::Milliseconds
+    };
+    Some((ms, prec))
 }
 
 fn parse_i64_val(v: Option<&Value>) -> Option<i64> {
@@ -1202,14 +1216,13 @@ fn decode_bulk_order_obj(
         _ => OrderStatus::Unknown,
     };
     let fee_status = parse_fee_status(o, &["fee", "takerFee", "makerFee"])?;
-    let ts_ms = parse_i64_val(first_present_val(
+    let (ts_ms, ts_precision) = parse_i64_val(first_present_val(
         Some(o),
         None,
         &["updatedAt", "timestamp", "time", "createdAt"],
     ))
-    .map(normalize_ts_to_ms)
-    .filter(|t| *t > 0)
-    .unwrap_or(fallback_now_ms);
+    .and_then(normalize_ts_with_precision)
+    .unwrap_or((fallback_now_ms, TimestampPrecision::Milliseconds));
     Ok(OrderReport {
         venue: Venue::Bulk,
         client_order_id: resolved_cid,
@@ -1219,6 +1232,7 @@ fn decode_bulk_order_obj(
         avg_fill_px,
         fee_status,
         ts_ms,
+        ts_precision,
         reason: o.get("reason").and_then(Value::as_str).map(str::to_string),
     })
 }
@@ -1561,13 +1575,49 @@ pub fn decode_lighter_live_snapshot(
     })
 }
 
+/// Extracts the most accurate exchange timestamp and its original precision from a Lighter order JSON entry.
+///
+/// Prefers sub-second (ms/us/ns) fields in priority order (`transaction_time`, `updated_at_ms`,
+/// `updated_at`, `timestamp`, `created_at`) before falling back to whole-second timestamps in the
+/// same priority order. Never fabricates local wall-clock time when exchange timestamps are absent.
+pub fn extract_lighter_order_timestamp_ms(o: &Value) -> Option<(i64, TimestampPrecision)> {
+    const FIELDS: &[&str] = &[
+        "transaction_time",
+        "updated_at_ms",
+        "updated_at",
+        "timestamp",
+        "created_at",
+    ];
+    for key in FIELDS {
+        if let Some(raw) = parse_i64_val(o.get(*key)) {
+            if raw >= 1_000_000_000_000 {
+                let ms = normalize_ts_to_ms(raw);
+                if ms > 0 {
+                    return Some((ms, TimestampPrecision::Milliseconds));
+                }
+            }
+        }
+    }
+    for key in FIELDS {
+        if let Some(raw) = parse_i64_val(o.get(*key)) {
+            if (1_000_000_000..=9_999_999_999).contains(&raw) {
+                let ms = normalize_ts_to_ms(raw);
+                if ms > 0 {
+                    return Some((ms, TimestampPrecision::Seconds));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Strict Lighter order lookup enforcing `sendTx` non-fill defense & `filled_quote / filled_base` pricing.
 pub fn decode_lighter_order_lookup(
     body: &Value,
     req: &OrderQueryRequest,
     expected_account_index: i64,
     is_active: bool,
-    fallback_now_ms: i64,
+    _fallback_now_ms: i64,
 ) -> Result<OrderQueryReceipt, GatewayError> {
     if let Some(idx) = parse_i64_val(body.get("account_index")) {
         if idx != expected_account_index {
@@ -1600,7 +1650,21 @@ pub fn decode_lighter_order_lookup(
             }
         };
 
+    let want_sym = if !req.symbol.trim().is_empty() {
+        Some(normalize_symbol(&req.symbol))
+    } else {
+        None
+    };
+
+    let mut matched_orders: Vec<(&Value, String, String)> = Vec::new();
     for o in orders {
+        if let Some(idx) = parse_i64_val(o.get("account_index")) {
+            if idx != expected_account_index {
+                return Err(GatewayError::BusinessError(format!(
+                    "CROSS_ACCOUNT_MISMATCH: lighter order entry account_index={idx}"
+                )));
+            }
+        }
         let cidx = scalar_id(o.get("client_order_index")).unwrap_or_default();
         let oidx = scalar_id(o.get("order_index")).unwrap_or_default();
         let matched = if match_by_client {
@@ -1613,115 +1677,143 @@ pub fn decode_lighter_order_lookup(
         if !matched {
             continue;
         }
-        if !is_canonical_id(&oidx) || oidx.starts_with("cid:") {
-            return Err(GatewayError::Malformed(format!(
-                "LIGHTER_NON_FILL_DEFENSE: invalid exchange order_index '{oidx}'"
-            )));
+        if let (Some(ref want), Some(got_raw)) = (
+            &want_sym,
+            scalar_id(o.get("symbol").or_else(|| o.get("market_symbol"))),
+        ) {
+            if normalize_symbol(&got_raw) != *want {
+                continue;
+            }
         }
-        let filled_raw = parse_unsigned_fixed_1e8(
-            o.get("filled_base_amount")
-                .ok_or_else(|| GatewayError::Malformed("Lighter missing filled_base_amount".into()))?,
-        )?;
-        let cum_filled_qty = Qty::from_raw(filled_raw)
-            .ok_or_else(|| GatewayError::Malformed("Lighter invalid filled_base_amount".into()))?;
-        let avg_fill_px = if cum_filled_qty.is_positive() {
-            let quote_raw = parse_unsigned_fixed_1e8(o.get("filled_quote_amount").ok_or_else(
-                || {
-                    GatewayError::Malformed(
-                        "LIGHTER_NON_FILL_DEFENSE: missing filled_quote_amount for filled order"
-                            .into(),
-                    )
-                },
-            )?)?;
-            if quote_raw <= 0 {
+        matched_orders.push((o, cidx, oidx));
+    }
+
+    if matched_orders.is_empty() {
+        return Ok(OrderQueryReceipt::NotFound);
+    }
+    if matched_orders.len() > 1 {
+        return Ok(OrderQueryReceipt::Unknown(format!(
+            "lighter_order_lookup_ambiguous_multiple_candidates:count={}:target={target_id}",
+            matched_orders.len()
+        )));
+    }
+
+    let (o, cidx, oidx) = matched_orders.pop().unwrap();
+    if !is_canonical_id(&oidx) || oidx.starts_with("cid:") {
+        return Err(GatewayError::Malformed(format!(
+            "LIGHTER_NON_FILL_DEFENSE: invalid exchange order_index '{oidx}'"
+        )));
+    }
+    let filled_raw = parse_unsigned_fixed_1e8(
+        o.get("filled_base_amount")
+            .ok_or_else(|| GatewayError::Malformed("Lighter missing filled_base_amount".into()))?,
+    )?;
+    let cum_filled_qty = Qty::from_raw(filled_raw)
+        .ok_or_else(|| GatewayError::Malformed("Lighter invalid filled_base_amount".into()))?;
+    let avg_fill_px = if cum_filled_qty.is_positive() {
+        let quote_raw = parse_unsigned_fixed_1e8(o.get("filled_quote_amount").ok_or_else(
+            || {
+                GatewayError::Malformed(
+                    "LIGHTER_NON_FILL_DEFENSE: missing filled_quote_amount for filled order"
+                        .into(),
+                )
+            },
+        )?)?;
+        if quote_raw <= 0 {
+            return Err(GatewayError::Malformed(
+                "LIGHTER_NON_FILL_DEFENSE: non-positive filled_quote_amount".into(),
+            ));
+        }
+        let px_raw_i128 = (quote_raw as i128)
+            .checked_mul(SCALE_I128)
+            .map(|n| n / (filled_raw as i128))
+            .ok_or_else(|| GatewayError::Malformed("Lighter avg_px overflow".into()))?;
+        let px_raw = i64::try_from(px_raw_i128)
+            .map_err(|_| GatewayError::Malformed("Lighter avg_px i64 overflow".into()))?;
+        Price::from_raw(px_raw)
+            .filter(|p| p.is_positive())
+            .ok_or_else(|| GatewayError::Malformed("Lighter avg_px <= 0".into()))?
+    } else {
+        Price::ZERO
+    };
+
+    let status_s = o
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let status = match status_s.as_str() {
+        "submitted" | "tx_submitted" => {
+            if cum_filled_qty.is_positive() {
                 return Err(GatewayError::Malformed(
-                    "LIGHTER_NON_FILL_DEFENSE: non-positive filled_quote_amount".into(),
+                    "LIGHTER_NON_FILL_DEFENSE: sendTx submitted status cannot claim fill".into(),
                 ));
             }
-            let px_raw_i128 = (quote_raw as i128)
-                .checked_mul(SCALE_I128)
-                .map(|n| n / (filled_raw as i128))
-                .ok_or_else(|| GatewayError::Malformed("Lighter avg_px overflow".into()))?;
-            let px_raw = i64::try_from(px_raw_i128)
-                .map_err(|_| GatewayError::Malformed("Lighter avg_px i64 overflow".into()))?;
-            Price::from_raw(px_raw)
-                .filter(|p| p.is_positive())
-                .ok_or_else(|| GatewayError::Malformed("Lighter avg_px <= 0".into()))?
-        } else {
-            Price::ZERO
-        };
-
-        let status_s = o
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let status = match status_s.as_str() {
-            "submitted" | "tx_submitted" => {
-                if cum_filled_qty.is_positive() {
-                    return Err(GatewayError::Malformed(
-                        "LIGHTER_NON_FILL_DEFENSE: sendTx submitted status cannot claim fill"
-                            .into(),
-                    ));
-                }
-                OrderStatus::Submitted
+            OrderStatus::Submitted
+        }
+        "filled" => {
+            if !cum_filled_qty.is_positive() {
+                return Err(GatewayError::Malformed(
+                    "LIGHTER_NON_FILL_DEFENSE: filled status with zero filled_base_amount".into(),
+                ));
             }
-            "filled" => {
-                if !cum_filled_qty.is_positive() {
-                    return Err(GatewayError::Malformed(
-                        "LIGHTER_NON_FILL_DEFENSE: filled status with zero filled_base_amount"
-                            .into(),
-                    ));
-                }
-                OrderStatus::Filled
+            OrderStatus::Filled
+        }
+        s if s.contains("cancel") => OrderStatus::Cancelled,
+        s if s.contains("expired") => OrderStatus::Expired,
+        s if s.contains("reject") || s.contains("fail") => OrderStatus::Rejected,
+        "open" | "active" | "in-progress" => {
+            if cum_filled_qty.is_positive() {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::Resting
             }
-            s if s.contains("cancel") => OrderStatus::Cancelled,
-            s if s.contains("expired") => OrderStatus::Expired,
-            s if s.contains("reject") || s.contains("fail") => OrderStatus::Rejected,
-            "open" | "active" | "in-progress" => {
-                if cum_filled_qty.is_positive() {
-                    OrderStatus::PartiallyFilled
-                } else {
-                    OrderStatus::Resting
-                }
+        }
+        "" if is_active => {
+            if cum_filled_qty.is_positive() {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::Resting
             }
-            "" if is_active => {
-                if cum_filled_qty.is_positive() {
-                    OrderStatus::PartiallyFilled
-                } else {
-                    OrderStatus::Resting
-                }
-            }
-            _ => OrderStatus::Unknown,
-        };
-        let fee_status = parse_fee_status(o, &["fee", "taker_fee", "maker_fee"])?;
-        let ts_ms = parse_i64_val(first_present_val(
-            Some(o),
-            None,
-            &["timestamp", "updated_at", "created_at"],
-        ))
-        .map(normalize_ts_to_ms)
-        .filter(|t| *t > 0)
-        .unwrap_or(fallback_now_ms);
-        let resolved_cid = if is_canonical_id(&req.client_order_id) {
-            req.client_order_id.clone()
-        } else {
-            cidx
-        };
-        return Ok(OrderQueryReceipt::Found(OrderReport {
-            venue: Venue::Lighter,
-            client_order_id: resolved_cid,
-            exchange_order_id: Some(oidx),
-            status,
-            cum_filled_qty,
-            avg_fill_px,
-            fee_status,
-            ts_ms,
-            reason: None,
-        }));
+        }
+        _ => OrderStatus::Unknown,
+    };
+    let fee_status = parse_fee_status(o, &["fee", "taker_fee", "maker_fee"])?;
+    let Some((ts_ms, ts_precision)) = extract_lighter_order_timestamp_ms(o) else {
+        return Ok(OrderQueryReceipt::Unknown(
+            "lighter_order_missing_timestamp".into(),
+        ));
+    };
+    // With only a coarse second-level timestamp, refuse to claim fills/terminal state if
+    // identity was not backed by either a known exchange order id, a `cid:` receipt, or an
+    // explicit symbol-verified order entry.
+    let has_symbol_field = scalar_id(o.get("symbol").or_else(|| o.get("market_symbol"))).is_some();
+    if ts_precision == TimestampPrecision::Seconds
+        && (!is_canonical_id(&req.client_order_id)
+            || (allow_raw_cid_fallback && !has_symbol_field))
+    {
+        return Ok(OrderQueryReceipt::Unknown(
+            "lighter_coarse_ts_ambiguous_identity".into(),
+        ));
     }
-    Ok(OrderQueryReceipt::NotFound)
+    let resolved_cid = if is_canonical_id(&req.client_order_id) {
+        req.client_order_id.clone()
+    } else {
+        cidx
+    };
+    Ok(OrderQueryReceipt::Found(OrderReport {
+        venue: Venue::Lighter,
+        client_order_id: resolved_cid,
+        exchange_order_id: Some(oidx),
+        status,
+        cum_filled_qty,
+        avg_fill_px,
+        fee_status,
+        ts_ms,
+        ts_precision,
+        reason: None,
+    }))
 }
 
 pub fn decode_lighter_fills_page(
@@ -2079,14 +2171,13 @@ pub fn decode_entropy_order_status(
         s if s.contains("expired") => OrderStatus::Expired,
         _ => OrderStatus::Unknown,
     };
-    let ts_ms = parse_i64_val(first_present_val(
+    let (ts_ms, ts_precision) = parse_i64_val(first_present_val(
         Some(wrap),
         None,
         &["statusTimestamp", "timestamp"],
     ))
-    .map(normalize_ts_to_ms)
-    .filter(|t| *t > 0)
-    .unwrap_or(fallback_now_ms);
+    .and_then(normalize_ts_with_precision)
+    .unwrap_or((fallback_now_ms, TimestampPrecision::Milliseconds));
 
     Ok(OrderQueryReceipt::Found(OrderReport {
         venue: Venue::EntropyHl,
@@ -2101,6 +2192,7 @@ pub fn decode_entropy_order_status(
             FeeStatus::ConfirmedZero
         },
         ts_ms,
+        ts_precision,
         reason: None,
     }))
 }
@@ -2484,14 +2576,13 @@ pub fn decode_ondo_order_receipt(
         _ => OrderStatus::Unknown,
     };
     let fee_status = parse_fee_status(inner, &["fee", "totalFee"])?;
-    let ts_ms = parse_i64_val(first_present_val(
+    let (ts_ms, ts_precision) = parse_i64_val(first_present_val(
         Some(inner),
         None,
         &["updatedAt", "timestamp", "createdAt"],
     ))
-    .map(normalize_ts_to_ms)
-    .filter(|t| *t > 0)
-    .unwrap_or(fallback_now_ms);
+    .and_then(normalize_ts_with_precision)
+    .unwrap_or((fallback_now_ms, TimestampPrecision::Milliseconds));
     Ok(OrderQueryReceipt::Found(OrderReport {
         venue: Venue::Ondo,
         client_order_id: resolved_cid,
@@ -2501,6 +2592,7 @@ pub fn decode_ondo_order_receipt(
         avg_fill_px,
         fee_status,
         ts_ms,
+        ts_precision,
         reason: None,
     }))
 }
@@ -2687,8 +2779,22 @@ fn tls_http_request(
     let req_method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|e| GatewayError::Malformed(format!("invalid HTTP method '{method}': {e}")))?;
     let mut builder = client.request(req_method, &url).timeout(timeout);
+    let mut has_ua = false;
+    let mut has_accept = false;
     for (k, v) in headers {
+        if k.eq_ignore_ascii_case("user-agent") {
+            has_ua = true;
+        }
+        if k.eq_ignore_ascii_case("accept") {
+            has_accept = true;
+        }
         builder = builder.header(k.as_str(), v.as_str());
+    }
+    if !has_ua {
+        builder = builder.header("User-Agent", "monsoonquant-trading-core/1.0");
+    }
+    if !has_accept {
+        builder = builder.header("Accept", "application/json");
     }
     if let Some(b) = body {
         builder = builder.body(b.to_vec());
@@ -2850,16 +2956,68 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, GatewayError> {
     Ok(out)
 }
 
+pub(crate) fn extract_waf_hint(headers: &FxHashMap<String, String>) -> Option<String> {
+    let mut hints = Vec::new();
+    for key in [
+        "x-amzn-waf-action",
+        "cf-mitigated",
+        "x-cache",
+        "allow",
+        "server",
+    ] {
+        if let Some(v) = headers.get(key) {
+            if !v.trim().is_empty() {
+                hints.push(format!("{key}={}", v.trim()));
+            }
+        }
+    }
+    if hints.is_empty() {
+        None
+    } else {
+        Some(hints.join(";"))
+    }
+}
+
 pub(crate) fn classify_http_json(venue: Venue, resp: RawHttpResponse) -> Result<Value, GatewayError> {
     let body_str = String::from_utf8_lossy(&resp.body).into_owned();
     let parsed_opt = serde_json::from_slice::<Value>(&resp.body).ok();
+    let content_type = resp
+        .headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("unknown");
     match resp.status {
-        200..=299 => serde_json::from_slice::<Value>(&resp.body)
-            .map_err(|e| GatewayError::Malformed(format!("{venue} malformed JSON: {e}"))),
+        200..=299 => {
+            if resp.body.is_empty() {
+                return Err(GatewayError::Malformed(format!(
+                    "{venue} empty HTTP {} response body (never treated as flat)",
+                    resp.status
+                )));
+            }
+            serde_json::from_slice::<Value>(&resp.body).map_err(|e| {
+                GatewayError::Malformed(format!(
+                    "{venue} malformed JSON (content_type={content_type}): {e}"
+                ))
+            })
+        }
         401 | 403 => Err(GatewayError::BusinessError(format!(
-            "AUTH_FAILED:{venue}:http={}:body={body_str}",
+            "AUTH_FAILED:{venue}:http={}:content_type={content_type}:body={body_str}",
             resp.status
         ))),
+        405 => {
+            let waf = extract_waf_hint(&resp.headers).unwrap_or_else(|| "none".into());
+            let retry_after_ms = parse_rate_limit_retry_after_ms(
+                resp.headers.get("retry-after").map(String::as_str),
+                parsed_opt.as_ref(),
+            );
+            let snippet: String = body_str.chars().take(160).collect();
+            Err(GatewayError::RateLimited {
+                retry_after_ms,
+                message: format!(
+                    "{venue} http=405 content_type={content_type} waf={waf} body={snippet}"
+                ),
+            })
+        }
         429 => {
             let retry_after_ms = parse_rate_limit_retry_after_ms(
                 resp.headers.get("retry-after").map(String::as_str),
@@ -2867,13 +3025,120 @@ pub(crate) fn classify_http_json(venue: Venue, resp: RawHttpResponse) -> Result<
             );
             Err(GatewayError::RateLimited {
                 retry_after_ms,
-                message: format!("{venue} rate limited: {body_str}"),
+                message: format!("{venue} rate limited (http=429): {body_str}"),
             })
         }
         sc => Err(GatewayError::Transport(format!(
-            "{venue} http={sc} body={body_str}"
+            "{venue} http={sc} content_type={content_type} body={body_str}"
         ))),
     }
+}
+
+/// Distinct read-only REST endpoint categories tracked independently for diagnostics and backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointKind {
+    AccountSnapshot,
+    OrderQuery,
+    FillsHistory,
+    FundingHistory,
+}
+
+impl EndpointKind {
+    #[inline]
+    pub const fn idx(self) -> usize {
+        match self {
+            EndpointKind::AccountSnapshot => 0,
+            EndpointKind::OrderQuery => 1,
+            EndpointKind::FillsHistory => 2,
+            EndpointKind::FundingHistory => 3,
+        }
+    }
+}
+
+/// Per-endpoint request, status, WAF, concurrency, and backoff telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointHealthStats {
+    pub requests_sent: u64,
+    pub requests_skipped_backoff: u64,
+    pub successes: u64,
+    pub http_405: u64,
+    pub http_429: u64,
+    pub other_errors: u64,
+    pub consecutive_failures: u32,
+    pub consecutive_405: u32,
+    pub consecutive_429: u32,
+    pub backoff_until_ms: i64,
+    pub last_status: Option<u16>,
+    pub last_content_type: Option<String>,
+    pub last_waf_hint: Option<String>,
+    pub max_observed_in_flight: usize,
+}
+
+struct ConcurrencyLimiter {
+    max_in_flight: usize,
+    state: Mutex<(usize, usize)>, // (current_in_flight, max_observed_in_flight)
+    cvar: Condvar,
+}
+
+struct ConcurrencyPermit<'a>(&'a ConcurrencyLimiter);
+
+impl ConcurrencyLimiter {
+    fn new(max_in_flight: usize) -> Self {
+        Self {
+            max_in_flight: max_in_flight.max(1),
+            state: Mutex::new((0, 0)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> (ConcurrencyPermit<'_>, usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.0 >= self.max_in_flight {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.0 += 1;
+        if st.0 > st.1 {
+            st.1 = st.0;
+        }
+        (ConcurrencyPermit(self), st.1)
+    }
+}
+
+impl Drop for ConcurrencyPermit<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.0 = st.0.saturating_sub(1);
+        self.0.cvar.notify_one();
+    }
+}
+
+/// Deterministic jitter in `[0, base / 4]` derived from venue, endpoint, attempt, and timestamp.
+fn deterministic_backoff_jitter_ms(
+    venue: Venue,
+    endpoint: EndpointKind,
+    attempt: u32,
+    now_ms: i64,
+    base_wait_ms: i64,
+) -> i64 {
+    if base_wait_ms <= 0 {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in [
+        venue.idx() as u8,
+        endpoint.idx() as u8,
+        (attempt & 0xff) as u8,
+        ((attempt >> 8) & 0xff) as u8,
+    ]
+    .into_iter()
+    .chain(now_ms.to_le_bytes())
+    {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let max_jitter = (base_wait_ms / 4).max(1) as u64;
+    (h % (max_jitter + 1)) as i64
 }
 
 /// Strictly read-only real-protocol gateway over loopback HTTP/1.1 for all 4 enabled venues.
@@ -2888,6 +3153,11 @@ pub struct ReadOnlyVenueGateway {
     use_tls: bool,
     creds: ReadOnlyCredentials,
     lighter_auth_provider: Option<std::sync::Arc<dyn LighterAuthTokenProvider>>,
+    lighter_market_symbols: RwLock<FxHashMap<String, String>>,
+    endpoint_health: Mutex<[EndpointHealthStats; 4]>,
+    concurrency: ConcurrencyLimiter,
+    backoff_base_ms: i64,
+    backoff_max_ms: i64,
     timeout: Duration,
     clock_ms: AtomicI64,
     nonce_seq: AtomicU64,
@@ -2910,10 +3180,56 @@ impl ReadOnlyVenueGateway {
             use_tls,
             creds,
             lighter_auth_provider: None,
+            lighter_market_symbols: RwLock::new(FxHashMap::default()),
+            endpoint_health: Mutex::new(std::array::from_fn(|_| EndpointHealthStats::default())),
+            concurrency: ConcurrencyLimiter::new(2),
+            backoff_base_ms: 2_000,
+            backoff_max_ms: 60_000,
             timeout,
             clock_ms: AtomicI64::new(initial_now_ms),
             nonce_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Configure per-venue maximum concurrent HTTP requests (default: 2).
+    pub fn with_max_concurrency(mut self, max_in_flight: usize) -> Self {
+        self.concurrency = ConcurrencyLimiter::new(max_in_flight);
+        self
+    }
+
+    /// Configure sustained 405/429 exponential backoff bounds `(base_ms, max_probe_ms)`.
+    pub fn with_endpoint_backoff(mut self, base_ms: i64, max_ms: i64) -> Self {
+        self.backoff_base_ms = base_ms.max(50);
+        self.backoff_max_ms = max_ms.max(self.backoff_base_ms);
+        self
+    }
+
+    /// Seed Lighter `market_id -> canonical symbol` mappings (used for `/api/v1/positionFunding`).
+    pub fn with_lighter_market_symbols(self, map: FxHashMap<String, String>) -> Self {
+        if let Ok(mut guard) = self.lighter_market_symbols.write() {
+            for (mid, sym) in map {
+                guard.insert(mid, normalize_symbol(&sym));
+            }
+        }
+        self
+    }
+
+    /// Register or update Lighter `market_id -> canonical symbol` mappings at runtime.
+    pub fn register_lighter_market_symbols(&self, map: &FxHashMap<String, String>) {
+        if let Ok(mut guard) = self.lighter_market_symbols.write() {
+            for (mid, sym) in map {
+                guard.insert(mid.clone(), normalize_symbol(sym));
+            }
+        }
+    }
+
+    /// Inspect per-endpoint health, 405/429 counters, WAF hints, and backoff state.
+    pub fn endpoint_stat(&self, endpoint: EndpointKind) -> EndpointHealthStats {
+        let guard = self
+            .endpoint_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard[endpoint.idx()].clone()
     }
 
     /// Attach a dynamic Lighter auth-token provider (e.g. `RealLighterFfiSigner` using
@@ -2924,6 +3240,114 @@ impl ReadOnlyVenueGateway {
     ) -> Self {
         self.lighter_auth_provider = Some(provider);
         self
+    }
+
+    fn execute_json_endpoint<F>(&self, endpoint: EndpointKind, call: F) -> Result<Value, GatewayError>
+    where
+        F: FnOnce() -> Result<RawHttpResponse, GatewayError>,
+    {
+        let now = self.now_ms();
+        {
+            let mut guard = self
+                .endpoint_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let st = &mut guard[endpoint.idx()];
+            if now < st.backoff_until_ms {
+                st.requests_skipped_backoff = st.requests_skipped_backoff.saturating_add(1);
+                let rem = st.backoff_until_ms.saturating_sub(now);
+                return Err(GatewayError::RateLimited {
+                    retry_after_ms: Some(rem),
+                    message: format!(
+                        "{} endpoint={endpoint:?} backed_off_until={} remaining_ms={rem} consecutive_405={} consecutive_429={}",
+                        self.venue(),
+                        st.backoff_until_ms,
+                        st.consecutive_405,
+                        st.consecutive_429
+                    ),
+                });
+            }
+        }
+
+        let (_permit, max_seen) = self.concurrency.acquire();
+        {
+            let mut guard = self
+                .endpoint_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let st = &mut guard[endpoint.idx()];
+            st.requests_sent = st.requests_sent.saturating_add(1);
+            if max_seen > st.max_observed_in_flight {
+                st.max_observed_in_flight = max_seen;
+            }
+        }
+
+        let resp = match call() {
+            Ok(r) => r,
+            Err(e) => {
+                let mut guard = self
+                    .endpoint_health
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let st = &mut guard[endpoint.idx()];
+                st.other_errors = st.other_errors.saturating_add(1);
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                return Err(e);
+            }
+        };
+
+        let status = resp.status;
+        let content_type = resp.headers.get("content-type").cloned();
+        let waf_hint = extract_waf_hint(&resp.headers);
+        let classified = classify_http_json(self.venue(), resp);
+        let mut guard = self
+            .endpoint_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let st = &mut guard[endpoint.idx()];
+        st.last_status = Some(status);
+        st.last_content_type = content_type;
+        st.last_waf_hint = waf_hint;
+
+        match &classified {
+            Ok(_) => {
+                st.successes = st.successes.saturating_add(1);
+                st.consecutive_failures = 0;
+                st.consecutive_405 = 0;
+                st.consecutive_429 = 0;
+                st.backoff_until_ms = 0;
+            }
+            Err(GatewayError::RateLimited { retry_after_ms, .. }) => {
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                let attempt = if status == 405 {
+                    st.http_405 = st.http_405.saturating_add(1);
+                    st.consecutive_405 = st.consecutive_405.saturating_add(1);
+                    st.consecutive_405
+                } else {
+                    st.http_429 = st.http_429.saturating_add(1);
+                    st.consecutive_429 = st.consecutive_429.saturating_add(1);
+                    st.consecutive_429
+                };
+                let exp = 1i64.checked_shl(attempt.saturating_sub(1).min(8)).unwrap_or(256);
+                let base_wait = self
+                    .backoff_base_ms
+                    .saturating_mul(exp)
+                    .min(self.backoff_max_ms);
+                let honored = match *retry_after_ms {
+                    Some(h) if h > base_wait => h.min(self.backoff_max_ms),
+                    _ => base_wait,
+                };
+                let jitter =
+                    deterministic_backoff_jitter_ms(self.venue(), endpoint, attempt, now, honored);
+                let wait = honored.saturating_add(jitter).min(self.backoff_max_ms);
+                st.backoff_until_ms = now.saturating_add(wait);
+            }
+            Err(_) => {
+                st.other_errors = st.other_errors.saturating_add(1);
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+            }
+        }
+        classified
     }
 
     pub fn set_clock_ms(&self, now_ms: i64) {
@@ -2950,7 +3374,7 @@ impl ReadOnlyVenueGateway {
         }
     }
 
-    fn bulk_post(&self, payload: &Value) -> Result<Value, GatewayError> {
+    fn bulk_post(&self, endpoint: EndpointKind, payload: &Value) -> Result<Value, GatewayError> {
         let ReadOnlyCredentials::Bulk {
             account_pubkey,
             readonly_hmac_secret,
@@ -2970,20 +3394,27 @@ impl ReadOnlyVenueGateway {
             ("X-BULK-NONCE".into(), nonce),
             ("X-BULK-SIGNATURE".into(), sig),
         ];
-        let resp = http_request(
-            self.use_tls,
-            &self.host,
-            self.port,
-            "POST",
-            &self.full_path("/api/v1/account"),
-            &headers,
-            Some(&body),
-            self.timeout,
-        )?;
-        classify_http_json(Venue::Bulk, resp)
+        self.execute_json_endpoint(endpoint, || {
+            http_request(
+                self.use_tls,
+                &self.host,
+                self.port,
+                "POST",
+                &self.full_path("/api/v1/account"),
+                &headers,
+                Some(&body),
+                self.timeout,
+            )
+        })
     }
 
-    fn lighter_get(&self, path: &str, query: &str, authed: bool) -> Result<Value, GatewayError> {
+    fn lighter_get(
+        &self,
+        endpoint: EndpointKind,
+        path: &str,
+        query: &str,
+        authed: bool,
+    ) -> Result<Value, GatewayError> {
         let ReadOnlyCredentials::Lighter {
             account_index,
             api_key_index,
@@ -3012,20 +3443,25 @@ impl ReadOnlyVenueGateway {
             query.to_string()
         };
         let target = format!("{}?{full_query}", self.full_path(path));
-        let resp = http_request(
-            self.use_tls,
-            &self.host,
-            self.port,
-            "GET",
-            &target,
-            &headers,
-            None,
-            self.timeout,
-        )?;
-        classify_http_json(Venue::Lighter, resp)
+        self.execute_json_endpoint(endpoint, || {
+            http_request(
+                self.use_tls,
+                &self.host,
+                self.port,
+                "GET",
+                &target,
+                &headers,
+                None,
+                self.timeout,
+            )
+        })
     }
 
-    fn entropy_post_info(&self, payload: &Value) -> Result<Value, GatewayError> {
+    fn entropy_post_info(
+        &self,
+        endpoint: EndpointKind,
+        payload: &Value,
+    ) -> Result<Value, GatewayError> {
         let ReadOnlyCredentials::EntropyHl {
             user_address,
             attest_secret,
@@ -3044,17 +3480,18 @@ impl ReadOnlyVenueGateway {
             headers.push(("X-HL-TIMESTAMP".into(), ts.to_string()));
             headers.push(("X-HL-DIGEST".into(), digest));
         }
-        let resp = http_request(
-            self.use_tls,
-            &self.host,
-            self.port,
-            "POST",
-            &self.full_path("/info"),
-            &headers,
-            Some(&body),
-            self.timeout,
-        )?;
-        classify_http_json(Venue::EntropyHl, resp)
+        self.execute_json_endpoint(endpoint, || {
+            http_request(
+                self.use_tls,
+                &self.host,
+                self.port,
+                "POST",
+                &self.full_path("/info"),
+                &headers,
+                Some(&body),
+                self.timeout,
+            )
+        })
     }
 
     fn ondo_get(&self, path_with_query: &str) -> Result<RawHttpResponse, GatewayError> {
@@ -3075,6 +3512,7 @@ impl ReadOnlyVenueGateway {
             ("ONDO-SIGN".into(), sig),
             ("User-Agent".into(), "fhft-arb5-readonly/1.0".into()),
         ];
+        let (_permit, _) = self.concurrency.acquire();
         http_request(
             self.use_tls,
             &self.host,
@@ -3087,12 +3525,47 @@ impl ReadOnlyVenueGateway {
         )
     }
 
+    fn ondo_get_json(&self, endpoint: EndpointKind, path_with_query: &str) -> Result<Value, GatewayError> {
+        let ReadOnlyCredentials::Ondo {
+            api_key_id,
+            api_secret,
+            ..
+        } = &self.creds
+        else {
+            unreachable!()
+        };
+        let ts = self.now_ms();
+        let target = self.full_path(path_with_query);
+        let sig = sign_ondo_hmac(api_secret, ts, "GET", &target, "");
+        let headers = vec![
+            ("ONDO-KEY-ID".into(), api_key_id.clone()),
+            ("ONDO-TIMESTAMP".into(), ts.to_string()),
+            ("ONDO-SIGN".into(), sig),
+            ("User-Agent".into(), "fhft-arb5-readonly/1.0".into()),
+        ];
+        self.execute_json_endpoint(endpoint, || {
+            http_request(
+                self.use_tls,
+                &self.host,
+                self.port,
+                "GET",
+                &target,
+                &headers,
+                None,
+                self.timeout,
+            )
+        })
+    }
+
     /// Queries a live read-only account snapshot preserving optional position entry costs (`None` if missing).
     pub fn query_live_account_snapshot(&self) -> Result<LiveAccountSnapshot, GatewayError> {
         let now = self.now_ms();
         match &self.creds {
             ReadOnlyCredentials::Bulk { account_pubkey, .. } => {
-                let raw = self.bulk_post(&json!({"type": "fullAccount", "user": account_pubkey}))?;
+                let raw = self.bulk_post(
+                    EndpointKind::AccountSnapshot,
+                    &json!({"type": "fullAccount", "user": account_pubkey}),
+                )?;
                 decode_bulk_live_snapshot(&raw, account_pubkey, now)
             }
             ReadOnlyCredentials::Lighter {
@@ -3101,11 +3574,25 @@ impl ReadOnlyVenueGateway {
                 ..
             } => {
                 let acct_raw = self.lighter_get(
+                    EndpointKind::AccountSnapshot,
                     "/api/v1/account",
                     &format!("by=index&value={account_index}"),
                     false,
                 )?;
+                if let Some(pos_arr) = acct_raw.pointer("/accounts/0/positions").and_then(Value::as_array) {
+                    if let Ok(mut map) = self.lighter_market_symbols.write() {
+                        for p in pos_arr {
+                            if let (Some(mid), Some(sym)) = (
+                                scalar_id(p.get("market_id")),
+                                scalar_id(p.get("symbol")),
+                            ) {
+                                map.insert(mid, normalize_symbol(&sym));
+                            }
+                        }
+                    }
+                }
                 let active_raw = self.lighter_get(
+                    EndpointKind::AccountSnapshot,
                     "/api/v1/accountActiveOrders",
                     &format!("account_index={account_index}"),
                     true,
@@ -3129,19 +3616,19 @@ impl ReadOnlyVenueGateway {
                     ch_req["dex"] = Value::String(dex.clone());
                     oo_req["dex"] = Value::String(dex.clone());
                 }
-                let ch_raw = self.entropy_post_info(&ch_req)?;
-                let oo_raw = self.entropy_post_info(&oo_req)?;
+                let ch_raw = self.entropy_post_info(EndpointKind::AccountSnapshot, &ch_req)?;
+                let oo_raw = self.entropy_post_info(EndpointKind::AccountSnapshot, &oo_req)?;
                 decode_entropy_live_snapshot(&ch_raw, &oo_raw, user_address, now)
             }
             ReadOnlyCredentials::Ondo {
                 account_id_label, ..
             } => {
-                let acct_raw = classify_http_json(Venue::Ondo, self.ondo_get("/v1/perps/account")?)?;
+                let acct_raw = self.ondo_get_json(EndpointKind::AccountSnapshot, "/v1/perps/account")?;
                 let pos_raw =
-                    classify_http_json(Venue::Ondo, self.ondo_get("/v1/perps/positions")?)?;
-                let oo_raw = classify_http_json(
-                    Venue::Ondo,
-                    self.ondo_get("/v1/perps/orders?status=open")?,
+                    self.ondo_get_json(EndpointKind::AccountSnapshot, "/v1/perps/positions")?;
+                let oo_raw = self.ondo_get_json(
+                    EndpointKind::AccountSnapshot,
+                    "/v1/perps/orders?status=open",
                 )?;
                 decode_ondo_live_snapshot(&acct_raw, &pos_raw, &oo_raw, account_id_label, now)
             }
@@ -3289,20 +3776,24 @@ impl VenueGateway for ReadOnlyVenueGateway {
         let now = self.now_ms();
         match &self.creds {
             ReadOnlyCredentials::Bulk { account_pubkey, .. } => {
-                let full_raw =
-                    self.bulk_post(&json!({"type": "fullAccount", "user": account_pubkey}))?;
+                let full_raw = self.bulk_post(
+                    EndpointKind::OrderQuery,
+                    &json!({"type": "fullAccount", "user": account_pubkey}),
+                )?;
                 let first =
                     decode_bulk_order_query_receipt(Some(&full_raw), None, req, account_pubkey, now)?;
                 if !matches!(first, OrderQueryReceipt::NotFound) {
                     return Ok(first);
                 }
                 let hist_raw = self.bulk_post(
+                    EndpointKind::OrderQuery,
                     &json!({"type": "orderHistory", "user": account_pubkey, "limit": 100}),
                 )?;
                 decode_bulk_order_query_receipt(None, Some(&hist_raw), req, account_pubkey, now)
             }
             ReadOnlyCredentials::Lighter { account_index, .. } => {
                 let active_raw = self.lighter_get(
+                    EndpointKind::OrderQuery,
                     "/api/v1/accountActiveOrders",
                     &format!("account_index={account_index}"),
                     true,
@@ -3313,6 +3804,7 @@ impl VenueGateway for ReadOnlyVenueGateway {
                     return Ok(first);
                 }
                 let inactive_raw = self.lighter_get(
+                    EndpointKind::OrderQuery,
                     "/api/v1/accountInactiveOrders",
                     &format!("account_index={account_index}&limit=50"),
                     true,
@@ -3335,6 +3827,7 @@ impl VenueGateway for ReadOnlyVenueGateway {
                     }
                 };
                 let raw = self.entropy_post_info(
+                    EndpointKind::OrderQuery,
                     &json!({"type": "orderStatus", "user": user_address, "oid": oid_val}),
                 )?;
                 decode_entropy_order_status(&raw, req, user_address, now)
@@ -3353,8 +3846,8 @@ impl VenueGateway for ReadOnlyVenueGateway {
                         return decode_ondo_order_receipt(&val, req, account_id_label, now);
                     }
                 }
-                let list_resp = self.ondo_get("/v1/perps/orders?limit=50")?;
-                let list_val = classify_http_json(Venue::Ondo, list_resp)?;
+                let list_val =
+                    self.ondo_get_json(EndpointKind::OrderQuery, "/v1/perps/orders?limit=50")?;
                 check_ondo_envelope(&list_val, account_id_label)?;
                 let arr = list_val
                     .get("result")
@@ -3388,6 +3881,24 @@ impl VenueGateway for ReadOnlyVenueGateway {
         Ok(self.query_live_account_snapshot()?.snapshot)
     }
 
+    fn query_account_snapshot_observed(
+        &self,
+        request_ts_ms: i64,
+    ) -> Result<SnapshotObservation, GatewayError> {
+        self.advance_sim_clock(request_ts_ms);
+        let started = Instant::now();
+        let snapshot = self.query_live_account_snapshot()?.snapshot;
+        let elapsed_ms = started.elapsed().as_millis() as i64;
+        let response_ts_ms = request_ts_ms.saturating_add(elapsed_ms);
+        let exchange_ts_ms = snapshot.ts_ms;
+        Ok(SnapshotObservation {
+            snapshot,
+            request_ts_ms,
+            response_ts_ms,
+            exchange_ts_ms,
+        })
+    }
+
     fn fetch_fills_page(
         &self,
         cursor: Option<&str>,
@@ -3398,6 +3909,338 @@ impl VenueGateway for ReadOnlyVenueGateway {
         }
         self.fetch_history_page(cursor, limit)
     }
+
+    fn fetch_funding_settlements_page(
+        &self,
+        since_ms: i64,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<FundingSettlementPage, GatewayError> {
+        match &self.creds {
+            ReadOnlyCredentials::Bulk { account_pubkey, .. } => {
+                let mut payload = json!({
+                    "type": "fundingHistory",
+                    "user": account_pubkey,
+                    "limit": limit.max(1),
+                });
+                if let Some(c) = cursor {
+                    payload["cursor"] = Value::String(c.to_string());
+                }
+                let raw = self.bulk_post(EndpointKind::FundingHistory, &payload)?;
+                decode_bulk_funding_page(&raw, account_pubkey, since_ms)
+            }
+            ReadOnlyCredentials::Lighter { account_index, .. } => {
+                let start_ts_secs = since_ms.div_euclid(1_000).max(0);
+                let mut q = format!(
+                    "account_index={account_index}&limit={}&start_timestamp={start_ts_secs}",
+                    limit.clamp(1, 100)
+                );
+                if let Some(c) = cursor {
+                    q.push_str("&cursor=");
+                    for b in c.bytes() {
+                        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                            q.push(b as char);
+                        } else {
+                            q.push_str(&format!("%{b:02X}"));
+                        }
+                    }
+                }
+                let raw = self.lighter_get(
+                    EndpointKind::FundingHistory,
+                    "/api/v1/positionFunding",
+                    &q,
+                    true,
+                )?;
+                let map = self
+                    .lighter_market_symbols
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                decode_lighter_funding_page(&raw, *account_index, &map, since_ms)
+            }
+            ReadOnlyCredentials::EntropyHl {
+                user_address,
+                hip3_dex,
+                ..
+            } => {
+                let start = cursor
+                    .and_then(|s| s.strip_prefix("time:"))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(|c| c.max(since_ms))
+                    .unwrap_or(since_ms.max(0));
+                let mut payload = json!({
+                    "type": "userFunding",
+                    "user": user_address,
+                    "startTime": start,
+                });
+                if let Some(ref dex) = hip3_dex {
+                    payload["dex"] = Value::String(dex.clone());
+                }
+                let raw = self.entropy_post_info(EndpointKind::FundingHistory, &payload)?;
+                decode_entropy_funding_page(&raw, user_address, start)
+            }
+            ReadOnlyCredentials::Ondo { .. } => Ok(FundingSettlementPage::default()),
+        }
+    }
+}
+
+/// Slack below `since_ms` before stopping reverse-chronological funding pagination (5 min).
+pub const FUNDING_PAGINATION_CUTOFF_SLACK_MS: i64 = 300_000;
+
+/// Decode BULK `POST /api/v1/account` (`fundingHistory`) into `FundingSettlementPage`.
+/// Positive `amount_usd` = income; negative = paid.
+pub fn decode_bulk_funding_page(
+    raw: &Value,
+    expected_user: &str,
+    since_ms: i64,
+) -> Result<FundingSettlementPage, GatewayError> {
+    if let Some(u) = raw
+        .get("user")
+        .or_else(|| raw.get("account"))
+        .and_then(Value::as_str)
+    {
+        if u != expected_user {
+            return Err(GatewayError::BusinessError(format!(
+                "CROSS_ACCOUNT_MISMATCH: bulk funding user='{u}' expected='{expected_user}'"
+            )));
+        }
+    }
+    let arr = raw
+        .get("data")
+        .or_else(|| raw.get("fundingHistory"))
+        .and_then(Value::as_array)
+        .or_else(|| raw.as_array())
+        .ok_or_else(|| GatewayError::Malformed("BULK fundingHistory missing data array".into()))?;
+    let (mut has_more, next_cursor) = fill_boundary(
+        raw.pointer("/page/hasMore")
+            .or_else(|| raw.get("hasMore"))
+            .or_else(|| raw.get("has_more")),
+        raw.pointer("/page/nextCursor")
+            .or_else(|| raw.get("nextCursor"))
+            .or_else(|| raw.get("next_cursor")),
+        "bulk.funding.nextCursor",
+    )?;
+    if has_more && arr.is_empty() {
+        return Err(GatewayError::Malformed(
+            "BULK fundingHistory hasMore=true with empty data".into(),
+        ));
+    }
+    let mut settlements = Vec::with_capacity(arr.len());
+    let mut oldest_ts: Option<i64> = None;
+    let mut newest_ts: Option<i64> = None;
+    for item in arr {
+        let raw_ts = parse_i64_val(first_present_val(
+            Some(item),
+            None,
+            &["timestamp", "time", "ts"],
+        ))
+        .ok_or_else(|| GatewayError::Malformed("BULK funding row missing timestamp".into()))?;
+        let settle_ts_ms = normalize_ts_to_ms(raw_ts);
+        if settle_ts_ms <= 0 {
+            return Err(GatewayError::Malformed(
+                "BULK funding row invalid timestamp".into(),
+            ));
+        }
+        oldest_ts = Some(oldest_ts.map_or(settle_ts_ms, |m| m.min(settle_ts_ms)));
+        newest_ts = Some(newest_ts.map_or(settle_ts_ms, |m| m.max(settle_ts_ms)));
+        if settle_ts_ms < since_ms {
+            continue;
+        }
+        let sym_raw = scalar_id(item.get("symbol").or_else(|| item.get("market")))
+            .ok_or_else(|| GatewayError::Malformed("BULK funding row missing symbol".into()))?;
+        let sym = normalize_symbol(&sym_raw);
+        let amt_raw = parse_signed_fixed_1e8(
+            first_present_val(Some(item), None, &["payment", "amount", "funding"])
+                .ok_or_else(|| GatewayError::Malformed("BULK funding row missing payment".into()))?,
+        )?;
+        let key = scalar_id(item.get("id").or_else(|| item.get("fundingId")))
+            .unwrap_or_else(|| raw_ts.to_string());
+        let settlement_id = format!("account:bulk:{sym}:{key}");
+        settlements.push(FundingSettlement {
+            venue: Venue::Bulk,
+            settlement_id,
+            pair_id: None,
+            symbol: sym,
+            amount_usd: Usd::from_raw(amt_raw as i128),
+            settle_ts_ms,
+        });
+    }
+    if newest_ts.is_some_and(|n| n < since_ms)
+        || oldest_ts.is_some_and(|o| o < since_ms.saturating_sub(FUNDING_PAGINATION_CUTOFF_SLACK_MS))
+    {
+        has_more = false;
+    }
+    Ok(FundingSettlementPage {
+        has_more,
+        settlements,
+        next_cursor,
+        has_missing_fields: false,
+    })
+}
+
+/// Decode Lighter `GET /api/v1/positionFunding` into `FundingSettlementPage`.
+/// Positive `amount_usd` = income; negative = paid.
+pub fn decode_lighter_funding_page(
+    raw: &Value,
+    expected_account_index: i64,
+    market_symbols: &FxHashMap<String, String>,
+    since_ms: i64,
+) -> Result<FundingSettlementPage, GatewayError> {
+    if let Some(idx) = parse_i64_val(raw.get("account_index")) {
+        if idx != expected_account_index {
+            return Err(GatewayError::BusinessError(format!(
+                "CROSS_ACCOUNT_MISMATCH: lighter positionFunding account_index={idx}"
+            )));
+        }
+    }
+    let arr = raw
+        .get("position_fundings")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            GatewayError::Malformed("Lighter positionFunding missing position_fundings array".into())
+        })?;
+    let (mut has_more, next_cursor) = fill_boundary(
+        raw.get("has_more").or_else(|| raw.get("hasMore")),
+        raw.get("next_cursor").or_else(|| raw.get("nextCursor")),
+        "lighter.funding.next_cursor",
+    )?;
+    if has_more && arr.is_empty() {
+        return Err(GatewayError::Malformed(
+            "Lighter positionFunding has_more=true with empty array".into(),
+        ));
+    }
+    let mut settlements = Vec::with_capacity(arr.len());
+    let mut oldest_ts: Option<i64> = None;
+    let mut newest_ts: Option<i64> = None;
+    for item in arr {
+        let raw_ts = parse_i64_val(item.get("timestamp").or_else(|| item.get("time")))
+            .ok_or_else(|| GatewayError::Malformed("Lighter funding row missing timestamp".into()))?;
+        let settle_ts_ms = normalize_ts_to_ms(raw_ts);
+        if settle_ts_ms <= 0 {
+            return Err(GatewayError::Malformed(
+                "Lighter funding row invalid timestamp".into(),
+            ));
+        }
+        oldest_ts = Some(oldest_ts.map_or(settle_ts_ms, |m| m.min(settle_ts_ms)));
+        newest_ts = Some(newest_ts.map_or(settle_ts_ms, |m| m.max(settle_ts_ms)));
+        if settle_ts_ms < since_ms {
+            continue;
+        }
+        let market_id = strict_canonical_id(item.get("market_id"), "lighter.funding.market_id")?;
+        let sym_raw = scalar_id(item.get("symbol").or_else(|| item.get("market_symbol")))
+            .or_else(|| market_symbols.get(&market_id).cloned())
+            .ok_or_else(|| {
+                GatewayError::Malformed(format!(
+                    "Lighter funding unmapped market_id='{market_id}'"
+                ))
+            })?;
+        let sym = normalize_symbol(&sym_raw);
+        let amt_raw = parse_signed_fixed_1e8(
+            item.get("change")
+                .or_else(|| item.get("amount"))
+                .ok_or_else(|| GatewayError::Malformed("Lighter funding row missing change".into()))?,
+        )?;
+        let fid = strict_canonical_id(
+            item.get("funding_id").or_else(|| item.get("id")),
+            "lighter.funding_id",
+        )?;
+        let settlement_id = format!("account:lighter:{market_id}:{fid}");
+        settlements.push(FundingSettlement {
+            venue: Venue::Lighter,
+            settlement_id,
+            pair_id: None,
+            symbol: sym,
+            amount_usd: Usd::from_raw(amt_raw as i128),
+            settle_ts_ms,
+        });
+    }
+    if arr.is_empty()
+        || newest_ts.is_some_and(|n| n < since_ms)
+        || oldest_ts.is_some_and(|o| o < since_ms.saturating_sub(FUNDING_PAGINATION_CUTOFF_SLACK_MS))
+    {
+        has_more = false;
+    }
+    Ok(FundingSettlementPage {
+        has_more,
+        settlements,
+        next_cursor,
+        has_missing_fields: false,
+    })
+}
+
+/// Decode EntropyHl (Hyperliquid) `POST /info` (`userFunding`) into `FundingSettlementPage`.
+/// Positive `amount_usd` = income; negative = paid.
+pub fn decode_entropy_funding_page(
+    raw: &Value,
+    expected_user: &str,
+    since_ms: i64,
+) -> Result<FundingSettlementPage, GatewayError> {
+    let want_user = validate_eth_address(expected_user)?;
+    if let Some(u_val) = raw.get("user").or_else(|| raw.get("account")) {
+        if !u_val.is_null() {
+            let got = strict_canonical_id(Some(u_val), "entropy.funding.user")?;
+            if !got.eq_ignore_ascii_case(&want_user) {
+                return Err(GatewayError::BusinessError(format!(
+                    "CROSS_ACCOUNT_MISMATCH: entropy funding user='{got}' expected='{want_user}'"
+                )));
+            }
+        }
+    }
+    let arr = raw
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| raw.as_array())
+        .ok_or_else(|| GatewayError::Malformed("Entropy userFunding missing array".into()))?;
+    let mut settlements = Vec::with_capacity(arr.len());
+    let mut max_ts = 0i64;
+    for item in arr {
+        let raw_ts = parse_i64_val(item.get("time").or_else(|| item.get("timestamp")))
+            .ok_or_else(|| GatewayError::Malformed("Entropy funding row missing time".into()))?;
+        let settle_ts_ms = normalize_ts_to_ms(raw_ts);
+        if settle_ts_ms <= 0 {
+            return Err(GatewayError::Malformed(
+                "Entropy funding row invalid time".into(),
+            ));
+        }
+        max_ts = max_ts.max(settle_ts_ms);
+        if settle_ts_ms < since_ms {
+            continue;
+        }
+        let delta = item.get("delta").unwrap_or(item);
+        let coin = scalar_id(delta.get("coin").or_else(|| delta.get("symbol")))
+            .ok_or_else(|| GatewayError::Malformed("Entropy funding row missing delta.coin".into()))?;
+        let sym = normalize_symbol(&coin);
+        let amt_raw = parse_signed_fixed_1e8(
+            delta
+                .get("usdc")
+                .or_else(|| delta.get("payment"))
+                .ok_or_else(|| {
+                    GatewayError::Malformed("Entropy funding row missing delta.usdc".into())
+                })?,
+        )?;
+        let key = scalar_id(item.get("hash").or_else(|| item.get("id")))
+            .unwrap_or_else(|| raw_ts.to_string());
+        let settlement_id = format!("account:entropy_hl:{sym}:{key}");
+        settlements.push(FundingSettlement {
+            venue: Venue::EntropyHl,
+            settlement_id,
+            pair_id: None,
+            symbol: sym,
+            amount_usd: Usd::from_raw(amt_raw as i128),
+            settle_ts_ms,
+        });
+    }
+    let (has_more, next_cursor) = if arr.len() >= 500 && max_ts > since_ms {
+        (true, Some(format!("time:{}", max_ts.saturating_add(1))))
+    } else {
+        (false, None)
+    };
+    Ok(FundingSettlementPage {
+        has_more,
+        settlements,
+        next_cursor,
+        has_missing_fields: false,
+    })
 }
 
 impl ReadOnlyVenueGateway {
@@ -3417,7 +4260,7 @@ impl ReadOnlyVenueGateway {
                 if let Some(c) = cursor {
                     payload["cursor"] = Value::String(c.to_string());
                 }
-                let raw = self.bulk_post(&payload)?;
+                let raw = self.bulk_post(EndpointKind::FillsHistory, &payload)?;
                 decode_bulk_fills_page(&raw, account_pubkey, now)
             }
             ReadOnlyCredentials::Lighter { account_index, .. } => {
@@ -3435,7 +4278,7 @@ impl ReadOnlyVenueGateway {
                         }
                     }
                 }
-                let raw = self.lighter_get("/api/v1/trades", &q, true)?;
+                let raw = self.lighter_get(EndpointKind::FillsHistory, "/api/v1/trades", &q, true)?;
                 decode_lighter_fills_page(&raw, *account_index, now)
             }
             ReadOnlyCredentials::EntropyHl {
@@ -3463,7 +4306,7 @@ impl ReadOnlyVenueGateway {
                 if self.use_tls {
                     payload.as_object_mut().unwrap().remove("limit");
                 }
-                let raw = self.entropy_post_info(&payload)?;
+                let raw = self.entropy_post_info(EndpointKind::FillsHistory, &payload)?;
                 let mut page = decode_entropy_fills_page(&raw, user_address, now)?;
                 if raw.is_array() && page.fills.len() >= 2000 {
                     let last = page.fills.iter().map(|f| f.settle_ts_ms).max().unwrap();
@@ -3484,7 +4327,7 @@ impl ReadOnlyVenueGateway {
                 if let Some(c) = cursor {
                     path.push_str(&format!("&cursor={c}"));
                 }
-                let raw = classify_http_json(Venue::Ondo, self.ondo_get(&path)?)?;
+                let raw = self.ondo_get_json(EndpointKind::FillsHistory, &path)?;
                 decode_ondo_fills_page(&raw, account_id_label, now)
             }
         }

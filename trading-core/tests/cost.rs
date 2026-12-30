@@ -207,6 +207,7 @@ fn price_repair() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();
@@ -278,6 +279,7 @@ fn price_repair_after_close_still_repairs_realized_fifo_and_persists() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();

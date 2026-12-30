@@ -8,8 +8,8 @@
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
     is_canonical_id, AccountSnapshot, AssetCategory, CoreError, FeeStatus, FillRecord,
-    OrderApplyOutcome, OrderReport, OrderRole, OrderStatus, Side, StrategyIntent, TrackedOrder,
-    Venue,
+    OrderApplyOutcome, OrderReport, OrderRole, OrderStatus, Side, StrategyIntent,
+    TimestampPrecision, TrackedOrder, Venue,
 };
 use crate::storage::{
     AtomicWriteBatch, PersistedIntent, PersistedStopLoss, Storage, VenueWatermark,
@@ -331,6 +331,18 @@ pub struct OmsReportResult {
     pub late_exit_fill: bool,
 }
 
+/// Structured result of resolving a venue order identifier (`client_order_id`, Lighter numeric
+/// `client_order_index`, and/or `exchange_order_id`) against tracked OMS orders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderIdentityResolution {
+    Resolved(String),
+    NotFound,
+    Ambiguous {
+        reason: String,
+        candidates: Vec<String>,
+    },
+}
+
 /// Single-writer Order Management System.
 pub struct SingleWriterOms {
     storage: Storage,
@@ -340,9 +352,13 @@ pub struct SingleWriterOms {
     active_order_ids: FxHashSet<String>,
     /// O(1) set of terminal filled orders still awaiting complete fee confirmation.
     incomplete_fee_order_ids: FxHashSet<String>,
-    /// Secondary index: `(venue, exchange_order_id) -> client_order_id` preventing cross-venue collisions!
-    oid_index: FxHashMap<(Venue, String), String>,
+    /// Secondary index: `(venue, exchange_order_id) -> Vec<client_order_id>` detecting collisions!
+    oid_index: FxHashMap<(Venue, String), Vec<String>>,
+    /// Secondary index for Lighter numeric `client_order_index -> Vec<client_order_id>` detecting collisions!
+    lighter_cidx_index: FxHashMap<String, Vec<String>>,
     trade_index: [FxHashMap<String, String>; 6],
+    /// Deduplication set of committed funding settlement IDs per venue (prevents double-credit on position).
+    funding_ids: [FxHashSet<String>; 6],
     persistent_intents: FxHashMap<String, PersistedIntent>,
     reconcile_locks: FxHashMap<String, String>,
     seq_counter: u64,
@@ -364,9 +380,15 @@ impl SingleWriterOms {
         let mut orders = FxHashMap::default();
         let mut active_order_ids = FxHashSet::default();
         let mut incomplete_fee_order_ids = FxHashSet::default();
-        let mut oid_index = FxHashMap::default();
+        let mut oid_index: FxHashMap<(Venue, String), Vec<String>> = FxHashMap::default();
+        let mut lighter_cidx_index: FxHashMap<String, Vec<String>> = FxHashMap::default();
         let mut trade_index: [FxHashMap<String, String>; 6] =
             std::array::from_fn(|_| FxHashMap::default());
+        let mut funding_ids: [FxHashSet<String>; 6] =
+            std::array::from_fn(|_| FxHashSet::default());
+        for fs in &loaded.funding_settlements {
+            funding_ids[fs.venue.idx()].insert(fs.settlement_id.clone());
+        }
         for ord in loaded.orders {
             for t in &ord.trade_observations {
                 if trade_index[ord.venue.idx()]
@@ -380,7 +402,18 @@ impl SingleWriterOms {
             }
             if let Some(ref oid) = ord.exchange_order_id {
                 if !oid.trim().is_empty() {
-                    oid_index.insert((ord.venue, oid.clone()), ord.client_order_id.clone());
+                    let list = oid_index.entry((ord.venue, oid.clone())).or_default();
+                    if !list.contains(&ord.client_order_id) {
+                        list.push(ord.client_order_id.clone());
+                    }
+                }
+            }
+            if ord.venue == Venue::Lighter {
+                for cidx in Self::lighter_client_order_indices(&ord) {
+                    let list = lighter_cidx_index.entry(cidx).or_default();
+                    if !list.contains(&ord.client_order_id) {
+                        list.push(ord.client_order_id.clone());
+                    }
                 }
             }
             if ord.status.is_active() {
@@ -409,7 +442,9 @@ impl SingleWriterOms {
             active_order_ids,
             incomplete_fee_order_ids,
             oid_index,
+            lighter_cidx_index,
             trade_index,
+            funding_ids,
             persistent_intents,
             reconcile_locks,
             seq_counter,
@@ -660,28 +695,221 @@ impl SingleWriterOms {
         self.orders.get(client_order_id)
     }
 
-    /// Resolve order by `(venue, client_order_id)` or `(venue, exchange_order_id)` safely.
+    /// Extract all deterministic Lighter numeric `client_order_index` keys associated with an order
+    /// (both from `cid:<index>[:<tx_hash>]` and from `derive_lighter_client_order_index(cid)`).
+    pub(crate) fn lighter_client_order_indices(ord: &TrackedOrder) -> Vec<String> {
+        if ord.venue != Venue::Lighter {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(2);
+        let derived =
+            crate::venue_write::derive_lighter_client_order_index(&ord.client_order_id).to_string();
+        out.push(derived);
+        if let Some(cidx) = ord
+            .exchange_order_id
+            .as_deref()
+            .and_then(|e| e.strip_prefix("cid:"))
+            .and_then(|rest| rest.split(':').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        {
+            if !out.iter().any(|x| x == cidx) {
+                out.push(cidx.to_string());
+            }
+        }
+        out
+    }
+
+    /// True if `raw_cid` matches the Lighter numeric `client_order_index` of `ord`.
+    pub fn matches_lighter_client_order_index(&self, ord: &TrackedOrder, raw_cid: &str) -> bool {
+        let trimmed = raw_cid.trim();
+        if ord.venue != Venue::Lighter || trimmed.is_empty() {
+            return false;
+        }
+        Self::lighter_client_order_indices(ord)
+            .iter()
+            .any(|idx| idx == trimmed)
+    }
+
+    fn index_order_identifiers(&mut self, ord: &TrackedOrder) {
+        if let Some(ref oid) = ord.exchange_order_id {
+            if !oid.trim().is_empty() {
+                let list = self
+                    .oid_index
+                    .entry((ord.venue, oid.clone()))
+                    .or_default();
+                if !list.contains(&ord.client_order_id) {
+                    list.push(ord.client_order_id.clone());
+                }
+            }
+        }
+        if ord.venue == Venue::Lighter {
+            for cidx in Self::lighter_client_order_indices(ord) {
+                let list = self.lighter_cidx_index.entry(cidx).or_default();
+                if !list.contains(&ord.client_order_id) {
+                    list.push(ord.client_order_id.clone());
+                }
+            }
+        }
+    }
+
+    /// Strictly resolve order identity across canonical `client_order_id`, `exchange_order_id`,
+    /// and Lighter numeric `client_order_index`, detecting collisions and cross-identifier conflicts.
+    pub fn resolve_order_identity(
+        &self,
+        venue: Venue,
+        symbol: Option<&str>,
+        side: Option<Side>,
+        client_order_id: Option<&str>,
+        exchange_order_id: Option<&str>,
+    ) -> OrderIdentityResolution {
+        let cid_trim = client_order_id.map(str::trim).filter(|s| !s.is_empty());
+        let oid_trim = exchange_order_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let direct_cid = cid_trim.and_then(|c| {
+            self.orders
+                .get(c)
+                .filter(|o| o.venue == venue)
+                .map(|_| c.to_string())
+        });
+
+        let oid_resolved: Option<String> = match oid_trim
+            .and_then(|oid| self.oid_index.get(&(venue, oid.to_string())))
+        {
+            Some(list) if list.len() > 1 => {
+                return OrderIdentityResolution::Ambiguous {
+                    reason: format!(
+                        "exchange_order_id_collision:venue={venue}:oid={}:candidates={:?}",
+                        oid_trim.unwrap_or(""),
+                        list
+                    ),
+                    candidates: list.clone(),
+                };
+            }
+            Some(list) => list.first().cloned(),
+            None => None,
+        };
+
+        if let (Some(ref d), Some(ref o)) = (&direct_cid, &oid_resolved) {
+            if d != o {
+                return OrderIdentityResolution::Ambiguous {
+                    reason: format!(
+                        "cid_oid_conflict:venue={venue}:cid={d}:oid_owner={o}:oid={}",
+                        oid_trim.unwrap_or("")
+                    ),
+                    candidates: vec![d.clone(), o.clone()],
+                };
+            }
+        }
+
+        let lighter_cidx_resolved: Option<String> = if venue == Venue::Lighter && direct_cid.is_none()
+        {
+            if let Some(cidx) = cid_trim.filter(|s| s.chars().all(|c| c.is_ascii_digit())) {
+                match self.lighter_cidx_index.get(cidx) {
+                    Some(list) if list.len() > 1 => {
+                        // A numeric index collision across multiple tracked orders MUST NOT guess
+                        // unless an already-bound unique exchange_order_id definitively selects one.
+                        if let Some(ref oid_owner) = oid_resolved {
+                            if list.contains(oid_owner) {
+                                Some(oid_owner.clone())
+                            } else {
+                                return OrderIdentityResolution::Ambiguous {
+                                    reason: format!(
+                                        "lighter_cidx_oid_conflict:cidx={cidx}:oid_owner={oid_owner}:cidx_candidates={list:?}"
+                                    ),
+                                    candidates: list.clone(),
+                                };
+                            }
+                        } else {
+                            return OrderIdentityResolution::Ambiguous {
+                                reason: format!(
+                                    "lighter_client_order_index_collision:cidx={cidx}:candidates={list:?}"
+                                ),
+                                candidates: list.clone(),
+                            };
+                        }
+                    }
+                    Some(list) => list.first().cloned(),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let (Some(ref l), Some(ref o)) = (&lighter_cidx_resolved, &oid_resolved) {
+            if l != o {
+                return OrderIdentityResolution::Ambiguous {
+                    reason: format!(
+                        "lighter_cidx_oid_conflict:venue={venue}:cidx_owner={l}:oid_owner={o}"
+                    ),
+                    candidates: vec![l.clone(), o.clone()],
+                };
+            }
+        }
+
+        let resolved = direct_cid.or(oid_resolved).or(lighter_cidx_resolved);
+        if let Some(ref cid) = resolved {
+            if let Some(ord) = self.orders.get(cid) {
+                if let Some(sym) = symbol {
+                    if ord.symbol != sym {
+                        return OrderIdentityResolution::Ambiguous {
+                            reason: format!(
+                                "order_symbol_conflict:cid={cid}:ord_sym={}:got_sym={sym}",
+                                ord.symbol
+                            ),
+                            candidates: vec![cid.clone()],
+                        };
+                    }
+                }
+                if let Some(sd) = side {
+                    if ord.side != sd {
+                        return OrderIdentityResolution::Ambiguous {
+                            reason: format!(
+                                "order_side_conflict:cid={cid}:ord_side={:?}:got_side={sd:?}",
+                                ord.side
+                            ),
+                            candidates: vec![cid.clone()],
+                        };
+                    }
+                }
+                if let (Some(oid), Some(ref ord_oid)) = (oid_trim, &ord.exchange_order_id) {
+                    if !ord.is_receiptless() && !ord_oid.trim().is_empty() && ord_oid != oid {
+                        return OrderIdentityResolution::Ambiguous {
+                            reason: format!(
+                                "order_oid_conflict:cid={cid}:ord_oid={ord_oid}:got_oid={oid}"
+                            ),
+                            candidates: vec![cid.clone()],
+                        };
+                    }
+                }
+            }
+            OrderIdentityResolution::Resolved(cid.clone())
+        } else {
+            OrderIdentityResolution::NotFound
+        }
+    }
+
+    /// Resolve order by `(venue, client_order_id)`, `(venue, exchange_order_id)`, or Lighter numeric
+    /// `client_order_index` safely. Returns `None` on missing or ambiguous/colliding identifiers.
     pub fn resolve_client_order_id(
         &self,
         venue: Venue,
         client_order_id: &str,
         exchange_order_id: Option<&str>,
     ) -> Option<String> {
-        if !client_order_id.trim().is_empty() {
-            if let Some(ord) = self.orders.get(client_order_id) {
-                if ord.venue == venue {
-                    return Some(client_order_id.to_string());
-                }
-            }
+        match self.resolve_order_identity(
+            venue,
+            None,
+            None,
+            Some(client_order_id),
+            exchange_order_id,
+        ) {
+            OrderIdentityResolution::Resolved(cid) => Some(cid),
+            OrderIdentityResolution::NotFound | OrderIdentityResolution::Ambiguous { .. } => None,
         }
-        if let Some(oid) = exchange_order_id {
-            if !oid.trim().is_empty() {
-                if let Some(cid) = self.oid_index.get(&(venue, oid.to_string())) {
-                    return Some(cid.clone());
-                }
-            }
-        }
-        None
     }
 
     #[inline]
@@ -788,6 +1016,40 @@ impl SingleWriterOms {
         !self.reconcile_locks.is_empty()
     }
 
+    /// True if any reconcile lock affects `venue` (or is a global `db_write_failure:` lock).
+    pub fn has_reconcile_lock_for_venue(&self, venue: Venue) -> bool {
+        let v_str = venue.as_str();
+        self.reconcile_locks.keys().any(|k| {
+            if k.starts_with("db_write_failure:") {
+                return true;
+            }
+            if let Some(rest) = k.strip_prefix("snapshot_failed:") {
+                return rest == v_str;
+            }
+            for prefix in [
+                "pos_mismatch:",
+                "untracked_order:",
+                "receiptless:",
+                "unknown:",
+                "anomaly:",
+                "orphan_order:",
+                "zero_filled:",
+                "status_qty_contradiction:",
+                "identity:",
+                "identity_conflict:",
+                "invalid_fill:",
+                "fee_conflict:pending:",
+                "fee_conflict:disputed:",
+                "fee_conflict:",
+            ] {
+                if let Some(rest) = k.strip_prefix(prefix) {
+                    return rest.split(':').next() == Some(v_str);
+                }
+            }
+            false
+        })
+    }
+
     /// True if ANY hard reconcile lock exists (everything except `fee_conflict:*`).
     /// Hard locks strictly block automated non-reduce hedging as well as new opens!
     #[inline]
@@ -835,6 +1097,7 @@ impl SingleWriterOms {
                 "zero_filled:",
                 "status_qty_contradiction:",
                 "identity:",
+                "identity_conflict:",
             ] {
                 if let Some(rest) = k.strip_prefix(prefix) {
                     if let Some((v, cid)) = rest.split_once(':') {
@@ -1116,12 +1379,7 @@ impl SingleWriterOms {
         } else if let Some(pos) = scale_in_cleared_pos {
             self.positions.insert(pos.pair_id.clone(), pos);
         }
-        if let Some(ref oid) = order.exchange_order_id {
-            if !oid.trim().is_empty() {
-                self.oid_index
-                    .insert((order.venue, oid.clone()), order.client_order_id.clone());
-            }
-        }
+        self.index_order_identifiers(&order);
         self.upsert_order_in_memory(order);
         let _ = now_ms;
         Ok(())
@@ -1310,22 +1568,30 @@ impl SingleWriterOms {
             .exchange_order_id
             .as_ref()
             .and_then(|oid| self.oid_index.get(&(report.venue, oid.clone())));
+        let oid_collision = by_oid.is_some_and(|list| list.len() > 1);
+        let oid_owner_single = by_oid
+            .filter(|list| list.len() == 1)
+            .and_then(|list| list.first());
         if cid_non_canonical
             || oid_non_canonical
+            || oid_collision
             || (!report.client_order_id.trim().is_empty()
-                && by_oid.is_some_and(|id| id != &report.client_order_id))
+                && oid_owner_single.is_some_and(|id| id != &report.client_order_id))
             || self
                 .orders
                 .get(&report.client_order_id)
                 .is_some_and(|o| o.venue != report.venue)
         {
             let key = format!("identity:{}:{}", report.venue, report.client_order_id);
-            let detail = match (by_oid, report.exchange_order_id.as_deref()) {
+            let detail = match (oid_owner_single, report.exchange_order_id.as_deref()) {
                 (Some(expected_cid), Some(oid)) => format!(
                     "contradictory order identity: expected_cid={expected_cid} oid={oid}"
                 ),
                 (Some(expected_cid), None) => {
                     format!("contradictory order identity: expected_cid={expected_cid}")
+                }
+                (None, Some(oid)) if oid_collision => {
+                    format!("exchange_order_id collision: oid={oid} owners={by_oid:?}")
                 }
                 (None, Some(oid)) => format!("contradictory order identity: oid={oid}"),
                 (None, None) => "contradictory order identity".into(),
@@ -1338,13 +1604,22 @@ impl SingleWriterOms {
             self.reconcile_locks.insert(key, detail);
             return Ok(None);
         }
-        let cid = match self.resolve_client_order_id(
-            report.venue,
-            &report.client_order_id,
-            report.exchange_order_id.as_deref(),
-        ) {
-            Some(c) => c,
-            None => return Ok(None),
+        let cid = if !report.client_order_id.trim().is_empty()
+            && self
+                .orders
+                .get(&report.client_order_id)
+                .is_some_and(|o| o.venue == report.venue)
+        {
+            report.client_order_id.clone()
+        } else {
+            match self.resolve_client_order_id(
+                report.venue,
+                &report.client_order_id,
+                report.exchange_order_id.as_deref(),
+            ) {
+                Some(c) => c,
+                None => return Ok(None),
+            }
         };
 
         let mut ord = self.orders[&cid].clone();
@@ -1355,9 +1630,36 @@ impl SingleWriterOms {
         // to close a live order or clobber newer state!
         let mut effective_report = report.clone();
         if observations.is_none() {
+            let same_second_coarse_verified = report.venue == Venue::Lighter
+                && report.ts_precision == TimestampPrecision::Seconds
+                && report.ts_ms > 0
+                && report.ts_ms % 1_000 == 0
+                && report.venue == ord.venue
+                && is_canonical_id(&report.client_order_id)
+                && report.client_order_id == ord.client_order_id
+                && report.status != OrderStatus::Unknown
+                && report
+                    .exchange_order_id
+                    .as_deref()
+                    .is_some_and(|oid| is_canonical_id(oid) && !oid.starts_with("cid:"))
+                && ord
+                    .exchange_order_id
+                    .as_deref()
+                    .filter(|oid| !oid.trim().is_empty() && !oid.starts_with("cid:"))
+                    .is_none_or(|ord_oid| report.exchange_order_id.as_deref() == Some(ord_oid));
+            let created_predates = report.ts_ms < ord.created_ms
+                && !(same_second_coarse_verified
+                    && report.ts_ms.div_euclid(1_000) == ord.created_ms.div_euclid(1_000));
+            let report_ts_regresses = ord.last_report_ts_ms > 0
+                && report.ts_ms < ord.last_report_ts_ms
+                && !(same_second_coarse_verified
+                    && report.ts_ms.div_euclid(1_000) == ord.last_report_ts_ms.div_euclid(1_000)
+                    && (ord.is_receiptless()
+                        || report.cum_filled_qty > ord.cum_filled_qty
+                        || (report.status.is_terminal() && !ord.status.is_terminal())));
             let stale_reason = if report.ts_ms <= 0 {
                 Some(format!("invalid_report_ts:ts_ms={}", report.ts_ms))
-            } else if report.ts_ms < ord.created_ms {
+            } else if created_predates {
                 Some(format!(
                     "report_predates_order_creation:ts_ms={}:created_ms={}",
                     report.ts_ms, ord.created_ms
@@ -1367,7 +1669,7 @@ impl SingleWriterOms {
                     "report_predates_cancel_attempt:ts_ms={}:last_cancel_attempt_ms={}",
                     report.ts_ms, ord.last_cancel_attempt_ms
                 ))
-            } else if ord.last_report_ts_ms > 0 && report.ts_ms < ord.last_report_ts_ms {
+            } else if report_ts_regresses {
                 Some(format!(
                     "report_ts_regression:ts_ms={}:last_report_ts_ms={}",
                     report.ts_ms, ord.last_report_ts_ms
@@ -1377,7 +1679,7 @@ impl SingleWriterOms {
             };
             if let Some(reason) = stale_reason {
                 if report.ts_ms > 0
-                    && report.ts_ms >= ord.created_ms
+                    && !created_predates
                     && report.cum_filled_qty > ord.cum_filled_qty
                 {
                     // Monotonic cumulative fill evidence (e.g. fill-during-cancel race stamped at T
@@ -1570,14 +1872,28 @@ impl SingleWriterOms {
             }
         }
         // Handle receiptless / uncertain order locks.
+        // CRITICAL: When a venue position mismatch or snapshot failure lock is already active for
+        // `(ord.venue, ord.symbol)`, defer releasing `receiptless:<venue>:<cid>` until a fresh
+        // account snapshot confirms consistency (`reconcile_venue_snapshot`).
+        let venue_symbol_has_snapshot_lock = self.reconcile_locks.contains_key(
+            &ReconcileLockKey::AccountPositionMismatch {
+                venue: ord.venue,
+                symbol: ord.symbol.clone(),
+            }
+            .as_storage_key(),
+        ) || self.reconcile_locks.contains_key(
+            &ReconcileLockKey::SnapshotFailed { venue: ord.venue }.as_storage_key(),
+        );
         if ord.status.is_terminal() && !has_hard_anomaly {
-            del_locks.push(
-                ReconcileLockKey::ReceiptlessOrder {
-                    venue: ord.venue,
-                    client_order_id: ord.client_order_id.clone(),
-                }
-                .as_storage_key(),
-            );
+            if !venue_symbol_has_snapshot_lock {
+                del_locks.push(
+                    ReconcileLockKey::ReceiptlessOrder {
+                        venue: ord.venue,
+                        client_order_id: ord.client_order_id.clone(),
+                    }
+                    .as_storage_key(),
+                );
+            }
             del_locks.push(
                 ReconcileLockKey::UnknownOrder {
                     venue: ord.venue,
@@ -1593,13 +1909,15 @@ impl SingleWriterOms {
                 .as_storage_key(),
             );
         } else if !ord.is_receiptless() && !ord.status.is_uncertain() && !has_hard_anomaly {
-            del_locks.push(
-                ReconcileLockKey::ReceiptlessOrder {
-                    venue: ord.venue,
-                    client_order_id: ord.client_order_id.clone(),
-                }
-                .as_storage_key(),
-            );
+            if !venue_symbol_has_snapshot_lock {
+                del_locks.push(
+                    ReconcileLockKey::ReceiptlessOrder {
+                        venue: ord.venue,
+                        client_order_id: ord.client_order_id.clone(),
+                    }
+                    .as_storage_key(),
+                );
+            }
             del_locks.push(
                 ReconcileLockKey::UnknownOrder {
                     venue: ord.venue,
@@ -1980,12 +2298,7 @@ impl SingleWriterOms {
             self.upsert_order_in_memory(entry);
         }
         // Commit succeeded -> update single-writer in-memory state!
-        if let Some(ref oid) = ord.exchange_order_id {
-            if !oid.trim().is_empty() {
-                self.oid_index
-                    .insert((ord.venue, oid.clone()), ord.client_order_id.clone());
-            }
-        }
+        self.index_order_identifiers(&ord);
         let role = ord.role;
         let pair_id = ord.pair_id.clone();
         let venue = ord.venue;
@@ -2312,6 +2625,137 @@ impl SingleWriterOms {
             }
         }
 
+        // Clear deferred `receiptless:<venue>:<cid>` locks ONLY when the order is confirmed
+        // terminal (with real exchange_order_id), no hard order anomaly exists, and this fresh
+        // account snapshot has zero position mismatch for `(venue, ord.symbol)` and zero untracked
+        // open orders on `venue`.
+        let receiptless_prefix = format!("receiptless:{venue}:");
+        for existing_k in self.reconcile_locks.keys() {
+            if let Some(cid) = existing_k.strip_prefix(&receiptless_prefix) {
+                if let Some(ord) = self.orders.get(cid) {
+                    let sym_mismatch_key = ReconcileLockKey::AccountPositionMismatch {
+                        venue,
+                        symbol: ord.symbol.clone(),
+                    }
+                    .as_storage_key();
+                    let sym_clean = !new_locks.iter().any(|(nk, _)| nk == &sym_mismatch_key);
+                    let no_untracked_for_venue = seen_untracked.is_empty();
+                    let has_order_anomaly = self.reconcile_locks.contains_key(
+                        &ReconcileLockKey::OrderAnomaly {
+                            venue,
+                            client_order_id: cid.to_string(),
+                        }
+                        .as_storage_key(),
+                    );
+                    if ord.status.is_terminal()
+                        && !ord.is_receiptless()
+                        && !has_order_anomaly
+                        && sym_clean
+                        && no_untracked_for_venue
+                    {
+                        del_locks.push(existing_k.clone());
+                    }
+                }
+            }
+        }
+
+        // Compute post-lock-update pair state transitions for pairs that were stuck in
+        // `ReconcileRequired` on `venue` once all uncertain orders & hard locks are gone.
+        let mut simulated_locks = self.reconcile_locks.clone();
+        for k in &del_locks {
+            simulated_locks.remove(k);
+        }
+        for (k, v) in &new_locks {
+            simulated_locks.insert(k.clone(), v.clone());
+        }
+        let mut recovered_positions: Vec<PairPosition> = Vec::new();
+        for pos in self.positions.values() {
+            if pos.state != PairState::ReconcileRequired
+                || (pos.long_venue != venue && pos.short_venue != venue)
+            {
+                continue;
+            }
+            let any_uncertain = self.active_order_ids.iter().any(|ocid| {
+                self.orders.get(ocid).is_some_and(|o| {
+                    o.pair_id == pos.pair_id
+                        && o.status.is_active()
+                        && (o.status.is_uncertain() || o.is_receiptless())
+                })
+            });
+            let pair_has_hard_lock = simulated_locks.keys().any(|k| {
+                if k.starts_with("fee_conflict:") {
+                    return false;
+                }
+                if k.starts_with("db_write_failure:") {
+                    return true;
+                }
+                let snap_long = ReconcileLockKey::SnapshotFailed {
+                    venue: pos.long_venue,
+                }
+                .as_storage_key();
+                let snap_short = ReconcileLockKey::SnapshotFailed {
+                    venue: pos.short_venue,
+                }
+                .as_storage_key();
+                let mm_long = ReconcileLockKey::AccountPositionMismatch {
+                    venue: pos.long_venue,
+                    symbol: pos.symbol.clone(),
+                }
+                .as_storage_key();
+                let mm_short = ReconcileLockKey::AccountPositionMismatch {
+                    venue: pos.short_venue,
+                    symbol: pos.symbol.clone(),
+                }
+                .as_storage_key();
+                if k == &snap_long || k == &snap_short || k == &mm_long || k == &mm_short {
+                    return true;
+                }
+                if let Some(rest) = k
+                    .strip_prefix("receiptless:")
+                    .or_else(|| k.strip_prefix("unknown:"))
+                    .or_else(|| k.strip_prefix("anomaly:"))
+                    .or_else(|| k.strip_prefix("orphan_order:"))
+                    .or_else(|| k.strip_prefix("zero_filled:"))
+                    .or_else(|| k.strip_prefix("status_qty_contradiction:"))
+                {
+                    if let Some((_, cid)) = rest.split_once(':') {
+                        if let Some(o) = self.orders.get(cid) {
+                            return o.pair_id == pos.pair_id;
+                        }
+                    }
+                }
+                k.starts_with(&format!("untracked_order:{}:", pos.long_venue))
+                    || k.starts_with(&format!("untracked_order:{}:", pos.short_venue))
+                    || k.starts_with(&format!("identity:{}:", pos.long_venue))
+                    || k.starts_with(&format!("identity:{}:", pos.short_venue))
+                    || k.starts_with(&format!("identity_conflict:{}:", pos.long_venue))
+                    || k.starts_with(&format!("identity_conflict:{}:", pos.short_venue))
+            });
+            if !any_uncertain && !pair_has_hard_lock {
+                let mut p = pos.clone();
+                let any_active = self.active_order_ids.iter().any(|ocid| {
+                    self.orders
+                        .get(ocid)
+                        .is_some_and(|o| o.pair_id == p.pair_id && o.status.is_active())
+                });
+                p.recompute_pending_hedge();
+                p.state = if p.is_confirmed_flat() && !any_active {
+                    p.close_intent_active = false;
+                    PairState::Flat
+                } else if p.close_intent_active {
+                    PairState::Closing
+                } else if p.pending_hedge_qty.is_positive() {
+                    PairState::Hedging
+                } else if p.long_qty.is_positive() && p.long_qty == p.short_qty {
+                    PairState::PairedActive
+                } else {
+                    PairState::MakerResting
+                };
+                p.updated_ms = now_ms;
+                recovered_positions.push(p);
+            }
+        }
+
         let is_clean = new_locks.is_empty();
         let mut batch = AtomicWriteBatch::default();
         for k in &del_locks {
@@ -2320,6 +2764,9 @@ impl SingleWriterOms {
         for (k, v) in &new_locks {
             batch.upsert_locks.push((k.as_str(), v.as_str(), now_ms));
         }
+        for p in &recovered_positions {
+            batch.positions.push(p);
+        }
         self.storage.commit_batch(&batch)?;
 
         for k in del_locks {
@@ -2327,6 +2774,9 @@ impl SingleWriterOms {
         }
         for (k, v) in new_locks {
             self.reconcile_locks.insert(k, v);
+        }
+        for p in recovered_positions {
+            self.positions.insert(p.pair_id.clone(), p);
         }
         Ok(is_clean)
     }
@@ -2384,6 +2834,28 @@ impl SingleWriterOms {
         Ok(())
     }
 
+    fn position_has_leg_exposure_at(p: &PairPosition, venue: Venue, settle_ts_ms: i64) -> bool {
+        let leg = usize::from(venue == p.short_venue);
+        let windows = &p.exposure_windows[leg];
+        if !windows.is_empty() {
+            windows
+                .iter()
+                .any(|(start, end)| *start <= settle_ts_ms && end.is_none_or(|t| settle_ts_ms < t))
+        } else {
+            // Seeded/recovered pre-existing positions without recorded exposure_windows still
+            // receive funding for legs that hold live open quantity while the pair is open.
+            let has_open_leg = if leg == 0 {
+                p.long_qty.is_positive()
+            } else {
+                p.short_qty.is_positive()
+            };
+            has_open_leg
+                && p.opened_ms <= settle_ts_ms
+                && p.closed_ms
+                    .map_or(p.state != PairState::Flat, |end| settle_ts_ms < end)
+        }
+    }
+
     pub(crate) fn funding_owner<'a>(
         positions: impl Iterator<Item = &'a PairPosition>,
         fs: &crate::model::FundingSettlement,
@@ -2393,11 +2865,7 @@ impl SingleWriterOms {
             (p.strategy_pair == name || p.economic_id == name)
                 && p.symbol == fs.symbol
                 && [p.long_venue, p.short_venue].contains(&fs.venue)
-                && p.exposure_windows[usize::from(fs.venue == p.short_venue)]
-                    .iter()
-                    .any(|(start, end)| {
-                        *start <= fs.settle_ts_ms && end.is_none_or(|t| fs.settle_ts_ms < t)
-                    })
+                && Self::position_has_leg_exposure_at(p, fs.venue, fs.settle_ts_ms)
                 && p.opened_ms <= fs.settle_ts_ms
                 && p.closed_ms
                     .map_or(p.state != PairState::Flat, |end| fs.settle_ts_ms < end)
@@ -2418,11 +2886,7 @@ impl SingleWriterOms {
         let mut candidates = positions.filter(|p| {
             p.symbol == fs.symbol
                 && [p.long_venue, p.short_venue].contains(&fs.venue)
-                && p.exposure_windows[usize::from(fs.venue == p.short_venue)]
-                    .iter()
-                    .any(|(start, end)| {
-                        *start <= fs.settle_ts_ms && end.is_none_or(|t| fs.settle_ts_ms < t)
-                    })
+                && Self::position_has_leg_exposure_at(p, fs.venue, fs.settle_ts_ms)
                 && p.opened_ms <= fs.settle_ts_ms
                 && p.closed_ms
                     .map_or(p.state != PairState::Flat, |end| fs.settle_ts_ms < end)
@@ -2447,6 +2911,24 @@ impl SingleWriterOms {
         let mut batch = AtomicWriteBatch::default();
         batch.upsert_locks.push((&key, &detail, now));
         batch.risk_events.push(("DISPUTED_TRADE", &detail, now));
+        self.storage.commit_batch(&batch)?;
+        self.reconcile_locks.insert(key, detail);
+        Ok(())
+    }
+
+    pub(crate) fn dispute_trade_with_reason(
+        &mut self,
+        f: &crate::model::FillRecord,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let key = format!("identity_conflict:{}:{}", f.venue, f.fill_id);
+        let detail = format!("reason={reason} fill={f:?}");
+        let mut batch = AtomicWriteBatch::default();
+        batch.upsert_locks.push((&key, &detail, now));
+        batch
+            .risk_events
+            .push(("TRADE_IDENTITY_CONFLICT", &detail, now));
         self.storage.commit_batch(&batch)?;
         self.reconcile_locks.insert(key, detail);
         Ok(())
@@ -2491,6 +2973,7 @@ impl SingleWriterOms {
 
     /// Atomically commit a `FundingSettlement` row AND credit `PairPosition::accrued_funding_usd`
     /// in a SINGLE SQLite transaction so a crash can NEVER split ledger vs position funding!
+    /// Idempotent by `(venue, settlement_id)`: duplicate commits never double-credit positions.
     pub fn commit_funding_settlement_atomic(
         &mut self,
         fs: &crate::model::FundingSettlement,
@@ -2501,6 +2984,9 @@ impl SingleWriterOms {
                 "invalid funding settlement: id='{}' sym='{}' settle_ts={}",
                 fs.settlement_id, fs.symbol, fs.settle_ts_ms
             )));
+        }
+        if self.funding_ids[fs.venue.idx()].contains(fs.settlement_id.as_str()) {
+            return Ok(fs.pair_id.clone());
         }
         let mut normalized = fs.clone();
         crate::model::normalize_id(&mut normalized.pair_id);
@@ -2537,6 +3023,7 @@ impl SingleWriterOms {
         }
         self.storage.commit_batch(&batch)?;
 
+        self.funding_ids[fs.venue.idx()].insert(fs.settlement_id.clone());
         if let Some(p) = updated_pos.take() {
             self.positions.insert(p.pair_id.clone(), p);
         }
