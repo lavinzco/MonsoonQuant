@@ -23,11 +23,11 @@ use crate::cutover::{
 };
 use crate::fixed::{Price, Qty, Rate, SignedQty, Usd, SCALE_I128};
 use crate::model::{
-    normalize_currency, AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, CoreError,
-    FeeStatus, FillPage, FillRecord, FundingSettlement, FundingSettlementPage, FundingVoucher,
-    GatewayError, OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderStatus,
-    PlaceOrderReceipt, PlaceOrderRequest, Side, SnapshotObservation, SnapshotOpenOrder,
-    TimestampPrecision, Venue, VenueGateway, DEFAULT_CURRENCY,
+    normalize_currency, AccountSnapshot, BalanceBasis, BalanceReconcileScope, CancelOrderReceipt,
+    CancelOrderRequest, CoreError, FeeStatus, FillPage, FillRecord, FundingSettlement,
+    FundingSettlementPage, FundingVoucher, GatewayError, OrderQueryReceipt, OrderQueryRequest,
+    OrderReport, OrderStatus, PlaceOrderReceipt, PlaceOrderRequest, Side, SnapshotObservation,
+    SnapshotOpenOrder, TimestampPrecision, Venue, VenueGateway, DEFAULT_CURRENCY,
 };
 use crate::protocol_adapters::{
     normalize_symbol, normalize_ts_to_ms, parse_rate_limit_retry_after_ms,
@@ -3896,6 +3896,18 @@ impl VenueGateway for ReadOnlyVenueGateway {
 
     fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
         Ok(self.query_live_account_snapshot()?.snapshot)
+    }
+
+    /// Read-only live exchange snapshots report account equity including unrealized PnL
+    /// (Bulk `fullAccount`, Lighter `account`, EntropyHl `clearinghouseState`, Ondo `/v1/perps/account`).
+    fn balance_basis(&self) -> BalanceBasis {
+        BalanceBasis::EquityWithUnrealized
+    }
+
+    /// Read-only exchange snapshots currently expose aggregate account equity (`equity_usd`)
+    /// rather than a separate per-currency breakdown.
+    fn balance_reconcile_scope(&self) -> BalanceReconcileScope {
+        BalanceReconcileScope::TotalEquityOnly
     }
 
     fn query_account_snapshot_observed(

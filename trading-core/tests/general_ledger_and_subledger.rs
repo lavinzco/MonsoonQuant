@@ -19,10 +19,11 @@ use trading_core::engine::{EngineConfig, TradingEngine};
 use trading_core::fixed::{Bps, Price, Qty, Rate, SignedQty, Usd};
 use trading_core::ledger::{Ledger, LegPositionAtSettle};
 use trading_core::model::{
-    AccountCashflowEvent, AccountCashflowKind, AccountDiscrepancy, AccountKey, AssetCategory,
+    AccountBalanceBaseline, AccountCashflowEvent, AccountCashflowKind, AccountDiscrepancy,
+    AccountKey, AssetCategory, BalanceBasis, BalanceReconcileScope, BalanceReconcileStatus,
     BookLevel, BookSnapshot, CoreEvent, CostBasisMethod, FeeStatus, FillAttribution, FillRecord,
-    FundingSettlement, FundingSnapshot, FundingVoucher, PairExecutionMode, Side, SnapshotOpenOrder,
-    StrategyIntent, Venue, VenueFundingRule, VenueFundingSettlementMode,
+    FundingSettlement, FundingSnapshot, FundingVoucher, GatewayError, PairExecutionMode, Side,
+    SnapshotOpenOrder, StrategyIntent, Venue, VenueFundingRule, VenueFundingSettlementMode,
     FUNDING_ALLOCATION_RULE_VERSION,
 };
 use trading_core::oms::{PairPosition, PairState};
@@ -1577,4 +1578,662 @@ fn r02_single_leg_late_attribution_fix_restart_continuation_and_offline_copy_rep
     assert_eq!(rep2.settlements_revised, 0);
     assert_eq!(rep2.total_raw_funding_usd, Usd::from_dollars(10));
     assert_eq!(rep2.total_unattributed_after_usd, Usd::ZERO);
+}
+
+/// R03 Reproduction Test (before fix):
+/// Initial balance $10,000 persisted -> restart -> actual equity drops to $9,500 with no trades/transfers.
+/// Must still detect BalanceMismatch of -$500 after restart (never lost or overwritten on restart!).
+#[test]
+fn r03_repro_balance_baseline_persists_across_restart_and_detects_minus_500() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("r03_restart_balance.db");
+    let t0 = 1_700_000_000_000i64;
+    let acct_a = AccountKey::new("offline_sim", Venue::Bulk, "acct-a").unwrap();
+
+    let gw_a = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw_a.set_account_id(Some("acct-a"));
+    gw_a.set_time(t0);
+    gw_a.set_margin(Usd::from_dollars(10_000), Usd::from_dollars(9_000));
+
+    // Session 1: establish $10,000 baseline and verify clean reconcile
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine =
+            TradingEngine::recover(cfg, storage, Box::new(NoopStrategy::new("strat-r03")), t0)
+                .unwrap();
+        engine
+            .register_gateway_for_account(acct_a.clone(), gw_a.clone())
+            .unwrap();
+        engine.set_account_initial_balance(acct_a.clone(), "USD", Usd::from_dollars(10_000));
+        engine.reconcile_snapshots(t0).unwrap();
+        assert!(engine.account_reconcile_report(&acct_a).unwrap().is_clean);
+    }
+
+    // Session 2: Restart with actual balance dropped to $9,500 (unexplained -$500!)
+    gw_a.set_time(t0 + 5_000);
+    gw_a.set_margin(Usd::from_dollars(9_500), Usd::from_dollars(8_500));
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(NoopStrategy::new("strat-r03")),
+            t0 + 5_000,
+        )
+        .unwrap();
+        engine
+            .register_gateway_for_account(acct_a.clone(), gw_a.clone())
+            .unwrap();
+        engine.reconcile_snapshots(t0 + 5_000).unwrap();
+        let rep = engine.account_reconcile_report(&acct_a).unwrap();
+        assert!(
+            !rep.is_clean,
+            "after restart, -$500 unexplained drop MUST NOT report is_clean=true"
+        );
+        assert!(
+            rep.discrepancies.iter().any(|d| matches!(
+                d,
+                AccountDiscrepancy::BalanceMismatch { currency, diff, .. }
+                if currency == "USD" && *diff == -Usd::from_dollars(500)
+            )),
+            "expected -$500 BalanceMismatch after restart, got {:?}",
+            rep.discrepancies
+        );
+        assert_eq!(rep.balance_status, BalanceReconcileStatus::Mismatch);
+        assert!(rep.new_risk_restricted);
+        assert!(rep.cancel_and_reduce_allowed);
+    }
+}
+
+/// R03 Acceptance:
+/// - Gateway bootstrap persists `(AccountKey, currency)` baseline with exact cutoff timestamp;
+///   pre-cutoff historical fills/funding are NOT double-counted, while post-cutoff funding IS added.
+/// - Re-bootstrapping after restart NEVER overwrites the persisted baseline or masks a -$500 drop.
+/// - Missing baseline under `production_aligned` / `enforce_balance_reconciliation = true` fails closed
+///   as `MissingBalanceBaseline` / `Incomplete` (restricting new risk, preserving cancel/reduce).
+#[test]
+fn r03_persisted_cutoff_baseline_avoids_double_counting_and_missing_baseline_fails_closed() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("r03_cutoff_and_missing_baseline.db");
+    let t0 = 1_700_000_000_000i64;
+    let acct_a = AccountKey::new("offline_sim", Venue::Bulk, "acct-a").unwrap();
+    let acct_missing = AccountKey::new("offline_sim", Venue::Lighter, "acct-no-bl").unwrap();
+
+    let gw_a = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw_a.set_account_id(Some("acct-a"));
+    gw_a.set_time(t0);
+    gw_a.set_margin(Usd::from_dollars(10_000), Usd::from_dollars(9_000));
+
+    let gw_missing = Arc::new(SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO));
+    gw_missing.set_account_id(Some("acct-no-bl"));
+    gw_missing.set_time(t0);
+    gw_missing.set_margin(Usd::from_dollars(5_000), Usd::from_dollars(4_500));
+
+    // Session 1: pre-cutoff historical funding (+$200 at t0 - 10_000) is ALREADY reflected in
+    // the $10,000 opening equity captured at t0. Post-cutoff funding (+$100 at t0 + 1_000) is added.
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::production_aligned();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine =
+            TradingEngine::recover(cfg, storage, Box::new(NoopStrategy::new("strat-r03")), t0)
+                .unwrap();
+        engine
+            .register_gateway_for_account(acct_a.clone(), gw_a.clone())
+            .unwrap();
+        engine
+            .register_gateway_for_account(acct_missing.clone(), gw_missing.clone())
+            .unwrap();
+
+        // Pre-cutoff historical funding (+$200 at t0 - 10_000)
+        engine
+            .on_event(CoreEvent::FundingSettlement(FundingSettlement {
+                environment: acct_a.environment.clone(),
+                venue: Venue::Bulk,
+                account_id: acct_a.account_id.clone(),
+                settlement_id: "fs-pre-cutoff".into(),
+                pair_id: None,
+                symbol: "SOL".into(),
+                amount_usd: Usd::from_dollars(200),
+                settle_ts_ms: t0 - 10_000,
+            }))
+            .unwrap();
+
+        // Bootstrap baseline ONLY for acct_a at t0 (equity=$10,000, cutoff=t0)
+        assert!(engine
+            .bootstrap_account_balance_baselines_from_gateway(&acct_a, t0)
+            .unwrap());
+        // Calling bootstrap again is a strict no-op (never overwrites!)
+        assert!(!engine
+            .bootstrap_account_balance_baselines_from_gateway(&acct_a, t0 + 500)
+            .unwrap());
+
+        // Post-cutoff funding (+$100 at t0 + 1_000) -> exchange equity becomes $10,100
+        engine
+            .on_event(CoreEvent::FundingSettlement(FundingSettlement {
+                environment: acct_a.environment.clone(),
+                venue: Venue::Bulk,
+                account_id: acct_a.account_id.clone(),
+                settlement_id: "fs-post-cutoff".into(),
+                pair_id: None,
+                symbol: "SOL".into(),
+                amount_usd: Usd::from_dollars(100),
+                settle_ts_ms: t0 + 1_000,
+            }))
+            .unwrap();
+        gw_a.set_time(t0 + 2_000);
+        gw_a.set_margin(Usd::from_dollars(10_100), Usd::from_dollars(9_100));
+        gw_missing.set_time(t0 + 2_000);
+
+        engine.reconcile_snapshots(t0 + 2_000).unwrap();
+
+        // acct_a: $10,000 baseline + $100 post-cutoff delta = $10,100 (pre-cutoff $200 NOT double-counted!)
+        let rep_a = engine.account_reconcile_report(&acct_a).unwrap();
+        assert!(rep_a.is_clean, "acct_a should be clean: {rep_a:?}");
+        assert_eq!(rep_a.balance_status, BalanceReconcileStatus::Verified);
+        assert_eq!(rep_a.balance_scope, BalanceReconcileScope::TotalEquityOnly);
+        assert_eq!(rep_a.balance_basis, BalanceBasis::EquityWithUnrealized);
+
+        // acct_missing: enforce_balance_reconciliation=true -> MissingBalanceBaseline / Incomplete!
+        let rep_m = engine.account_reconcile_report(&acct_missing).unwrap();
+        assert!(!rep_m.is_clean);
+        assert!(rep_m.new_risk_restricted);
+        assert!(rep_m.cancel_and_reduce_allowed);
+        assert!(matches!(
+            rep_m.balance_status,
+            BalanceReconcileStatus::Incomplete { .. }
+        ));
+        assert!(rep_m
+            .discrepancies
+            .contains(&AccountDiscrepancy::MissingBalanceBaseline));
+    }
+
+    // Session 2: restart with actual equity $9,600 (unexplained -$500 from expected $10,100).
+    // Calling bootstrap_account_balance_baselines_from_gateway on restart MUST NOT overwrite
+    // the persisted $10,000 baseline with $9,600!
+    gw_a.set_time(t0 + 10_000);
+    gw_a.set_margin(Usd::from_dollars(9_600), Usd::from_dollars(8_600));
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::production_aligned();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(NoopStrategy::new("strat-r03")),
+            t0 + 10_000,
+        )
+        .unwrap();
+        engine
+            .register_gateway_for_account(acct_a.clone(), gw_a.clone())
+            .unwrap();
+        assert!(
+            !engine
+                .bootstrap_account_balance_baselines_from_gateway(&acct_a, t0 + 10_000)
+                .unwrap(),
+            "restart bootstrap must NOT overwrite existing baseline"
+        );
+        engine.reconcile_snapshots(t0 + 10_000).unwrap();
+        let rep = engine.account_reconcile_report(&acct_a).unwrap();
+        assert!(!rep.is_clean);
+        assert_eq!(rep.balance_status, BalanceReconcileStatus::Mismatch);
+        assert!(rep.discrepancies.iter().any(|d| matches!(
+            d,
+            AccountDiscrepancy::BalanceMismatch {
+                currency,
+                expected_balance,
+                actual_balance,
+                diff,
+            } if currency == "USD"
+                && *expected_balance == Usd::from_dollars(10_100)
+                && *actual_balance == Usd::from_dollars(9_600)
+                && *diff == -Usd::from_dollars(500)
+        )));
+    }
+}
+
+/// R03 Acceptance:
+/// Simulate (1) balance query timeout, (2) missing currency balance, and (3) missing valuation on
+/// an open position under `EquityWithUnrealized`.
+/// In EVERY case:
+/// - Account A report MUST NOT be clean (must report `BalanceReconcileStatus::Incomplete` and exact discrepancy)
+/// - Account A new risk is vetoed while cancel/reduce remain allowed
+/// - Account B on the same venue stays clean and completely unrestricted!
+#[test]
+fn r03_query_timeout_missing_currency_and_missing_valuation_isolate_account_a_from_account_b() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("r03_fault_isolation.db");
+    let t0 = 1_700_000_000_000i64;
+    let acct_a = AccountKey::new("offline_sim", Venue::Bulk, "acct-a").unwrap();
+    let acct_b = AccountKey::new("offline_sim", Venue::Bulk, "acct-b").unwrap();
+    let acct_hedge = AccountKey::new("offline_sim", Venue::Lighter, "acct-lt").unwrap();
+
+    let gw_a = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw_a.set_account_id(Some("acct-a"));
+    gw_a.set_time(t0);
+    gw_a.set_margin(Usd::from_dollars(10_000), Usd::from_dollars(9_000));
+    gw_a.set_balance_scope(BalanceReconcileScope::PerCurrencyBalances);
+    gw_a.set_currency_balance("USD", Usd::from_dollars(10_000));
+    gw_a.set_currency_balance("USDC", Usd::from_dollars(2_000));
+
+    let gw_b = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw_b.set_account_id(Some("acct-b"));
+    gw_b.set_time(t0);
+    gw_b.set_margin(Usd::from_dollars(10_000), Usd::from_dollars(9_000));
+    gw_b.set_balance_scope(BalanceReconcileScope::PerCurrencyBalances);
+    gw_b.set_currency_balance("USD", Usd::from_dollars(10_000));
+
+    let gw_lt = Arc::new(SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO));
+    gw_lt.set_account_id(Some("acct-lt"));
+    gw_lt.set_time(t0);
+    gw_lt.set_margin(Usd::from_dollars(10_000), Usd::from_dollars(9_000));
+    gw_lt.set_balance_scope(BalanceReconcileScope::PerCurrencyBalances);
+    gw_lt.set_currency_balance("USD", Usd::from_dollars(10_000));
+
+    let storage = Storage::open_file(&db_path).unwrap();
+    let mut cfg = EngineConfig::production_aligned();
+    cfg.execution_env = ExecutionEnvironment::OfflineSim;
+    let mut engine =
+        TradingEngine::recover(cfg, storage, Box::new(NoopStrategy::new("strat-r03-iso")), t0)
+            .unwrap();
+    engine
+        .register_gateway_for_account(acct_a.clone(), gw_a.clone())
+        .unwrap();
+    engine
+        .register_gateway_for_account(acct_b.clone(), gw_b.clone())
+        .unwrap();
+    engine
+        .register_gateway_for_account(acct_hedge.clone(), gw_lt.clone())
+        .unwrap();
+
+    engine.set_account_initial_balance(acct_a.clone(), "USD", Usd::from_dollars(10_000));
+    engine.set_account_initial_balance(acct_a.clone(), "USDC", Usd::from_dollars(2_000));
+    engine.set_account_initial_balance(acct_b.clone(), "USD", Usd::from_dollars(10_000));
+    engine.set_account_initial_balance(acct_hedge.clone(), "USD", Usd::from_dollars(10_000));
+
+    // Seed fresh books for ETH (used by Account B's open intent)
+    engine
+        .on_event(CoreEvent::Book(mk_book(Venue::Bulk, "ETH", 2000.0, 2001.0, t0, 1)))
+        .unwrap();
+    engine
+        .on_event(CoreEvent::Book(mk_book(Venue::Lighter, "ETH", 2000.0, 2001.0, t0, 1)))
+        .unwrap();
+
+    let open_eth = StrategyIntent::OpenPair {
+        pair_id: "pair-eth-new".into(),
+        symbol: "ETH".into(),
+        category: AssetCategory::Crypto,
+        long_venue: Venue::Bulk,
+        short_venue: Venue::Lighter,
+        maker_venue: Venue::Bulk,
+        maker_side: Side::Buy,
+        taker_venue: Venue::Lighter,
+        taker_side: Side::Sell,
+        mode: PairExecutionMode::MakerTaker,
+        qty: Qty::from_f64_lossy(0.1).unwrap(),
+        maker_limit_px: Price::from_int(2000).unwrap(),
+        taker_limit_px: Price::from_int(2000).unwrap(),
+        target_notional: Usd::from_dollars(200),
+        entry_basis_bps: Bps::ZERO,
+        reason: "r03-isolation-check".into(),
+    };
+    let cancel_intent = StrategyIntent::CancelOrder {
+        venue: Venue::Bulk,
+        client_order_id: "cid-cancel-a".into(),
+        reason: "safety".into(),
+    };
+    let reduce_intent = StrategyIntent::ReduceLeg {
+        pair_id: "pair-a-open".into(),
+        venue: Venue::Bulk,
+        symbol: "SOL".into(),
+        side: Side::Sell,
+        qty: Qty::from_int(1).unwrap(),
+        urgent_ioc: true,
+        reason: "reduce".into(),
+    };
+
+    // Case 1: Query timeout on Account A's `query_account_balances`
+    gw_a.push_balance_query_fault(GatewayError::TimeoutUnknown("balances rpc timeout".into()));
+    engine.reconcile_snapshots(t0).unwrap();
+    let rep_a1 = engine.account_reconcile_report(&acct_a).unwrap().clone();
+    let rep_b1 = engine.account_reconcile_report(&acct_b).unwrap().clone();
+    assert!(!rep_a1.is_clean);
+    assert!(rep_a1.new_risk_restricted);
+    assert!(rep_a1.cancel_and_reduce_allowed);
+    assert!(matches!(
+        rep_a1.balance_status,
+        BalanceReconcileStatus::Incomplete { .. }
+    ));
+    assert!(rep_a1
+        .discrepancies
+        .iter()
+        .any(|d| matches!(d, AccountDiscrepancy::BalanceQueryFailed { reason } if reason.contains("timeout"))));
+    assert!(rep_b1.is_clean && rep_b1.balance_status == BalanceReconcileStatus::Verified);
+    assert!(matches!(
+        engine.risk.check_intent_for_accounts(&open_eth, Some(&acct_a), Some(&acct_hedge), &engine.oms, &engine.market, t0),
+        RiskDecision::Veto(ref r) if r.contains("account_reconcile_restricted")
+    ));
+    assert_eq!(
+        engine.risk.check_intent_for_accounts(&cancel_intent, Some(&acct_a), None, &engine.oms, &engine.market, t0),
+        RiskDecision::Allow
+    );
+    assert_eq!(
+        engine.risk.check_intent_for_accounts(&reduce_intent, Some(&acct_a), None, &engine.oms, &engine.market, t0),
+        RiskDecision::Allow
+    );
+    assert_eq!(
+        engine.risk.check_intent_for_accounts(&open_eth, Some(&acct_b), Some(&acct_hedge), &engine.oms, &engine.market, t0),
+        RiskDecision::Allow,
+        "Account B must NOT be blocked when Account A balance query times out"
+    );
+
+    // Case 2: Missing currency ("USDC" omitted by Account A's gateway)
+    gw_a.remove_currency_balance("USDC");
+    gw_a.set_time(t0 + 1_000);
+    gw_b.set_time(t0 + 1_000);
+    gw_lt.set_time(t0 + 1_000);
+    engine.reconcile_snapshots(t0 + 1_000).unwrap();
+    let rep_a2 = engine.account_reconcile_report(&acct_a).unwrap().clone();
+    let rep_b2 = engine.account_reconcile_report(&acct_b).unwrap().clone();
+    assert!(!rep_a2.is_clean);
+    assert!(matches!(
+        rep_a2.balance_status,
+        BalanceReconcileStatus::Incomplete { .. }
+    ));
+    assert!(rep_a2
+        .discrepancies
+        .contains(&AccountDiscrepancy::MissingCurrencyBalance {
+            currency: "USDC".into()
+        }));
+    assert!(rep_b2.is_clean);
+    assert!(matches!(
+        engine.risk.check_intent_for_accounts(&open_eth, Some(&acct_a), Some(&acct_hedge), &engine.oms, &engine.market, t0 + 1_000),
+        RiskDecision::Veto(ref r) if r.contains("account_reconcile_restricted")
+    ));
+    assert_eq!(
+        engine.risk.check_intent_for_accounts(&open_eth, Some(&acct_b), Some(&acct_hedge), &engine.oms, &engine.market, t0 + 1_000),
+        RiskDecision::Allow,
+        "Account B must NOT be blocked when Account A is missing USDC balance"
+    );
+
+    // Case 3: Restore USDC, give Account A an open SOL position WITHOUT a SOL book (missing valuation!),
+    // reload from SQLite so OMS holds the open position, and verify MissingValuationForBalance on A
+    // while Account B remains clean and unrestricted!
+    gw_a.set_currency_balance("USDC", Usd::from_dollars(2_000));
+    gw_a.set_position("SOL", SignedQty::from_raw(Qty::from_int(1).unwrap().raw()));
+    let mut pos_a = PairPosition::new(
+        "pair-a-sol".into(),
+        "SOL".into(),
+        AssetCategory::Crypto,
+        Venue::Bulk,
+        Venue::Lighter,
+        Usd::from_dollars(100),
+        Bps::ZERO,
+        t0 + 2_000,
+    );
+    pos_a.strategy_instance_id = "strat-a".into();
+    pos_a.long_account = Some(acct_a.clone());
+    pos_a.short_account = Some(acct_hedge.clone());
+    pos_a.long_qty = Qty::from_int(1).unwrap();
+    pos_a.long_notional = Usd::from_dollars(100);
+    pos_a.state = PairState::Hedging;
+    {
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&pos_a);
+        engine.oms.storage_mut().commit_batch(&batch).unwrap();
+    }
+    drop(engine);
+
+    let storage = Storage::open_file(&db_path).unwrap();
+    let mut cfg = EngineConfig::production_aligned();
+    cfg.execution_env = ExecutionEnvironment::OfflineSim;
+    let mut engine = TradingEngine::recover(
+        cfg,
+        storage,
+        Box::new(NoopStrategy::new("strat-r03-iso")),
+        t0 + 2_000,
+    )
+    .unwrap();
+    engine
+        .register_gateway_for_account(acct_a.clone(), gw_a.clone())
+        .unwrap();
+    engine
+        .register_gateway_for_account(acct_b.clone(), gw_b.clone())
+        .unwrap();
+    engine
+        .register_gateway_for_account(acct_hedge.clone(), gw_lt.clone())
+        .unwrap();
+
+    // Refresh ETH books at t0 + 2_000, deliberately leaving SOL unpriced!
+    engine
+        .on_event(CoreEvent::Book(mk_book(Venue::Bulk, "ETH", 2000.0, 2001.0, t0 + 2_000, 2)))
+        .unwrap();
+    engine
+        .on_event(CoreEvent::Book(mk_book(Venue::Lighter, "ETH", 2000.0, 2001.0, t0 + 2_000, 2)))
+        .unwrap();
+    gw_a.set_time(t0 + 2_000);
+    gw_b.set_time(t0 + 2_000);
+    gw_lt.set_time(t0 + 2_000);
+    engine.reconcile_snapshots(t0 + 2_000).unwrap();
+
+    let rep_a3 = engine.account_reconcile_report(&acct_a).unwrap().clone();
+    let rep_b3 = engine.account_reconcile_report(&acct_b).unwrap().clone();
+    assert!(!rep_a3.is_clean);
+    assert!(matches!(
+        rep_a3.balance_status,
+        BalanceReconcileStatus::Incomplete { .. }
+    ));
+    assert!(
+        rep_a3
+            .discrepancies
+            .contains(&AccountDiscrepancy::MissingValuationForBalance {
+                currency: "USD".into()
+            }),
+        "expected MissingValuationForBalance on Account A: {:?}",
+        rep_a3.discrepancies
+    );
+    assert!(rep_b3.is_clean, "Account B must remain clean: {rep_b3:?}");
+    assert!(matches!(
+        engine.risk.check_intent_for_accounts(&open_eth, Some(&acct_a), Some(&acct_hedge), &engine.oms, &engine.market, t0 + 2_000),
+        RiskDecision::Veto(ref r) if r.contains("account_reconcile_restricted")
+    ));
+    assert_eq!(
+        engine.risk.check_intent_for_accounts(&open_eth, Some(&acct_b), Some(&acct_hedge), &engine.oms, &engine.market, t0 + 2_000),
+        RiskDecision::Allow,
+        "Account B must NOT be blocked when Account A has missing valuation"
+    );
+}
+
+/// R03 Acceptance:
+/// Explicit balance basis (`WalletBalanceRealizedOnly` vs `EquityWithUnrealized`) and scope
+/// (`TotalEquityOnly` vs `PerCurrencyBalances`) comparison semantics.
+#[test]
+fn r03_wallet_balance_vs_equity_basis_and_scope_annotations() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("r03_basis_and_scope.db");
+    let t0 = 1_700_000_000_000i64;
+    let acct_wallet = AccountKey::new("offline_sim", Venue::Bulk, "acct-wallet").unwrap();
+    let acct_equity = AccountKey::new("offline_sim", Venue::Lighter, "acct-equity").unwrap();
+
+    // Wallet-only gateway: wallet balance stays $10,000 even when open SOL moves from $100 -> $150 (+$50 unrealized)
+    let gw_wallet = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw_wallet.set_account_id(Some("acct-wallet"));
+    gw_wallet.set_balance_basis(BalanceBasis::WalletBalanceRealizedOnly);
+    gw_wallet.set_balance_scope(BalanceReconcileScope::PerCurrencyBalances);
+    gw_wallet.set_time(t0);
+    gw_wallet.set_margin(Usd::from_dollars(10_000), Usd::from_dollars(9_000));
+    gw_wallet.set_currency_balance("USD", Usd::from_dollars(10_000));
+    gw_wallet.set_position("SOL", SignedQty::from_raw(Qty::from_int(1).unwrap().raw()));
+
+    // Equity gateway (TotalEquityOnly): equity reflects -$50 unrealized on 1 short SOL ($100 -> $150), so actual = $9,950
+    let gw_equity = Arc::new(SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO));
+    gw_equity.set_account_id(Some("acct-equity"));
+    gw_equity.set_balance_basis(BalanceBasis::EquityWithUnrealized);
+    gw_equity.set_balance_scope(BalanceReconcileScope::TotalEquityOnly);
+    gw_equity.set_time(t0);
+    gw_equity.set_margin(Usd::from_dollars(9_950), Usd::from_dollars(8_950));
+    gw_equity.set_position("SOL", -SignedQty::from_raw(Qty::from_int(1).unwrap().raw()));
+
+    let storage = Storage::open_file(&db_path).unwrap();
+    let mut cfg = EngineConfig::production_aligned();
+    cfg.execution_env = ExecutionEnvironment::OfflineSim;
+    let mut engine =
+        TradingEngine::recover(cfg, storage, Box::new(NoopStrategy::new("strat-r03-basis")), t0)
+            .unwrap();
+    engine
+        .register_gateway_for_account(acct_wallet.clone(), gw_wallet.clone())
+        .unwrap();
+    engine
+        .register_gateway_for_account(acct_equity.clone(), gw_equity.clone())
+        .unwrap();
+
+    // Seed baselines at $10,000 before opening 1 SOL long on Bulk @ $100 / 1 SOL short on Lighter @ $100
+    engine
+        .set_account_balance_baseline(AccountBalanceBaseline {
+            account: acct_wallet.clone(),
+            currency: "USD".into(),
+            baseline_balance: Usd::from_dollars(10_000),
+            basis: BalanceBasis::WalletBalanceRealizedOnly,
+            scope: BalanceReconcileScope::PerCurrencyBalances,
+            baseline_ts_ms: t0 - 5_000,
+            cutoff_ts_ms: t0 - 5_000,
+            baseline_unrealized_pnl: Usd::ZERO,
+            source: "test".into(),
+        })
+        .unwrap();
+    engine
+        .set_account_balance_baseline(AccountBalanceBaseline {
+            account: acct_equity.clone(),
+            currency: "USD".into(),
+            baseline_balance: Usd::from_dollars(10_000),
+            basis: BalanceBasis::EquityWithUnrealized,
+            scope: BalanceReconcileScope::TotalEquityOnly,
+            baseline_ts_ms: t0 - 5_000,
+            cutoff_ts_ms: t0 - 5_000,
+            baseline_unrealized_pnl: Usd::ZERO,
+            source: "test".into(),
+        })
+        .unwrap();
+
+    let mut pos = PairPosition::new(
+        "pair-basis".into(),
+        "SOL".into(),
+        AssetCategory::Crypto,
+        Venue::Bulk,
+        Venue::Lighter,
+        Usd::from_dollars(100),
+        Bps::ZERO,
+        t0 - 1_000,
+    );
+    pos.strategy_instance_id = "strat-r03-basis".into();
+    pos.long_account = Some(acct_wallet.clone());
+    pos.short_account = Some(acct_equity.clone());
+    pos.long_qty = Qty::from_int(1).unwrap();
+    pos.long_notional = Usd::from_dollars(100);
+    pos.short_qty = Qty::from_int(1).unwrap();
+    pos.short_notional = Usd::from_dollars(100);
+    pos.state = PairState::PairedActive;
+    {
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&pos);
+        engine.oms.storage_mut().commit_batch(&batch).unwrap();
+    }
+    drop(engine);
+
+    let storage = Storage::open_file(&db_path).unwrap();
+    let mut cfg = EngineConfig::production_aligned();
+    cfg.execution_env = ExecutionEnvironment::OfflineSim;
+    let mut engine =
+        TradingEngine::recover(cfg, storage, Box::new(NoopStrategy::new("strat-r03-basis")), t0)
+            .unwrap();
+    engine
+        .register_gateway_for_account(acct_wallet.clone(), gw_wallet.clone())
+        .unwrap();
+    engine
+        .register_gateway_for_account(acct_equity.clone(), gw_equity.clone())
+        .unwrap();
+
+    // Ingest opening fills at $100 with $0 fee
+    engine
+        .ledger
+        .ingest_fill_with_attribution(
+            engine.oms.storage_mut(),
+            FillRecord {
+                environment: acct_wallet.environment.clone(),
+                venue: Venue::Bulk,
+                account_id: acct_wallet.account_id.clone(),
+                fill_id: "f-w-1".into(),
+                client_order_id: None,
+                exchange_order_id: None,
+                pair_id: Some("pair-basis".into()),
+                symbol: "SOL".into(),
+                side: Side::Buy,
+                qty: Qty::from_int(1).unwrap(),
+                price: Price::from_int(100).unwrap(),
+                fee_status: FeeStatus::ConfirmedZero,
+                settle_ts_ms: t0 - 1_000,
+                backfill_ts_ms: t0 - 1_000,
+            },
+            FillAttribution {
+                strategy_instance_id: "strat-r03-basis".into(),
+                pair_id: "pair-basis".into(),
+                leg_id: "pair-basis:bulk".into(),
+                currency: "USD".into(),
+            },
+        )
+        .unwrap();
+    engine
+        .ledger
+        .ingest_fill_with_attribution(
+            engine.oms.storage_mut(),
+            FillRecord {
+                environment: acct_equity.environment.clone(),
+                venue: Venue::Lighter,
+                account_id: acct_equity.account_id.clone(),
+                fill_id: "f-e-1".into(),
+                client_order_id: None,
+                exchange_order_id: None,
+                pair_id: Some("pair-basis".into()),
+                symbol: "SOL".into(),
+                side: Side::Sell,
+                qty: Qty::from_int(1).unwrap(),
+                price: Price::from_int(100).unwrap(),
+                fee_status: FeeStatus::ConfirmedZero,
+                settle_ts_ms: t0 - 1_000,
+                backfill_ts_ms: t0 - 1_000,
+            },
+            FillAttribution {
+                strategy_instance_id: "strat-r03-basis".into(),
+                pair_id: "pair-basis".into(),
+                leg_id: "pair-basis:lighter".into(),
+                currency: "USD".into(),
+            },
+        )
+        .unwrap();
+
+    // Mark SOL at $150 (long +$50 unrealized, short -$50 unrealized)
+    engine
+        .on_event(CoreEvent::Book(mk_book(Venue::Bulk, "SOL", 150.0, 150.0, t0, 1)))
+        .unwrap();
+    engine
+        .on_event(CoreEvent::Book(mk_book(Venue::Lighter, "SOL", 150.0, 150.0, t0, 1)))
+        .unwrap();
+
+    engine.reconcile_snapshots(t0).unwrap();
+
+    let rep_w = engine.account_reconcile_report(&acct_wallet).unwrap();
+    assert!(rep_w.is_clean, "wallet basis should ignore +$50 unrealized: {rep_w:?}");
+    assert_eq!(rep_w.balance_status, BalanceReconcileStatus::Verified);
+    assert_eq!(rep_w.balance_basis, BalanceBasis::WalletBalanceRealizedOnly);
+    assert_eq!(rep_w.balance_scope, BalanceReconcileScope::PerCurrencyBalances);
+
+    let rep_e = engine.account_reconcile_report(&acct_equity).unwrap();
+    assert!(rep_e.is_clean, "equity basis should include -$50 unrealized ($9,950): {rep_e:?}");
+    assert_eq!(rep_e.balance_status, BalanceReconcileStatus::Verified);
+    assert_eq!(rep_e.balance_basis, BalanceBasis::EquityWithUnrealized);
+    assert_eq!(rep_e.balance_scope, BalanceReconcileScope::TotalEquityOnly);
 }

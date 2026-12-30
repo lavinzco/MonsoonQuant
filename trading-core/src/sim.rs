@@ -6,11 +6,11 @@
 
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
-    normalize_currency, AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, FeeStatus,
-    FillPage, FillRecord, FundingSettlement, FundingSettlementPage, FundingVoucher, GatewayError,
-    OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderStatus, OrderType, PlaceOrderReceipt,
-    PlaceOrderRequest, Side, SnapshotOpenOrder, Venue, VenueGateway, DEFAULT_ACCOUNT_ENV,
-    DEFAULT_ACCOUNT_ID,
+    normalize_currency, AccountSnapshot, BalanceBasis, BalanceReconcileScope, CancelOrderReceipt,
+    CancelOrderRequest, FeeStatus, FillPage, FillRecord, FundingSettlement, FundingSettlementPage,
+    FundingVoucher, GatewayError, OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderStatus,
+    OrderType, PlaceOrderReceipt, PlaceOrderRequest, Side, SnapshotOpenOrder, Venue, VenueGateway,
+    DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
 };
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
@@ -174,6 +174,9 @@ struct SimState {
     funding_settlements: Vec<FundingSettlement>,
     funding_vouchers: FxHashMap<String, FundingVoucher>,
     currency_balances: FxHashMap<String, Usd>,
+    balance_basis: BalanceBasis,
+    balance_scope: BalanceReconcileScope,
+    balance_query_faults: VecDeque<GatewayError>,
     equity_usd: Usd,
     available_margin_usd: Usd,
     placed_requests: Vec<PlaceOrderRequest>,
@@ -334,6 +337,9 @@ impl SimExchange {
                 funding_settlements: Vec::new(),
                 funding_vouchers: FxHashMap::default(),
                 currency_balances: FxHashMap::default(),
+                balance_basis: BalanceBasis::EquityWithUnrealized,
+                balance_scope: BalanceReconcileScope::TotalEquityOnly,
+                balance_query_faults: VecDeque::new(),
                 equity_usd: Usd::from_dollars(10_000),
                 available_margin_usd: Usd::from_dollars(8_000),
                 placed_requests: Vec::new(),
@@ -375,11 +381,27 @@ impl SimExchange {
     }
 
     pub fn set_currency_balance(&self, currency: &str, amount: Usd) {
-        self.inner
-            .lock()
-            .unwrap()
-            .currency_balances
+        let mut st = self.inner.lock().unwrap();
+        st.currency_balances
             .insert(normalize_currency(currency), amount);
+        st.balance_scope = BalanceReconcileScope::PerCurrencyBalances;
+    }
+
+    pub fn remove_currency_balance(&self, currency: &str) {
+        let mut st = self.inner.lock().unwrap();
+        st.currency_balances.remove(&normalize_currency(currency));
+    }
+
+    pub fn set_balance_basis(&self, basis: BalanceBasis) {
+        self.inner.lock().unwrap().balance_basis = basis;
+    }
+
+    pub fn set_balance_scope(&self, scope: BalanceReconcileScope) {
+        self.inner.lock().unwrap().balance_scope = scope;
+    }
+
+    pub fn push_balance_query_fault(&self, err: GatewayError) {
+        self.inner.lock().unwrap().balance_query_faults.push_back(err);
     }
     pub fn set_auto_fill_maker(&self, auto: bool) {
         self.inner.lock().unwrap().auto_fill_maker = auto;
@@ -967,7 +989,10 @@ impl VenueGateway for SimExchange {
     }
 
     fn query_account_balances(&self) -> Result<Vec<(String, Usd)>, GatewayError> {
-        let st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap();
+        if let Some(err) = st.balance_query_faults.pop_front() {
+            return Err(err);
+        }
         let mut out: Vec<(String, Usd)> = st
             .currency_balances
             .iter()
@@ -975,6 +1000,14 @@ impl VenueGateway for SimExchange {
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
+    }
+
+    fn balance_basis(&self) -> BalanceBasis {
+        self.inner.lock().unwrap().balance_basis
+    }
+
+    fn balance_reconcile_scope(&self) -> BalanceReconcileScope {
+        self.inner.lock().unwrap().balance_scope
     }
 }
 

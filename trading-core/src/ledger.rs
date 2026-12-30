@@ -2963,6 +2963,130 @@ impl Ledger {
         by_cur.into_values().collect()
     }
 
+    /// Compute the net realized/cashflow ledger delta for `(acct, currency)` strictly AFTER
+    /// `cutoff_ts_ms` (`ts_ms > cutoff_ts_ms`).
+    ///
+    /// Replays FIFO cost basis across all historical fills on `(acct, currency, symbol)` so
+    /// post-cutoff closing fills realize exact PnL against pre-cutoff opening lots, while never
+    /// double-counting fills, fees, funding, or cashflows already baked into the balance baseline
+    /// at `cutoff_ts_ms`.
+    pub fn account_currency_delta_since(
+        &self,
+        acct: &AccountKey,
+        currency: &str,
+        cutoff_ts_ms: i64,
+    ) -> Usd {
+        let target_cur = normalize_currency(currency);
+        let get_cur = |c: &str| normalize_currency(c);
+
+        let mut realized_post = Usd::ZERO;
+        let mut fees_post = Usd::ZERO;
+
+        if let Some(acct_fills) = self.fills.get(acct) {
+            let mut by_sym: BTreeMap<String, Vec<&FillRecord>> = BTreeMap::new();
+            for rec in acct_fills.values() {
+                let cur = self
+                    .fill_attributions
+                    .get(&(acct.clone(), rec.fill_id.clone()))
+                    .map(|a| get_cur(&a.currency))
+                    .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+                if cur == target_cur {
+                    by_sym.entry(rec.symbol.clone()).or_default().push(rec);
+                }
+            }
+            for (_sym, mut recs) in by_sym {
+                recs.sort_by(|a, b| {
+                    (a.settle_ts_ms, a.fill_id.as_str()).cmp(&(b.settle_ts_ms, b.fill_id.as_str()))
+                });
+                let mut q: VecDeque<FifoLot> = VecDeque::new();
+                for rec in recs {
+                    let is_post = rec.settle_ts_ms > cutoff_ts_ms;
+                    let mut rem = rec.qty;
+                    while rem.is_positive() {
+                        let Some(front) = q.front_mut() else {
+                            break;
+                        };
+                        if front.side == rec.side {
+                            break;
+                        }
+                        let m = rem.min(front.qty);
+                        if is_post {
+                            realized_post += match front.side {
+                                Side::Buy => rec.price.mul_qty(m) - front.price.mul_qty(m),
+                                Side::Sell => front.price.mul_qty(m) - rec.price.mul_qty(m),
+                            };
+                        }
+                        front.qty = front.qty.saturating_sub(m);
+                        rem = rem.saturating_sub(m);
+                        if front.qty.is_zero() {
+                            q.pop_front();
+                        }
+                    }
+                    if rem.is_positive() {
+                        q.push_back(FifoLot {
+                            side: rec.side,
+                            qty: rem,
+                            price: rec.price,
+                        });
+                    }
+                    if is_post {
+                        fees_post += rec.fee_status.fee_usd_or_zero();
+                    }
+                }
+            }
+        }
+
+        let mut settled_funding_post = Usd::ZERO;
+        if let Some(acct_fs) = self.funding_settlements.get(acct) {
+            for fs in acct_fs.values() {
+                if fs.settle_ts_ms <= cutoff_ts_ms {
+                    continue;
+                }
+                let cur = self
+                    .funding_allocations
+                    .get(acct)
+                    .and_then(|m| m.get(&fs.settlement_id))
+                    .map(|a| get_cur(&a.currency))
+                    .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+                if cur == target_cur {
+                    settled_funding_post += fs.amount_usd;
+                }
+            }
+        }
+
+        let mut rebates_post = Usd::ZERO;
+        let mut transfers_post = Usd::ZERO;
+        let mut adjustments_post = Usd::ZERO;
+        if let Some(cfs) = self.account_cashflows.get(acct) {
+            for cf in cfs.values() {
+                if cf.ts_ms <= cutoff_ts_ms {
+                    continue;
+                }
+                if get_cur(&cf.currency) != target_cur {
+                    continue;
+                }
+                match cf.kind {
+                    AccountCashflowKind::Rebate => rebates_post += cf.amount,
+                    AccountCashflowKind::Transfer => transfers_post += cf.amount,
+                    AccountCashflowKind::Adjustment => adjustments_post += cf.amount,
+                    AccountCashflowKind::FundingSettlement => settled_funding_post += cf.amount,
+                    AccountCashflowKind::Fee => fees_post -= cf.amount,
+                    AccountCashflowKind::TradeFill => realized_post += cf.amount,
+                }
+            }
+        }
+
+        Usd::from_raw(
+            realized_post
+                .raw()
+                .saturating_sub(fees_post.raw())
+                .saturating_add(settled_funding_post.raw())
+                .saturating_add(rebates_post.raw())
+                .saturating_add(transfers_post.raw())
+                .saturating_add(adjustments_post.raw()),
+        )
+    }
+
     /// Compute separate predicted next-settlement funding estimates for an account's open positions.
     /// These estimates are strictly display-only and NEVER modify settled general-ledger totals.
     pub fn predict_funding_for_account(

@@ -2389,6 +2389,61 @@ impl FundingAllocationRecord {
     }
 }
 
+/// Whether a venue gateway reports total equity (including unrealized PnL) or realized wallet balance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BalanceBasis {
+    /// Total account equity (wallet balance + unrealized PnL).
+    #[default]
+    EquityWithUnrealized,
+    /// Realized wallet/collateral balance excluding unrealized PnL.
+    WalletBalanceRealizedOnly,
+}
+
+/// Scope of balance figures returned by a venue gateway.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BalanceReconcileScope {
+    /// Gateway only provides aggregate account equity (`AccountSnapshot::equity_usd`).
+    #[default]
+    TotalEquityOnly,
+    /// Gateway provides per-currency balance breakdown via `query_account_balances`.
+    PerCurrencyBalances,
+}
+
+/// Explicit outcome of per-account balance reconciliation (distinguishing verified vs incomplete vs mismatch).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BalanceReconcileStatus {
+    #[default]
+    NotConfigured,
+    Verified,
+    Incomplete {
+        reason: String,
+    },
+    Mismatch,
+}
+
+/// Persisted trusted opening balance baseline per `(AccountKey, currency)` with exact cutoff time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountBalanceBaseline {
+    pub account: AccountKey,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    pub baseline_balance: Usd,
+    #[serde(default)]
+    pub basis: BalanceBasis,
+    #[serde(default)]
+    pub scope: BalanceReconcileScope,
+    pub baseline_ts_ms: i64,
+    /// Only ledger events strictly after `cutoff_ts_ms` are added onto `baseline_balance`.
+    pub cutoff_ts_ms: i64,
+    /// Unrealized PnL already reflected in `baseline_balance` at `baseline_ts_ms` (for `EquityWithUnrealized`).
+    #[serde(default)]
+    pub baseline_unrealized_pnl: Usd,
+    pub source: String,
+}
+
 /// Account-scoped reconciliation discrepancy across positions, balances, open orders, and cashflows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2406,6 +2461,16 @@ pub enum AccountDiscrepancy {
         actual_balance: Usd,
         #[serde(with = "usd_tagged_serde")]
         diff: Usd,
+    },
+    BalanceQueryFailed {
+        reason: String,
+    },
+    MissingBalanceBaseline,
+    MissingCurrencyBalance {
+        currency: String,
+    },
+    MissingValuationForBalance {
+        currency: String,
     },
     UntrackedOpenOrder {
         exchange_order_id: String,
@@ -2428,6 +2493,12 @@ pub struct AccountReconcileReport {
     pub is_clean: bool,
     pub new_risk_restricted: bool,
     pub cancel_and_reduce_allowed: bool,
+    #[serde(default)]
+    pub balance_status: BalanceReconcileStatus,
+    #[serde(default)]
+    pub balance_basis: BalanceBasis,
+    #[serde(default)]
+    pub balance_scope: BalanceReconcileScope,
     pub discrepancies: Vec<AccountDiscrepancy>,
 }
 
@@ -2816,6 +2887,16 @@ pub trait VenueGateway: Send + Sync {
     /// Returns empty when the gateway only reports aggregate `AccountSnapshot::equity_usd`.
     fn query_account_balances(&self) -> Result<Vec<(String, Usd)>, GatewayError> {
         Ok(Vec::new())
+    }
+
+    /// Whether this gateway's balance/equity figures include unrealized PnL or represent wallet balance only.
+    fn balance_basis(&self) -> BalanceBasis {
+        BalanceBasis::EquityWithUnrealized
+    }
+
+    /// Whether this gateway supports per-currency balances or aggregate total equity only.
+    fn balance_reconcile_scope(&self) -> BalanceReconcileScope {
+        BalanceReconcileScope::TotalEquityOnly
     }
 }
 

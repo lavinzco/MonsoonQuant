@@ -5,11 +5,11 @@
 //! `BEGIN IMMEDIATE ... COMMIT` transaction to guarantee deterministic crash recovery.
 
 use crate::model::{
-    default_account_env, default_account_id, is_canonical_id, AccountCashflowEvent, AccountKey,
-    AccountLedgerEntry, AccountReconcileReport, CoreError, FillAttribution, FillRecord,
-    FundingAllocationRecord, FundingAllocationRevision, FundingSettlement,
-    PendingFundingReallocation, StrategyIntent, StrategySubLedgerEntry, TrackedOrder, Venue,
-    DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
+    default_account_env, default_account_id, is_canonical_id, AccountBalanceBaseline,
+    AccountCashflowEvent, AccountKey, AccountLedgerEntry, AccountReconcileReport, CoreError,
+    FillAttribution, FillRecord, FundingAllocationRecord, FundingAllocationRevision,
+    FundingSettlement, PendingFundingReallocation, StrategyIntent, StrategySubLedgerEntry,
+    TrackedOrder, Venue, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
 };
 use crate::oms::PairPosition;
 use crate::path_guard::{IsolatedSqliteSnapshot, OutputPathGuard};
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Current SQLite schema version (`PRAGMA user_version`).
-pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+pub const CURRENT_SCHEMA_VERSION: i32 = 4;
 
 /// Programmable fault hook for testing DB commit failures and crash boundaries.
 #[derive(Debug, Default)]
@@ -322,6 +322,7 @@ pub struct AtomicWriteBatch<'a> {
     pub resolve_unattributed_keys: Vec<(&'a str, AccountKey, &'a str, &'a str, i64)>,
     pub upsert_pending_funding_reallocations: Vec<&'a PendingFundingReallocation>,
     pub delete_pending_funding_reallocations: Vec<(AccountKey, &'a str)>,
+    pub account_balance_baselines: Vec<&'a AccountBalanceBaseline>,
     pub account_reconcile_reports: Vec<&'a AccountReconcileReport>,
     pub history_state: Option<(AccountKey, bool)>,
     pub scan_step: Option<(AccountKey, Option<&'a str>)>,
@@ -349,6 +350,7 @@ pub struct RecoveredStorageState {
     pub account_cashflows: Vec<AccountCashflowEvent>,
     pub account_ledger_entries: Vec<AccountLedgerEntry>,
     pub strategy_subledger_entries: Vec<StrategySubLedgerEntry>,
+    pub account_balance_baselines: Vec<AccountBalanceBaseline>,
     pub account_reconcile_reports: Vec<AccountReconcileReport>,
     pub watermarks: Vec<VenueWatermark>,
     pub funding_watermarks: Vec<VenueWatermark>,
@@ -686,6 +688,19 @@ CREATE TABLE IF NOT EXISTS pending_funding_reallocations (
 );
 ";
 
+const V4_R03_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS account_balance_baselines (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    baseline_ts_ms INTEGER NOT NULL,
+    cutoff_ts_ms INTEGER NOT NULL,
+    json TEXT NOT NULL,
+    PRIMARY KEY (environment, venue, account_id, currency)
+);
+";
+
 fn migrate_trading_core_v1_to_v2(conn: &mut Connection, now_ms: i64) -> Result<(), CoreError> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -727,6 +742,28 @@ fn migrate_trading_core_v2_to_v3(conn: &mut Connection, now_ms: i64) -> Result<(
         .map_err(|e| CoreError::Storage(format!("v2->v3 set user_version: {e}")))?;
     tx.commit()
         .map_err(|e| CoreError::Storage(format!("commit v2->v3 migration: {e}")))?;
+    Ok(())
+}
+
+fn migrate_trading_core_v3_to_v4(conn: &mut Connection, now_ms: i64) -> Result<(), CoreError> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| CoreError::Storage(format!("begin v3->v4 migration tx: {e}")))?;
+    tx.execute_batch(V4_R03_SCHEMA_SQL)
+        .map_err(|e| CoreError::Storage(format!("v3->v4 create balance baseline table: {e}")))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (4, ?1, ?2, ?3)",
+        params![
+            "account_balance_baselines_v4",
+            now_ms,
+            "added account_balance_baselines table for persistent balance reconciliation"
+        ],
+    )
+    .map_err(|e| CoreError::Storage(format!("v3->v4 record schema_migration: {e}")))?;
+    tx.pragma_update(None, "user_version", 4)
+        .map_err(|e| CoreError::Storage(format!("v3->v4 set user_version: {e}")))?;
+    tx.commit()
+        .map_err(|e| CoreError::Storage(format!("commit v3->v4 migration: {e}")))?;
     Ok(())
 }
 
@@ -1373,13 +1410,15 @@ fn migrate_trading_core_v0_to_v1(
         }
     }
 
-    // Ensure any missing v1 + v2 + v3 tables are created.
+    // Ensure any missing v1 + v2 + v3 + v4 tables are created.
     tx.execute_batch(V1_SCHEMA_SQL)
         .map_err(|e| CoreError::Storage(format!("v0->v1 ensure v1 schema: {e}")))?;
     tx.execute_batch(V2_LEDGER_SCHEMA_SQL)
         .map_err(|e| CoreError::Storage(format!("v0->v2 ensure v2 schema: {e}")))?;
     tx.execute_batch(V3_R02_SCHEMA_SQL)
         .map_err(|e| CoreError::Storage(format!("v0->v3 ensure v3 schema: {e}")))?;
+    tx.execute_batch(V4_R03_SCHEMA_SQL)
+        .map_err(|e| CoreError::Storage(format!("v0->v4 ensure v4 schema: {e}")))?;
 
     let details = format!(
         "migrated v0->v1 positions={preserved_positions} orders={preserved_orders} fills={preserved_fills} funding={preserved_funding} watermarks={preserved_watermarks} unattributed={unattributed_count}"
@@ -1403,20 +1442,29 @@ fn migrate_trading_core_v0_to_v1(
     )
     .map_err(|e| CoreError::Storage(format!("v0->v2 record schema_migration: {e}")))?;
     tx.execute(
-        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (3, ?1, ?2, ?3)",
         params![
-            CURRENT_SCHEMA_VERSION,
             "funding_reallocation_revisions_v3",
             opts.now_ms,
             "chained v0->v3 funding reallocation revisions and pending tasks"
         ],
     )
     .map_err(|e| CoreError::Storage(format!("v0->v3 record schema_migration: {e}")))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            CURRENT_SCHEMA_VERSION,
+            "account_balance_baselines_v4",
+            opts.now_ms,
+            "chained v0->v4 persistent account balance baselines"
+        ],
+    )
+    .map_err(|e| CoreError::Storage(format!("v0->v4 record schema_migration: {e}")))?;
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
-        .map_err(|e| CoreError::Storage(format!("v0->v3 set user_version: {e}")))?;
+        .map_err(|e| CoreError::Storage(format!("v0->v4 set user_version: {e}")))?;
 
     tx.commit()
-        .map_err(|e| CoreError::Storage(format!("commit v0->v3 migration: {e}")))?;
+        .map_err(|e| CoreError::Storage(format!("commit v0->v4 migration: {e}")))?;
 
     Ok(MigrationReport {
         from_version: 0,
@@ -1489,12 +1537,17 @@ impl Storage {
                 "unsupported future schema version {user_ver} > {CURRENT_SCHEMA_VERSION}"
             )));
         }
-        if user_ver == 1 || user_ver == 2 {
+        if (1..CURRENT_SCHEMA_VERSION).contains(&user_ver) {
             let from_ver = user_ver;
             if user_ver == 1 {
                 migrate_trading_core_v1_to_v2(&mut conn, opts.now_ms)?;
             }
-            migrate_trading_core_v2_to_v3(&mut conn, opts.now_ms)?;
+            if user_ver <= 2 {
+                migrate_trading_core_v2_to_v3(&mut conn, opts.now_ms)?;
+            }
+            if user_ver <= 3 {
+                migrate_trading_core_v3_to_v4(&mut conn, opts.now_ms)?;
+            }
             let count = |tbl: &str| -> Result<usize, CoreError> {
                 if !table_exists(&conn, tbl)? {
                     return Ok(0);
@@ -1531,7 +1584,7 @@ impl Storage {
             return Ok(MigrationReport {
                 from_version: user_ver,
                 to_version: CURRENT_SCHEMA_VERSION,
-                source_kind: "trading_core_v3".to_string(),
+                source_kind: format!("trading_core_v{CURRENT_SCHEMA_VERSION}"),
                 preserved_positions: count("positions")?,
                 preserved_orders: count("orders")?,
                 preserved_fills: count("fills")?,
@@ -1562,6 +1615,8 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("create v2 tables on legacy copy: {e}")))?;
         tx.execute_batch(V3_R02_SCHEMA_SQL)
             .map_err(|e| CoreError::Storage(format!("create v3 tables on legacy copy: {e}")))?;
+        tx.execute_batch(V4_R03_SCHEMA_SQL)
+            .map_err(|e| CoreError::Storage(format!("create v4 tables on legacy copy: {e}")))?;
 
         let mut unattributed_count = 0usize;
         let mut preserved_fills = 0usize;
@@ -1710,11 +1765,16 @@ impl Storage {
 
         if user_ver == 0 && table_exists(&conn, "fills")? && !table_has_column(&conn, "fills", "account_id")? {
             let _ = migrate_trading_core_v0_to_v1(&mut conn, &MigrationOptions::default())?;
-        } else if user_ver == 1 {
-            migrate_trading_core_v1_to_v2(&mut conn, 0)?;
-            migrate_trading_core_v2_to_v3(&mut conn, 0)?;
-        } else if user_ver == 2 {
-            migrate_trading_core_v2_to_v3(&mut conn, 0)?;
+        } else if (1..CURRENT_SCHEMA_VERSION).contains(&user_ver) {
+            if user_ver == 1 {
+                migrate_trading_core_v1_to_v2(&mut conn, 0)?;
+            }
+            if user_ver <= 2 {
+                migrate_trading_core_v2_to_v3(&mut conn, 0)?;
+            }
+            if user_ver <= 3 {
+                migrate_trading_core_v3_to_v4(&mut conn, 0)?;
+            }
         } else {
             conn.execute_batch(V1_SCHEMA_SQL)
                 .map_err(|e| CoreError::Storage(format!("init v1 schema: {e}")))?;
@@ -1722,6 +1782,8 @@ impl Storage {
                 .map_err(|e| CoreError::Storage(format!("init v2 schema: {e}")))?;
             conn.execute_batch(V3_R02_SCHEMA_SQL)
                 .map_err(|e| CoreError::Storage(format!("init v3 schema: {e}")))?;
+            conn.execute_batch(V4_R03_SCHEMA_SQL)
+                .map_err(|e| CoreError::Storage(format!("init v4 schema: {e}")))?;
             if user_ver < CURRENT_SCHEMA_VERSION {
                 conn.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (1, 'account_strategy_ownership_v1', 0, 'fresh_init')",
@@ -1734,10 +1796,15 @@ impl Storage {
                 )
                 .map_err(|e| CoreError::Storage(format!("record fresh v2 schema_migration: {e}")))?;
                 conn.execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, 0, 'fresh_init')",
-                    params![CURRENT_SCHEMA_VERSION, "funding_reallocation_revisions_v3"],
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (3, 'funding_reallocation_revisions_v3', 0, 'fresh_init')",
+                    [],
                 )
                 .map_err(|e| CoreError::Storage(format!("record fresh v3 schema_migration: {e}")))?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, 0, 'fresh_init')",
+                    params![CURRENT_SCHEMA_VERSION, "account_balance_baselines_v4"],
+                )
+                .map_err(|e| CoreError::Storage(format!("record fresh v4 schema_migration: {e}")))?;
                 conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                     .map_err(|e| CoreError::Storage(format!("set user_version: {e}")))?;
             }
@@ -2441,6 +2508,31 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("delete pending_funding_reallocation: {e}")))?;
         }
 
+        for bl in &batch.account_balance_baselines {
+            let cur = crate::model::normalize_currency(&bl.currency);
+            let json = serde_json::to_string(bl)
+                .map_err(|e| CoreError::Storage(format!("serialize account_balance_baseline: {e}")))?;
+            tx.execute(
+                "INSERT INTO account_balance_baselines
+                 (environment, venue, account_id, currency, baseline_ts_ms, cutoff_ts_ms, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(environment, venue, account_id, currency) DO UPDATE SET
+                   baseline_ts_ms = excluded.baseline_ts_ms,
+                   cutoff_ts_ms = excluded.cutoff_ts_ms,
+                   json = excluded.json",
+                params![
+                    bl.account.environment,
+                    bl.account.venue.as_str(),
+                    bl.account.account_id,
+                    cur,
+                    bl.baseline_ts_ms,
+                    bl.cutoff_ts_ms,
+                    json,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("upsert account_balance_baseline: {e}")))?;
+        }
+
         for rep in &batch.account_reconcile_reports {
             let json = serde_json::to_string(rep)
                 .map_err(|e| CoreError::Storage(format!("serialize account_reconcile_report: {e}")))?;
@@ -3017,6 +3109,27 @@ impl Storage {
             let mut stmt = self
                 .conn
                 .prepare(
+                    "SELECT json FROM account_balance_baselines
+                     ORDER BY environment ASC, venue ASC, account_id ASC, currency ASC",
+                )
+                .map_err(|e| CoreError::Storage(format!("prepare account_balance_baselines: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(format!("query account_balance_baselines: {e}")))?;
+            for r in rows {
+                let raw = r
+                    .map_err(|e| CoreError::Storage(format!("row account_balance_baseline: {e}")))?;
+                let bl: AccountBalanceBaseline = serde_json::from_str(&raw).map_err(|e| {
+                    CoreError::Storage(format!("parse account_balance_baseline: {e}"))
+                })?;
+                out.account_balance_baselines.push(bl);
+            }
+        }
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
                     "SELECT json FROM account_reconcile_reports
                      ORDER BY environment ASC, venue ASC, account_id ASC",
                 )
@@ -3444,6 +3557,28 @@ impl Storage {
             out.push(
                 r.map_err(|e| CoreError::Storage(format!("row pending_funding_reallocation: {e}")))?,
             );
+        }
+        Ok(out)
+    }
+
+    pub fn account_balance_baselines(&self) -> Result<Vec<AccountBalanceBaseline>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT json FROM account_balance_baselines
+                 ORDER BY environment ASC, venue ASC, account_id ASC, currency ASC",
+            )
+            .map_err(|e| CoreError::Storage(format!("prepare account_balance_baselines: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| CoreError::Storage(format!("query account_balance_baselines: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw =
+                r.map_err(|e| CoreError::Storage(format!("row account_balance_baseline: {e}")))?;
+            out.push(serde_json::from_str(&raw).map_err(|e| {
+                CoreError::Storage(format!("parse account_balance_baseline: {e}"))
+            })?);
         }
         Ok(out)
     }

@@ -18,7 +18,8 @@ use crate::ledger::{
 use crate::market::{MarketConfig, MarketState};
 use crate::model::{
     normalize_currency, validate_snapshot_observation, AccountAuthorizationPolicy,
-    AccountDiscrepancy, AccountKey, AccountReconcileReport, CoreError, CoreEvent, FeeStatus,
+    AccountBalanceBaseline, AccountDiscrepancy, AccountKey, AccountReconcileReport, BalanceBasis,
+    BalanceReconcileScope, BalanceReconcileStatus, CoreError, CoreEvent, FeeStatus,
     FillAttribution, FillRecord, FundingAllocationRecord, FundingAllocationRevision,
     FundingRepairReport, FundingSettlement, FundingVoucher, GatewayError, OrderReport, OrderRole,
     OrderStatus, OrderType, Side, SnapshotTiming, StrategyIntent, StrategyRequest,
@@ -27,7 +28,7 @@ use crate::model::{
 };
 use crate::oms::{ReconcileLockKey, SingleWriterOms};
 use crate::risk::{RiskAction, RiskConfig, RiskDecision, RiskManager};
-use crate::storage::Storage;
+use crate::storage::{AtomicWriteBatch, Storage};
 use crate::strategies::{
     check_execution_env_gate, ExecutionEnvironment, Strategy, StrategyContext,
 };
@@ -59,6 +60,10 @@ pub struct EngineConfig {
     pub snapshot_reconcile_interval_ms: i64,
     /// Minimum interval between account funding settlement polls (`0` = every tick).
     pub funding_backfill_interval_ms: i64,
+    /// When true (default in `production_aligned` / `try_from_arb5_toml_str`), missing balance
+    /// baselines fail closed as `MissingBalanceBaseline` / `BalanceReconcileStatus::Incomplete`
+    /// instead of silently skipping balance reconciliation.
+    pub enforce_balance_reconciliation: bool,
 }
 
 impl EngineConfig {
@@ -78,6 +83,7 @@ impl EngineConfig {
             fills_backfill_interval_ms: 2_000,
             snapshot_reconcile_interval_ms: 15_000,
             funding_backfill_interval_ms: 60_000,
+            enforce_balance_reconciliation: true,
         }
     }
 
@@ -531,8 +537,10 @@ pub struct TradingEngine {
     /// Per-venue clean account-snapshot reconciliation status since startup or last disconnect/reconnect.
     venue_reconciled: [bool; 6],
     account_reconciled: FxHashMap<AccountKey, bool>,
-    /// Optional explicit initial balances `(AccountKey, currency) -> Usd` for balance reconciliation.
-    account_initial_balances: FxHashMap<(AccountKey, String), Usd>,
+    /// Enforce fail-closed balance reconciliation (including `MissingBalanceBaseline` detection).
+    enforce_balance_reconciliation: bool,
+    /// Persisted trusted opening balance baselines `(AccountKey, currency) -> AccountBalanceBaseline`.
+    account_balance_baselines: FxHashMap<(AccountKey, String), AccountBalanceBaseline>,
     /// Tolerance for expected-vs-actual account balance reconciliation (default `$0.01`).
     balance_reconcile_tolerance: Usd,
     /// Latest persisted account reconciliation report per `AccountKey`.
@@ -613,6 +621,13 @@ impl TradingEngine {
         for rep in &loaded.account_reconcile_reports {
             account_reconcile_reports.insert(rep.account.clone(), rep.clone());
         }
+        let mut account_balance_baselines = FxHashMap::default();
+        for bl in &loaded.account_balance_baselines {
+            account_balance_baselines.insert(
+                (bl.account.clone(), normalize_currency(&bl.currency)),
+                bl.clone(),
+            );
+        }
         let ledger = Ledger::rebuild_from_storage(&loaded);
         let mut risk = RiskManager::new(cfg.risk.clone(), loaded.stop_loss);
         let mut oms = SingleWriterOms::recover(storage, now_ms)?;
@@ -667,7 +682,8 @@ impl TradingEngine {
             incomplete_account_history: FxHashMap::default(),
             venue_reconciled: [false; 6],
             account_reconciled: FxHashMap::default(),
-            account_initial_balances: FxHashMap::default(),
+            enforce_balance_reconciliation: cfg.enforce_balance_reconciliation,
+            account_balance_baselines,
             balance_reconcile_tolerance: Usd::from_cents(1),
             account_reconcile_reports,
             startup_reconcile_barrier,
@@ -1530,10 +1546,154 @@ impl TradingEngine {
         })
     }
 
-    /// Configure an expected opening balance for `(acct, currency)` to enable balance reconciliation.
+    /// Persist and configure an explicit trusted opening balance baseline for `(acct, currency)`.
+    pub fn set_account_balance_baseline(
+        &mut self,
+        mut baseline: AccountBalanceBaseline,
+    ) -> Result<(), CoreError> {
+        baseline.currency = normalize_currency(&baseline.currency);
+        let mut batch = AtomicWriteBatch::default();
+        batch.account_balance_baselines.push(&baseline);
+        self.oms.storage_mut().commit_batch(&batch)?;
+        self.account_balance_baselines.insert(
+            (baseline.account.clone(), baseline.currency.clone()),
+            baseline,
+        );
+        Ok(())
+    }
+
+    /// Configure and persist an expected opening balance for `(acct, currency)` to enable
+    /// balance reconciliation across restarts (`cutoff_ts_ms = 0` so all ledger events count).
     pub fn set_account_initial_balance(&mut self, acct: AccountKey, currency: &str, amount: Usd) {
-        self.account_initial_balances
-            .insert((acct, normalize_currency(currency)), amount);
+        let cur = normalize_currency(currency);
+        let (basis, scope) = self
+            .ems
+            .resolve_gateway_for_account(&acct)
+            .map(|gw| (gw.balance_basis(), gw.balance_reconcile_scope()))
+            .unwrap_or((
+                BalanceBasis::EquityWithUnrealized,
+                BalanceReconcileScope::TotalEquityOnly,
+            ));
+        let bl = AccountBalanceBaseline {
+            account: acct.clone(),
+            currency: cur.clone(),
+            baseline_balance: amount,
+            basis,
+            scope,
+            baseline_ts_ms: self.clock_ms,
+            cutoff_ts_ms: 0,
+            baseline_unrealized_pnl: Usd::ZERO,
+            source: "manual_initial_balance".to_string(),
+        };
+        let _ = self.set_account_balance_baseline(bl);
+    }
+
+    /// Capture and persist initial opening balance baselines for `acct` from its registered
+    /// gateway ONLY if no baseline has been persisted yet for `acct`.
+    /// Never overwrites an existing persisted baseline across restarts!
+    pub fn bootstrap_account_balance_baselines_from_gateway(
+        &mut self,
+        acct: &AccountKey,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        if self
+            .account_balance_baselines
+            .keys()
+            .any(|(a, _)| a == acct)
+        {
+            return Ok(false);
+        }
+        let Some(gw) = self.ems.resolve_gateway_for_account(acct).cloned() else {
+            return Err(CoreError::NotFound(format!(
+                "no gateway registered for account {acct}"
+            )));
+        };
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let req_ts = self.current_local_ms(self.clock_ms);
+        gw.advance_sim_clock(req_ts);
+        let snap = gw.query_account_snapshot()?;
+        let eq = snap.equity_usd.ok_or_else(|| {
+            CoreError::InvariantViolation(format!(
+                "cannot bootstrap balance baseline for {acct}: snapshot missing equity_usd"
+            ))
+        })?;
+        let basis = gw.balance_basis();
+        let scope = gw.balance_reconcile_scope();
+        let gw_balances = gw.query_account_balances()?;
+        let mut to_persist: Vec<(String, Usd)> = Vec::new();
+        match scope {
+            BalanceReconcileScope::PerCurrencyBalances => {
+                if gw_balances.is_empty() {
+                    return Err(CoreError::InvariantViolation(format!(
+                        "cannot bootstrap PerCurrencyBalances baseline for {acct}: gateway returned empty balance list"
+                    )));
+                }
+                for (cur, bal) in gw_balances {
+                    to_persist.push((normalize_currency(&cur), bal));
+                }
+            }
+            BalanceReconcileScope::TotalEquityOnly => {
+                if gw_balances.is_empty() {
+                    to_persist.push((DEFAULT_CURRENCY.to_string(), eq));
+                } else {
+                    for (cur, bal) in gw_balances {
+                        to_persist.push((normalize_currency(&cur), bal));
+                    }
+                }
+            }
+        }
+        let cutoff_ts_ms = snap.ts_ms.max(self.clock_ms);
+        let marks = self.collect_mark_prices_at(cutoff_ts_ms);
+        let sub_legs = self.ledger.strategy_leg_subledgers(
+            self.oms.positions(),
+            self.oms.orders(),
+            cutoff_ts_ms,
+            &marks,
+        );
+        let mut unreal_by_cur: FxHashMap<String, Usd> = FxHashMap::default();
+        if basis == BalanceBasis::EquityWithUnrealized {
+            for leg in &sub_legs {
+                if leg.account != *acct || leg.open_qty.is_zero() {
+                    continue;
+                }
+                if let Some(u) = leg.unrealized_pnl {
+                    *unreal_by_cur.entry(leg.currency.clone()).or_insert(Usd::ZERO) += u;
+                }
+            }
+        }
+        let baselines: Vec<AccountBalanceBaseline> = to_persist
+            .into_iter()
+            .map(|(cur, bal)| AccountBalanceBaseline {
+                account: acct.clone(),
+                currency: cur.clone(),
+                baseline_balance: bal,
+                basis,
+                scope,
+                baseline_ts_ms: snap.ts_ms.max(self.clock_ms),
+                cutoff_ts_ms,
+                baseline_unrealized_pnl: unreal_by_cur.get(&cur).copied().unwrap_or(Usd::ZERO),
+                source: "gateway_bootstrap".to_string(),
+            })
+            .collect();
+        let mut batch = AtomicWriteBatch::default();
+        for bl in &baselines {
+            batch.account_balance_baselines.push(bl);
+        }
+        self.oms.storage_mut().commit_batch(&batch)?;
+        for bl in baselines {
+            self.account_balance_baselines
+                .insert((bl.account.clone(), bl.currency.clone()), bl);
+        }
+        Ok(true)
+    }
+
+    pub fn account_balance_baseline(
+        &self,
+        acct: &AccountKey,
+        currency: &str,
+    ) -> Option<&AccountBalanceBaseline> {
+        self.account_balance_baselines
+            .get(&(acct.clone(), normalize_currency(currency)))
     }
 
     pub fn set_balance_reconcile_tolerance(&mut self, tolerance: Usd) {
@@ -3076,6 +3236,8 @@ impl TradingEngine {
             .filter(|k| k.venue == venue)
             .count()
             > 1;
+        let balance_basis = gw.balance_basis();
+        let balance_scope = gw.balance_reconcile_scope();
         let req_ts = self.current_local_ms(now_ms);
         gw.advance_sim_clock(req_ts);
         match gw.query_account_snapshot_observed(req_ts) {
@@ -3095,6 +3257,11 @@ impl TradingEngine {
                         is_clean: false,
                         new_risk_restricted: true,
                         cancel_and_reduce_allowed: true,
+                        balance_status: BalanceReconcileStatus::Incomplete {
+                            reason: format!("snapshot_clock_error: {clock_err}"),
+                        },
+                        balance_basis,
+                        balance_scope,
                         discrepancies: vec![AccountDiscrepancy::SnapshotUnavailable {
                             reason: clock_err.clone(),
                         }],
@@ -3132,6 +3299,11 @@ impl TradingEngine {
                         is_clean: false,
                         new_risk_restricted: true,
                         cancel_and_reduce_allowed: true,
+                        balance_status: BalanceReconcileStatus::Incomplete {
+                            reason: reason.clone(),
+                        },
+                        balance_basis,
+                        balance_scope,
                         discrepancies: vec![AccountDiscrepancy::SnapshotUnavailable {
                             reason: reason.clone(),
                         }],
@@ -3162,6 +3334,11 @@ impl TradingEngine {
                         is_clean: false,
                         new_risk_restricted: true,
                         cancel_and_reduce_allowed: true,
+                        balance_status: BalanceReconcileStatus::Incomplete {
+                            reason: reason.clone(),
+                        },
+                        balance_basis,
+                        balance_scope,
                         discrepancies: vec![AccountDiscrepancy::SnapshotUnavailable {
                             reason: reason.clone(),
                         }],
@@ -3318,80 +3495,234 @@ impl TradingEngine {
                     clean_v
                 };
 
-                // (2) Per-currency balance reconciliation against expected initial + ledger delta + unrealized
-                let acct_initial_currencies: Vec<(String, Usd)> = self
-                    .account_initial_balances
+                // (2) Per-currency / total-equity balance reconciliation against persisted baselines.
+                // Never swallows query errors, missing baselines, missing currencies, or missing valuations.
+                let mut acct_baselines: Vec<AccountBalanceBaseline> = self
+                    .account_balance_baselines
                     .iter()
                     .filter(|((a, _), _)| a == acct)
-                    .map(|((_, cur), bal)| (cur.clone(), *bal))
+                    .map(|(_, bl)| bl.clone())
                     .collect();
-                if !acct_initial_currencies.is_empty() {
-                    let gw_balances = gw.query_account_balances().unwrap_or_default();
-                    let mut actual_bal_map: FxHashMap<String, Usd> = FxHashMap::default();
-                    if gw_balances.is_empty() {
-                        actual_bal_map.insert(DEFAULT_CURRENCY.to_string(), eq);
+                acct_baselines.sort_by(|a, b| a.currency.cmp(&b.currency));
+                let run_balance_reconcile =
+                    self.enforce_balance_reconciliation || !acct_baselines.is_empty();
+                let mut balance_status = BalanceReconcileStatus::NotConfigured;
+                if run_balance_reconcile {
+                    if acct_baselines.is_empty() {
+                        let reason = format!("missing_balance_baseline:{acct}");
+                        balance_status = BalanceReconcileStatus::Incomplete {
+                            reason: reason.clone(),
+                        };
+                        discrepancies.push(AccountDiscrepancy::MissingBalanceBaseline);
+                        let lk = ReconcileLockKey::AccountBalanceMismatch {
+                            account: acct.clone(),
+                            currency: "__MISSING_BASELINE__".to_string(),
+                        }
+                        .as_storage_key();
+                        scoped_locks.push((lk, reason));
                     } else {
-                        for (cur, bal) in gw_balances {
-                            actual_bal_map.insert(normalize_currency(&cur), bal);
-                        }
-                        actual_bal_map
-                            .entry(DEFAULT_CURRENCY.to_string())
-                            .or_insert(eq);
-                    }
-                    let summaries = self.ledger.account_currency_summaries(acct);
-                    let mut delta_by_cur: FxHashMap<String, Usd> = FxHashMap::default();
-                    for s in summaries {
-                        delta_by_cur.insert(s.currency, s.net_ledger_delta);
-                    }
-                    let marks = self.collect_mark_prices_at(check_now);
-                    let sub_legs = self.ledger.strategy_leg_subledgers(
-                        self.oms.positions(),
-                        self.oms.orders(),
-                        check_now,
-                        &marks,
-                    );
-                    let mut unreal_by_cur: FxHashMap<String, Option<Usd>> = FxHashMap::default();
-                    for leg in &sub_legs {
-                        if leg.account != *acct || leg.open_qty.is_zero() {
-                            continue;
-                        }
-                        let entry = unreal_by_cur
-                            .entry(leg.currency.clone())
-                            .or_insert(Some(Usd::ZERO));
-                        match (*entry, leg.unrealized_pnl) {
-                            (Some(acc), Some(u)) => *entry = Some(acc + u),
-                            _ => *entry = None,
-                        }
-                    }
-                    for (cur, init_bal) in acct_initial_currencies {
-                        let Some(actual_bal) = actual_bal_map.get(&cur).copied() else {
-                            continue;
-                        };
-                        let Some(unreal) = unreal_by_cur.get(&cur).copied().unwrap_or(Some(Usd::ZERO))
-                        else {
-                            continue;
-                        };
-                        let ledger_delta = delta_by_cur.get(&cur).copied().unwrap_or(Usd::ZERO);
-                        let expected_bal = init_bal + ledger_delta + unreal;
-                        let diff = actual_bal - expected_bal;
-                        if diff.abs() > self.balance_reconcile_tolerance {
-                            discrepancies.push(AccountDiscrepancy::BalanceMismatch {
-                                currency: cur.clone(),
-                                expected_balance: expected_bal,
-                                actual_balance: actual_bal,
-                                diff,
-                            });
-                            let lk = ReconcileLockKey::AccountBalanceMismatch {
-                                account: acct.clone(),
-                                currency: cur.clone(),
+                        match gw.query_account_balances() {
+                            Err(bal_err) => {
+                                let err_str = bal_err.to_string();
+                                balance_status = BalanceReconcileStatus::Incomplete {
+                                    reason: format!("balance_query_failed: {err_str}"),
+                                };
+                                discrepancies.push(AccountDiscrepancy::BalanceQueryFailed {
+                                    reason: err_str.clone(),
+                                });
+                                let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                    account: acct.clone(),
+                                    currency: "__QUERY_FAILED__".to_string(),
+                                }
+                                .as_storage_key();
+                                scoped_locks.push((
+                                    lk,
+                                    format!("account balance query failed {acct}: {err_str}"),
+                                ));
                             }
-                            .as_storage_key();
-                            scoped_locks.push((
-                                lk,
-                                format!(
-                                    "account balance mismatch {acct} {cur}: expected={expected_bal} actual={actual_bal} diff={diff}"
-                                ),
-                            ));
+                            Ok(gw_balances) => {
+                                let mut actual_bal_map: FxHashMap<String, Usd> =
+                                    FxHashMap::default();
+                                match balance_scope {
+                                    BalanceReconcileScope::PerCurrencyBalances => {
+                                        for (cur, bal) in gw_balances {
+                                            actual_bal_map.insert(normalize_currency(&cur), bal);
+                                        }
+                                    }
+                                    BalanceReconcileScope::TotalEquityOnly => {
+                                        if gw_balances.is_empty() {
+                                            actual_bal_map
+                                                .insert(DEFAULT_CURRENCY.to_string(), eq);
+                                        } else {
+                                            for (cur, bal) in gw_balances {
+                                                actual_bal_map
+                                                    .insert(normalize_currency(&cur), bal);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let marks = self.collect_mark_prices_at(check_now);
+                                let sub_legs = self.ledger.strategy_leg_subledgers(
+                                    self.oms.positions(),
+                                    self.oms.orders(),
+                                    check_now,
+                                    &marks,
+                                );
+                                let mut unreal_by_cur: FxHashMap<String, Option<Usd>> =
+                                    FxHashMap::default();
+                                for leg in &sub_legs {
+                                    if leg.account != *acct || leg.open_qty.is_zero() {
+                                        continue;
+                                    }
+                                    let entry = unreal_by_cur
+                                        .entry(leg.currency.clone())
+                                        .or_insert(Some(Usd::ZERO));
+                                    match (*entry, leg.unrealized_pnl) {
+                                        (Some(acc), Some(u)) => *entry = Some(acc + u),
+                                        _ => *entry = None,
+                                    }
+                                }
+                                // Also guard against any open OMS leg on `acct` whose symbol lacks
+                                // a fresh mark price (even before sub-ledger attribution exists).
+                                for pos in self.oms.positions().values() {
+                                    if pos.is_confirmed_flat() {
+                                        continue;
+                                    }
+                                    let has_open_leg = (pos.long_venue == acct.venue
+                                        && pos.long_account_key() == *acct
+                                        && pos.long_qty.is_positive())
+                                        || (pos.short_venue == acct.venue
+                                            && pos.short_account_key() == *acct
+                                            && pos.short_qty.is_positive());
+                                    if has_open_leg
+                                        && !marks.contains_key(&(acct.venue, pos.symbol.clone()))
+                                    {
+                                        unreal_by_cur
+                                            .insert(DEFAULT_CURRENCY.to_string(), None);
+                                    }
+                                }
+
+                                let mut incomplete_reasons: Vec<String> = Vec::new();
+                                let mut has_mismatch = false;
+
+                                for bl in acct_baselines {
+                                    let cur = normalize_currency(&bl.currency);
+                                    let Some(actual_bal) = actual_bal_map.get(&cur).copied() else {
+                                        let r = format!("missing_currency:{cur}");
+                                        incomplete_reasons.push(r.clone());
+                                        discrepancies.push(
+                                            AccountDiscrepancy::MissingCurrencyBalance {
+                                                currency: cur.clone(),
+                                            },
+                                        );
+                                        let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                            account: acct.clone(),
+                                            currency: cur.clone(),
+                                        }
+                                        .as_storage_key();
+                                        scoped_locks.push((
+                                            lk,
+                                            format!(
+                                                "missing currency balance {acct} {cur} (scope={balance_scope:?})"
+                                            ),
+                                        ));
+                                        continue;
+                                    };
+
+                                    if bl.basis != balance_basis
+                                        && bl.source != "manual_initial_balance"
+                                    {
+                                        let r = format!(
+                                            "balance_basis_mismatch:{cur}:baseline={:?}:gateway={:?}",
+                                            bl.basis, balance_basis
+                                        );
+                                        incomplete_reasons.push(r.clone());
+                                        discrepancies.push(
+                                            AccountDiscrepancy::BalanceQueryFailed {
+                                                reason: r.clone(),
+                                            },
+                                        );
+                                        let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                            account: acct.clone(),
+                                            currency: cur.clone(),
+                                        }
+                                        .as_storage_key();
+                                        scoped_locks.push((lk, r));
+                                        continue;
+                                    }
+
+                                    let post_cutoff_delta = self
+                                        .ledger
+                                        .account_currency_delta_since(acct, &cur, bl.cutoff_ts_ms);
+                                    let expected_bal = match balance_basis {
+                                        BalanceBasis::WalletBalanceRealizedOnly => {
+                                            bl.baseline_balance + post_cutoff_delta
+                                        }
+                                        BalanceBasis::EquityWithUnrealized => {
+                                            let Some(unreal) = unreal_by_cur
+                                                .get(&cur)
+                                                .copied()
+                                                .unwrap_or(Some(Usd::ZERO))
+                                            else {
+                                                let r = format!("missing_valuation:{cur}");
+                                                incomplete_reasons.push(r.clone());
+                                                discrepancies.push(
+                                                    AccountDiscrepancy::MissingValuationForBalance {
+                                                        currency: cur.clone(),
+                                                    },
+                                                );
+                                                let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                                    account: acct.clone(),
+                                                    currency: cur.clone(),
+                                                }
+                                                .as_storage_key();
+                                                scoped_locks.push((
+                                                    lk,
+                                                    format!(
+                                                        "missing valuation for balance reconcile {acct} {cur}"
+                                                    ),
+                                                ));
+                                                continue;
+                                            };
+                                            bl.baseline_balance
+                                                + post_cutoff_delta
+                                                + (unreal - bl.baseline_unrealized_pnl)
+                                        }
+                                    };
+                                    let diff = actual_bal - expected_bal;
+                                    if diff.abs() > self.balance_reconcile_tolerance {
+                                        has_mismatch = true;
+                                        discrepancies.push(AccountDiscrepancy::BalanceMismatch {
+                                            currency: cur.clone(),
+                                            expected_balance: expected_bal,
+                                            actual_balance: actual_bal,
+                                            diff,
+                                        });
+                                        let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                            account: acct.clone(),
+                                            currency: cur.clone(),
+                                        }
+                                        .as_storage_key();
+                                        scoped_locks.push((
+                                            lk,
+                                            format!(
+                                                "account balance mismatch {acct} {cur}: expected={expected_bal} actual={actual_bal} diff={diff} basis={balance_basis:?} scope={balance_scope:?}"
+                                            ),
+                                        ));
+                                    }
+                                }
+
+                                balance_status = if !incomplete_reasons.is_empty() {
+                                    BalanceReconcileStatus::Incomplete {
+                                        reason: incomplete_reasons.join("; "),
+                                    }
+                                } else if has_mismatch {
+                                    BalanceReconcileStatus::Mismatch
+                                } else {
+                                    BalanceReconcileStatus::Verified
+                                };
+                            }
                         }
                     }
                 }
@@ -3420,13 +3751,16 @@ impl TradingEngine {
                     }
                 }
 
-                let clean = pos_and_orders_clean && scoped_locks.is_empty();
+                let clean = pos_and_orders_clean && scoped_locks.is_empty() && discrepancies.is_empty();
                 let report = AccountReconcileReport {
                     account: acct.clone(),
                     checked_ms: check_now,
                     is_clean: clean,
                     new_risk_restricted: !clean,
                     cancel_and_reduce_allowed: true,
+                    balance_status,
+                    balance_basis,
+                    balance_scope,
                     discrepancies,
                 };
                 self.oms
@@ -3470,6 +3804,11 @@ impl TradingEngine {
                     is_clean: false,
                     new_risk_restricted: true,
                     cancel_and_reduce_allowed: true,
+                    balance_status: BalanceReconcileStatus::Incomplete {
+                        reason: format!("snapshot_query_failed: {e}"),
+                    },
+                    balance_basis,
+                    balance_scope,
                     discrepancies: vec![AccountDiscrepancy::SnapshotUnavailable {
                         reason: e.to_string(),
                     }],

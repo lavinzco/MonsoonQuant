@@ -674,12 +674,22 @@ impl RiskManager {
         positions: &FxHashMap<String, PairPosition>,
         market: &MarketState,
         now_ms: i64,
+        scoped_accounts: Option<&[&AccountKey]>,
     ) -> bool {
         for pos in positions.values() {
             if pos.is_confirmed_flat() {
                 continue;
             }
-            if pos.long_qty.is_positive()
+            let check_long = scoped_accounts.is_none_or(|accts| {
+                let la = pos.long_account_key();
+                accts.iter().any(|a| **a == la)
+            });
+            let check_short = scoped_accounts.is_none_or(|accts| {
+                let sa = pos.short_account_key();
+                accts.iter().any(|a| **a == sa)
+            });
+            if check_long
+                && pos.long_qty.is_positive()
                 && (!pos.long_notional.is_positive()
                     || market
                         .valuation_price(pos.long_venue, &pos.symbol, now_ms)
@@ -687,7 +697,8 @@ impl RiskManager {
             {
                 return true;
             }
-            if pos.short_qty.is_positive()
+            if check_short
+                && pos.short_qty.is_positive()
                 && (!pos.short_notional.is_positive()
                     || market
                         .valuation_price(pos.short_venue, &pos.symbol, now_ms)
@@ -958,10 +969,22 @@ impl RiskManager {
                     scoped.venue_margins[acct.venue.idx()] = Some(m.clone());
                 }
             }
-            return scoped.check_intent_inner(intent, oms, market, now_ms, false);
+            return scoped.check_intent_inner(
+                intent,
+                oms,
+                market,
+                now_ms,
+                false,
+                Some(&accounts_to_check),
+            );
         }
 
-        self.check_intent_inner(intent, oms, market, now_ms, accounts_to_check.is_empty())
+        let scoped = if accounts_to_check.is_empty() {
+            None
+        } else {
+            Some(accounts_to_check.as_slice())
+        };
+        self.check_intent_inner(intent, oms, market, now_ms, accounts_to_check.is_empty(), scoped)
     }
 
     /// Evaluate a strategy intent against independent hard risk limits.
@@ -972,7 +995,7 @@ impl RiskManager {
         market: &MarketState,
         now_ms: i64,
     ) -> RiskDecision {
-        self.check_intent_inner(intent, oms, market, now_ms, true)
+        self.check_intent_inner(intent, oms, market, now_ms, true, None)
     }
 
     fn check_intent_inner(
@@ -982,6 +1005,7 @@ impl RiskManager {
         market: &MarketState,
         now_ms: i64,
         check_all_reconcile_locks: bool,
+        scoped_accounts: Option<&[&AccountKey]>,
     ) -> RiskDecision {
         if intent.is_risk_reducing() {
             return RiskDecision::Allow;
@@ -1002,7 +1026,7 @@ impl RiskManager {
             return RiskDecision::Veto("unreconciled_locks_active".into());
         }
 
-        if Self::has_missing_valuation(oms.positions(), market, now_ms) {
+        if Self::has_missing_valuation(oms.positions(), market, now_ms, scoped_accounts) {
             return RiskDecision::Veto("missing_valuation_on_open_positions".into());
         }
 
