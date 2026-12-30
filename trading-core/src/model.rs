@@ -225,6 +225,11 @@ pub(crate) fn default_currency() -> String {
     DEFAULT_CURRENCY.to_string()
 }
 
+#[inline]
+pub(crate) fn default_allocation_revision() -> u32 {
+    1
+}
+
 /// Normalize an asset/currency code (trimmed uppercase; defaults to `"USD"` if empty).
 #[inline]
 pub fn normalize_currency(raw: &str) -> String {
@@ -2288,6 +2293,86 @@ pub struct FundingAllocationRecord {
     pub raw_voucher_json: String,
     pub allocations: Vec<FundingLegAllocation>,
     pub allocated_ms: i64,
+    /// Monotonic revision counter (`1` = initial settlement allocation, `2+` = revised after late fill/attribution).
+    #[serde(default = "default_allocation_revision")]
+    pub revision: u32,
+    #[serde(default)]
+    pub revision_reason: String,
+}
+
+/// Per-leg before/after diff produced when a funding allocation is revised.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingLegDelta {
+    pub strategy_instance_id: String,
+    pub pair_id: String,
+    pub leg_id: String,
+    pub prev_amount_usd: Usd,
+    pub new_amount_usd: Usd,
+    pub delta_usd: Usd,
+}
+
+/// Immutable audit record of a funding allocation revision (preserving rule version, calculation
+/// basis, revision reason, and exact before/after diffs while original raw voucher stays unique).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingAllocationRevision {
+    #[serde(default = "default_account_env")]
+    pub environment: String,
+    pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    pub settlement_id: String,
+    pub symbol: String,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    pub settle_ts_ms: i64,
+    pub revision: u32,
+    pub reason: String,
+    pub rule_version: String,
+    pub basis_json: String,
+    pub prev_unattributed_usd: Usd,
+    pub new_unattributed_usd: Usd,
+    pub leg_deltas: Vec<FundingLegDelta>,
+    pub revised_ms: i64,
+}
+
+impl FundingAllocationRevision {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
+}
+
+/// Durable pending task queued atomically whenever a late fill, attribution update, or fill
+/// correction affects prior funding settlements on `(account, symbol)`. Resumed automatically on restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFundingReallocation {
+    #[serde(default = "default_account_env")]
+    pub environment: String,
+    pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    pub symbol: String,
+    pub min_affected_ts_ms: i64,
+    pub reason: String,
+    pub created_ms: i64,
+}
+
+impl PendingFundingReallocation {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
+}
+
+/// Summary report returned by offline historical funding allocation audit & repair on a DB copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingRepairReport {
+    pub total_settlements_checked: usize,
+    pub settlements_revised: usize,
+    pub total_raw_funding_usd: Usd,
+    pub total_unattributed_before_usd: Usd,
+    pub total_unattributed_after_usd: Usd,
+    pub revisions: Vec<FundingAllocationRevision>,
 }
 
 impl FundingAllocationRecord {

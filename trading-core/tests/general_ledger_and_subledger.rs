@@ -1184,3 +1184,397 @@ fn step2_account_scoped_reconcile_restricts_affected_account_preserves_cancel_re
     // Persisted report survives restart
     assert_eq!(engine.oms.storage().account_reconcile_reports().unwrap().len(), 3);
 }
+
+/// R02 Reproduction Test:
+/// Exact mirror of `step2_acceptance_two_strategies_same_direction_3_and_2_funding_10_restart_idempotent`
+/// except funding ($10) arrives BEFORE the pre-settlement fills (3 and 2) are backfilled.
+#[test]
+fn r02_funding_before_late_fills_reallocates_and_matches_normal_order() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("r02_late_fills.db");
+    let t0 = 1_700_000_000_000i64;
+    let settle_ts = t0 + 3_600_000;
+
+    let shared_acct = AccountKey::new("offline_sim", Venue::Bulk, "acct-shared").unwrap();
+    let gw = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_int(4)));
+    gw.set_account_id(Some("acct-shared"));
+    gw.set_time(settle_ts);
+
+    let raw_voucher = json!({
+        "id": "fund-10usd",
+        "symbol": "SOL",
+        "payment": "10.0",
+        "currency": "USD",
+        "fundingRate": "-0.01",
+        "positionSize": "5",
+        "timestamp": settle_ts
+    });
+    let fs = FundingSettlement {
+        environment: shared_acct.environment.clone(),
+        venue: Venue::Bulk,
+        account_id: shared_acct.account_id.clone(),
+        settlement_id: "fund-10usd".into(),
+        pair_id: None,
+        symbol: "SOL".into(),
+        amount_usd: Usd::from_dollars(10),
+        settle_ts_ms: settle_ts,
+    };
+    let voucher = FundingVoucher {
+        settlement_id: "fund-10usd".into(),
+        currency: "USD".into(),
+        funding_rate: Rate::from_f64_lossy(-0.01),
+        exchange_position_qty: Some(SignedQty::from_raw(5 * 100_000_000)),
+        raw_voucher_json: raw_voucher.to_string(),
+    };
+    gw.push_funding_settlement_with_voucher(fs, voucher);
+
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(NoopStrategy::new("strat-alpha")),
+            t0,
+        )
+        .unwrap();
+        engine
+            .register_gateway_for_account(shared_acct.clone(), gw.clone())
+            .unwrap();
+
+        // 1. Funding settlement arrives FIRST before fills are ingested!
+        let ingested = engine
+            .backfill_funding_settlements_for_account(&shared_acct, 100, settle_ts + 1_000)
+            .unwrap();
+        assert_eq!(ingested, 1);
+
+        // Initially unattributed = $10, General Ledger = $10
+        let alloc_initial = engine
+            .ledger
+            .funding_allocation_for_account(&shared_acct, "fund-10usd")
+            .unwrap();
+        assert_eq!(alloc_initial.unattributed_amount_usd, Usd::from_dollars(10));
+        assert!(alloc_initial.conserves_exact_amount());
+
+        // 2. Late pre-settlement fills arrive: Strategy Alpha = 3, Strategy Beta = 2
+        seed_pair_with_fill(
+            &mut engine,
+            &shared_acct,
+            "strat-alpha",
+            "pair-alpha",
+            "pair-alpha:long:bulk",
+            "fill-a-1",
+            Side::Buy,
+            3,
+            100,
+            FeeStatus::ConfirmedZero,
+            "USD",
+            t0 + 1_000,
+        );
+        seed_pair_with_fill(
+            &mut engine,
+            &shared_acct,
+            "strat-beta",
+            "pair-beta",
+            "pair-beta:long:bulk",
+            "fill-b-1",
+            Side::Buy,
+            2,
+            100,
+            FeeStatus::ConfirmedZero,
+            "USD",
+            t0 + 2_000,
+        );
+
+        // 3. Post-settlement fill MUST NOT alter the historical funding allocation!
+        seed_pair_with_fill(
+            &mut engine,
+            &shared_acct,
+            "strat-alpha",
+            "pair-alpha",
+            "pair-alpha:long:bulk",
+            "fill-a-post",
+            Side::Buy,
+            7,
+            105,
+            FeeStatus::ConfirmedZero,
+            "USD",
+            settle_ts + 500,
+        );
+
+        // 4. Re-pull funding on same account -> must trigger/complete reallocation without double-counting GL!
+        let re_ingested = engine
+            .backfill_funding_settlements_for_account(&shared_acct, 100, settle_ts + 2_000)
+            .unwrap();
+        assert_eq!(re_ingested, 0, "duplicate settlement must never add new GL income");
+
+        let gl = engine.ledger.account_currency_summaries(&shared_acct);
+        assert_eq!(gl[0].settled_funding, Usd::from_dollars(10));
+        let sub_a = engine.strategy_instance_subledger("strat-alpha", settle_ts + 2_000);
+        let sub_b = engine.strategy_instance_subledger("strat-beta", settle_ts + 2_000);
+        assert_eq!(sub_a.settled_funding, Usd::from_dollars(6));
+        assert_eq!(sub_b.settled_funding, Usd::from_dollars(4));
+
+        let alloc = engine
+            .ledger
+            .funding_allocation_for_account(&shared_acct, "fund-10usd")
+            .unwrap();
+        assert!(alloc.conserves_exact_amount());
+        assert_eq!(alloc.unattributed_amount_usd, Usd::ZERO);
+        assert_eq!(alloc.revision, 2);
+
+        // Verify revision audit trail and resolved unattributed queue
+        let revs = engine.oms.storage().funding_allocation_revisions().unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].revision, 2);
+        assert_eq!(revs[0].prev_unattributed_usd, Usd::from_dollars(10));
+        assert_eq!(revs[0].new_unattributed_usd, Usd::ZERO);
+        assert_eq!(revs[0].leg_deltas.len(), 2);
+        let unattr = engine.oms.storage().unattributed_records().unwrap();
+        assert!(unattr.iter().all(|u| u.status == "resolved"));
+    }
+}
+
+/// R02 Comprehensive Acceptance Test:
+/// Covers single-leg late arrival, attribution correction, restart continuation of persisted
+/// pending reallocation tasks, and offline copy-safe historical funding audit & repair (idempotent).
+#[test]
+fn r02_single_leg_late_attribution_fix_restart_continuation_and_offline_copy_repair() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("r02_scenarios.db");
+    let t0 = 1_700_000_000_000i64;
+    let settle_ts = t0 + 3_600_000;
+    let acct = AccountKey::new("offline_sim", Venue::Bulk, "acct-shared").unwrap();
+
+    let fs = FundingSettlement {
+        environment: acct.environment.clone(),
+        venue: Venue::Bulk,
+        account_id: acct.account_id.clone(),
+        settlement_id: "fund-r02-multi".into(),
+        pair_id: None,
+        symbol: "SOL".into(),
+        amount_usd: Usd::from_dollars(10),
+        settle_ts_ms: settle_ts,
+    };
+    let voucher = FundingVoucher {
+        settlement_id: "fund-r02-multi".into(),
+        currency: "USD".into(),
+        funding_rate: Rate::from_f64_lossy(-0.01),
+        exchange_position_qty: Some(SignedQty::from_raw(5 * 100_000_000)),
+        raw_voucher_json: json!({"id":"fund-r02-multi","payment":"10","positionSize":"5"}).to_string(),
+    };
+
+    // Scenario A: Only Strategy A's fill (3) is present when funding ($10, exch_pos=5) arrives;
+    // Strategy B's fill (2) arrives late -> crashes/restarts BEFORE explicit tick -> recover() resumes!
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine =
+            TradingEngine::recover(cfg, storage, Box::new(NoopStrategy::new("strat-alpha")), t0)
+                .unwrap();
+
+        seed_pair_with_fill(
+            &mut engine,
+            &acct,
+            "strat-alpha",
+            "pair-alpha",
+            "pair-alpha:long:bulk",
+            "f-alpha",
+            Side::Buy,
+            3,
+            100,
+            FeeStatus::ConfirmedZero,
+            "USD",
+            t0 + 1_000,
+        );
+
+        engine
+            .ingest_funding_settlement_with_voucher(fs.clone(), Some(voucher.clone()), settle_ts + 100)
+            .unwrap();
+        // With only A (3/5), A gets $6, unattributed holds $4!
+        let alloc1 = engine
+            .ledger
+            .funding_allocation_for_account(&acct, "fund-r02-multi")
+            .unwrap();
+        assert_eq!(alloc1.unattributed_amount_usd, Usd::from_dollars(4));
+        assert_eq!(
+            engine
+                .strategy_instance_subledger("strat-alpha", settle_ts + 100)
+                .settled_funding,
+            Usd::from_dollars(6)
+        );
+
+        // Now B's late fill (2) arrives directly into ledger (wrongly attributed to strat-wrong first!)
+        // and engine immediately crashes BEFORE running process_pending_funding_reallocations!
+        seed_pair_with_fill(
+            &mut engine,
+            &acct,
+            "strat-wrong",
+            "pair-beta",
+            "pair-beta:long:bulk",
+            "f-beta",
+            Side::Buy,
+            2,
+            100,
+            FeeStatus::ConfirmedZero,
+            "USD",
+            t0 + 2_000,
+        );
+        assert_eq!(
+            engine.oms.storage().pending_funding_reallocations().unwrap().len(),
+            1,
+            "late fill must durably enqueue pending funding reallocation"
+        );
+    }
+
+    // Restart: TradingEngine::recover MUST automatically process the persisted pending task!
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(NoopStrategy::new("strat-alpha")),
+            settle_ts + 5_000,
+        )
+        .unwrap();
+
+        assert!(engine.oms.storage().pending_funding_reallocations().unwrap().is_empty());
+        assert_eq!(
+            engine
+                .strategy_instance_subledger("strat-alpha", settle_ts + 5_000)
+                .settled_funding,
+            Usd::from_dollars(6)
+        );
+        assert_eq!(
+            engine
+                .strategy_instance_subledger("strat-wrong", settle_ts + 5_000)
+                .settled_funding,
+            Usd::from_dollars(4)
+        );
+        assert_eq!(
+            engine.ledger.account_currency_summaries(&acct)[0].settled_funding,
+            Usd::from_dollars(10),
+            "reallocation must never duplicate general-ledger revenue"
+        );
+
+        // Now correct attribution of `f-beta` from `strat-wrong` -> `strat-beta`!
+        let changed = engine
+            .ledger
+            .update_fill_attribution(
+                engine.oms.storage_mut(),
+                &acct,
+                "f-beta",
+                FillAttribution {
+                    strategy_instance_id: "strat-beta".into(),
+                    pair_id: "pair-beta".into(),
+                    leg_id: "pair-beta:long:bulk".into(),
+                    currency: "USD".into(),
+                },
+                settle_ts + 6_000,
+            )
+            .unwrap();
+        assert!(changed);
+        let revs = engine
+            .process_pending_funding_reallocations(settle_ts + 6_100)
+            .unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].revision, 3);
+        assert_eq!(
+            engine
+                .strategy_instance_subledger("strat-wrong", settle_ts + 6_100)
+                .settled_funding,
+            Usd::ZERO
+        );
+        assert_eq!(
+            engine
+                .strategy_instance_subledger("strat-beta", settle_ts + 6_100)
+                .settled_funding,
+            Usd::from_dollars(4)
+        );
+        assert_eq!(
+            engine
+                .strategy_instance_subledger("strat-alpha", settle_ts + 6_100)
+                .settled_funding,
+            Usd::from_dollars(6)
+        );
+        assert_eq!(
+            engine.ledger.account_currency_summaries(&acct)[0].settled_funding,
+            Usd::from_dollars(10)
+        );
+    }
+
+    // Scenario B: Offline copy repair on a DB with a stale/unallocated settlement
+    let broken_src = dir.path().join("broken_funding_src.db");
+    let repaired_copy = dir.path().join("repaired_funding_copy.db");
+    let repaired_copy_2 = dir.path().join("repaired_funding_copy_2.db");
+    {
+        let storage = Storage::open_file(&broken_src).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine =
+            TradingEngine::recover(cfg, storage, Box::new(NoopStrategy::new("strat-alpha")), t0)
+                .unwrap();
+        // Settlement arrives first -> $10 unattributed; fills arrive directly without running reallocation
+        engine
+            .ingest_funding_settlement_with_voucher(fs, Some(voucher), settle_ts + 100)
+            .unwrap();
+        seed_pair_with_fill(
+            &mut engine,
+            &acct,
+            "strat-alpha",
+            "pair-alpha",
+            "pair-alpha:long:bulk",
+            "rep-a",
+            Side::Buy,
+            3,
+            100,
+            FeeStatus::ConfirmedZero,
+            "USD",
+            t0 + 1_000,
+        );
+        seed_pair_with_fill(
+            &mut engine,
+            &acct,
+            "strat-beta",
+            "pair-beta",
+            "pair-beta:long:bulk",
+            "rep-b",
+            Side::Buy,
+            2,
+            100,
+            FeeStatus::ConfirmedZero,
+            "USD",
+            t0 + 2_000,
+        );
+    }
+    let src_bytes_before = std::fs::read(&broken_src).unwrap();
+
+    // Run offline repair on copy 1
+    let rep1 = TradingEngine::repair_funding_allocations_on_copy(
+        &broken_src,
+        &repaired_copy,
+        settle_ts + 9_000,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&broken_src).unwrap(), src_bytes_before, "source DB must stay untouched");
+    assert_eq!(rep1.total_settlements_checked, 1);
+    assert_eq!(rep1.settlements_revised, 1);
+    assert_eq!(rep1.total_raw_funding_usd, Usd::from_dollars(10));
+    assert_eq!(rep1.total_unattributed_before_usd, Usd::from_dollars(10));
+    assert_eq!(rep1.total_unattributed_after_usd, Usd::ZERO);
+
+    // Re-running offline repair on already-repaired copy MUST be an idempotent 0-diff no-op!
+    let rep2 = TradingEngine::repair_funding_allocations_on_copy(
+        &repaired_copy,
+        &repaired_copy_2,
+        settle_ts + 10_000,
+    )
+    .unwrap();
+    assert_eq!(rep2.settlements_revised, 0);
+    assert_eq!(rep2.total_raw_funding_usd, Usd::from_dollars(10));
+    assert_eq!(rep2.total_unattributed_after_usd, Usd::ZERO);
+}

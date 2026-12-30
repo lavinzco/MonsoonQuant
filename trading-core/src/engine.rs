@@ -19,8 +19,9 @@ use crate::market::{MarketConfig, MarketState};
 use crate::model::{
     normalize_currency, validate_snapshot_observation, AccountAuthorizationPolicy,
     AccountDiscrepancy, AccountKey, AccountReconcileReport, CoreError, CoreEvent, FeeStatus,
-    FillAttribution, FillRecord, FundingSettlement, FundingVoucher, GatewayError, OrderReport,
-    OrderRole, OrderStatus, OrderType, Side, SnapshotTiming, StrategyIntent, StrategyRequest,
+    FillAttribution, FillRecord, FundingAllocationRecord, FundingAllocationRevision,
+    FundingRepairReport, FundingSettlement, FundingVoucher, GatewayError, OrderReport, OrderRole,
+    OrderStatus, OrderType, Side, SnapshotTiming, StrategyIntent, StrategyRequest,
     TimestampPrecision, Venue, VenueGateway, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
     DEFAULT_CURRENCY,
 };
@@ -684,6 +685,8 @@ impl TradingEngine {
         // tracked OMS orders (e.g., Lighter numeric `client_order_index` fills persisted before
         // order-ID mapping existed), without issuing any orders/cancels or double-counting fills.
         engine.reconcile_unowned_ledger_fills(now_ms)?;
+        // R02: Resume and complete any persisted pending funding reallocation tasks on startup!
+        let _ = engine.process_pending_funding_reallocations(now_ms)?;
         Ok(engine)
     }
 
@@ -1110,13 +1113,20 @@ impl TradingEngine {
 
     /// Flush any newly confirmed execution fills & trade-reconciled cost replacements from EMS into `Ledger`.
     pub fn flush_execution_fills(&mut self) -> Result<(), CoreError> {
+        let mut affected: Vec<(AccountKey, String, i64)> = Vec::new();
         let replacements = self.ems.drain_execution_replacements();
         for (acct, cid, exact_fills) in replacements {
             let attr = self.derive_fill_attribution_for_order(&cid);
-            if let Some(ref a) = attr {
-                for f in &exact_fills {
+            for f in &exact_fills {
+                if let Some(ref a) = attr {
                     self.ledger
                         .set_fill_attribution_in_memory(&acct, &f.fill_id, a.clone());
+                }
+                if self
+                    .ledger
+                    .has_funding_settlement_after(&acct, &f.symbol, f.settle_ts_ms)
+                {
+                    affected.push((acct.clone(), f.symbol.clone(), f.settle_ts_ms));
                 }
             }
             self.ledger
@@ -1124,18 +1134,374 @@ impl TradingEngine {
         }
         let fills = self.ems.drain_execution_fills();
         for fill in fills {
+            let acct = fill.account_key();
+            if self
+                .ledger
+                .has_funding_settlement_after(&acct, &fill.symbol, fill.settle_ts_ms)
+            {
+                affected.push((acct.clone(), fill.symbol.clone(), fill.settle_ts_ms));
+            }
             if let Some(ref cid) = fill.client_order_id {
                 if let Some(attr) = self.derive_fill_attribution_for_order(cid) {
-                    self.ledger.set_fill_attribution_in_memory(
-                        &fill.account_key(),
-                        &fill.fill_id,
-                        attr,
-                    );
+                    self.ledger
+                        .set_fill_attribution_in_memory(&acct, &fill.fill_id, attr);
                 }
             }
             self.ledger.publish_execution(fill);
         }
+        if !affected.is_empty() {
+            let now = self.clock_ms;
+            for (acct, sym, min_ts) in affected {
+                let _ = self.reallocate_funding_for_account_symbol(
+                    &acct,
+                    &sym,
+                    min_ts,
+                    "late_execution_fill_reallocation",
+                    now,
+                )?;
+            }
+        }
         Ok(())
+    }
+
+    /// Recompute affected historical funding allocations on `(acct, symbol)` for settlements
+    /// occurring after `min_affected_ts_ms` (or `>=` when venue rule includes same-ms fills),
+    /// using historical leg positions reconstructed strictly at each settlement's `settle_ts_ms`.
+    pub fn reallocate_funding_for_account_symbol(
+        &mut self,
+        acct: &AccountKey,
+        symbol: &str,
+        min_affected_ts_ms: i64,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Vec<FundingAllocationRevision>, CoreError> {
+        let rule = self.ledger.venue_funding_rule(acct.venue);
+        let candidate_settlements: Vec<FundingSettlement> = self
+            .ledger
+            .funding_settlements_for_account(acct)
+            .into_iter()
+            .filter(|fs| {
+                fs.symbol == symbol
+                    && if rule.include_same_ms_fills {
+                        fs.settle_ts_ms >= min_affected_ts_ms
+                    } else {
+                        fs.settle_ts_ms > min_affected_ts_ms
+                    }
+            })
+            .cloned()
+            .collect();
+
+        let mut to_commit = Vec::new();
+        for fs in candidate_settlements {
+            let prev_alloc = match self
+                .ledger
+                .funding_allocation_for_account(acct, &fs.settlement_id)
+                .cloned()
+            {
+                Some(a) => a,
+                None => FundingAllocationRecord {
+                    environment: acct.environment.clone(),
+                    venue: acct.venue,
+                    account_id: acct.account_id.clone(),
+                    settlement_id: fs.settlement_id.clone(),
+                    symbol: fs.symbol.clone(),
+                    currency: DEFAULT_CURRENCY.to_string(),
+                    settle_ts_ms: fs.settle_ts_ms,
+                    raw_amount_usd: fs.amount_usd,
+                    unattributed_amount_usd: if fs.pair_id.is_none() {
+                        fs.amount_usd
+                    } else {
+                        Usd::ZERO
+                    },
+                    rule_version: crate::model::FUNDING_ALLOCATION_RULE_VERSION.to_string(),
+                    settlement_mode: rule.mode,
+                    include_same_ms_fills: rule.include_same_ms_fills,
+                    net_attributed_qty: SignedQty::ZERO,
+                    exchange_position_qty: None,
+                    funding_rate: None,
+                    rounding_residual_raw: 0,
+                    raw_voucher_json: serde_json::to_string(&fs).unwrap_or_default(),
+                    allocations: Vec::new(),
+                    allocated_ms: fs.settle_ts_ms,
+                    revision: 1,
+                    revision_reason: "legacy_synthesized".to_string(),
+                },
+            };
+            let voucher = FundingVoucher {
+                settlement_id: fs.settlement_id.clone(),
+                currency: prev_alloc.currency.clone(),
+                funding_rate: prev_alloc.funding_rate,
+                exchange_position_qty: prev_alloc.exchange_position_qty,
+                raw_voucher_json: prev_alloc.raw_voucher_json.clone(),
+            };
+            let legs = self.ledger.reconstruct_leg_positions_at_settle(
+                acct,
+                &fs.symbol,
+                fs.settle_ts_ms,
+                rule,
+                self.oms.positions(),
+                self.oms.orders(),
+            );
+            // Re-evaluate against historical positions at `settle_ts_ms` (never relying on current qty)
+            let mut fs_eval = fs.clone();
+            if fs_eval.pair_id.is_some()
+                && !legs
+                    .iter()
+                    .any(|l| fs_eval.pair_id.as_deref() == Some(l.pair_id.as_str()))
+            {
+                fs_eval.pair_id = None;
+            }
+            let (mut new_alloc, _le, new_subs) = Ledger::compute_funding_allocation(
+                &fs_eval,
+                Some(&voucher),
+                rule,
+                &legs,
+                now_ms,
+            )?;
+            if let Some(rev) = Ledger::compute_funding_reallocation_diff(
+                &prev_alloc,
+                &mut new_alloc,
+                reason,
+                now_ms,
+            ) {
+                to_commit.push((new_alloc, rev, new_subs));
+            }
+        }
+
+        if to_commit.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.oms
+            .commit_funding_reallocations_atomic(&to_commit, &[], now_ms)?;
+        let mut out = Vec::with_capacity(to_commit.len());
+        for (alloc, rev, subs) in to_commit {
+            out.push(rev.clone());
+            self.ledger.publish_funding_reallocation(alloc, subs, rev);
+        }
+        Ok(out)
+    }
+
+    /// Execute and clear all durable `pending_funding_reallocations` tasks persisted in SQLite.
+    /// Idempotent across crashes and restarts; never alters general-ledger settled revenue.
+    pub fn process_pending_funding_reallocations(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<Vec<FundingAllocationRevision>, CoreError> {
+        let tasks = self.oms.storage().pending_funding_reallocations()?;
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all_revisions = Vec::new();
+        for task in tasks {
+            let acct = task.account_key();
+            let rule = self.ledger.venue_funding_rule(acct.venue);
+            let candidate_settlements: Vec<FundingSettlement> = self
+                .ledger
+                .funding_settlements_for_account(&acct)
+                .into_iter()
+                .filter(|fs| {
+                    fs.symbol == task.symbol
+                        && if rule.include_same_ms_fills {
+                            fs.settle_ts_ms >= task.min_affected_ts_ms
+                        } else {
+                            fs.settle_ts_ms > task.min_affected_ts_ms
+                        }
+                })
+                .cloned()
+                .collect();
+
+            let mut to_commit = Vec::new();
+            for fs in candidate_settlements {
+                let Some(prev_alloc) = self
+                    .ledger
+                    .funding_allocation_for_account(&acct, &fs.settlement_id)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let voucher = FundingVoucher {
+                    settlement_id: fs.settlement_id.clone(),
+                    currency: prev_alloc.currency.clone(),
+                    funding_rate: prev_alloc.funding_rate,
+                    exchange_position_qty: prev_alloc.exchange_position_qty,
+                    raw_voucher_json: prev_alloc.raw_voucher_json.clone(),
+                };
+                let legs = self.ledger.reconstruct_leg_positions_at_settle(
+                    &acct,
+                    &fs.symbol,
+                    fs.settle_ts_ms,
+                    rule,
+                    self.oms.positions(),
+                    self.oms.orders(),
+                );
+                let mut fs_eval = fs.clone();
+                if fs_eval.pair_id.is_some()
+                    && !legs
+                        .iter()
+                        .any(|l| fs_eval.pair_id.as_deref() == Some(l.pair_id.as_str()))
+                {
+                    fs_eval.pair_id = None;
+                }
+                let (mut new_alloc, _le, new_subs) = Ledger::compute_funding_allocation(
+                    &fs_eval,
+                    Some(&voucher),
+                    rule,
+                    &legs,
+                    now_ms,
+                )?;
+                if let Some(rev) = Ledger::compute_funding_reallocation_diff(
+                    &prev_alloc,
+                    &mut new_alloc,
+                    &task.reason,
+                    now_ms,
+                ) {
+                    to_commit.push((new_alloc, rev, new_subs));
+                }
+            }
+            let clear = [(acct.clone(), task.symbol.clone())];
+            self.oms
+                .commit_funding_reallocations_atomic(&to_commit, &clear, now_ms)?;
+            for (alloc, rev, subs) in to_commit {
+                all_revisions.push(rev.clone());
+                self.ledger.publish_funding_reallocation(alloc, subs, rev);
+            }
+        }
+        Ok(all_revisions)
+    }
+
+    /// Offline copy-safe audit and repair entrypoint for historical funding allocations.
+    /// Copies `source_db` via `IsolatedSqliteSnapshot` (leaving `source_db` byte-for-byte
+    /// untouched), recomputes every historical funding allocation against exact settlement-time
+    /// positions, commits revisions atomically to `target_copy_db`, and returns before/after diffs.
+    pub fn repair_funding_allocations_on_copy(
+        source_db: &std::path::Path,
+        target_copy_db: &std::path::Path,
+        now_ms: i64,
+    ) -> Result<FundingRepairReport, CoreError> {
+        let mut guard = crate::path_guard::OutputPathGuard::new();
+        guard.protect_readonly_sqlite(source_db)?;
+        guard.prepare_exclusive_sqlite_path(target_copy_db, "funding_repair_copy")?;
+        let snap = crate::path_guard::IsolatedSqliteSnapshot::from_readonly_source(source_db)?;
+        std::fs::copy(snap.path(), target_copy_db).map_err(|e| {
+            CoreError::Storage(format!(
+                "copy isolated snapshot to {}: {e}",
+                target_copy_db.display()
+            ))
+        })?;
+
+        let storage = Storage::open_file(target_copy_db)?;
+        let loaded = storage.load_all()?;
+        let mut ledger = Ledger::rebuild_from_storage(&loaded);
+        let mut oms = SingleWriterOms::recover(storage, now_ms)?;
+
+        let all_settlements: Vec<FundingSettlement> =
+            ledger.funding_settlements().into_iter().cloned().collect();
+        let mut total_raw = Usd::ZERO;
+        let mut total_unattr_before = Usd::ZERO;
+        let mut total_unattr_after = Usd::ZERO;
+        let mut to_commit = Vec::new();
+
+        for fs in &all_settlements {
+            let acct = fs.account_key();
+            let rule = ledger.venue_funding_rule(acct.venue);
+            total_raw += fs.amount_usd;
+
+            let prev_alloc = ledger
+                .funding_allocation_for_account(&acct, &fs.settlement_id)
+                .cloned()
+                .unwrap_or_else(|| FundingAllocationRecord {
+                    environment: acct.environment.clone(),
+                    venue: acct.venue,
+                    account_id: acct.account_id.clone(),
+                    settlement_id: fs.settlement_id.clone(),
+                    symbol: fs.symbol.clone(),
+                    currency: DEFAULT_CURRENCY.to_string(),
+                    settle_ts_ms: fs.settle_ts_ms,
+                    raw_amount_usd: fs.amount_usd,
+                    unattributed_amount_usd: if fs.pair_id.is_none() {
+                        fs.amount_usd
+                    } else {
+                        Usd::ZERO
+                    },
+                    rule_version: crate::model::FUNDING_ALLOCATION_RULE_VERSION.to_string(),
+                    settlement_mode: rule.mode,
+                    include_same_ms_fills: rule.include_same_ms_fills,
+                    net_attributed_qty: SignedQty::ZERO,
+                    exchange_position_qty: None,
+                    funding_rate: None,
+                    rounding_residual_raw: 0,
+                    raw_voucher_json: serde_json::to_string(fs).unwrap_or_default(),
+                    allocations: Vec::new(),
+                    allocated_ms: fs.settle_ts_ms,
+                    revision: 1,
+                    revision_reason: "legacy_pre_repair".to_string(),
+                });
+            total_unattr_before += prev_alloc.unattributed_amount_usd;
+
+            let voucher = FundingVoucher {
+                settlement_id: fs.settlement_id.clone(),
+                currency: prev_alloc.currency.clone(),
+                funding_rate: prev_alloc.funding_rate,
+                exchange_position_qty: prev_alloc.exchange_position_qty,
+                raw_voucher_json: prev_alloc.raw_voucher_json.clone(),
+            };
+            let legs = ledger.reconstruct_leg_positions_at_settle(
+                &acct,
+                &fs.symbol,
+                fs.settle_ts_ms,
+                rule,
+                oms.positions(),
+                oms.orders(),
+            );
+            let mut fs_eval = fs.clone();
+            if fs_eval.pair_id.is_some()
+                && !legs
+                    .iter()
+                    .any(|l| fs_eval.pair_id.as_deref() == Some(l.pair_id.as_str()))
+            {
+                fs_eval.pair_id = None;
+            }
+            let (mut new_alloc, _le, new_subs) = Ledger::compute_funding_allocation(
+                &fs_eval,
+                Some(&voucher),
+                rule,
+                &legs,
+                now_ms,
+            )?;
+            total_unattr_after += new_alloc.unattributed_amount_usd;
+
+            if let Some(rev) = Ledger::compute_funding_reallocation_diff(
+                &prev_alloc,
+                &mut new_alloc,
+                "offline_repair_reallocation",
+                now_ms,
+            ) {
+                to_commit.push((new_alloc, rev, new_subs));
+            }
+        }
+
+        let pending_tasks: Vec<(AccountKey, String)> = oms
+            .storage()
+            .pending_funding_reallocations()?
+            .into_iter()
+            .map(|t| (t.account_key(), t.symbol))
+            .collect();
+        oms.commit_funding_reallocations_atomic(&to_commit, &pending_tasks, now_ms)?;
+        let mut revisions = Vec::with_capacity(to_commit.len());
+        for (alloc, rev, subs) in to_commit {
+            revisions.push(rev.clone());
+            ledger.publish_funding_reallocation(alloc, subs, rev);
+        }
+
+        Ok(FundingRepairReport {
+            total_settlements_checked: all_settlements.len(),
+            settlements_revised: revisions.len(),
+            total_raw_funding_usd: total_raw,
+            total_unattributed_before_usd: total_unattr_before,
+            total_unattributed_after_usd: total_unattr_after,
+            revisions,
+        })
     }
 
     fn derive_fill_attribution_for_order(&self, cid: &str) -> Option<FillAttribution> {
@@ -2144,6 +2510,7 @@ impl TradingEngine {
                         self.oms.storage_mut().commit_batch(&batch)?;
                     }
                 }
+                let _ = self.process_pending_funding_reallocations(now)?;
             }
             CoreEvent::FundingSettlement(fs) => {
                 let now = self.clock_ms;
@@ -2217,6 +2584,7 @@ impl TradingEngine {
         self.flush_execution_fills()?;
         // 0. CRITICAL P0-1: Evaluate Risk FIRST so pre-existing realized losses (e.g. funding settlement)
         // latch StopLoss BEFORE polling discovers fills and attempts non-reduce hedging!
+        let _ = self.process_pending_funding_reallocations(now_ms)?;
         self.evaluate_and_apply_risk(now_ms)?;
 
         self.cancel_unavailable_pairs(now_ms)?;
@@ -3188,6 +3556,9 @@ impl TradingEngine {
     ) -> Result<usize, CoreError> {
         self.clock_ms = self.clock_ms.max(now_ms);
         let now_ms = self.clock_ms;
+        // R02: Execute any queued late-fill/attribution funding reallocations first so re-pulling
+        // funding always converges strategy sub-ledgers without duplicating general-ledger revenue!
+        let _ = self.process_pending_funding_reallocations(now_ms)?;
         let Some(gw) = self.ems.resolve_gateway_for_account(acct).cloned() else {
             return Ok(0);
         };
@@ -3531,6 +3902,7 @@ impl TradingEngine {
         self.incomplete_account_history.insert(acct.clone(), true);
         let result = self.ingest_history_for_account(acct, limit, now_ms);
         self.ems.defer_hedges = nested;
+        let _ = self.process_pending_funding_reallocations(now_ms)?;
         if matches!(&result, Ok(Some(page)) if page.complete) {
             self.incomplete_account_history.insert(acct.clone(), false);
             let any_venue_incomplete = self

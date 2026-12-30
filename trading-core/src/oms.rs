@@ -9,9 +9,9 @@ use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
     is_canonical_id, AccountKey, AccountLedgerEntry, AccountReconcileReport, AccountSnapshot,
     AssetCategory, CoreError, FeeStatus, FillAttribution, FillRecord, FundingAllocationRecord,
-    FundingSettlement, OrderApplyOutcome, OrderReport, OrderRole, OrderStatus, Side,
-    StrategyIntent, StrategySubLedgerEntry, TimestampPrecision, TrackedOrder, Venue,
-    DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID, DEFAULT_CURRENCY,
+    FundingAllocationRevision, FundingSettlement, OrderApplyOutcome, OrderReport, OrderRole,
+    OrderStatus, Side, StrategyIntent, StrategySubLedgerEntry, TimestampPrecision, TrackedOrder,
+    Venue, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID, DEFAULT_CURRENCY,
 };
 use crate::storage::{
     AtomicWriteBatch, FundingScanProgress, PersistedIntent, PersistedStopLoss, Storage,
@@ -3556,6 +3556,119 @@ impl SingleWriterOms {
             self.positions.insert(p.pair_id.clone(), p);
         }
         Ok(to_commit_indices.len())
+    }
+
+    /// Atomically commit revised funding allocations, revision audit rows, replacement strategy
+    /// sub-ledger entries, exact delta updates to `PairPosition::accrued_funding_usd`, unattributed
+    /// record updates/resolutions, and deletion of processed pending reallocation tasks in ONE
+    /// SQLite IMMEDIATE transaction. Never modifies general-ledger revenue or raw funding vouchers!
+    #[allow(clippy::type_complexity)]
+    pub fn commit_funding_reallocations_atomic(
+        &mut self,
+        revisions: &[(
+            FundingAllocationRecord,
+            FundingAllocationRevision,
+            Vec<StrategySubLedgerEntry>,
+        )],
+        clear_pending_tasks: &[(AccountKey, String)],
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut updated_positions: FxHashMap<String, PairPosition> = FxHashMap::default();
+        let mut unattr_upserts: Vec<(AccountKey, String, String, i64)> = Vec::new();
+        let mut unattr_resolves: Vec<(AccountKey, String, String, i64)> = Vec::new();
+
+        for (alloc, rev, _subs) in revisions {
+            if !alloc.conserves_exact_amount() {
+                return Err(CoreError::InvariantViolation(format!(
+                    "non-conserving revised funding allocation for {}:{}",
+                    alloc.account_key(),
+                    alloc.settlement_id
+                )));
+            }
+            for delta in &rev.leg_deltas {
+                if delta.pair_id.trim().is_empty() || delta.delta_usd.is_zero() {
+                    continue;
+                }
+                if let Some(pos_key) = self
+                    .positions
+                    .values()
+                    .find(|p| p.economic_id == delta.pair_id)
+                    .map(|p| p.pair_id.clone())
+                {
+                    let entry = updated_positions
+                        .entry(pos_key.clone())
+                        .or_insert_with(|| self.positions[&pos_key].clone());
+                    entry.accrued_funding_usd += delta.delta_usd;
+                    entry.updated_ms = now_ms;
+                }
+            }
+            let acct = alloc.account_key();
+            if alloc.unattributed_amount_usd.is_zero() {
+                unattr_resolves.push((
+                    acct,
+                    alloc.settlement_id.clone(),
+                    format!("funding_reallocation_rev_{}", rev.revision),
+                    now_ms,
+                ));
+            } else {
+                let raw_json = serde_json::to_string(alloc).unwrap_or_default();
+                unattr_upserts.push((
+                    acct,
+                    alloc.settlement_id.clone(),
+                    raw_json,
+                    now_ms.max(alloc.settle_ts_ms),
+                ));
+            }
+        }
+
+        let pos_vec: Vec<PairPosition> = updated_positions.into_values().collect();
+        let mut batch = AtomicWriteBatch::default();
+        for (alloc, rev, subs) in revisions {
+            let acct = alloc.account_key();
+            batch.funding_allocations.push(alloc);
+            batch.funding_allocation_revisions.push(rev);
+            batch
+                .replace_funding_subledger_sources
+                .push((acct, alloc.settlement_id.as_str()));
+            for se in subs {
+                batch.strategy_subledger_entries.push(se);
+            }
+        }
+        for p in &pos_vec {
+            batch.positions.push(p);
+        }
+        for (acct, sid, raw_json, ts) in &unattr_upserts {
+            batch.upsert_unattributed.push((
+                "funding_allocation",
+                acct.clone(),
+                sid.as_str(),
+                "unattributed_funding_remainder",
+                raw_json.as_str(),
+                *ts,
+            ));
+        }
+        for (acct, sid, resolved_by, ts) in &unattr_resolves {
+            batch.resolve_unattributed_keys.push((
+                "funding_allocation",
+                acct.clone(),
+                sid.as_str(),
+                resolved_by.as_str(),
+                *ts,
+            ));
+        }
+        for (acct, sym) in clear_pending_tasks {
+            batch
+                .delete_pending_funding_reallocations
+                .push((acct.clone(), sym.as_str()));
+        }
+
+        if !revisions.is_empty() || !clear_pending_tasks.is_empty() {
+            self.storage.commit_batch(&batch)?;
+        }
+        for p in pos_vec {
+            self.positions.insert(p.pair_id.clone(), p);
+        }
+        Ok(())
     }
 
     /// Atomically persist an `AccountReconcileReport` and synchronize account-scoped reconcile

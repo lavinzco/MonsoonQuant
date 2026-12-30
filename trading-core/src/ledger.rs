@@ -6,8 +6,9 @@ use crate::fixed::{Fee, Price, Qty, Rate, SignedQty, Usd};
 use crate::model::{
     default_account_env, default_account_id, normalize_currency, AccountCashflowEvent,
     AccountCashflowKind, AccountKey, AccountLedgerEntry, CoreError, CostBasisMethod, FeeStatus,
-    FillAttribution, FillPage, FillRecord, FundingAllocationRecord, FundingLegAllocation,
-    FundingSettlement, FundingVoucher, Side, StrategySubLedgerEntry, TrackedOrder, Venue,
+    FillAttribution, FillPage, FillRecord, FundingAllocationRecord, FundingAllocationRevision,
+    FundingLegAllocation, FundingLegDelta, FundingSettlement, FundingVoucher,
+    PendingFundingReallocation, Side, StrategySubLedgerEntry, TrackedOrder, Venue,
     VenueFundingRule, VenueFundingSettlementMode, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
     DEFAULT_CURRENCY, FUNDING_ALLOCATION_RULE_VERSION,
 };
@@ -260,6 +261,8 @@ pub struct Ledger {
     strategy_subledger_entries: FxHashMap<AccountKey, FxHashMap<String, StrategySubLedgerEntry>>,
     /// Auditable funding voucher + allocation records keyed by `(AccountKey, settlement_id)`.
     funding_allocations: FxHashMap<AccountKey, FxHashMap<String, FundingAllocationRecord>>,
+    /// Immutable audit log of funding allocation revisions.
+    funding_allocation_revisions: Vec<FundingAllocationRevision>,
     /// Per-venue funding settlement & boundary-fill rules.
     venue_funding_rules: [VenueFundingRule; 6],
     /// Shared-account strategy sub-ledger cost-basis accounting method.
@@ -290,6 +293,7 @@ impl Ledger {
             account_ledger_entries: FxHashMap::default(),
             strategy_subledger_entries: FxHashMap::default(),
             funding_allocations: FxHashMap::default(),
+            funding_allocation_revisions: Vec::new(),
             venue_funding_rules: std::array::from_fn(|i| {
                 VenueFundingRule::default_for_venue(Venue::ALL[i])
             }),
@@ -363,6 +367,7 @@ impl Ledger {
                 .or_default()
                 .insert(alloc.settlement_id.clone(), alloc.clone());
         }
+        ledger.funding_allocation_revisions = recovered.funding_allocation_revisions.clone();
         for fs in &recovered.funding_settlements {
             let mut checked = fs.clone();
             checked.normalize_ids();
@@ -1192,8 +1197,28 @@ impl Ledger {
         let staged = Self::stage_fill(existing, fill.clone());
 
         if staged.mutated {
+            let pending_realloc = if self.has_funding_settlement_after(
+                &acct,
+                &staged.record.symbol,
+                staged.record.settle_ts_ms,
+            ) {
+                Some(PendingFundingReallocation {
+                    environment: acct.environment.clone(),
+                    venue: acct.venue,
+                    account_id: acct.account_id.clone(),
+                    symbol: staged.record.symbol.clone(),
+                    min_affected_ts_ms: staged.record.settle_ts_ms,
+                    reason: format!("late_fill_or_update:{}", staged.record.fill_id),
+                    created_ms: staged.record.backfill_ts_ms.max(staged.record.settle_ts_ms),
+                })
+            } else {
+                None
+            };
             let mut batch = AtomicWriteBatch::default();
             batch.fills.push(&staged.record);
+            if let Some(ref task) = pending_realloc {
+                batch.upsert_pending_funding_reallocations.push(task);
+            }
             if staged.fee_conflict {
                 batch.risk_events.push((
                     "LEDGER_FEE_CONFLICT",
@@ -1364,6 +1389,20 @@ impl Ledger {
             .collect();
 
         let mut batch = AtomicWriteBatch::default();
+        let mut pending_reallocs: Vec<PendingFundingReallocation> = Vec::new();
+        for rec in &mutated_records {
+            if self.has_funding_settlement_after(acct, &rec.symbol, rec.settle_ts_ms) {
+                pending_reallocs.push(PendingFundingReallocation {
+                    environment: acct.environment.clone(),
+                    venue: acct.venue,
+                    account_id: acct.account_id.clone(),
+                    symbol: rec.symbol.clone(),
+                    min_affected_ts_ms: rec.settle_ts_ms,
+                    reason: format!("late_backfill_fill:{}", rec.fill_id),
+                    created_ms: now_ms.max(rec.settle_ts_ms),
+                });
+            }
+        }
         if !complete || storage.history_incomplete_for_account(acct)? {
             batch.history_state = Some((acct.clone(), !complete));
         }
@@ -1372,6 +1411,9 @@ impl Ledger {
         }
         for rec in &mutated_records {
             batch.fills.push(rec);
+        }
+        for task in &pending_reallocs {
+            batch.upsert_pending_funding_reallocations.push(task);
         }
         if let Some(ref wm) = new_wm {
             batch.watermark = Some(wm);
@@ -1526,9 +1568,26 @@ impl Ledger {
         }
 
         if !staged_updates.is_empty() {
+            let mut pending_reallocs: Vec<PendingFundingReallocation> = Vec::new();
+            for (_, rec, _, _) in &staged_updates {
+                if self.has_funding_settlement_after(acct, &rec.symbol, rec.settle_ts_ms) {
+                    pending_reallocs.push(PendingFundingReallocation {
+                        environment: acct.environment.clone(),
+                        venue: acct.venue,
+                        account_id: acct.account_id.clone(),
+                        symbol: rec.symbol.clone(),
+                        min_affected_ts_ms: rec.settle_ts_ms,
+                        reason: format!("late_order_attribution:{}", rec.fill_id),
+                        created_ms: now_ms.max(rec.settle_ts_ms),
+                    });
+                }
+            }
             let mut batch = AtomicWriteBatch::default();
             for (_, rec, _, _) in &staged_updates {
                 batch.fills.push(rec);
+            }
+            for task in &pending_reallocs {
+                batch.upsert_pending_funding_reallocations.push(task);
             }
             storage.commit_batch(&batch)?;
 
@@ -1797,6 +1856,27 @@ impl Ledger {
         };
 
         if staged.mutated || attr_changed {
+            let pending_realloc = if self.has_funding_settlement_after(
+                &acct,
+                &staged.record.symbol,
+                staged.record.settle_ts_ms,
+            ) {
+                Some(PendingFundingReallocation {
+                    environment: acct.environment.clone(),
+                    venue: acct.venue,
+                    account_id: acct.account_id.clone(),
+                    symbol: staged.record.symbol.clone(),
+                    min_affected_ts_ms: staged.record.settle_ts_ms,
+                    reason: if staged.mutated {
+                        format!("late_fill_with_attribution:{}", staged.record.fill_id)
+                    } else {
+                        format!("fill_attribution_updated:{}", staged.record.fill_id)
+                    },
+                    created_ms: staged.record.backfill_ts_ms.max(staged.record.settle_ts_ms),
+                })
+            } else {
+                None
+            };
             let mut batch = AtomicWriteBatch::default();
             if staged.mutated {
                 batch.fills.push(&staged.record);
@@ -1811,6 +1891,9 @@ impl Ledger {
             }
             if let Some(ref se) = fee_sub_entry {
                 batch.strategy_subledger_entries.push(se);
+            }
+            if let Some(ref task) = pending_realloc {
+                batch.upsert_pending_funding_reallocations.push(task);
             }
             if staged.fee_conflict {
                 batch.risk_events.push((
@@ -2454,6 +2537,8 @@ impl Ledger {
             raw_voucher_json: raw_voucher_json.clone(),
             allocations,
             allocated_ms,
+            revision: 1,
+            revision_reason: "initial_settlement".to_string(),
         };
 
         if !record.conserves_exact_amount() {
@@ -2511,6 +2596,215 @@ impl Ledger {
         }
 
         Ok((record, ledger_entry, sub_entries))
+    }
+
+    /// True if any persisted funding settlement on `(acct, symbol)` settled after `fill_ts_ms`
+    /// (or at `fill_ts_ms` when `rule.include_same_ms_fills == true`).
+    pub fn has_funding_settlement_after(
+        &self,
+        acct: &AccountKey,
+        symbol: &str,
+        fill_ts_ms: i64,
+    ) -> bool {
+        let rule = self.venue_funding_rule(acct.venue);
+        self.funding_settlements.get(acct).is_some_and(|m| {
+            m.values().any(|fs| {
+                fs.symbol == symbol
+                    && if rule.include_same_ms_fills {
+                        fs.settle_ts_ms >= fill_ts_ms
+                    } else {
+                        fs.settle_ts_ms > fill_ts_ms
+                    }
+            })
+        })
+    }
+
+    pub fn funding_allocation_revisions(&self) -> &[FundingAllocationRevision] {
+        &self.funding_allocation_revisions
+    }
+
+    /// Update fill attribution for an already-ingested fill atomically and enqueue funding
+    /// reallocation if any prior funding settlement on `(acct, symbol)` is affected.
+    pub fn update_fill_attribution(
+        &mut self,
+        storage: &mut Storage,
+        acct: &AccountKey,
+        fill_id: &str,
+        mut new_attr: FillAttribution,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let Some(existing_fill) = self.fills.get(acct).and_then(|m| m.get(fill_id)).cloned() else {
+            return Ok(false);
+        };
+        new_attr.currency = normalize_currency(&new_attr.currency);
+        let prev_attr = self
+            .fill_attributions
+            .get(&(acct.clone(), fill_id.to_string()));
+        if prev_attr == Some(&new_attr) {
+            return Ok(false);
+        }
+        let mut updated_fill = existing_fill.clone();
+        if !new_attr.pair_id.trim().is_empty() {
+            updated_fill.pair_id = Some(new_attr.pair_id.clone());
+        }
+        let pending_realloc = if self.has_funding_settlement_after(
+            acct,
+            &existing_fill.symbol,
+            existing_fill.settle_ts_ms,
+        ) {
+            Some(PendingFundingReallocation {
+                environment: acct.environment.clone(),
+                venue: acct.venue,
+                account_id: acct.account_id.clone(),
+                symbol: existing_fill.symbol.clone(),
+                min_affected_ts_ms: existing_fill.settle_ts_ms,
+                reason: format!("fill_attribution_corrected:{fill_id}"),
+                created_ms: now_ms.max(existing_fill.settle_ts_ms),
+            })
+        } else {
+            None
+        };
+        let mut batch = AtomicWriteBatch::default();
+        batch.fills.push(&updated_fill);
+        batch
+            .fill_attributions
+            .push((acct.clone(), fill_id, &new_attr));
+        if let Some(ref task) = pending_realloc {
+            batch.upsert_pending_funding_reallocations.push(task);
+        }
+        storage.commit_batch(&batch)?;
+
+        self.fill_attributions
+            .insert((acct.clone(), fill_id.to_string()), new_attr);
+        self.fills
+            .entry(acct.clone())
+            .or_default()
+            .insert(fill_id.to_string(), updated_fill);
+        self.recompute_all_pair_summaries();
+        Ok(true)
+    }
+
+    /// Compare a newly computed allocation against the previous persisted allocation.
+    /// Returns `None` when allocation amounts and unattributed balance are unchanged (idempotent);
+    /// otherwise increments `next.revision`, records `next.revision_reason`, and returns the exact
+    /// auditable `FundingAllocationRevision` diff.
+    pub fn compute_funding_reallocation_diff(
+        prev: &FundingAllocationRecord,
+        next: &mut FundingAllocationRecord,
+        reason: &str,
+        revised_ms: i64,
+    ) -> Option<FundingAllocationRevision> {
+        let mut prev_by_leg: BTreeMap<(String, String, String), Usd> = BTreeMap::new();
+        for a in &prev.allocations {
+            let k = (
+                a.strategy_instance_id.clone(),
+                a.pair_id.clone(),
+                a.leg_id.clone(),
+            );
+            *prev_by_leg.entry(k).or_insert(Usd::ZERO) += a.amount_usd;
+        }
+        let mut next_by_leg: BTreeMap<(String, String, String), Usd> = BTreeMap::new();
+        for a in &next.allocations {
+            let k = (
+                a.strategy_instance_id.clone(),
+                a.pair_id.clone(),
+                a.leg_id.clone(),
+            );
+            *next_by_leg.entry(k).or_insert(Usd::ZERO) += a.amount_usd;
+        }
+
+        if prev_by_leg == next_by_leg
+            && prev.unattributed_amount_usd == next.unattributed_amount_usd
+        {
+            return None;
+        }
+
+        let mut all_keys: std::collections::BTreeSet<(String, String, String)> =
+            std::collections::BTreeSet::new();
+        for k in prev_by_leg.keys().chain(next_by_leg.keys()) {
+            all_keys.insert(k.clone());
+        }
+        let mut leg_deltas = Vec::new();
+        for (strat, pair_id, leg_id) in all_keys {
+            let k = (strat.clone(), pair_id.clone(), leg_id.clone());
+            let prev_amt = prev_by_leg.get(&k).copied().unwrap_or(Usd::ZERO);
+            let new_amt = next_by_leg.get(&k).copied().unwrap_or(Usd::ZERO);
+            let delta = new_amt - prev_amt;
+            if !delta.is_zero() {
+                leg_deltas.push(FundingLegDelta {
+                    strategy_instance_id: strat,
+                    pair_id,
+                    leg_id,
+                    prev_amount_usd: prev_amt,
+                    new_amount_usd: new_amt,
+                    delta_usd: delta,
+                });
+            }
+        }
+
+        let new_rev = prev.revision.max(1).saturating_add(1);
+        next.revision = new_rev;
+        next.revision_reason = reason.to_string();
+
+        let basis_json = serde_json::json!({
+            "settlement_mode": next.settlement_mode.as_str(),
+            "include_same_ms_fills": next.include_same_ms_fills,
+            "net_attributed_qty": next.net_attributed_qty.raw(),
+            "exchange_position_qty": next.exchange_position_qty.map(|q| q.raw()),
+            "rounding_residual_raw": next.rounding_residual_raw,
+        })
+        .to_string();
+
+        Some(FundingAllocationRevision {
+            environment: next.environment.clone(),
+            venue: next.venue,
+            account_id: next.account_id.clone(),
+            settlement_id: next.settlement_id.clone(),
+            symbol: next.symbol.clone(),
+            currency: next.currency.clone(),
+            settle_ts_ms: next.settle_ts_ms,
+            revision: new_rev,
+            reason: reason.to_string(),
+            rule_version: next.rule_version.clone(),
+            basis_json,
+            prev_unattributed_usd: prev.unattributed_amount_usd,
+            new_unattributed_usd: next.unattributed_amount_usd,
+            leg_deltas,
+            revised_ms,
+        })
+    }
+
+    /// Publish an already-committed funding allocation revision into in-memory sub-ledger state.
+    /// NEVER modifies `total_funding` or account general-ledger revenue!
+    pub fn publish_funding_reallocation(
+        &mut self,
+        alloc: FundingAllocationRecord,
+        new_sub_entries: Vec<StrategySubLedgerEntry>,
+        revision: FundingAllocationRevision,
+    ) {
+        let acct = alloc.account_key();
+        let sid = alloc.settlement_id.clone();
+        self.funding_allocations
+            .entry(acct.clone())
+            .or_default()
+            .insert(sid.clone(), alloc);
+        let sub_map = self.strategy_subledger_entries.entry(acct).or_default();
+        sub_map.retain(|_, se| {
+            !(se.source_event_type == AccountCashflowKind::FundingSettlement
+                && se.source_event_id == sid)
+        });
+        for se in new_sub_entries {
+            sub_map.insert(se.entry_id.clone(), se);
+        }
+        for delta in &revision.leg_deltas {
+            if !delta.pair_id.trim().is_empty() {
+                self.pair_pnls
+                    .entry(delta.pair_id.clone())
+                    .or_default()
+                    .total_funding += delta.delta_usd;
+            }
+        }
+        self.funding_allocation_revisions.push(revision);
     }
 
     /// Compute multi-currency settled account general ledger summaries for `acct`
