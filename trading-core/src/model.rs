@@ -308,6 +308,11 @@ impl AccountKey {
         }
     }
 
+    #[inline]
+    pub fn is_legacy_default(&self) -> bool {
+        self.environment == DEFAULT_ACCOUNT_ENV && self.account_id == DEFAULT_ACCOUNT_ID
+    }
+
     /// Normalize potentially blank `environment` / `account_id` strings into a canonical `AccountKey`.
     #[inline]
     pub fn normalized(environment: &str, venue: Venue, account_id: &str) -> Self {

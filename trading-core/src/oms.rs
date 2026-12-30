@@ -935,22 +935,18 @@ impl SingleWriterOms {
 
     fn oid_candidates(&self, venue: Venue, account: Option<&AccountKey>, oid: &str) -> Vec<String> {
         if let Some(acct) = account {
-            let mut out = self
+            if !acct.is_legacy_default() {
+                return self
+                    .oid_index
+                    .get(&(acct.clone(), oid.to_string()))
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            return self
                 .oid_index
                 .get(&(acct.clone(), oid.to_string()))
                 .cloned()
                 .unwrap_or_default();
-            let def = AccountKey::legacy_default(venue);
-            if *acct != def {
-                if let Some(list) = self.oid_index.get(&(def, oid.to_string())) {
-                    for c in list {
-                        if !out.contains(c) {
-                            out.push(c.clone());
-                        }
-                    }
-                }
-            }
-            return out;
         }
         let mut out = Vec::new();
         for ((k, k_oid), list) in &self.oid_index {
@@ -971,22 +967,11 @@ impl SingleWriterOms {
         cidx: &str,
     ) -> Vec<String> {
         if let Some(acct) = account {
-            let mut out = self
+            return self
                 .lighter_cidx_index
                 .get(&(acct.clone(), cidx.to_string()))
                 .cloned()
                 .unwrap_or_default();
-            let def = AccountKey::legacy_default(Venue::Lighter);
-            if *acct != def {
-                if let Some(list) = self.lighter_cidx_index.get(&(def, cidx.to_string())) {
-                    for c in list {
-                        if !out.contains(c) {
-                            out.push(c.clone());
-                        }
-                    }
-                }
-            }
-            return out;
         }
         let mut out = Vec::new();
         for ((_, k_cidx), list) in &self.lighter_cidx_index {
@@ -1040,7 +1025,11 @@ impl SingleWriterOms {
                     o.venue == venue
                         && account.is_none_or(|a| {
                             let oa = o.account_key();
-                            oa == *a || oa == AccountKey::legacy_default(venue)
+                            if !a.is_legacy_default() {
+                                oa == *a
+                            } else {
+                                oa == *a || oa.is_legacy_default()
+                            }
                         })
                 })
                 .map(|_| c.to_string())

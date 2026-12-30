@@ -1391,9 +1391,15 @@ impl TradingEngine {
             .fills()
             .into_iter()
             .filter(|f| {
+                let acct = f.account_key();
+                let owned = if !acct.is_legacy_default() {
+                    self.oms.trade_owner_for_account(&acct, &f.fill_id).is_some()
+                } else {
+                    self.oms.trade_owner(f.venue, &f.fill_id).is_some()
+                };
                 !f.fill_id.starts_with("exec:")
                     && f.pair_id.is_none()
-                    && self.oms.trade_owner(f.venue, &f.fill_id).is_none()
+                    && !owned
                     && Ledger::is_valid_fill_record(f)
             })
             .cloned()
@@ -1403,8 +1409,15 @@ impl TradingEngine {
         self.ems.defer_hedges = true;
         let mut repaired = 0usize;
         for fill in candidates {
-            match self.oms.resolve_order_identity(
+            let fill_acct = fill.account_key();
+            let acct_scope = if fill_acct.is_legacy_default() {
+                None
+            } else {
+                Some(&fill_acct)
+            };
+            match self.oms.resolve_order_identity_scoped(
                 fill.venue,
+                acct_scope,
                 Some(&fill.symbol),
                 Some(fill.side),
                 fill.client_order_id.as_deref(),
@@ -1453,16 +1466,19 @@ impl TradingEngine {
             return Err(CoreError::InvariantViolation("invalid trade".into()));
         }
         let fill_acct = fill.account_key();
-        let known = self
-            .oms
-            .trade_owner_for_account(&fill_acct, &fill.fill_id)
-            .or_else(|| self.oms.trade_owner(fill.venue, &fill.fill_id));
-        let explicit_acct_opt = if fill_acct.account_id == DEFAULT_ACCOUNT_ID
-            && fill_acct.environment == DEFAULT_ACCOUNT_ENV
-        {
-            None
+        let is_explicit_acct = !fill_acct.is_legacy_default();
+        // R01: When the account is known, NEVER fall back to venue-wide `trade_owner` lookup!
+        let known = if is_explicit_acct {
+            self.oms.trade_owner_for_account(&fill_acct, &fill.fill_id)
         } else {
+            self.oms
+                .trade_owner_for_account(&fill_acct, &fill.fill_id)
+                .or_else(|| self.oms.trade_owner(fill.venue, &fill.fill_id))
+        };
+        let explicit_acct_opt = if is_explicit_acct {
             Some(&fill_acct)
+        } else {
+            None
         };
         let resolved = match self.oms.resolve_order_identity_scoped(
             fill.venue,
@@ -1493,10 +1509,7 @@ impl TradingEngine {
                     && self.oms.orders().values().any(|o| {
                         !(o.status == OrderStatus::Rejected && o.cum_filled_qty.is_zero())
                             && o.venue == fill.venue
-                            && explicit_acct_opt.is_none_or(|a| {
-                                let oa = o.account_key();
-                                oa == *a || oa == AccountKey::legacy_default(o.venue)
-                            })
+                            && explicit_acct_opt.is_none_or(|a| o.account_key() == *a)
                             && o.symbol == fill.symbol
                             && o.side == fill.side
                             && fill.client_order_id.as_ref().is_none_or(|id| {
@@ -1537,10 +1550,20 @@ impl TradingEngine {
         };
         let o = self.oms.order(&cid).unwrap();
         let ord_acct = o.account_key();
-        let raw = self
-            .ledger
-            .get_fill_for_account(&fill_acct, &fill.fill_id)
-            .or_else(|| self.ledger.get_fill_for_account(&ord_acct, &fill.fill_id));
+        // R01: Final write verification before binding trade to order!
+        if is_explicit_acct && ord_acct != fill_acct {
+            return Err(CoreError::InvariantViolation(format!(
+                "cross_account_trade_binding_forbidden:fill_acct={fill_acct}:order_acct={ord_acct}:cid={cid}:fill_id={}",
+                fill.fill_id
+            )));
+        }
+        let raw = if is_explicit_acct {
+            self.ledger.get_fill_for_account(&fill_acct, &fill.fill_id)
+        } else {
+            self.ledger
+                .get_fill_for_account(&fill_acct, &fill.fill_id)
+                .or_else(|| self.ledger.get_fill_for_account(&ord_acct, &fill.fill_id))
+        };
         let merge_raw = raw.is_some();
         let mut normalized = fill.clone();
         if let Some(prev) = raw {
@@ -2097,7 +2120,29 @@ impl TradingEngine {
                 if self.observe_trade(&fill, now)? {
                     self.guarded_hedges(now)?;
                 } else {
+                    let unprovable = fill.pair_id.is_none()
+                        && fill.client_order_id.is_none()
+                        && fill.exchange_order_id.is_none();
+                    let raw_json = if unprovable {
+                        Some(serde_json::to_string(&fill).unwrap_or_default())
+                    } else {
+                        None
+                    };
+                    let fill_acct = fill.account_key();
+                    let fid = fill.fill_id.clone();
                     self.ledger.ingest_fill(self.oms.storage_mut(), fill)?;
+                    if let Some(raw_j) = raw_json {
+                        let mut batch = crate::storage::AtomicWriteBatch::default();
+                        batch.upsert_unattributed.push((
+                            "trade_fill",
+                            fill_acct,
+                            fid.as_str(),
+                            "unprovable_trade_fill_missing_order_ids",
+                            raw_j.as_str(),
+                            now,
+                        ));
+                        self.oms.storage_mut().commit_batch(&batch)?;
+                    }
                 }
             }
             CoreEvent::FundingSettlement(fs) => {
@@ -3568,13 +3613,22 @@ impl TradingEngine {
                 f.normalize_ids();
             }
             page.fills.sort_by_key(|f| {
-                self.oms
-                    .resolve_client_order_id(
+                let acct_scope = if acct.is_legacy_default() {
+                    None
+                } else {
+                    Some(acct)
+                };
+                !matches!(
+                    self.oms.resolve_order_identity_scoped(
                         f.venue,
-                        f.client_order_id.as_deref().unwrap_or(""),
+                        acct_scope,
+                        Some(&f.symbol),
+                        Some(f.side),
+                        f.client_order_id.as_deref(),
                         f.exchange_order_id.as_deref(),
-                    )
-                    .is_none()
+                    ),
+                    crate::oms::OrderIdentityResolution::Resolved(_)
+                )
             });
             let mut disputed_tracked = 0usize;
             for f in page.fills {

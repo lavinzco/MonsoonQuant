@@ -994,3 +994,399 @@ fn step1_legacy_funding_arb_5ex_copy_migration_preserves_source_and_queues_unatt
     assert!(unattributed.iter().all(|u| u.status == "pending"));
     assert_eq!(storage.load_all().unwrap().funding_settlements.len(), 1);
 }
+
+/// R01 Acceptance Test:
+/// Through TradingEngine + SingleWriterOms, create real tracked simulated orders for Account A and
+/// Account B on the SAME venue (Venue::Bulk), then deliver trade fill #42 to both accounts.
+/// Verify:
+/// 1. Both fills are booked cleanly to their own orders/accounts without false dispute, and remain
+///    1 each after duplicate delivery and restart.
+/// 2. When B's order identifiers are stripped from fill #42, A's fill qty, fee, and position stay
+///    completely unchanged while B's unresolved record stays traceable.
+#[test]
+fn r01_tracked_orders_on_same_venue_isolate_fill_42_and_missing_order_id_never_touches_other_account() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("r01_fill42_tracked.db");
+    let t0 = T0;
+
+    let acct_a = AccountKey::new("offline_sim", Venue::Bulk, "acct-a").unwrap();
+    let acct_b = AccountKey::new("offline_sim", Venue::Bulk, "acct-b").unwrap();
+    let acct_lt = AccountKey::new("offline_sim", Venue::Lighter, "acct-lt").unwrap();
+
+    let gw_a = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_int(4)));
+    gw_a.set_account_id(Some("acct-a"));
+    gw_a.set_auto_fill_maker(false);
+    gw_a.set_book(
+        "SOL",
+        Price::from_int(100).unwrap(),
+        Price::from_int(101).unwrap(),
+        Qty::from_int(50).unwrap(),
+    );
+    gw_a.set_time(t0);
+
+    let gw_b = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_int(4)));
+    gw_b.set_account_id(Some("acct-b"));
+    gw_b.set_auto_fill_maker(false);
+    gw_b.set_book(
+        "SOL",
+        Price::from_int(100).unwrap(),
+        Price::from_int(101).unwrap(),
+        Qty::from_int(50).unwrap(),
+    );
+    gw_b.set_time(t0);
+
+    let gw_lt = Arc::new(SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO));
+    gw_lt.set_account_id(Some("acct-lt"));
+    gw_lt.set_book(
+        "SOL",
+        Price::from_int(100).unwrap(),
+        Price::from_int(101).unwrap(),
+        Qty::from_int(50).unwrap(),
+    );
+    gw_lt.set_time(t0);
+
+    let (cid_a, oid_a, cid_b, oid_b);
+
+    // Session 1: Create tracked orders on A and B, deliver fill #42 to both, duplicate, verify zero disputes.
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(ScriptedRequestStrategy::new("strat-r01", vec![])),
+            t0,
+        )
+        .unwrap();
+        engine
+            .register_gateway_for_account(acct_a.clone(), gw_a.clone())
+            .unwrap();
+        engine
+            .register_gateway_for_account(acct_b.clone(), gw_b.clone())
+            .unwrap();
+        engine
+            .register_gateway_for_account(acct_lt.clone(), gw_lt.clone())
+            .unwrap();
+
+        seed_market(&mut engine, "SOL", 100.5, t0, 1);
+        engine.reconcile_snapshots(t0).unwrap();
+
+        let mk_open = |pid: &str| StrategyIntent::OpenPair {
+            pair_id: pid.into(),
+            symbol: "SOL".into(),
+            category: AssetCategory::Crypto,
+            long_venue: Venue::Bulk,
+            short_venue: Venue::Lighter,
+            maker_venue: Venue::Bulk,
+            maker_side: Side::Buy,
+            taker_venue: Venue::Lighter,
+            taker_side: Side::Sell,
+            mode: PairExecutionMode::MakerTaker,
+            qty: Qty::from_int(1).unwrap(),
+            maker_limit_px: Price::from_int(100).unwrap(),
+            taker_limit_px: Price::from_int(100).unwrap(),
+            target_notional: Usd::from_dollars(100),
+            entry_basis_bps: Bps::ZERO,
+            reason: "r01".into(),
+        };
+
+        let run_id = engine.run_id().to_string();
+        engine
+            .ems
+            .execute_open_pair_owned(
+                &mut engine.oms,
+                &engine.market,
+                mk_open("pair-a"),
+                "strat-a".into(),
+                run_id.clone(),
+                "pair-a:long:bulk".into(),
+                acct_a.clone(),
+                "pair-a:short:lighter".into(),
+                acct_lt.clone(),
+                false,
+                t0 + 10,
+            )
+            .unwrap();
+        engine
+            .ems
+            .execute_open_pair_owned(
+                &mut engine.oms,
+                &engine.market,
+                mk_open("pair-b"),
+                "strat-b".into(),
+                run_id,
+                "pair-b:long:bulk".into(),
+                acct_b.clone(),
+                "pair-b:short:lighter".into(),
+                acct_lt.clone(),
+                false,
+                t0 + 20,
+            )
+            .unwrap();
+        engine.flush_execution_fills().unwrap();
+
+        let ord_a = engine
+            .oms
+            .orders()
+            .values()
+            .find(|o| o.pair_id == "pair-a" && o.venue == Venue::Bulk)
+            .cloned()
+            .expect("tracked order A");
+        let ord_b = engine
+            .oms
+            .orders()
+            .values()
+            .find(|o| o.pair_id == "pair-b" && o.venue == Venue::Bulk)
+            .cloned()
+            .expect("tracked order B");
+        cid_a = ord_a.client_order_id.clone();
+        oid_a = ord_a.exchange_order_id.clone();
+        cid_b = ord_b.client_order_id.clone();
+        oid_b = ord_b.exchange_order_id.clone();
+
+        // Deliver fill #42 for Account A, then fill #42 for Account B!
+        let fill_a = FillRecord {
+            environment: acct_a.environment.clone(),
+            venue: Venue::Bulk,
+            account_id: acct_a.account_id.clone(),
+            fill_id: "42".into(),
+            client_order_id: Some(cid_a.clone()),
+            exchange_order_id: oid_a.clone(),
+            pair_id: Some("pair-a".into()),
+            symbol: "SOL".into(),
+            side: Side::Buy,
+            qty: Qty::from_int(1).unwrap(),
+            price: Price::from_int(100).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(10)),
+            settle_ts_ms: t0 + 100,
+            backfill_ts_ms: t0 + 100,
+        };
+        let fill_b = FillRecord {
+            environment: acct_b.environment.clone(),
+            venue: Venue::Bulk,
+            account_id: acct_b.account_id.clone(),
+            fill_id: "42".into(),
+            client_order_id: Some(cid_b.clone()),
+            exchange_order_id: oid_b.clone(),
+            pair_id: Some("pair-b".into()),
+            symbol: "SOL".into(),
+            side: Side::Buy,
+            qty: Qty::from_int(1).unwrap(),
+            price: Price::from_int(100).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(20)),
+            settle_ts_ms: t0 + 110,
+            backfill_ts_ms: t0 + 110,
+        };
+
+        // First delivery + duplicate redelivery for both accounts
+        engine
+            .on_event_at(CoreEvent::TradeFill(fill_a.clone()), t0 + 100)
+            .unwrap();
+        engine
+            .on_event_at(CoreEvent::TradeFill(fill_b.clone()), t0 + 110)
+            .unwrap();
+        engine
+            .on_event_at(CoreEvent::TradeFill(fill_a), t0 + 120)
+            .unwrap();
+        engine
+            .on_event_at(CoreEvent::TradeFill(fill_b), t0 + 130)
+            .unwrap();
+
+        assert!(
+            !engine
+                .oms
+                .reconcile_locks()
+                .keys()
+                .any(|k| k.contains("disputed")),
+            "valid fill #42 on A and B must NOT trigger false dispute: {:?}",
+            engine.oms.reconcile_locks()
+        );
+        assert_eq!(engine.oms.order(&cid_a).unwrap().cum_filled_qty, Qty::from_int(1).unwrap());
+        assert_eq!(engine.oms.order(&cid_b).unwrap().cum_filled_qty, Qty::from_int(1).unwrap());
+        assert_eq!(engine.oms.position("pair-a").unwrap().long_qty, Qty::from_int(1).unwrap());
+        assert_eq!(engine.oms.position("pair-b").unwrap().long_qty, Qty::from_int(1).unwrap());
+        assert_eq!(engine.ledger.fills_for_account(&acct_a).len(), 1);
+        assert_eq!(engine.ledger.fills_for_account(&acct_b).len(), 1);
+    }
+
+    // Session 2: Restart from SQLite -> still 1 fill each, zero disputes
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(ScriptedRequestStrategy::new("strat-r01", vec![])),
+            t0 + 200,
+        )
+        .unwrap();
+        assert_eq!(engine.ledger.fills_for_account(&acct_a).len(), 1);
+        assert_eq!(engine.ledger.fills_for_account(&acct_b).len(), 1);
+        assert!(
+            !engine
+                .oms
+                .reconcile_locks()
+                .keys()
+                .any(|k| k.contains("disputed")),
+            "no false disputes after restart"
+        );
+    }
+
+    // Part 2: Strip B's order identifiers -> A's qty, fee, and position MUST stay untouched;
+    // B's fill #42 without order IDs stays isolated & traceable on B!
+    let db_path2 = dir.path().join("r01_missing_b_ids.db");
+    {
+        let gw_a2 = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_int(4)));
+        gw_a2.set_account_id(Some("acct-a"));
+        gw_a2.set_auto_fill_maker(false);
+        gw_a2.set_book("SOL", Price::from_int(100).unwrap(), Price::from_int(101).unwrap(), Qty::from_int(50).unwrap());
+        gw_a2.set_time(t0);
+        let gw_b2 = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_int(4)));
+        gw_b2.set_account_id(Some("acct-b"));
+        gw_b2.set_auto_fill_maker(false);
+        gw_b2.set_book("SOL", Price::from_int(100).unwrap(), Price::from_int(101).unwrap(), Qty::from_int(50).unwrap());
+        gw_b2.set_time(t0);
+        let gw_lt2 = Arc::new(SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO));
+        gw_lt2.set_account_id(Some("acct-lt"));
+        gw_lt2.set_book("SOL", Price::from_int(100).unwrap(), Price::from_int(101).unwrap(), Qty::from_int(50).unwrap());
+        gw_lt2.set_time(t0);
+
+        let storage = Storage::open_file(&db_path2).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        let mut engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(ScriptedRequestStrategy::new("strat-r01-2", vec![])),
+            t0,
+        )
+        .unwrap();
+        engine
+            .register_gateway_for_account(acct_a.clone(), gw_a2)
+            .unwrap();
+        engine
+            .register_gateway_for_account(acct_b.clone(), gw_b2)
+            .unwrap();
+        engine
+            .register_gateway_for_account(acct_lt.clone(), gw_lt2)
+            .unwrap();
+        seed_market(&mut engine, "SOL", 100.5, t0, 1);
+        engine.reconcile_snapshots(t0).unwrap();
+
+        let mk_open = |pid: &str| StrategyIntent::OpenPair {
+            pair_id: pid.into(),
+            symbol: "SOL".into(),
+            category: AssetCategory::Crypto,
+            long_venue: Venue::Bulk,
+            short_venue: Venue::Lighter,
+            maker_venue: Venue::Bulk,
+            maker_side: Side::Buy,
+            taker_venue: Venue::Lighter,
+            taker_side: Side::Sell,
+            mode: PairExecutionMode::MakerTaker,
+            qty: Qty::from_int(1).unwrap(),
+            maker_limit_px: Price::from_int(100).unwrap(),
+            taker_limit_px: Price::from_int(100).unwrap(),
+            target_notional: Usd::from_dollars(100),
+            entry_basis_bps: Bps::ZERO,
+            reason: "r01-2".into(),
+        };
+        let run_id = engine.run_id().to_string();
+        engine
+            .ems
+            .execute_open_pair_owned(
+                &mut engine.oms,
+                &engine.market,
+                mk_open("pair-a2"),
+                "strat-a".into(),
+                run_id.clone(),
+                "pair-a2:long:bulk".into(),
+                acct_a.clone(),
+                "pair-a2:short:lighter".into(),
+                acct_lt.clone(),
+                false,
+                t0 + 10,
+            )
+            .unwrap();
+        engine
+            .ems
+            .execute_open_pair_owned(
+                &mut engine.oms,
+                &engine.market,
+                mk_open("pair-b2"),
+                "strat-b".into(),
+                run_id,
+                "pair-b2:long:bulk".into(),
+                acct_b.clone(),
+                "pair-b2:short:lighter".into(),
+                acct_lt.clone(),
+                false,
+                t0 + 20,
+            )
+            .unwrap();
+        engine.flush_execution_fills().unwrap();
+
+        let ord_a = engine
+            .oms
+            .orders()
+            .values()
+            .find(|o| o.pair_id == "pair-a2" && o.venue == Venue::Bulk)
+            .cloned()
+            .unwrap();
+        let fill_a = FillRecord {
+            environment: acct_a.environment.clone(),
+            venue: Venue::Bulk,
+            account_id: acct_a.account_id.clone(),
+            fill_id: "42".into(),
+            client_order_id: Some(ord_a.client_order_id.clone()),
+            exchange_order_id: ord_a.exchange_order_id.clone(),
+            pair_id: Some("pair-a2".into()),
+            symbol: "SOL".into(),
+            side: Side::Buy,
+            qty: Qty::from_int(1).unwrap(),
+            price: Price::from_int(100).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(10)),
+            settle_ts_ms: t0 + 100,
+            backfill_ts_ms: t0 + 100,
+        };
+        engine
+            .on_event_at(CoreEvent::TradeFill(fill_a), t0 + 100)
+            .unwrap();
+
+        let a_qty_before = engine.oms.position("pair-a2").unwrap().long_qty;
+        let a_fee_before = engine.oms.order(&ord_a.client_order_id).unwrap().fee_status;
+
+        // Now deliver fill #42 on Account B with NO order identifiers!
+        let fill_b_noid = FillRecord {
+            environment: acct_b.environment.clone(),
+            venue: Venue::Bulk,
+            account_id: acct_b.account_id.clone(),
+            fill_id: "42".into(),
+            client_order_id: None,
+            exchange_order_id: None,
+            pair_id: None,
+            symbol: "SOL".into(),
+            side: Side::Buy,
+            qty: Qty::from_int(1).unwrap(),
+            price: Price::from_int(100).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(35)),
+            settle_ts_ms: t0 + 110,
+            backfill_ts_ms: t0 + 110,
+        };
+        engine
+            .on_event_at(CoreEvent::TradeFill(fill_b_noid), t0 + 110)
+            .unwrap();
+
+        // Account A's qty, fee, and position MUST be completely unchanged!
+        assert_eq!(engine.oms.position("pair-a2").unwrap().long_qty, a_qty_before);
+        assert_eq!(engine.oms.order(&ord_a.client_order_id).unwrap().fee_status, a_fee_before);
+        assert_eq!(engine.ledger.fills_for_account(&acct_a).len(), 1);
+        // Account B's fill #42 without order IDs MUST be held/traceable on Account B!
+        assert!(
+            engine.ledger.get_fill_for_account(&acct_b, "42").is_some(),
+            "Account B's unresolved fill #42 must be retained & traceable on Account B"
+        );
+    }
+}
