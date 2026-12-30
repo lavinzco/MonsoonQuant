@@ -5,9 +5,10 @@
 //! `BEGIN IMMEDIATE ... COMMIT` transaction to guarantee deterministic crash recovery.
 
 use crate::model::{
-    default_account_env, default_account_id, is_canonical_id, AccountKey, CoreError, FillRecord,
-    FundingSettlement, StrategyIntent, TrackedOrder, Venue, DEFAULT_ACCOUNT_ENV,
-    DEFAULT_ACCOUNT_ID,
+    default_account_env, default_account_id, is_canonical_id, AccountCashflowEvent, AccountKey,
+    AccountLedgerEntry, AccountReconcileReport, CoreError, FillAttribution, FillRecord,
+    FundingAllocationRecord, FundingSettlement, StrategyIntent, StrategySubLedgerEntry,
+    TrackedOrder, Venue, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
 };
 use crate::oms::PairPosition;
 use crate::path_guard::{IsolatedSqliteSnapshot, OutputPathGuard};
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Current SQLite schema version (`PRAGMA user_version`).
-pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 /// Programmable fault hook for testing DB commit failures and crash boundaries.
 #[derive(Debug, Default)]
@@ -301,11 +302,19 @@ pub struct AtomicWriteBatch<'a> {
     pub upsert_locks: Vec<(&'a str, &'a str, i64)>,
     pub delete_locks: Vec<&'a str>,
     pub fills: Vec<&'a FillRecord>,
+    pub fill_attributions: Vec<(AccountKey, &'a str, &'a FillAttribution)>,
     pub replace_raw: Vec<(AccountKey, &'a str)>,
     /// Atomic exact-key deletion `(account_key, client_order_id)` for replacing OMS execution fills
     /// (`fill_source = 'oms_exec'`) with exact trade-reconciled fills. Never uses SQL `LIKE`!
     pub replace_order_exec_fills: Vec<(AccountKey, &'a str)>,
     pub funding_settlements: Vec<&'a FundingSettlement>,
+    pub funding_allocations: Vec<&'a FundingAllocationRecord>,
+    pub account_cashflows: Vec<&'a AccountCashflowEvent>,
+    pub account_ledger_entries: Vec<&'a AccountLedgerEntry>,
+    pub strategy_subledger_entries: Vec<&'a StrategySubLedgerEntry>,
+    /// `(record_type, account_key, record_key, reason, raw_json, created_ms)`
+    pub upsert_unattributed: Vec<(&'a str, AccountKey, &'a str, &'a str, &'a str, i64)>,
+    pub account_reconcile_reports: Vec<&'a AccountReconcileReport>,
     pub history_state: Option<(AccountKey, bool)>,
     pub scan_step: Option<(AccountKey, Option<&'a str>)>,
     pub watermark: Option<&'a VenueWatermark>,
@@ -324,7 +333,13 @@ pub struct RecoveredStorageState {
     pub intents: Vec<PersistedIntent>,
     pub reconcile_locks: Vec<(String, String)>,
     pub fills: Vec<FillRecord>,
+    pub fill_attributions: Vec<(AccountKey, String, FillAttribution)>,
     pub funding_settlements: Vec<FundingSettlement>,
+    pub funding_allocations: Vec<FundingAllocationRecord>,
+    pub account_cashflows: Vec<AccountCashflowEvent>,
+    pub account_ledger_entries: Vec<AccountLedgerEntry>,
+    pub strategy_subledger_entries: Vec<StrategySubLedgerEntry>,
+    pub account_reconcile_reports: Vec<AccountReconcileReport>,
     pub watermarks: Vec<VenueWatermark>,
     pub funding_watermarks: Vec<VenueWatermark>,
     pub stop_loss: Option<PersistedStopLoss>,
@@ -528,6 +543,135 @@ CREATE TABLE IF NOT EXISTS quarantined_invalid_fills (
     PRIMARY KEY (environment, venue, account_id, fill_id)
 );
 ";
+
+const V2_LEDGER_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS fill_attributions (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    fill_id TEXT NOT NULL,
+    strategy_instance_id TEXT NOT NULL,
+    pair_id TEXT NOT NULL,
+    leg_id TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    PRIMARY KEY (environment, venue, account_id, fill_id)
+);
+
+CREATE TABLE IF NOT EXISTS account_cashflows (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    amount_raw TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    raw_voucher_json TEXT,
+    json TEXT NOT NULL,
+    PRIMARY KEY (environment, venue, account_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_account_cashflows_currency_ts
+    ON account_cashflows(environment, venue, account_id, currency, ts_ms);
+
+CREATE TABLE IF NOT EXISTS account_ledger_entries (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    amount_raw TEXT NOT NULL,
+    symbol TEXT,
+    event_ts_ms INTEGER NOT NULL,
+    posted_ms INTEGER NOT NULL,
+    raw_voucher_json TEXT,
+    json TEXT NOT NULL,
+    PRIMARY KEY (environment, venue, account_id, entry_id)
+);
+CREATE INDEX IF NOT EXISTS idx_account_ledger_source
+    ON account_ledger_entries(environment, venue, account_id, source_event_id);
+CREATE INDEX IF NOT EXISTS idx_account_ledger_currency_ts
+    ON account_ledger_entries(environment, venue, account_id, currency, event_ts_ms);
+
+CREATE TABLE IF NOT EXISTS strategy_subledger_entries (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    source_event_type TEXT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    strategy_instance_id TEXT NOT NULL,
+    pair_id TEXT NOT NULL,
+    leg_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    amount_raw TEXT NOT NULL,
+    event_ts_ms INTEGER NOT NULL,
+    rule_version TEXT NOT NULL,
+    basis_json TEXT NOT NULL,
+    json TEXT NOT NULL,
+    PRIMARY KEY (environment, venue, account_id, entry_id)
+);
+CREATE INDEX IF NOT EXISTS idx_subledger_strategy_pair_leg
+    ON strategy_subledger_entries(strategy_instance_id, pair_id, leg_id, event_ts_ms);
+CREATE INDEX IF NOT EXISTS idx_subledger_source
+    ON strategy_subledger_entries(environment, venue, account_id, source_event_id);
+
+CREATE TABLE IF NOT EXISTS funding_allocations (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    settlement_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    settle_ts_ms INTEGER NOT NULL,
+    raw_amount_raw TEXT NOT NULL,
+    unattributed_amount_raw TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    settlement_mode TEXT NOT NULL,
+    raw_voucher_json TEXT NOT NULL,
+    json TEXT NOT NULL,
+    allocated_ms INTEGER NOT NULL,
+    PRIMARY KEY (environment, venue, account_id, settlement_id)
+);
+CREATE INDEX IF NOT EXISTS idx_funding_alloc_ts
+    ON funding_allocations(environment, venue, account_id, settle_ts_ms);
+
+CREATE TABLE IF NOT EXISTS account_reconcile_reports (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    checked_ms INTEGER NOT NULL,
+    is_clean INTEGER NOT NULL,
+    new_risk_restricted INTEGER NOT NULL,
+    json TEXT NOT NULL,
+    PRIMARY KEY (environment, venue, account_id)
+);
+";
+
+fn migrate_trading_core_v1_to_v2(conn: &mut Connection, now_ms: i64) -> Result<(), CoreError> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| CoreError::Storage(format!("begin v1->v2 migration tx: {e}")))?;
+    tx.execute_batch(V2_LEDGER_SCHEMA_SQL)
+        .map_err(|e| CoreError::Storage(format!("v1->v2 create ledger tables: {e}")))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            CURRENT_SCHEMA_VERSION,
+            "account_general_ledger_and_strategy_subledger_v2",
+            now_ms,
+            "added fill_attributions, account_cashflows, account_ledger_entries, strategy_subledger_entries, funding_allocations, account_reconcile_reports"
+        ],
+    )
+    .map_err(|e| CoreError::Storage(format!("v1->v2 record schema_migration: {e}")))?;
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+        .map_err(|e| CoreError::Storage(format!("v1->v2 set user_version: {e}")))?;
+    tx.commit()
+        .map_err(|e| CoreError::Storage(format!("commit v1->v2 migration: {e}")))?;
+    Ok(())
+}
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, CoreError> {
     conn.query_row(
@@ -1172,28 +1316,39 @@ fn migrate_trading_core_v0_to_v1(
         }
     }
 
-    // Ensure any missing v1 tables are created.
+    // Ensure any missing v1 + v2 tables are created.
     tx.execute_batch(V1_SCHEMA_SQL)
         .map_err(|e| CoreError::Storage(format!("v0->v1 ensure v1 schema: {e}")))?;
+    tx.execute_batch(V2_LEDGER_SCHEMA_SQL)
+        .map_err(|e| CoreError::Storage(format!("v0->v2 ensure v2 schema: {e}")))?;
 
     let details = format!(
         "migrated v0->v1 positions={preserved_positions} orders={preserved_orders} fills={preserved_fills} funding={preserved_funding} watermarks={preserved_watermarks} unattributed={unattributed_count}"
     );
     tx.execute(
-        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (1, ?1, ?2, ?3)",
         params![
-            CURRENT_SCHEMA_VERSION,
             "account_strategy_ownership_v1",
             opts.now_ms,
             details
         ],
     )
     .map_err(|e| CoreError::Storage(format!("v0->v1 record schema_migration: {e}")))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            CURRENT_SCHEMA_VERSION,
+            "account_general_ledger_and_strategy_subledger_v2",
+            opts.now_ms,
+            "chained v0->v2 general ledger, sub-ledger, funding allocation, and reconcile tables"
+        ],
+    )
+    .map_err(|e| CoreError::Storage(format!("v0->v2 record schema_migration: {e}")))?;
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
-        .map_err(|e| CoreError::Storage(format!("v0->v1 set user_version: {e}")))?;
+        .map_err(|e| CoreError::Storage(format!("v0->v2 set user_version: {e}")))?;
 
     tx.commit()
-        .map_err(|e| CoreError::Storage(format!("commit v0->v1 migration: {e}")))?;
+        .map_err(|e| CoreError::Storage(format!("commit v0->v2 migration: {e}")))?;
 
     Ok(MigrationReport {
         from_version: 0,
@@ -1266,6 +1421,30 @@ impl Storage {
                 "unsupported future schema version {user_ver} > {CURRENT_SCHEMA_VERSION}"
             )));
         }
+        if user_ver == 1 {
+            migrate_trading_core_v1_to_v2(&mut conn, opts.now_ms)?;
+            let count = |tbl: &str| -> Result<usize, CoreError> {
+                if !table_exists(&conn, tbl)? {
+                    return Ok(0);
+                }
+                conn.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map(|n| n.max(0) as usize)
+                .map_err(|e| CoreError::Storage(format!("count {tbl}: {e}")))
+            };
+            return Ok(MigrationReport {
+                from_version: 1,
+                to_version: CURRENT_SCHEMA_VERSION,
+                source_kind: "trading_core_v1".to_string(),
+                preserved_positions: count("positions")?,
+                preserved_orders: count("orders")?,
+                preserved_fills: count("fills")?,
+                preserved_funding_settlements: count("funding_settlements")?,
+                preserved_watermarks: count("watermarks")? + count("funding_watermarks")?,
+                unattributed_records_created: 0,
+            });
+        }
         if user_ver == CURRENT_SCHEMA_VERSION {
             let count = |tbl: &str| -> Result<usize, CoreError> {
                 if !table_exists(&conn, tbl)? {
@@ -1280,7 +1459,7 @@ impl Storage {
             return Ok(MigrationReport {
                 from_version: user_ver,
                 to_version: CURRENT_SCHEMA_VERSION,
-                source_kind: "trading_core_v1".to_string(),
+                source_kind: "trading_core_v2".to_string(),
                 preserved_positions: count("positions")?,
                 preserved_orders: count("orders")?,
                 preserved_fills: count("fills")?,
@@ -1307,6 +1486,8 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("begin legacy arb5 migration: {e}")))?;
         tx.execute_batch(V1_SCHEMA_SQL)
             .map_err(|e| CoreError::Storage(format!("create v1 tables on legacy copy: {e}")))?;
+        tx.execute_batch(V2_LEDGER_SCHEMA_SQL)
+            .map_err(|e| CoreError::Storage(format!("create v2 tables on legacy copy: {e}")))?;
 
         let mut unattributed_count = 0usize;
         let mut preserved_fills = 0usize;
@@ -1455,15 +1636,24 @@ impl Storage {
 
         if user_ver == 0 && table_exists(&conn, "fills")? && !table_has_column(&conn, "fills", "account_id")? {
             let _ = migrate_trading_core_v0_to_v1(&mut conn, &MigrationOptions::default())?;
+        } else if user_ver == 1 {
+            migrate_trading_core_v1_to_v2(&mut conn, 0)?;
         } else {
             conn.execute_batch(V1_SCHEMA_SQL)
-                .map_err(|e| CoreError::Storage(format!("init schema: {e}")))?;
+                .map_err(|e| CoreError::Storage(format!("init v1 schema: {e}")))?;
+            conn.execute_batch(V2_LEDGER_SCHEMA_SQL)
+                .map_err(|e| CoreError::Storage(format!("init v2 schema: {e}")))?;
             if user_ver < CURRENT_SCHEMA_VERSION {
                 conn.execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, 0, 'fresh_init')",
-                    params![CURRENT_SCHEMA_VERSION, "account_strategy_ownership_v1"],
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (1, 'account_strategy_ownership_v1', 0, 'fresh_init')",
+                    [],
                 )
-                .map_err(|e| CoreError::Storage(format!("record fresh schema_migration: {e}")))?;
+                .map_err(|e| CoreError::Storage(format!("record fresh v1 schema_migration: {e}")))?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, 0, 'fresh_init')",
+                    params![CURRENT_SCHEMA_VERSION, "account_general_ledger_and_strategy_subledger_v2"],
+                )
+                .map_err(|e| CoreError::Storage(format!("record fresh v2 schema_migration: {e}")))?;
                 conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                     .map_err(|e| CoreError::Storage(format!("set user_version: {e}")))?;
             }
@@ -1883,6 +2073,30 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("upsert fill: {e}")))?;
         }
 
+        for (acct, fill_id, attr) in &batch.fill_attributions {
+            let cur = crate::model::normalize_currency(&attr.currency);
+            tx.execute(
+                "INSERT INTO fill_attributions (environment, venue, account_id, fill_id, strategy_instance_id, pair_id, leg_id, currency)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(environment, venue, account_id, fill_id) DO UPDATE SET
+                   strategy_instance_id = CASE WHEN TRIM(excluded.strategy_instance_id) <> '' THEN excluded.strategy_instance_id ELSE fill_attributions.strategy_instance_id END,
+                   pair_id = CASE WHEN TRIM(excluded.pair_id) <> '' THEN excluded.pair_id ELSE fill_attributions.pair_id END,
+                   leg_id = CASE WHEN TRIM(excluded.leg_id) <> '' THEN excluded.leg_id ELSE fill_attributions.leg_id END,
+                   currency = excluded.currency",
+                params![
+                    acct.environment,
+                    acct.venue.as_str(),
+                    acct.account_id,
+                    fill_id,
+                    attr.strategy_instance_id,
+                    attr.pair_id,
+                    attr.leg_id,
+                    cur,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("upsert fill_attribution: {e}")))?;
+        }
+
         for original_fs in &batch.funding_settlements {
             let mut fs = (*original_fs).clone();
             fs.normalize_ids();
@@ -1895,6 +2109,180 @@ impl Storage {
                 params![acct.environment, acct.venue.as_str(), acct.account_id, fs.settlement_id, json],
             )
             .map_err(|e| CoreError::Storage(format!("insert funding: {e}")))?;
+        }
+
+        for alloc in &batch.funding_allocations {
+            if !alloc.conserves_exact_amount() {
+                return Err(CoreError::InvariantViolation(format!(
+                    "funding allocation conservation violation for {}:{}",
+                    alloc.account_key(),
+                    alloc.settlement_id
+                )));
+            }
+            let acct = alloc.account_key();
+            let cur = crate::model::normalize_currency(&alloc.currency);
+            let json = serde_json::to_string(alloc)
+                .map_err(|e| CoreError::Storage(format!("serialize funding_allocation: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO funding_allocations
+                 (environment, venue, account_id, settlement_id, symbol, currency, settle_ts_ms, raw_amount_raw, unattributed_amount_raw, rule_version, settlement_mode, raw_voucher_json, json, allocated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    acct.environment,
+                    acct.venue.as_str(),
+                    acct.account_id,
+                    alloc.settlement_id,
+                    alloc.symbol,
+                    cur,
+                    alloc.settle_ts_ms,
+                    alloc.raw_amount_usd.raw().to_string(),
+                    alloc.unattributed_amount_usd.raw().to_string(),
+                    alloc.rule_version,
+                    alloc.settlement_mode.as_str(),
+                    alloc.raw_voucher_json,
+                    json,
+                    alloc.allocated_ms,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("insert funding_allocation: {e}")))?;
+        }
+
+        for original_cf in &batch.account_cashflows {
+            let mut cf = (*original_cf).clone();
+            cf.normalize_ids();
+            let acct = cf.account_key();
+            let json = serde_json::to_string(&cf)
+                .map_err(|e| CoreError::Storage(format!("serialize account_cashflow: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO account_cashflows
+                 (environment, venue, account_id, event_id, kind, currency, amount_raw, ts_ms, raw_voucher_json, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    acct.environment,
+                    acct.venue.as_str(),
+                    acct.account_id,
+                    cf.event_id,
+                    cf.kind.as_str(),
+                    cf.currency,
+                    cf.amount.raw().to_string(),
+                    cf.ts_ms,
+                    cf.raw_voucher_json.as_deref(),
+                    json,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("insert account_cashflow: {e}")))?;
+        }
+
+        for entry in &batch.account_ledger_entries {
+            let acct = entry.account_key();
+            let cur = crate::model::normalize_currency(&entry.currency);
+            let json = serde_json::to_string(entry)
+                .map_err(|e| CoreError::Storage(format!("serialize account_ledger_entry: {e}")))?;
+            tx.execute(
+                "INSERT INTO account_ledger_entries
+                 (environment, venue, account_id, entry_id, event_type, source_event_id, currency, amount_raw, symbol, event_ts_ms, posted_ms, raw_voucher_json, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(environment, venue, account_id, entry_id) DO UPDATE SET
+                   amount_raw = excluded.amount_raw,
+                   posted_ms = excluded.posted_ms,
+                   raw_voucher_json = COALESCE(excluded.raw_voucher_json, account_ledger_entries.raw_voucher_json),
+                   json = excluded.json",
+                params![
+                    acct.environment,
+                    acct.venue.as_str(),
+                    acct.account_id,
+                    entry.entry_id,
+                    entry.event_type.as_str(),
+                    entry.source_event_id,
+                    cur,
+                    entry.amount.raw().to_string(),
+                    entry.symbol.as_deref(),
+                    entry.event_ts_ms,
+                    entry.posted_ms,
+                    entry.raw_voucher_json.as_deref(),
+                    json,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("upsert account_ledger_entry: {e}")))?;
+        }
+
+        for sub in &batch.strategy_subledger_entries {
+            let acct = sub.account_key();
+            let cur = crate::model::normalize_currency(&sub.currency);
+            let json = serde_json::to_string(sub)
+                .map_err(|e| CoreError::Storage(format!("serialize strategy_subledger_entry: {e}")))?;
+            tx.execute(
+                "INSERT INTO strategy_subledger_entries
+                 (environment, venue, account_id, entry_id, source_event_type, source_event_id, strategy_instance_id, pair_id, leg_id, symbol, currency, amount_raw, event_ts_ms, rule_version, basis_json, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT(environment, venue, account_id, entry_id) DO UPDATE SET
+                   amount_raw = excluded.amount_raw,
+                   basis_json = excluded.basis_json,
+                   json = excluded.json",
+                params![
+                    acct.environment,
+                    acct.venue.as_str(),
+                    acct.account_id,
+                    sub.entry_id,
+                    sub.source_event_type.as_str(),
+                    sub.source_event_id,
+                    sub.strategy_instance_id,
+                    sub.pair_id,
+                    sub.leg_id,
+                    sub.symbol,
+                    cur,
+                    sub.amount.raw().to_string(),
+                    sub.event_ts_ms,
+                    sub.rule_version,
+                    sub.basis_json,
+                    json,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("upsert strategy_subledger_entry: {e}")))?;
+        }
+
+        for (record_type, acct, record_key, reason, raw_json, created_ms) in &batch.upsert_unattributed {
+            tx.execute(
+                "INSERT OR IGNORE INTO unattributed_records
+                 (record_type, environment, venue, account_id, record_key, reason, raw_json, status, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                params![
+                    record_type,
+                    acct.environment,
+                    acct.venue.as_str(),
+                    acct.account_id,
+                    record_key,
+                    reason,
+                    raw_json,
+                    created_ms,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("insert unattributed_record: {e}")))?;
+        }
+
+        for rep in &batch.account_reconcile_reports {
+            let json = serde_json::to_string(rep)
+                .map_err(|e| CoreError::Storage(format!("serialize account_reconcile_report: {e}")))?;
+            tx.execute(
+                "INSERT INTO account_reconcile_reports
+                 (environment, venue, account_id, checked_ms, is_clean, new_risk_restricted, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(environment, venue, account_id) DO UPDATE SET
+                   checked_ms = excluded.checked_ms,
+                   is_clean = excluded.is_clean,
+                   new_risk_restricted = excluded.new_risk_restricted,
+                   json = excluded.json",
+                params![
+                    rep.account.environment,
+                    rep.account.venue.as_str(),
+                    rep.account.account_id,
+                    rep.checked_ms,
+                    i32::from(rep.is_clean),
+                    i32::from(rep.new_risk_restricted),
+                    json,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("upsert account_reconcile_report: {e}")))?;
         }
 
         if let Some((ref acct, unfinished)) = batch.history_state {
@@ -2252,6 +2640,47 @@ impl Storage {
             let mut stmt = self
                 .conn
                 .prepare(
+                    "SELECT environment, venue, account_id, fill_id, strategy_instance_id, pair_id, leg_id, currency
+                     FROM fill_attributions
+                     ORDER BY environment ASC, venue ASC, account_id ASC, fill_id ASC",
+                )
+                .map_err(|e| CoreError::Storage(format!("prepare fill_attributions: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                })
+                .map_err(|e| CoreError::Storage(format!("query fill_attributions: {e}")))?;
+            for r in rows {
+                let (env, v_str, acct_id, fill_id, strat, pair_id, leg_id, currency) =
+                    r.map_err(|e| CoreError::Storage(format!("row fill_attribution: {e}")))?;
+                if let Some(venue) = Venue::from_str_opt(&v_str) {
+                    out.fill_attributions.push((
+                        AccountKey::normalized(&env, venue, &acct_id),
+                        fill_id,
+                        FillAttribution {
+                            strategy_instance_id: strat,
+                            pair_id,
+                            leg_id,
+                            currency,
+                        },
+                    ));
+                }
+            }
+        }
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
                     "SELECT environment, account_id, json FROM funding_settlements
                      ORDER BY environment ASC, venue ASC, account_id ASC, settlement_id ASC",
                 )
@@ -2274,6 +2703,102 @@ impl Storage {
                 fs.account_id = acct;
                 fs.normalize_ids();
                 out.funding_settlements.push(fs);
+            }
+        }
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT json FROM funding_allocations
+                     ORDER BY environment ASC, venue ASC, account_id ASC, settle_ts_ms ASC, settlement_id ASC",
+                )
+                .map_err(|e| CoreError::Storage(format!("prepare funding_allocations: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(format!("query funding_allocations: {e}")))?;
+            for r in rows {
+                let raw = r.map_err(|e| CoreError::Storage(format!("row funding_allocation: {e}")))?;
+                let alloc: FundingAllocationRecord = serde_json::from_str(&raw)
+                    .map_err(|e| CoreError::Storage(format!("parse funding_allocation: {e}")))?;
+                out.funding_allocations.push(alloc);
+            }
+        }
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT json FROM account_cashflows
+                     ORDER BY environment ASC, venue ASC, account_id ASC, ts_ms ASC, event_id ASC",
+                )
+                .map_err(|e| CoreError::Storage(format!("prepare account_cashflows: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(format!("query account_cashflows: {e}")))?;
+            for r in rows {
+                let raw = r.map_err(|e| CoreError::Storage(format!("row account_cashflow: {e}")))?;
+                let mut cf: AccountCashflowEvent = serde_json::from_str(&raw)
+                    .map_err(|e| CoreError::Storage(format!("parse account_cashflow: {e}")))?;
+                cf.normalize_ids();
+                out.account_cashflows.push(cf);
+            }
+        }
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT json FROM account_ledger_entries
+                     ORDER BY environment ASC, venue ASC, account_id ASC, event_ts_ms ASC, entry_id ASC",
+                )
+                .map_err(|e| CoreError::Storage(format!("prepare account_ledger_entries: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(format!("query account_ledger_entries: {e}")))?;
+            for r in rows {
+                let raw = r.map_err(|e| CoreError::Storage(format!("row account_ledger_entry: {e}")))?;
+                let entry: AccountLedgerEntry = serde_json::from_str(&raw)
+                    .map_err(|e| CoreError::Storage(format!("parse account_ledger_entry: {e}")))?;
+                out.account_ledger_entries.push(entry);
+            }
+        }
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT json FROM strategy_subledger_entries
+                     ORDER BY environment ASC, venue ASC, account_id ASC, event_ts_ms ASC, entry_id ASC",
+                )
+                .map_err(|e| CoreError::Storage(format!("prepare strategy_subledger_entries: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(format!("query strategy_subledger_entries: {e}")))?;
+            for r in rows {
+                let raw = r.map_err(|e| CoreError::Storage(format!("row strategy_subledger_entry: {e}")))?;
+                let entry: StrategySubLedgerEntry = serde_json::from_str(&raw)
+                    .map_err(|e| CoreError::Storage(format!("parse strategy_subledger_entry: {e}")))?;
+                out.strategy_subledger_entries.push(entry);
+            }
+        }
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT json FROM account_reconcile_reports
+                     ORDER BY environment ASC, venue ASC, account_id ASC",
+                )
+                .map_err(|e| CoreError::Storage(format!("prepare account_reconcile_reports: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(format!("query account_reconcile_reports: {e}")))?;
+            for r in rows {
+                let raw = r.map_err(|e| CoreError::Storage(format!("row account_reconcile_report: {e}")))?;
+                let rep: AccountReconcileReport = serde_json::from_str(&raw)
+                    .map_err(|e| CoreError::Storage(format!("parse account_reconcile_report: {e}")))?;
+                out.account_reconcile_reports.push(rep);
             }
         }
 
@@ -2537,5 +3062,106 @@ impl Storage {
         let mut batch = AtomicWriteBatch::default();
         batch.risk_events.push((event_type, detail, ts_ms));
         self.commit_batch(&batch)
+    }
+
+    pub fn account_cashflows(&self) -> Result<Vec<AccountCashflowEvent>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM account_cashflows ORDER BY ts_ms ASC, event_id ASC")
+            .map_err(|e| CoreError::Storage(format!("prepare account_cashflows: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| CoreError::Storage(format!("query account_cashflows: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw = r.map_err(|e| CoreError::Storage(format!("row account_cashflow: {e}")))?;
+            out.push(
+                serde_json::from_str(&raw)
+                    .map_err(|e| CoreError::Storage(format!("parse account_cashflow: {e}")))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn account_ledger_entries(&self) -> Result<Vec<AccountLedgerEntry>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM account_ledger_entries ORDER BY event_ts_ms ASC, entry_id ASC")
+            .map_err(|e| CoreError::Storage(format!("prepare account_ledger_entries: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| CoreError::Storage(format!("query account_ledger_entries: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw =
+                r.map_err(|e| CoreError::Storage(format!("row account_ledger_entry: {e}")))?;
+            out.push(
+                serde_json::from_str(&raw)
+                    .map_err(|e| CoreError::Storage(format!("parse account_ledger_entry: {e}")))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn strategy_subledger_entries(&self) -> Result<Vec<StrategySubLedgerEntry>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM strategy_subledger_entries ORDER BY event_ts_ms ASC, entry_id ASC")
+            .map_err(|e| CoreError::Storage(format!("prepare strategy_subledger_entries: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| CoreError::Storage(format!("query strategy_subledger_entries: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw = r
+                .map_err(|e| CoreError::Storage(format!("row strategy_subledger_entry: {e}")))?;
+            out.push(
+                serde_json::from_str(&raw).map_err(|e| {
+                    CoreError::Storage(format!("parse strategy_subledger_entry: {e}"))
+                })?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn funding_allocations(&self) -> Result<Vec<FundingAllocationRecord>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM funding_allocations ORDER BY settle_ts_ms ASC, settlement_id ASC")
+            .map_err(|e| CoreError::Storage(format!("prepare funding_allocations: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| CoreError::Storage(format!("query funding_allocations: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw =
+                r.map_err(|e| CoreError::Storage(format!("row funding_allocation: {e}")))?;
+            out.push(
+                serde_json::from_str(&raw)
+                    .map_err(|e| CoreError::Storage(format!("parse funding_allocation: {e}")))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn account_reconcile_reports(&self) -> Result<Vec<AccountReconcileReport>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM account_reconcile_reports ORDER BY environment ASC, venue ASC, account_id ASC")
+            .map_err(|e| CoreError::Storage(format!("prepare account_reconcile_reports: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| CoreError::Storage(format!("query account_reconcile_reports: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw =
+                r.map_err(|e| CoreError::Storage(format!("row account_reconcile_report: {e}")))?;
+            out.push(
+                serde_json::from_str(&raw).map_err(|e| {
+                    CoreError::Storage(format!("parse account_reconcile_report: {e}"))
+                })?,
+            );
+        }
+        Ok(out)
     }
 }

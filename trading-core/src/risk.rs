@@ -867,6 +867,9 @@ impl RiskManager {
             .flatten()
             .collect();
         for acct in &accounts_to_check {
+            if oms.has_reconcile_locks_for_account(acct) {
+                return RiskDecision::Veto(format!("account_reconcile_restricted:{acct}"));
+            }
             if let Some(m) = self.account_margins.get(*acct) {
                 if self.cfg.max_margin_age_ms > 0
                     && (now_ms < m.updated_ms
@@ -942,8 +945,8 @@ impl RiskManager {
         }
 
         // For multi-account venues where the target account itself already passed its explicit
-        // `account_margins` check above, run the base checks without letting a DIFFERENT account's
-        // venue margin block it.
+        // `account_margins` and account-scoped reconcile checks above, run the base checks without
+        // letting a DIFFERENT account's venue margin or account-scoped reconcile lock block it.
         if !accounts_to_check.is_empty()
             && accounts_to_check
                 .iter()
@@ -955,10 +958,10 @@ impl RiskManager {
                     scoped.venue_margins[acct.venue.idx()] = Some(m.clone());
                 }
             }
-            return scoped.check_intent(intent, oms, market, now_ms);
+            return scoped.check_intent_inner(intent, oms, market, now_ms, false);
         }
 
-        self.check_intent(intent, oms, market, now_ms)
+        self.check_intent_inner(intent, oms, market, now_ms, accounts_to_check.is_empty())
     }
 
     /// Evaluate a strategy intent against independent hard risk limits.
@@ -968,6 +971,17 @@ impl RiskManager {
         oms: &SingleWriterOms,
         market: &MarketState,
         now_ms: i64,
+    ) -> RiskDecision {
+        self.check_intent_inner(intent, oms, market, now_ms, true)
+    }
+
+    fn check_intent_inner(
+        &self,
+        intent: &StrategyIntent,
+        oms: &SingleWriterOms,
+        market: &MarketState,
+        now_ms: i64,
+        check_all_reconcile_locks: bool,
     ) -> RiskDecision {
         if intent.is_risk_reducing() {
             return RiskDecision::Allow;
@@ -980,7 +994,11 @@ impl RiskManager {
             ));
         }
 
-        if oms.has_reconcile_locks() {
+        if check_all_reconcile_locks {
+            if oms.has_reconcile_locks() {
+                return RiskDecision::Veto("unreconciled_locks_active".into());
+            }
+        } else if oms.has_global_reconcile_locks() {
             return RiskDecision::Veto("unreconciled_locks_active".into());
         }
 

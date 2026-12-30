@@ -759,8 +759,12 @@ fn step1_versioned_sqlite_migration_on_copy_preserves_raw_rows_and_queues_unattr
     let mut storage = Storage::open_file(&migrated_copy).unwrap();
     assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
     let migrations = storage.schema_migrations().unwrap();
-    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations.len(), CURRENT_SCHEMA_VERSION as usize);
     assert_eq!(migrations[0].name, "account_strategy_ownership_v1");
+    assert_eq!(
+        migrations.last().unwrap().version,
+        CURRENT_SCHEMA_VERSION
+    );
 
     let recovered = storage.load_all().unwrap();
     assert_eq!(recovered.fills.len(), 1);

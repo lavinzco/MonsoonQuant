@@ -2768,6 +2768,7 @@ fn arb5_live_review_fixes_precision_created_ms_and_incomplete_funding_watermark(
                     Some(format!("cur-{page_idx}"))
                 },
                 has_missing_fields: false,
+                vouchers: Vec::new(),
             })
         }
     }

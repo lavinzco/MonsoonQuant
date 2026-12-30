@@ -7,12 +7,15 @@
 
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
-    is_canonical_id, AccountKey, AccountSnapshot, AssetCategory, CoreError, FeeStatus, FillRecord,
-    OrderApplyOutcome, OrderReport, OrderRole, OrderStatus, Side, StrategyIntent,
-    TimestampPrecision, TrackedOrder, Venue, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
+    is_canonical_id, AccountKey, AccountLedgerEntry, AccountReconcileReport, AccountSnapshot,
+    AssetCategory, CoreError, FeeStatus, FillAttribution, FillRecord, FundingAllocationRecord,
+    FundingSettlement, OrderApplyOutcome, OrderReport, OrderRole, OrderStatus, Side,
+    StrategyIntent, StrategySubLedgerEntry, TimestampPrecision, TrackedOrder, Venue,
+    DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID, DEFAULT_CURRENCY,
 };
 use crate::storage::{
-    AtomicWriteBatch, PersistedIntent, PersistedStopLoss, Storage, VenueWatermark,
+    AtomicWriteBatch, FundingScanProgress, PersistedIntent, PersistedStopLoss, Storage,
+    VenueWatermark,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -343,6 +346,25 @@ pub enum ReconcileLockKey {
         venue: Venue,
         client_order_id: String,
     },
+    AccountPositionMismatchScoped {
+        account: AccountKey,
+        symbol: String,
+    },
+    AccountBalanceMismatch {
+        account: AccountKey,
+        currency: String,
+    },
+    AccountUntrackedOrderScoped {
+        account: AccountKey,
+        exchange_order_id: String,
+    },
+    AccountCashflowMismatch {
+        account: AccountKey,
+        detail_id: String,
+    },
+    AccountSnapshotFailedScoped {
+        account: AccountKey,
+    },
 }
 
 impl ReconcileLockKey {
@@ -377,7 +399,50 @@ impl ReconcileLockKey {
                 venue,
                 client_order_id,
             } => format!("orphan_order:{venue}:{client_order_id}"),
+            ReconcileLockKey::AccountPositionMismatchScoped { account, symbol } => format!(
+                "acct_pos_mismatch|{}|{}|{}|{symbol}",
+                account.environment, account.venue, account.account_id
+            ),
+            ReconcileLockKey::AccountBalanceMismatch { account, currency } => format!(
+                "acct_balance_mismatch|{}|{}|{}|{currency}",
+                account.environment, account.venue, account.account_id
+            ),
+            ReconcileLockKey::AccountUntrackedOrderScoped {
+                account,
+                exchange_order_id,
+            } => format!(
+                "acct_untracked_order|{}|{}|{}|{exchange_order_id}",
+                account.environment, account.venue, account.account_id
+            ),
+            ReconcileLockKey::AccountCashflowMismatch { account, detail_id } => format!(
+                "acct_cashflow_mismatch|{}|{}|{}|{detail_id}",
+                account.environment, account.venue, account.account_id
+            ),
+            ReconcileLockKey::AccountSnapshotFailedScoped { account } => format!(
+                "acct_snapshot_failed|{}|{}|{}",
+                account.environment, account.venue, account.account_id
+            ),
         }
+    }
+
+    pub fn parse_account_scoped_key(key: &str) -> Option<AccountKey> {
+        let mut parts = key.split('|');
+        let kind = parts.next()?;
+        if !matches!(
+            kind,
+            "acct_pos_mismatch"
+                | "acct_balance_mismatch"
+                | "acct_untracked_order"
+                | "acct_cashflow_mismatch"
+                | "acct_snapshot_failed"
+        ) {
+            return None;
+        }
+        let env = parts.next()?;
+        let v_str = parts.next()?;
+        let acct_id = parts.next()?;
+        let venue = Venue::from_str_opt(v_str)?;
+        Some(AccountKey::normalized(env, venue, acct_id))
     }
 }
 
@@ -1224,10 +1289,29 @@ impl SingleWriterOms {
         !self.reconcile_locks.is_empty()
     }
 
+    /// True if any non-account-scoped (global or legacy venue-wide) reconcile lock is active.
+    pub fn has_global_reconcile_locks(&self) -> bool {
+        self.reconcile_locks
+            .keys()
+            .any(|k| ReconcileLockKey::parse_account_scoped_key(k).is_none())
+    }
+
+    /// True if any global reconcile lock OR any account-scoped lock targeting `acct` is active.
+    /// Account-scoped discrepancies on a different account NEVER restrict `acct`!
+    pub fn has_reconcile_locks_for_account(&self, acct: &AccountKey) -> bool {
+        self.reconcile_locks.keys().any(|k| match ReconcileLockKey::parse_account_scoped_key(k) {
+            Some(lock_acct) => lock_acct == *acct,
+            None => true,
+        })
+    }
+
     /// True if any reconcile lock affects `venue` (or is a global `db_write_failure:` lock).
     pub fn has_reconcile_lock_for_venue(&self, venue: Venue) -> bool {
         let v_str = venue.as_str();
         self.reconcile_locks.keys().any(|k| {
+            if let Some(lock_acct) = ReconcileLockKey::parse_account_scoped_key(k) {
+                return lock_acct.venue == venue;
+            }
             if k.starts_with("db_write_failure:") {
                 return true;
             }
@@ -1263,9 +1347,10 @@ impl SingleWriterOms {
     #[inline]
     pub fn requires_protective_cancel(&self) -> bool {
         self.reconcile_locks.keys().any(|k| {
-            !["receiptless:", "unknown:", "fee_conflict:"]
-                .iter()
-                .any(|prefix| k.starts_with(prefix))
+            ReconcileLockKey::parse_account_scoped_key(k).is_none()
+                && !["receiptless:", "unknown:", "fee_conflict:"]
+                    .iter()
+                    .any(|prefix| k.starts_with(prefix))
         })
     }
 
@@ -2513,13 +2598,42 @@ impl SingleWriterOms {
             del_locks.push(Self::pending_key_for_account(&ord_acct, id));
             del_locks.push(Self::pending_key(ord.venue, id));
         }
+        let exec_attr = FillAttribution {
+            strategy_instance_id: if !ord.strategy_instance_id.trim().is_empty() {
+                ord.strategy_instance_id.clone()
+            } else {
+                pos.as_ref()
+                    .map(|p| p.strategy_instance_id.clone())
+                    .unwrap_or_default()
+            },
+            pair_id: pos
+                .as_ref()
+                .map(|p| p.economic_id.clone())
+                .unwrap_or_else(|| ord.pair_id.clone()),
+            leg_id: if !ord.leg_id.trim().is_empty() {
+                ord.leg_id.clone()
+            } else {
+                pos.as_ref()
+                    .map(|p| p.leg_id_for_venue(ord.venue))
+                    .unwrap_or_else(|| format!("{}:{}", ord.pair_id, ord.venue.as_str()))
+            },
+            currency: DEFAULT_CURRENCY.to_string(),
+        };
         if let Some(ref repl) = replaced_executions_vec {
             batch
                 .replace_order_exec_fills
                 .push((ord_acct.clone(), cid.as_str()));
-            batch.fills.extend(repl.iter());
-        } else {
-            batch.fills.extend(execution.iter());
+            for f in repl {
+                batch.fills.push(f);
+                batch
+                    .fill_attributions
+                    .push((ord_acct.clone(), f.fill_id.as_str(), &exec_attr));
+            }
+        } else if let Some(ref f) = execution {
+            batch.fills.push(f);
+            batch
+                .fill_attributions
+                .push((ord_acct.clone(), f.fill_id.as_str(), &exec_attr));
         }
         batch.orders.push(&ord);
         if let Some(ref p) = pos {
@@ -3136,7 +3250,11 @@ impl SingleWriterOms {
         Ok(())
     }
 
-    fn position_has_leg_exposure_at(p: &PairPosition, venue: Venue, settle_ts_ms: i64) -> bool {
+    pub(crate) fn position_has_leg_exposure_at(
+        p: &PairPosition,
+        venue: Venue,
+        settle_ts_ms: i64,
+    ) -> bool {
         let leg = usize::from(venue == p.short_venue);
         let windows = &p.exposure_windows[leg];
         if !windows.is_empty() {
@@ -3316,6 +3434,178 @@ impl SingleWriterOms {
             .map(FillRecord::account_key)
             .unwrap_or_else(|| AccountKey::legacy_default(venue));
         self.release_pending_trade_for_account(&acct, fill_id, keep_fill, now)
+    }
+
+    /// Atomically commit a batch of allocated funding settlements together with their raw vouchers,
+    /// allocation records, account general-ledger entries, strategy sub-ledger entries, updated
+    /// `PairPosition` funding accruals, pending unattributed records, and optional backfill watermark
+    /// / continuation cursor in ONE SQLite IMMEDIATE transaction!
+    #[allow(clippy::type_complexity)]
+    pub fn commit_funding_page_allocated_atomic(
+        &mut self,
+        items: &[(
+            FundingSettlement,
+            FundingAllocationRecord,
+            AccountLedgerEntry,
+            Vec<StrategySubLedgerEntry>,
+        )],
+        funding_watermark: Option<&VenueWatermark>,
+        funding_scan_step: Option<(AccountKey, Option<&FundingScanProgress>)>,
+        now_ms: i64,
+    ) -> Result<usize, CoreError> {
+        let mut to_commit_indices: Vec<usize> = Vec::with_capacity(items.len());
+        let mut seen_in_batch: FxHashSet<(AccountKey, String)> = FxHashSet::default();
+        let mut updated_positions: FxHashMap<String, PairPosition> = FxHashMap::default();
+        let mut unattr_payloads: Vec<(AccountKey, String, String, i64)> = Vec::new();
+        let mut risk_details: Vec<String> = Vec::new();
+
+        for (idx, (fs, alloc, _le, _subs)) in items.iter().enumerate() {
+            if !crate::ledger::Ledger::is_valid_funding_settlement(fs) {
+                return Err(CoreError::InvariantViolation(format!(
+                    "invalid funding settlement: id='{}' sym='{}' settle_ts={}",
+                    fs.settlement_id, fs.symbol, fs.settle_ts_ms
+                )));
+            }
+            if !alloc.conserves_exact_amount() {
+                return Err(CoreError::InvariantViolation(format!(
+                    "non-conserving funding allocation for {}:{}",
+                    fs.account_key(),
+                    fs.settlement_id
+                )));
+            }
+            let acct = fs.account_key();
+            if self
+                .funding_ids
+                .get(&acct)
+                .is_some_and(|set| set.contains(fs.settlement_id.as_str()))
+                || !seen_in_batch.insert((acct.clone(), fs.settlement_id.clone()))
+            {
+                continue;
+            }
+            to_commit_indices.push(idx);
+
+            for leg_alloc in &alloc.allocations {
+                if leg_alloc.pair_id.trim().is_empty() {
+                    continue;
+                }
+                if let Some(pos_key) = self
+                    .positions
+                    .values()
+                    .find(|p| p.economic_id == leg_alloc.pair_id)
+                    .map(|p| p.pair_id.clone())
+                {
+                    let entry = updated_positions
+                        .entry(pos_key.clone())
+                        .or_insert_with(|| self.positions[&pos_key].clone());
+                    entry.accrued_funding_usd += leg_alloc.amount_usd;
+                    entry.updated_ms = now_ms;
+                }
+            }
+
+            if !alloc.unattributed_amount_usd.is_zero() {
+                let raw_json = serde_json::to_string(alloc).unwrap_or_default();
+                unattr_payloads.push((
+                    acct,
+                    fs.settlement_id.clone(),
+                    raw_json,
+                    now_ms.max(fs.settle_ts_ms),
+                ));
+                risk_details.push(format!(
+                    "settlement={} unattributed={} raw={}",
+                    fs.settlement_id, alloc.unattributed_amount_usd, alloc.raw_amount_usd
+                ));
+            }
+        }
+
+        let pos_vec: Vec<PairPosition> = updated_positions.into_values().collect();
+        let mut batch = AtomicWriteBatch {
+            funding_watermark,
+            funding_scan_step,
+            ..Default::default()
+        };
+        for &idx in &to_commit_indices {
+            let (fs, alloc, le, subs) = &items[idx];
+            batch.funding_settlements.push(fs);
+            batch.funding_allocations.push(alloc);
+            batch.account_ledger_entries.push(le);
+            for se in subs {
+                batch.strategy_subledger_entries.push(se);
+            }
+        }
+        for p in &pos_vec {
+            batch.positions.push(p);
+        }
+        for (acct, sid, raw_json, ts) in &unattr_payloads {
+            batch.upsert_unattributed.push((
+                "funding_allocation",
+                acct.clone(),
+                sid.as_str(),
+                "unattributed_funding_remainder",
+                raw_json.as_str(),
+                *ts,
+            ));
+        }
+        for d in &risk_details {
+            batch.risk_events.push(("UNATTRIBUTED_FUNDING", d.as_str(), now_ms));
+        }
+
+        if !batch.funding_settlements.is_empty()
+            || batch.funding_watermark.is_some()
+            || batch.funding_scan_step.is_some()
+        {
+            self.storage.commit_batch(&batch)?;
+        }
+
+        for &idx in &to_commit_indices {
+            let fs = &items[idx].0;
+            self.funding_ids
+                .entry(fs.account_key())
+                .or_default()
+                .insert(fs.settlement_id.clone());
+        }
+        for p in pos_vec {
+            self.positions.insert(p.pair_id.clone(), p);
+        }
+        Ok(to_commit_indices.len())
+    }
+
+    /// Atomically persist an `AccountReconcileReport` and synchronize account-scoped reconcile
+    /// locks (`acct_*|...`) for `report.account` so unexplained discrepancies restrict ONLY the
+    /// affected account's new risk while leaving unrelated accounts and cancel/reduce paths open.
+    pub fn apply_account_reconcile_report(
+        &mut self,
+        report: &AccountReconcileReport,
+        upsert_scoped_locks: &[(String, String)],
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let acct = &report.account;
+        let mut del_locks: Vec<String> = Vec::new();
+        for existing_k in self.reconcile_locks.keys() {
+            if ReconcileLockKey::parse_account_scoped_key(existing_k)
+                .is_some_and(|lock_acct| lock_acct == *acct)
+                && !upsert_scoped_locks.iter().any(|(nk, _)| nk == existing_k)
+            {
+                del_locks.push(existing_k.clone());
+            }
+        }
+
+        let mut batch = AtomicWriteBatch::default();
+        batch.account_reconcile_reports.push(report);
+        for k in &del_locks {
+            batch.delete_locks.push(k.as_str());
+        }
+        for (k, v) in upsert_scoped_locks {
+            batch.upsert_locks.push((k.as_str(), v.as_str(), now_ms));
+        }
+        self.storage.commit_batch(&batch)?;
+
+        for k in del_locks {
+            self.reconcile_locks.remove(&k);
+        }
+        for (k, v) in upsert_scoped_locks {
+            self.reconcile_locks.insert(k.clone(), v.clone());
+        }
+        Ok(())
     }
 
     /// Atomically commit a `FundingSettlement` row AND credit `PairPosition::accrued_funding_usd`

@@ -205,6 +205,10 @@ pub const DEFAULT_ACCOUNT_ENV: &str = "default";
 pub const DEFAULT_ACCOUNT_ID: &str = "default";
 /// Canonical separator incorporating subaccount identity into `AccountKey::account_id`.
 pub const SUBACCOUNT_SEPARATOR: &str = "/sub:";
+/// Default settlement/reporting currency when a venue payload omits an explicit asset code.
+pub const DEFAULT_CURRENCY: &str = "USD";
+/// Version identifier for deterministic funding allocation & remainder rules.
+pub const FUNDING_ALLOCATION_RULE_VERSION: &str = "funding_alloc_v1";
 
 #[inline]
 pub(crate) fn default_account_env() -> String {
@@ -214,6 +218,22 @@ pub(crate) fn default_account_env() -> String {
 #[inline]
 pub(crate) fn default_account_id() -> String {
     DEFAULT_ACCOUNT_ID.to_string()
+}
+
+#[inline]
+pub(crate) fn default_currency() -> String {
+    DEFAULT_CURRENCY.to_string()
+}
+
+/// Normalize an asset/currency code (trimmed uppercase; defaults to `"USD"` if empty).
+#[inline]
+pub fn normalize_currency(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_CURRENCY.to_string()
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
 }
 
 /// Canonical account identity `(environment, venue, account_id)`.
@@ -1841,6 +1861,9 @@ pub struct FundingSettlementPage {
     pub settlements: Vec<FundingSettlement>,
     pub next_cursor: Option<String>,
     pub has_missing_fields: bool,
+    /// Optional raw exchange vouchers paired with `settlements` by `settlement_id`.
+    #[serde(default)]
+    pub vouchers: Vec<FundingVoucher>,
 }
 
 /// Separate request, response, and exchange clock timestamps for an observed account snapshot.
@@ -1950,6 +1973,374 @@ impl FundingSettlement {
     }
 }
 
+/// Account general-ledger cashflow & journal event classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountCashflowKind {
+    TradeFill,
+    Fee,
+    FundingSettlement,
+    Rebate,
+    Transfer,
+    Adjustment,
+}
+
+impl AccountCashflowKind {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AccountCashflowKind::TradeFill => "trade_fill",
+            AccountCashflowKind::Fee => "fee",
+            AccountCashflowKind::FundingSettlement => "funding_settlement",
+            AccountCashflowKind::Rebate => "rebate",
+            AccountCashflowKind::Transfer => "transfer",
+            AccountCashflowKind::Adjustment => "adjustment",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "trade_fill" => Some(AccountCashflowKind::TradeFill),
+            "fee" => Some(AccountCashflowKind::Fee),
+            "funding_settlement" => Some(AccountCashflowKind::FundingSettlement),
+            "rebate" => Some(AccountCashflowKind::Rebate),
+            "transfer" => Some(AccountCashflowKind::Transfer),
+            "adjustment" => Some(AccountCashflowKind::Adjustment),
+            _ => None,
+        }
+    }
+}
+
+/// Raw exchange-level account cashflow event (rebate, transfer, adjustment, etc.) scoped by
+/// `AccountKey` and `currency`, preserving its original exchange voucher payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCashflowEvent {
+    #[serde(default = "default_account_env")]
+    pub environment: String,
+    pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    pub event_id: String,
+    pub kind: AccountCashflowKind,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    /// Signed cashflow amount in `currency` (`> 0` inflow/credit, `< 0` outflow/debit).
+    pub amount: Usd,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub related_fill_id: Option<String>,
+    #[serde(default)]
+    pub related_order_id: Option<String>,
+    #[serde(default)]
+    pub strategy_instance_id: Option<String>,
+    #[serde(default)]
+    pub pair_id: Option<String>,
+    #[serde(default)]
+    pub leg_id: Option<String>,
+    pub ts_ms: i64,
+    #[serde(default)]
+    pub ingested_ms: i64,
+    #[serde(default)]
+    pub raw_voucher_json: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl AccountCashflowEvent {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
+
+    pub fn with_account(mut self, account: &AccountKey) -> Self {
+        self.environment = account.environment.clone();
+        self.venue = account.venue;
+        self.account_id = account.account_id.clone();
+        self
+    }
+
+    pub fn normalize_ids(&mut self) {
+        if self.environment.trim().is_empty() {
+            self.environment = DEFAULT_ACCOUNT_ENV.to_string();
+        }
+        if self.account_id.trim().is_empty() {
+            self.account_id = DEFAULT_ACCOUNT_ID.to_string();
+        }
+        self.currency = normalize_currency(&self.currency);
+        normalize_id(&mut self.symbol);
+        normalize_id(&mut self.related_fill_id);
+        normalize_id(&mut self.related_order_id);
+        normalize_id(&mut self.strategy_instance_id);
+        normalize_id(&mut self.pair_id);
+        normalize_id(&mut self.leg_id);
+        normalize_id(&mut self.raw_voucher_json);
+        normalize_id(&mut self.note);
+    }
+}
+
+/// Immutable account general-ledger posting row persisted atomically alongside raw events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountLedgerEntry {
+    pub entry_id: String,
+    #[serde(default = "default_account_env")]
+    pub environment: String,
+    pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    pub event_type: AccountCashflowKind,
+    pub source_event_id: String,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    /// Signed posting in `currency` (trade PnL, negative fee paid, positive/negative funding, rebate, transfer, adjustment).
+    pub amount: Usd,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    pub event_ts_ms: i64,
+    pub posted_ms: i64,
+    #[serde(default)]
+    pub raw_voucher_json: Option<String>,
+}
+
+impl AccountLedgerEntry {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
+}
+
+/// Explicit attribution metadata attaching a fill to `(strategy_instance_id, pair_id, leg_id, currency)`
+/// for shared-account strategy sub-ledger accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillAttribution {
+    #[serde(default)]
+    pub strategy_instance_id: String,
+    #[serde(default)]
+    pub pair_id: String,
+    #[serde(default)]
+    pub leg_id: String,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+}
+
+impl Default for FillAttribution {
+    fn default() -> Self {
+        Self {
+            strategy_instance_id: String::new(),
+            pair_id: String::new(),
+            leg_id: String::new(),
+            currency: DEFAULT_CURRENCY.to_string(),
+        }
+    }
+}
+
+/// Explicit cost-basis accounting method for shared-account strategy sub-ledgers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostBasisMethod {
+    /// Deterministic timestamp-ordered FIFO lot queue isolated per `(strategy_instance_id, pair_id, leg_id, account, symbol)`.
+    #[default]
+    FifoPerLeg,
+    /// Moving weighted-average cost isolated per `(strategy_instance_id, pair_id, leg_id, account, symbol)`.
+    WeightedAveragePerLeg,
+}
+
+impl CostBasisMethod {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CostBasisMethod::FifoPerLeg => "fifo_per_leg",
+            CostBasisMethod::WeightedAveragePerLeg => "weighted_average_per_leg",
+        }
+    }
+}
+
+/// Immutable strategy sub-ledger posting row attributed to `(strategy_instance_id, pair_id, leg_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategySubLedgerEntry {
+    pub entry_id: String,
+    #[serde(default = "default_account_env")]
+    pub environment: String,
+    pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    pub source_event_type: AccountCashflowKind,
+    pub source_event_id: String,
+    pub strategy_instance_id: String,
+    pub pair_id: String,
+    pub leg_id: String,
+    pub symbol: String,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    /// Signed PnL/cashflow contribution in `currency`.
+    pub amount: Usd,
+    pub event_ts_ms: i64,
+    pub rule_version: String,
+    pub basis_json: String,
+}
+
+impl StrategySubLedgerEntry {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
+}
+
+/// Raw funding settlement voucher captured from the exchange response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingVoucher {
+    pub settlement_id: String,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    #[serde(default)]
+    pub funding_rate: Option<Rate>,
+    #[serde(default)]
+    pub exchange_position_qty: Option<SignedQty>,
+    pub raw_voucher_json: String,
+}
+
+/// Exchange funding settlement accounting mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VenueFundingSettlementMode {
+    /// Netted margin account: exchange settles funding on net signed position for `(account, symbol)`.
+    #[default]
+    NettedAccount,
+    /// Hedge mode: exchange settles long and short positions independently.
+    HedgeModeSeparate,
+}
+
+impl VenueFundingSettlementMode {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            VenueFundingSettlementMode::NettedAccount => "netted_account",
+            VenueFundingSettlementMode::HedgeModeSeparate => "hedge_mode_separate",
+        }
+    }
+}
+
+/// Venue-specific funding settlement timing & position-netting rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VenueFundingRule {
+    pub venue: Venue,
+    pub mode: VenueFundingSettlementMode,
+    /// Whether fills at the exact settlement millisecond (`fill.settle_ts_ms == funding.settle_ts_ms`)
+    /// count toward the settlement-point position (default `false`: strictly `< settle_ts_ms`).
+    pub include_same_ms_fills: bool,
+    pub interval_hours: u32,
+}
+
+impl VenueFundingRule {
+    pub const fn default_for_venue(venue: Venue) -> Self {
+        Self {
+            venue,
+            mode: VenueFundingSettlementMode::NettedAccount,
+            include_same_ms_fills: false,
+            interval_hours: 1,
+        }
+    }
+}
+
+/// Single strategy/pair/leg slice within a `FundingAllocationRecord`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingLegAllocation {
+    pub strategy_instance_id: String,
+    pub pair_id: String,
+    pub leg_id: String,
+    pub position_qty_at_settle: SignedQty,
+    pub weight_numerator: i128,
+    pub weight_denominator: i128,
+    pub amount_usd: Usd,
+    pub rounding_adjustment_raw: i128,
+}
+
+/// Complete auditable funding settlement allocation record preserving the original voucher,
+/// settlement timestamp, rule version, leg shares, rounding residual, and unattributed remainder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingAllocationRecord {
+    #[serde(default = "default_account_env")]
+    pub environment: String,
+    pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    pub settlement_id: String,
+    pub symbol: String,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    pub settle_ts_ms: i64,
+    pub raw_amount_usd: Usd,
+    pub unattributed_amount_usd: Usd,
+    pub rule_version: String,
+    pub settlement_mode: VenueFundingSettlementMode,
+    pub include_same_ms_fills: bool,
+    pub net_attributed_qty: SignedQty,
+    #[serde(default)]
+    pub exchange_position_qty: Option<SignedQty>,
+    #[serde(default)]
+    pub funding_rate: Option<Rate>,
+    pub rounding_residual_raw: i128,
+    pub raw_voucher_json: String,
+    pub allocations: Vec<FundingLegAllocation>,
+    pub allocated_ms: i64,
+}
+
+impl FundingAllocationRecord {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
+
+    /// Strict conservation invariant: `sum(allocations) + unattributed_amount_usd == raw_amount_usd`.
+    #[inline]
+    pub fn conserves_exact_amount(&self) -> bool {
+        let alloc_sum: i128 = self.allocations.iter().map(|a| a.amount_usd.raw()).sum();
+        alloc_sum.saturating_add(self.unattributed_amount_usd.raw()) == self.raw_amount_usd.raw()
+    }
+}
+
+/// Account-scoped reconciliation discrepancy across positions, balances, open orders, and cashflows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccountDiscrepancy {
+    PositionMismatch {
+        symbol: String,
+        expected_qty: SignedQty,
+        actual_qty: SignedQty,
+    },
+    BalanceMismatch {
+        currency: String,
+        #[serde(with = "usd_tagged_serde")]
+        expected_balance: Usd,
+        #[serde(with = "usd_tagged_serde")]
+        actual_balance: Usd,
+        #[serde(with = "usd_tagged_serde")]
+        diff: Usd,
+    },
+    UntrackedOpenOrder {
+        exchange_order_id: String,
+        symbol: String,
+    },
+    CashflowDiscrepancy {
+        detail_id: String,
+        reason: String,
+    },
+    SnapshotUnavailable {
+        reason: String,
+    },
+}
+
+/// Per-account reconciliation result persisted for audit and console visibility.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountReconcileReport {
+    pub account: AccountKey,
+    pub checked_ms: i64,
+    pub is_clean: bool,
+    pub new_risk_restricted: bool,
+    pub cancel_and_reduce_allowed: bool,
+    pub discrepancies: Vec<AccountDiscrepancy>,
+}
+
 /// Unified event stream entering the single-writer core.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoreEvent {
@@ -1979,6 +2370,7 @@ pub enum CoreEvent {
     },
     TradeFill(FillRecord),
     FundingSettlement(FundingSettlement),
+    AccountCashflow(AccountCashflowEvent),
     TimerTick {
         now_ms: i64,
     },
@@ -2328,6 +2720,12 @@ pub trait VenueGateway: Send + Sync {
         _limit: usize,
     ) -> Result<FundingSettlementPage, GatewayError> {
         Ok(FundingSettlementPage::default())
+    }
+
+    /// Optional per-currency account balance breakdown `(currency, balance)`.
+    /// Returns empty when the gateway only reports aggregate `AccountSnapshot::equity_usd`.
+    fn query_account_balances(&self) -> Result<Vec<(String, Usd)>, GatewayError> {
+        Ok(Vec::new())
     }
 }
 

@@ -2,15 +2,20 @@
 //! deterministic timestamp-ordered FIFO PnL per account, 3-state `FeeStatus` backfill/conflict
 //! handling, late order attribution, and commit-before-publish account-scoped watermark safety.
 
-use crate::fixed::{Fee, Price, Qty, Usd};
+use crate::fixed::{Fee, Price, Qty, Rate, SignedQty, Usd};
 use crate::model::{
-    default_account_env, default_account_id, AccountKey, CoreError, FeeStatus, FillPage,
-    FillRecord, FundingSettlement, Side, Venue, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
+    default_account_env, default_account_id, normalize_currency, AccountCashflowEvent,
+    AccountCashflowKind, AccountKey, AccountLedgerEntry, CoreError, CostBasisMethod, FeeStatus,
+    FillAttribution, FillPage, FillRecord, FundingAllocationRecord, FundingLegAllocation,
+    FundingSettlement, FundingVoucher, Side, StrategySubLedgerEntry, TrackedOrder, Venue,
+    VenueFundingRule, VenueFundingSettlementMode, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
+    DEFAULT_CURRENCY, FUNDING_ALLOCATION_RULE_VERSION,
 };
+use crate::oms::PairPosition;
 use crate::storage::{AtomicWriteBatch, RecoveredStorageState, Storage, VenueWatermark};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FifoLot {
@@ -96,6 +101,118 @@ pub struct WindowPnlReport {
     pub net_window_pnl: Usd,
 }
 
+/// Multi-currency account general ledger summary strictly scoped to `(AccountKey, currency)`.
+/// Predicted funding is NEVER mixed into this settled summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCurrencySummary {
+    pub account: AccountKey,
+    pub currency: String,
+    pub realized_trade_pnl: Usd,
+    pub actual_fees_paid: Fee,
+    pub settled_funding: Usd,
+    pub rebates: Usd,
+    pub transfers: Usd,
+    pub adjustments: Usd,
+    pub net_ledger_delta: Usd,
+    pub fill_count: usize,
+    pub funding_count: usize,
+    pub cashflow_count: usize,
+}
+
+/// Separate non-settled predicted funding estimate (never mixed into settled general ledger).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredictedFundingEstimate {
+    pub account: AccountKey,
+    pub symbol: String,
+    pub currency: String,
+    pub strategy_instance_id: Option<String>,
+    pub pair_id: Option<String>,
+    pub leg_id: Option<String>,
+    pub position_qty: SignedQty,
+    pub mark_px: Price,
+    pub rate_1h: Rate,
+    pub interval_hours: u32,
+    pub estimated_next_funding_usd: Usd,
+    pub valuation_ts_ms: i64,
+}
+
+/// Full general-ledger view separating settled multi-currency totals from predicted funding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountGeneralLedgerView {
+    pub account: AccountKey,
+    pub settled_by_currency: Vec<AccountCurrencySummary>,
+    pub predicted_funding: Vec<PredictedFundingEstimate>,
+}
+
+/// Strategy sub-ledger state at leg granularity `(strategy_instance_id, pair_id, leg_id)` with
+/// explicit cost-basis method and strict separation of realized vs same-timestamp unrealized PnL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyLegSubLedger {
+    pub strategy_instance_id: String,
+    pub pair_id: String,
+    pub leg_id: String,
+    pub account: AccountKey,
+    pub symbol: String,
+    pub currency: String,
+    pub cost_basis_method: CostBasisMethod,
+    pub realized_trade_pnl: Usd,
+    pub actual_fees_paid: Fee,
+    pub settled_funding: Usd,
+    pub rebates: Usd,
+    pub adjustments: Usd,
+    pub realized_net_pnl: Usd,
+    pub open_qty: SignedQty,
+    pub open_cost_basis: Usd,
+    pub valuation_ts_ms: i64,
+    pub mark_price: Option<Price>,
+    pub unrealized_pnl: Option<Usd>,
+}
+
+/// Strategy sub-ledger aggregated by `(strategy_instance_id, pair_id)` at one valuation timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyPairSubLedger {
+    pub strategy_instance_id: String,
+    pub pair_id: String,
+    pub symbol: String,
+    pub cost_basis_method: CostBasisMethod,
+    pub realized_trade_pnl: Usd,
+    pub actual_fees_paid: Fee,
+    pub settled_funding: Usd,
+    pub rebates: Usd,
+    pub adjustments: Usd,
+    pub realized_net_pnl: Usd,
+    pub valuation_ts_ms: i64,
+    pub all_legs_valued: bool,
+    pub unrealized_pnl: Option<Usd>,
+    pub legs: Vec<StrategyLegSubLedger>,
+}
+
+/// Strategy sub-ledger aggregated by `strategy_instance_id` at one valuation timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyInstanceSubLedger {
+    pub strategy_instance_id: String,
+    pub cost_basis_method: CostBasisMethod,
+    pub realized_trade_pnl: Usd,
+    pub actual_fees_paid: Fee,
+    pub settled_funding: Usd,
+    pub rebates: Usd,
+    pub adjustments: Usd,
+    pub realized_net_pnl: Usd,
+    pub valuation_ts_ms: i64,
+    pub all_legs_valued: bool,
+    pub unrealized_pnl: Option<Usd>,
+    pub legs: Vec<StrategyLegSubLedger>,
+}
+
+/// Input leg position at a funding settlement timestamp (for explicit or reconstructed allocation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegPositionAtSettle {
+    pub strategy_instance_id: String,
+    pub pair_id: String,
+    pub leg_id: String,
+    pub signed_qty: SignedQty,
+}
+
 /// Staged pre-commit representation of a fill update so DB commit happens strictly BEFORE memory publish.
 struct StagedFill {
     record: FillRecord,
@@ -133,6 +250,20 @@ pub struct Ledger {
     total_funding: Usd,
     /// Recorded fee conflicts for audit.
     fee_conflicts: Vec<FeeConflictRecord>,
+    /// Explicit `(strategy_instance_id, pair_id, leg_id, currency)` attribution per `(AccountKey, fill_id)`.
+    fill_attributions: FxHashMap<(AccountKey, String), FillAttribution>,
+    /// Raw non-trade cashflows (`Rebate`, `Transfer`, `Adjustment`) deduplicated per `(AccountKey, event_id)`.
+    account_cashflows: FxHashMap<AccountKey, FxHashMap<String, AccountCashflowEvent>>,
+    /// Immutable account general-ledger entries persisted per `(AccountKey, entry_id)`.
+    account_ledger_entries: FxHashMap<AccountKey, FxHashMap<String, AccountLedgerEntry>>,
+    /// Immutable strategy sub-ledger entries persisted per `(AccountKey, entry_id)`.
+    strategy_subledger_entries: FxHashMap<AccountKey, FxHashMap<String, StrategySubLedgerEntry>>,
+    /// Auditable funding voucher + allocation records keyed by `(AccountKey, settlement_id)`.
+    funding_allocations: FxHashMap<AccountKey, FxHashMap<String, FundingAllocationRecord>>,
+    /// Per-venue funding settlement & boundary-fill rules.
+    venue_funding_rules: [VenueFundingRule; 6],
+    /// Shared-account strategy sub-ledger cost-basis accounting method.
+    cost_basis_method: CostBasisMethod,
 }
 
 impl Ledger {
@@ -154,6 +285,15 @@ impl Ledger {
             total_fees: Usd::ZERO,
             total_funding: Usd::ZERO,
             fee_conflicts: Vec::new(),
+            fill_attributions: FxHashMap::default(),
+            account_cashflows: FxHashMap::default(),
+            account_ledger_entries: FxHashMap::default(),
+            strategy_subledger_entries: FxHashMap::default(),
+            funding_allocations: FxHashMap::default(),
+            venue_funding_rules: std::array::from_fn(|i| {
+                VenueFundingRule::default_for_venue(Venue::ALL[i])
+            }),
+            cost_basis_method: CostBasisMethod::FifoPerLeg,
         }
     }
 
@@ -167,6 +307,21 @@ impl Ledger {
                 .funding_watermarks
                 .insert(fwm.account_key(), fwm.clone());
         }
+        for (acct, fid, attr) in &recovered.fill_attributions {
+            ledger
+                .fill_attributions
+                .insert((acct.clone(), fid.clone()), attr.clone());
+        }
+        // Derive fallback fill attributions from recovered orders & positions if not explicitly stored.
+        let mut ord_by_cid: FxHashMap<&str, &TrackedOrder> = FxHashMap::default();
+        for ord in &recovered.orders {
+            ord_by_cid.insert(ord.client_order_id.as_str(), ord);
+        }
+        let mut pos_by_pair: FxHashMap<&str, &PairPosition> = FxHashMap::default();
+        for pos in &recovered.positions {
+            pos_by_pair.insert(pos.economic_id.as_str(), pos);
+            pos_by_pair.insert(pos.pair_id.as_str(), pos);
+        }
         let locks: FxHashSet<_> = recovered
             .reconcile_locks
             .iter()
@@ -176,6 +331,16 @@ impl Ledger {
             let mut fill = fill.clone();
             fill.normalize_ids();
             let acct = fill.account_key();
+            if !ledger
+                .fill_attributions
+                .contains_key(&(acct.clone(), fill.fill_id.clone()))
+            {
+                if let Some(attr) = Self::infer_fill_attribution(&fill, &ord_by_cid, &pos_by_pair) {
+                    ledger
+                        .fill_attributions
+                        .insert((acct.clone(), fill.fill_id.clone()), attr);
+                }
+            }
             if !fill.fill_id.starts_with("exec:")
                 && (locks.contains(
                     crate::oms::SingleWriterOms::pending_key_for_account(&acct, &fill.fill_id)
@@ -191,16 +356,139 @@ impl Ledger {
                 ledger.apply_fill_in_memory(fill);
             }
         }
+        for alloc in &recovered.funding_allocations {
+            ledger
+                .funding_allocations
+                .entry(alloc.account_key())
+                .or_default()
+                .insert(alloc.settlement_id.clone(), alloc.clone());
+        }
         for fs in &recovered.funding_settlements {
             let mut checked = fs.clone();
             checked.normalize_ids();
-            if !recovered.positions.is_empty() {
+            let acct = checked.account_key();
+            let has_persisted_alloc = ledger
+                .funding_allocations
+                .get(&acct)
+                .is_some_and(|m| m.contains_key(&checked.settlement_id));
+            if !has_persisted_alloc && !recovered.positions.is_empty() {
                 checked.pair_id =
                     crate::oms::SingleWriterOms::funding_owner(recovered.positions.iter(), &checked);
             }
             ledger.apply_funding_in_memory(&checked);
         }
+        for cf in &recovered.account_cashflows {
+            ledger
+                .account_cashflows
+                .entry(cf.account_key())
+                .or_default()
+                .insert(cf.event_id.clone(), cf.clone());
+        }
+        for entry in &recovered.account_ledger_entries {
+            ledger
+                .account_ledger_entries
+                .entry(entry.account_key())
+                .or_default()
+                .insert(entry.entry_id.clone(), entry.clone());
+        }
+        for sub in &recovered.strategy_subledger_entries {
+            ledger
+                .strategy_subledger_entries
+                .entry(sub.account_key())
+                .or_default()
+                .insert(sub.entry_id.clone(), sub.clone());
+        }
         ledger
+    }
+
+    #[inline]
+    pub const fn cost_basis_method(&self) -> CostBasisMethod {
+        self.cost_basis_method
+    }
+
+    #[inline]
+    pub fn set_cost_basis_method(&mut self, method: CostBasisMethod) {
+        self.cost_basis_method = method;
+    }
+
+    #[inline]
+    pub const fn venue_funding_rule(&self, venue: Venue) -> VenueFundingRule {
+        self.venue_funding_rules[venue.idx()]
+    }
+
+    #[inline]
+    pub fn set_venue_funding_rule(&mut self, rule: VenueFundingRule) {
+        self.venue_funding_rules[rule.venue.idx()] = rule;
+    }
+
+    pub fn fill_attribution(&self, acct: &AccountKey, fill_id: &str) -> Option<&FillAttribution> {
+        self.fill_attributions
+            .get(&(acct.clone(), fill_id.to_string()))
+    }
+
+    pub fn set_fill_attribution_in_memory(
+        &mut self,
+        acct: &AccountKey,
+        fill_id: &str,
+        mut attr: FillAttribution,
+    ) {
+        attr.currency = normalize_currency(&attr.currency);
+        self.fill_attributions
+            .insert((acct.clone(), fill_id.to_string()), attr);
+    }
+
+    fn infer_fill_attribution(
+        fill: &FillRecord,
+        ord_by_cid: &FxHashMap<&str, &TrackedOrder>,
+        pos_by_pair: &FxHashMap<&str, &PairPosition>,
+    ) -> Option<FillAttribution> {
+        if let Some(cid) = fill.client_order_id.as_deref() {
+            if let Some(ord) = ord_by_cid.get(cid) {
+                let strat = if !ord.strategy_instance_id.trim().is_empty() {
+                    ord.strategy_instance_id.clone()
+                } else {
+                    pos_by_pair
+                        .get(ord.pair_id.as_str())
+                        .map(|p| p.strategy_instance_id.clone())
+                        .unwrap_or_default()
+                };
+                let leg = if !ord.leg_id.trim().is_empty() {
+                    ord.leg_id.clone()
+                } else {
+                    pos_by_pair
+                        .get(ord.pair_id.as_str())
+                        .map(|p| p.leg_id_for_venue(ord.venue))
+                        .unwrap_or_else(|| format!("{}:{}", ord.pair_id, ord.venue.as_str()))
+                };
+                let pair_id = pos_by_pair
+                    .get(ord.pair_id.as_str())
+                    .map(|p| p.economic_id.clone())
+                    .unwrap_or_else(|| ord.pair_id.clone());
+                return Some(FillAttribution {
+                    strategy_instance_id: strat,
+                    pair_id,
+                    leg_id: leg,
+                    currency: DEFAULT_CURRENCY.to_string(),
+                });
+            }
+        }
+        if let Some(pid) = fill.pair_id.as_deref() {
+            if let Some(pos) = pos_by_pair.get(pid) {
+                return Some(FillAttribution {
+                    strategy_instance_id: pos.strategy_instance_id.clone(),
+                    pair_id: pos.economic_id.clone(),
+                    leg_id: pos.leg_id_for_venue(fill.venue),
+                    currency: DEFAULT_CURRENCY.to_string(),
+                });
+            }
+            return Some(FillAttribution {
+                strategy_instance_id: String::new(),
+                pair_id: pid.to_string(),
+                leg_id: format!("{pid}:{}", fill.venue.as_str()),
+                currency: DEFAULT_CURRENCY.to_string(),
+            });
+        }
+        None
     }
 
     #[inline]
@@ -1367,12 +1655,1566 @@ impl Ledger {
             return;
         }
         self.funding_settlements
-            .entry(acct)
+            .entry(acct.clone())
             .or_default()
             .insert(fs.settlement_id.clone(), fs.clone());
         self.total_funding += fs.amount_usd;
-        if let Some(ref pid) = fs.pair_id {
+        if let Some(alloc) = self
+            .funding_allocations
+            .get(&acct)
+            .and_then(|m| m.get(&fs.settlement_id))
+            .cloned()
+        {
+            for leg_alloc in &alloc.allocations {
+                if !leg_alloc.pair_id.trim().is_empty() {
+                    self.pair_pnls
+                        .entry(leg_alloc.pair_id.clone())
+                        .or_default()
+                        .total_funding += leg_alloc.amount_usd;
+                }
+            }
+        } else if let Some(ref pid) = fs.pair_id {
             self.pair_pnls.entry(pid.clone()).or_default().total_funding += fs.amount_usd;
+        }
+    }
+
+    /// Publish an already-committed funding settlement alongside its auditable allocation record,
+    /// account general-ledger entry, and strategy sub-ledger entries into memory idempotently.
+    pub fn publish_committed_funding_allocation(
+        &mut self,
+        fs: &FundingSettlement,
+        alloc: FundingAllocationRecord,
+        ledger_entry: AccountLedgerEntry,
+        sub_entries: Vec<StrategySubLedgerEntry>,
+    ) -> bool {
+        let mut fs = fs.clone();
+        fs.normalize_ids();
+        let acct = fs.account_key();
+        if self.has_funding_settlement_for_account(&acct, &fs.settlement_id) {
+            return false;
+        }
+        self.funding_allocations
+            .entry(acct.clone())
+            .or_default()
+            .insert(alloc.settlement_id.clone(), alloc);
+        self.account_ledger_entries
+            .entry(acct.clone())
+            .or_default()
+            .insert(ledger_entry.entry_id.clone(), ledger_entry);
+        let sub_map = self.strategy_subledger_entries.entry(acct).or_default();
+        for se in sub_entries {
+            sub_map.insert(se.entry_id.clone(), se);
+        }
+        self.apply_funding_in_memory(&fs);
+        true
+    }
+
+    /// Ingest a fill with explicit `(strategy_instance_id, pair_id, leg_id, currency)` attribution,
+    /// atomically committing raw fill, attribution, general-ledger fee posting, and sub-ledger fee posting.
+    pub fn ingest_fill_with_attribution(
+        &mut self,
+        storage: &mut Storage,
+        mut fill: FillRecord,
+        mut attr: FillAttribution,
+    ) -> Result<FillIngestResult, CoreError> {
+        fill.normalize_ids();
+        attr.currency = normalize_currency(&attr.currency);
+        if fill.pair_id.is_none() && !attr.pair_id.trim().is_empty() {
+            fill.pair_id = Some(attr.pair_id.clone());
+        }
+        if !Self::is_valid_fill_record(&fill) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid fill record: id='{}' sym='{}' qty={} px={} settle_ts={}",
+                fill.fill_id, fill.symbol, fill.qty, fill.price, fill.settle_ts_ms
+            )));
+        }
+        let acct = fill.account_key();
+        if self
+            .get_fill_for_account(&acct, &fill.fill_id)
+            .is_some_and(|prev| !Self::compatible(prev, &fill))
+        {
+            return Err(CoreError::InvariantViolation(
+                "conflicting fill identity".into(),
+            ));
+        }
+        let existing = self.fills.get(&acct).and_then(|m| m.get(fill.fill_id.as_str()));
+        let staged = Self::stage_fill(existing, fill.clone());
+        let attr_changed = self
+            .fill_attributions
+            .get(&(acct.clone(), fill.fill_id.clone()))
+            != Some(&attr);
+
+        let fee_paid = staged.record.fee_status.fee_usd_or_zero();
+        let fee_ledger_entry = if !fee_paid.is_zero() {
+            Some(AccountLedgerEntry {
+                entry_id: format!("fill:{}:fee", staged.record.fill_id),
+                environment: acct.environment.clone(),
+                venue: acct.venue,
+                account_id: acct.account_id.clone(),
+                event_type: AccountCashflowKind::Fee,
+                source_event_id: staged.record.fill_id.clone(),
+                currency: attr.currency.clone(),
+                amount: -fee_paid,
+                symbol: Some(staged.record.symbol.clone()),
+                event_ts_ms: staged.record.settle_ts_ms,
+                posted_ms: staged.record.backfill_ts_ms.max(staged.record.settle_ts_ms),
+                raw_voucher_json: None,
+            })
+        } else {
+            None
+        };
+        let fee_sub_entry = if !fee_paid.is_zero()
+            && !attr.strategy_instance_id.trim().is_empty()
+            && !attr.pair_id.trim().is_empty()
+            && !attr.leg_id.trim().is_empty()
+        {
+            Some(StrategySubLedgerEntry {
+                entry_id: format!(
+                    "fill:{}:fee:{}:{}:{}",
+                    staged.record.fill_id, attr.strategy_instance_id, attr.pair_id, attr.leg_id
+                ),
+                environment: acct.environment.clone(),
+                venue: acct.venue,
+                account_id: acct.account_id.clone(),
+                source_event_type: AccountCashflowKind::Fee,
+                source_event_id: staged.record.fill_id.clone(),
+                strategy_instance_id: attr.strategy_instance_id.clone(),
+                pair_id: attr.pair_id.clone(),
+                leg_id: attr.leg_id.clone(),
+                symbol: staged.record.symbol.clone(),
+                currency: attr.currency.clone(),
+                amount: -fee_paid,
+                event_ts_ms: staged.record.settle_ts_ms,
+                rule_version: self.cost_basis_method.as_str().to_string(),
+                basis_json: serde_json::json!({
+                    "fill_id": staged.record.fill_id,
+                    "cost_basis_method": self.cost_basis_method.as_str(),
+                })
+                .to_string(),
+            })
+        } else {
+            None
+        };
+
+        if staged.mutated || attr_changed {
+            let mut batch = AtomicWriteBatch::default();
+            if staged.mutated {
+                batch.fills.push(&staged.record);
+            }
+            if attr_changed {
+                batch
+                    .fill_attributions
+                    .push((acct.clone(), staged.record.fill_id.as_str(), &attr));
+            }
+            if let Some(ref le) = fee_ledger_entry {
+                batch.account_ledger_entries.push(le);
+            }
+            if let Some(ref se) = fee_sub_entry {
+                batch.strategy_subledger_entries.push(se);
+            }
+            if staged.fee_conflict {
+                batch.risk_events.push((
+                    "LEDGER_FEE_CONFLICT",
+                    staged.record.fill_id.as_str(),
+                    staged.record.backfill_ts_ms,
+                ));
+            }
+            storage.commit_batch(&batch)?;
+        }
+
+        self.fill_attributions
+            .insert((acct.clone(), fill.fill_id.clone()), attr);
+        if let Some(le) = fee_ledger_entry {
+            self.account_ledger_entries
+                .entry(acct.clone())
+                .or_default()
+                .insert(le.entry_id.clone(), le);
+        }
+        if let Some(se) = fee_sub_entry {
+            self.strategy_subledger_entries
+                .entry(acct)
+                .or_default()
+                .insert(se.entry_id.clone(), se);
+        }
+        let (res, _) = self.apply_fill_in_memory(fill);
+        Ok(res)
+    }
+
+    /// Idempotently ingest a raw account cashflow event (Rebate, Transfer, Adjustment, etc.),
+    /// atomically committing raw cashflow, general-ledger entry, and optional sub-ledger/unattributed row.
+    pub fn ingest_account_cashflow(
+        &mut self,
+        storage: &mut Storage,
+        mut cf: AccountCashflowEvent,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        cf.normalize_ids();
+        if cf.event_id.trim().is_empty() || cf.ts_ms <= 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid account cashflow event: id='{}' ts_ms={}",
+                cf.event_id, cf.ts_ms
+            )));
+        }
+        if cf.ingested_ms <= 0 {
+            cf.ingested_ms = now_ms.max(cf.ts_ms);
+        }
+        let acct = cf.account_key();
+        if self
+            .account_cashflows
+            .get(&acct)
+            .is_some_and(|m| m.contains_key(&cf.event_id))
+        {
+            return Ok(false);
+        }
+        let voucher_json = cf
+            .raw_voucher_json
+            .clone()
+            .unwrap_or_else(|| serde_json::to_string(&cf).unwrap_or_default());
+        let ledger_entry = AccountLedgerEntry {
+            entry_id: format!("cashflow:{}", cf.event_id),
+            environment: acct.environment.clone(),
+            venue: acct.venue,
+            account_id: acct.account_id.clone(),
+            event_type: cf.kind,
+            source_event_id: cf.event_id.clone(),
+            currency: cf.currency.clone(),
+            amount: cf.amount,
+            symbol: cf.symbol.clone(),
+            event_ts_ms: cf.ts_ms,
+            posted_ms: cf.ingested_ms,
+            raw_voucher_json: Some(voucher_json.clone()),
+        };
+
+        let sub_entry = match (
+            cf.strategy_instance_id.as_deref(),
+            cf.pair_id.as_deref(),
+            cf.leg_id.as_deref(),
+        ) {
+            (Some(strat), Some(pair), Some(leg)) => Some(StrategySubLedgerEntry {
+                entry_id: format!("cashflow:{}:{strat}:{pair}:{leg}", cf.event_id),
+                environment: acct.environment.clone(),
+                venue: acct.venue,
+                account_id: acct.account_id.clone(),
+                source_event_type: cf.kind,
+                source_event_id: cf.event_id.clone(),
+                strategy_instance_id: strat.to_string(),
+                pair_id: pair.to_string(),
+                leg_id: leg.to_string(),
+                symbol: cf.symbol.clone().unwrap_or_default(),
+                currency: cf.currency.clone(),
+                amount: cf.amount,
+                event_ts_ms: cf.ts_ms,
+                rule_version: "direct_cashflow_v1".to_string(),
+                basis_json: serde_json::json!({
+                    "kind": cf.kind.as_str(),
+                    "event_id": cf.event_id,
+                    "related_fill_id": cf.related_fill_id,
+                })
+                .to_string(),
+            }),
+            _ => None,
+        };
+
+        let mut batch = AtomicWriteBatch::default();
+        batch.account_cashflows.push(&cf);
+        batch.account_ledger_entries.push(&ledger_entry);
+        if let Some(ref se) = sub_entry {
+            batch.strategy_subledger_entries.push(se);
+        } else if matches!(
+            cf.kind,
+            AccountCashflowKind::Rebate | AccountCashflowKind::Adjustment
+        ) && !cf.amount.is_zero()
+        {
+            batch.upsert_unattributed.push((
+                cf.kind.as_str(),
+                acct.clone(),
+                cf.event_id.as_str(),
+                "unattributed_account_cashflow",
+                voucher_json.as_str(),
+                cf.ingested_ms,
+            ));
+        }
+        storage.commit_batch(&batch)?;
+
+        self.account_cashflows
+            .entry(acct.clone())
+            .or_default()
+            .insert(cf.event_id.clone(), cf);
+        self.account_ledger_entries
+            .entry(acct.clone())
+            .or_default()
+            .insert(ledger_entry.entry_id.clone(), ledger_entry);
+        if let Some(se) = sub_entry {
+            self.strategy_subledger_entries
+                .entry(acct)
+                .or_default()
+                .insert(se.entry_id.clone(), se);
+        }
+        Ok(true)
+    }
+
+    pub fn account_cashflows_for_account(&self, acct: &AccountKey) -> Vec<&AccountCashflowEvent> {
+        let mut out: Vec<&AccountCashflowEvent> = self
+            .account_cashflows
+            .get(acct)
+            .map(|m| m.values().collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| (a.ts_ms, a.event_id.as_str()).cmp(&(b.ts_ms, b.event_id.as_str())));
+        out
+    }
+
+    pub fn account_ledger_entries_for_account(
+        &self,
+        acct: &AccountKey,
+    ) -> Vec<&AccountLedgerEntry> {
+        let mut out: Vec<&AccountLedgerEntry> = self
+            .account_ledger_entries
+            .get(acct)
+            .map(|m| m.values().collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            (a.event_ts_ms, a.entry_id.as_str()).cmp(&(b.event_ts_ms, b.entry_id.as_str()))
+        });
+        out
+    }
+
+    pub fn funding_allocation_for_account(
+        &self,
+        acct: &AccountKey,
+        settlement_id: &str,
+    ) -> Option<&FundingAllocationRecord> {
+        self.funding_allocations
+            .get(acct)
+            .and_then(|m| m.get(settlement_id))
+    }
+
+    pub fn funding_allocations_for_account(
+        &self,
+        acct: &AccountKey,
+    ) -> Vec<&FundingAllocationRecord> {
+        let mut out: Vec<&FundingAllocationRecord> = self
+            .funding_allocations
+            .get(acct)
+            .map(|m| m.values().collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            (a.settle_ts_ms, a.settlement_id.as_str())
+                .cmp(&(b.settle_ts_ms, b.settlement_id.as_str()))
+        });
+        out
+    }
+
+    /// Reconstruct exact signed strategy leg positions on `(acct, symbol)` at `settle_ts_ms`
+    /// using fill history (respecting `rule.include_same_ms_fills`) with fallback to active
+    /// `PairPosition` legs that have no backing fills (e.g. seeded/cutover positions).
+    pub fn reconstruct_leg_positions_at_settle(
+        &self,
+        acct: &AccountKey,
+        symbol: &str,
+        settle_ts_ms: i64,
+        rule: VenueFundingRule,
+        positions: &FxHashMap<String, PairPosition>,
+        orders: &FxHashMap<String, TrackedOrder>,
+    ) -> Vec<LegPositionAtSettle> {
+        let mut ord_by_cid: FxHashMap<&str, &TrackedOrder> = FxHashMap::default();
+        for o in orders.values() {
+            ord_by_cid.insert(o.client_order_id.as_str(), o);
+        }
+        let mut pos_by_econ: FxHashMap<&str, &PairPosition> = FxHashMap::default();
+        let mut pos_by_pair: FxHashMap<&str, &PairPosition> = FxHashMap::default();
+        for p in positions.values() {
+            pos_by_econ.insert(p.economic_id.as_str(), p);
+            pos_by_pair.insert(p.economic_id.as_str(), p);
+            pos_by_pair.entry(p.pair_id.as_str()).or_insert(p);
+        }
+
+        let mut leg_qty: BTreeMap<(String, String, String), i64> = BTreeMap::new();
+        let mut legs_with_any_fills: FxHashSet<(String, String)> = FxHashSet::default();
+
+        if let Some(acct_fills) = self.fills.get(acct) {
+            let mut recs: Vec<&FillRecord> = acct_fills
+                .values()
+                .filter(|f| f.symbol == symbol)
+                .collect();
+            recs.sort_by(|a, b| {
+                (a.settle_ts_ms, a.fill_id.as_str()).cmp(&(b.settle_ts_ms, b.fill_id.as_str()))
+            });
+            for f in recs {
+                let attr_opt = self
+                    .fill_attributions
+                    .get(&(acct.clone(), f.fill_id.clone()))
+                    .cloned()
+                    .or_else(|| Self::infer_fill_attribution(f, &ord_by_cid, &pos_by_pair));
+                let Some(attr) = attr_opt else {
+                    continue;
+                };
+                if attr.pair_id.trim().is_empty() {
+                    continue;
+                }
+                let leg_id = if attr.leg_id.trim().is_empty() {
+                    format!("{}:{}", attr.pair_id, f.venue.as_str())
+                } else {
+                    attr.leg_id.clone()
+                };
+                legs_with_any_fills.insert((attr.pair_id.clone(), leg_id.clone()));
+
+                // If this fill belongs to a tracked PairPosition, enforce its exact exposure window
+                // (prevents attributing funding outside [opened_ms, closed_ms) or to unfilled legs).
+                if let Some(pos) = pos_by_econ.get(attr.pair_id.as_str()) {
+                    if !crate::oms::SingleWriterOms::position_has_leg_exposure_at(
+                        pos,
+                        acct.venue,
+                        settle_ts_ms,
+                    ) {
+                        continue;
+                    }
+                }
+
+                let before_cutoff = if rule.include_same_ms_fills {
+                    f.settle_ts_ms <= settle_ts_ms
+                } else {
+                    f.settle_ts_ms < settle_ts_ms
+                };
+                if !before_cutoff {
+                    continue;
+                }
+                let signed_delta = match f.side {
+                    Side::Buy => f.qty.raw(),
+                    Side::Sell => -f.qty.raw(),
+                };
+                let key = (attr.strategy_instance_id, attr.pair_id, leg_id);
+                *leg_qty.entry(key).or_insert(0) += signed_delta;
+            }
+        }
+
+        // Fallback for open seeded/cutover positions with no fill rows recorded yet.
+        let default_acct = AccountKey::legacy_default(acct.venue);
+        for p in positions.values() {
+            if p.symbol != symbol
+                || p.opened_ms > settle_ts_ms
+                || !crate::oms::SingleWriterOms::position_has_leg_exposure_at(
+                    p,
+                    acct.venue,
+                    settle_ts_ms,
+                )
+            {
+                continue;
+            }
+            if p.closed_ms.is_some_and(|end| settle_ts_ms >= end) {
+                continue;
+            }
+            let check_leg = |leg_venue: Venue,
+                             bound: &Option<AccountKey>,
+                             leg_id: String,
+                             signed_raw: i64,
+                             leg_qty_map: &mut BTreeMap<(String, String, String), i64>| {
+                if leg_venue != acct.venue || signed_raw == 0 {
+                    return;
+                }
+                let acct_matches = match bound {
+                    Some(b) => b == acct || *b == default_acct || *acct == default_acct,
+                    None => true,
+                };
+                if !acct_matches {
+                    return;
+                }
+                if legs_with_any_fills.contains(&(p.economic_id.clone(), leg_id.clone())) {
+                    return;
+                }
+                let key = (p.strategy_instance_id.clone(), p.economic_id.clone(), leg_id);
+                *leg_qty_map.entry(key).or_insert(0) += signed_raw;
+            };
+            if p.long_qty.is_positive() {
+                check_leg(
+                    p.long_venue,
+                    &p.long_account,
+                    p.leg_id_for_venue(p.long_venue),
+                    p.long_qty.raw(),
+                    &mut leg_qty,
+                );
+            }
+            if p.short_qty.is_positive() {
+                check_leg(
+                    p.short_venue,
+                    &p.short_account,
+                    p.leg_id_for_venue(p.short_venue),
+                    -p.short_qty.raw(),
+                    &mut leg_qty,
+                );
+            }
+        }
+
+        leg_qty
+            .into_iter()
+            .filter(|(_, raw)| *raw != 0)
+            .map(|((strat, pair_id, leg_id), raw)| LegPositionAtSettle {
+                strategy_instance_id: strat,
+                pair_id,
+                leg_id,
+                signed_qty: SignedQty::from_raw(raw),
+            })
+            .collect()
+    }
+
+    /// Deterministically compute a conserving `FundingAllocationRecord` plus its corresponding
+    /// `AccountLedgerEntry` and `StrategySubLedgerEntry` postings.
+    ///
+    /// Guarantees `sum(allocations) + unattributed_amount_usd == fs.amount_usd` for all cases:
+    /// same-direction multi-strategy positions, opposing positions on a netted account,
+    /// pre/post-settlement adjustments, external unattributed positions, and rounding residuals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_funding_allocation(
+        fs: &FundingSettlement,
+        voucher: Option<&FundingVoucher>,
+        rule: VenueFundingRule,
+        legs_at_settle: &[LegPositionAtSettle],
+        allocated_ms: i64,
+    ) -> Result<
+        (
+            FundingAllocationRecord,
+            AccountLedgerEntry,
+            Vec<StrategySubLedgerEntry>,
+        ),
+        CoreError,
+    > {
+        let acct = fs.account_key();
+        let currency = voucher
+            .map(|v| normalize_currency(&v.currency))
+            .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+        let raw_voucher_json = voucher
+            .map(|v| v.raw_voucher_json.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| serde_json::to_string(fs).unwrap_or_default());
+        let exchange_position_qty = voucher.and_then(|v| v.exchange_position_qty);
+        let funding_rate = voucher.and_then(|v| v.funding_rate);
+
+        // Filter out zero-qty legs; if `fs.pair_id` is explicitly specified, restrict strictly to
+        // legs matching that exact `pair_id` (if none match, route to unattributed rather than
+        // misattributing to an unrelated pair!).
+        let mut active_legs: Vec<LegPositionAtSettle> = legs_at_settle
+            .iter()
+            .filter(|l| !l.signed_qty.is_zero())
+            .cloned()
+            .collect();
+        if let Some(ref explicit_pair) = fs.pair_id {
+            active_legs.retain(|l| l.pair_id == *explicit_pair);
+        }
+        active_legs.sort_by(|a, b| {
+            (
+                a.strategy_instance_id.as_str(),
+                a.pair_id.as_str(),
+                a.leg_id.as_str(),
+            )
+                .cmp(&(
+                    b.strategy_instance_id.as_str(),
+                    b.pair_id.as_str(),
+                    b.leg_id.as_str(),
+                ))
+        });
+
+        let net_attributed_raw: i128 = active_legs.iter().map(|l| l.signed_qty.raw() as i128).sum();
+        let net_attributed_qty = SignedQty::from_raw(
+            net_attributed_raw.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+        );
+        let raw_amount = fs.amount_usd.raw();
+
+        #[derive(Clone)]
+        enum BucketKind {
+            Strategy(LegPositionAtSettle),
+            UnattributedExternal,
+        }
+        struct Bucket {
+            kind: BucketKind,
+            weight: i128,
+            base_amount: i128,
+            rem: i128,
+            rounding_adj: i128,
+        }
+
+        let mut allocations: Vec<FundingLegAllocation> = Vec::new();
+        let mut unattributed_raw: i128 = 0;
+        let mut rounding_residual_raw: i128 = 0;
+
+        if active_legs.is_empty() {
+            unattributed_raw = raw_amount;
+        } else {
+            let denom_and_buckets: Option<(i128, Vec<Bucket>)> = match rule.mode {
+                VenueFundingSettlementMode::NettedAccount => {
+                    let mut buckets: Vec<Bucket> = active_legs
+                        .iter()
+                        .map(|l| Bucket {
+                            kind: BucketKind::Strategy(l.clone()),
+                            weight: l.signed_qty.raw() as i128,
+                            base_amount: 0,
+                            rem: 0,
+                            rounding_adj: 0,
+                        })
+                        .collect();
+                    let denom = if let Some(ex_qty) = exchange_position_qty {
+                        let ex_raw = ex_qty.raw() as i128;
+                        if ex_raw == 0 {
+                            0
+                        } else {
+                            let ext_raw = ex_raw - net_attributed_raw;
+                            if ext_raw != 0 {
+                                buckets.push(Bucket {
+                                    kind: BucketKind::UnattributedExternal,
+                                    weight: ext_raw,
+                                    base_amount: 0,
+                                    rem: 0,
+                                    rounding_adj: 0,
+                                });
+                            }
+                            ex_raw
+                        }
+                    } else {
+                        net_attributed_raw
+                    };
+                    if denom == 0 {
+                        None
+                    } else {
+                        Some((denom, buckets))
+                    }
+                }
+                VenueFundingSettlementMode::HedgeModeSeparate => {
+                    // In hedge mode, if an exchange-reported side is given, filter to that sign;
+                    // otherwise require all active legs to share the same sign so mixed-side settlements
+                    // cannot be misallocated across separate long/short books.
+                    let target_sign = exchange_position_qty
+                        .map(|q| q.raw().signum())
+                        .filter(|&s| s != 0);
+                    let filtered: Vec<LegPositionAtSettle> = match target_sign {
+                        Some(sig) => active_legs
+                            .iter()
+                            .filter(|l| l.signed_qty.raw().signum() == sig)
+                            .cloned()
+                            .collect(),
+                        None => {
+                            let all_pos = active_legs.iter().all(|l| l.signed_qty.raw() > 0);
+                            let all_neg = active_legs.iter().all(|l| l.signed_qty.raw() < 0);
+                            if all_pos || all_neg {
+                                active_legs.clone()
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                    };
+                    let sum_w: i128 = filtered.iter().map(|l| l.signed_qty.raw() as i128).sum();
+                    if filtered.is_empty() || sum_w == 0 {
+                        None
+                    } else {
+                        let mut buckets: Vec<Bucket> = filtered
+                            .into_iter()
+                            .map(|l| Bucket {
+                                kind: BucketKind::Strategy(l.clone()),
+                                weight: l.signed_qty.raw() as i128,
+                                base_amount: 0,
+                                rem: 0,
+                                rounding_adj: 0,
+                            })
+                            .collect();
+                        let denom = if let Some(ex_qty) = exchange_position_qty {
+                            let ex_raw = ex_qty.raw() as i128;
+                            let ext_raw = ex_raw - sum_w;
+                            if ext_raw != 0 {
+                                buckets.push(Bucket {
+                                    kind: BucketKind::UnattributedExternal,
+                                    weight: ext_raw,
+                                    base_amount: 0,
+                                    rem: 0,
+                                    rounding_adj: 0,
+                                });
+                            }
+                            ex_raw
+                        } else {
+                            sum_w
+                        };
+                        if denom == 0 {
+                            None
+                        } else {
+                            Some((denom, buckets))
+                        }
+                    }
+                }
+            };
+
+            match denom_and_buckets {
+                None => {
+                    if raw_amount == 0 {
+                        for leg in &active_legs {
+                            allocations.push(FundingLegAllocation {
+                                strategy_instance_id: leg.strategy_instance_id.clone(),
+                                pair_id: leg.pair_id.clone(),
+                                leg_id: leg.leg_id.clone(),
+                                position_qty_at_settle: leg.signed_qty,
+                                weight_numerator: leg.signed_qty.raw() as i128,
+                                weight_denominator: 0,
+                                amount_usd: Usd::ZERO,
+                                rounding_adjustment_raw: 0,
+                            });
+                        }
+                        unattributed_raw = 0;
+                    } else {
+                        unattributed_raw = raw_amount;
+                    }
+                }
+                Some((denom, mut buckets)) => {
+                    let mut sum_base: i128 = 0;
+                    for b in &mut buckets {
+                        let num = raw_amount.checked_mul(b.weight).ok_or_else(|| {
+                            CoreError::InvariantViolation(
+                                "funding allocation i128 overflow".into(),
+                            )
+                        })?;
+                        b.base_amount = num / denom;
+                        b.rem = num % denom;
+                        sum_base = sum_base.saturating_add(b.base_amount);
+                    }
+                    let residual = raw_amount - sum_base;
+                    rounding_residual_raw = residual;
+                    if residual != 0 {
+                        let step = residual.signum();
+                        let denom_sign = denom.signum();
+                        let mut order: Vec<usize> = (0..buckets.len()).collect();
+                        order.sort_by(|&i, &j| {
+                            let bi = &buckets[i];
+                            let bj = &buckets[j];
+                            let frac_i = bi.rem.saturating_mul(denom_sign).saturating_mul(step);
+                            let frac_j = bj.rem.saturating_mul(denom_sign).saturating_mul(step);
+                            frac_j
+                                .cmp(&frac_i)
+                                .then_with(|| bj.weight.abs().cmp(&bi.weight.abs()))
+                                .then_with(|| {
+                                    fn key_of<'a>(k: &'a BucketKind) -> (u8, &'a str, &'a str, &'a str) {
+                                        match k {
+                                            BucketKind::Strategy(l) => (
+                                                0u8,
+                                                l.strategy_instance_id.as_str(),
+                                                l.pair_id.as_str(),
+                                                l.leg_id.as_str(),
+                                            ),
+                                            BucketKind::UnattributedExternal => (1u8, "", "", ""),
+                                        }
+                                    }
+                                    key_of(&bi.kind).cmp(&key_of(&bj.kind))
+                                })
+                        });
+                        let mut remaining = residual.unsigned_abs();
+                        let n = order.len();
+                        let mut idx = 0usize;
+                        while remaining > 0 {
+                            let bi = order[idx % n];
+                            buckets[bi].rounding_adj += step;
+                            remaining -= 1;
+                            idx += 1;
+                        }
+                    }
+
+                    for b in buckets {
+                        let total_b = b.base_amount + b.rounding_adj;
+                        match b.kind {
+                            BucketKind::Strategy(leg) => {
+                                allocations.push(FundingLegAllocation {
+                                    strategy_instance_id: leg.strategy_instance_id,
+                                    pair_id: leg.pair_id,
+                                    leg_id: leg.leg_id,
+                                    position_qty_at_settle: leg.signed_qty,
+                                    weight_numerator: b.weight,
+                                    weight_denominator: denom,
+                                    amount_usd: Usd::from_raw(total_b),
+                                    rounding_adjustment_raw: b.rounding_adj,
+                                });
+                            }
+                            BucketKind::UnattributedExternal => {
+                                unattributed_raw += total_b;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let record = FundingAllocationRecord {
+            environment: acct.environment.clone(),
+            venue: acct.venue,
+            account_id: acct.account_id.clone(),
+            settlement_id: fs.settlement_id.clone(),
+            symbol: fs.symbol.clone(),
+            currency: currency.clone(),
+            settle_ts_ms: fs.settle_ts_ms,
+            raw_amount_usd: fs.amount_usd,
+            unattributed_amount_usd: Usd::from_raw(unattributed_raw),
+            rule_version: FUNDING_ALLOCATION_RULE_VERSION.to_string(),
+            settlement_mode: rule.mode,
+            include_same_ms_fills: rule.include_same_ms_fills,
+            net_attributed_qty,
+            exchange_position_qty,
+            funding_rate,
+            rounding_residual_raw,
+            raw_voucher_json: raw_voucher_json.clone(),
+            allocations,
+            allocated_ms,
+        };
+
+        if !record.conserves_exact_amount() {
+            return Err(CoreError::InvariantViolation(format!(
+                "funding allocation conservation failed for {}:{}",
+                acct, fs.settlement_id
+            )));
+        }
+
+        let ledger_entry = AccountLedgerEntry {
+            entry_id: format!("funding:{}", fs.settlement_id),
+            environment: acct.environment.clone(),
+            venue: acct.venue,
+            account_id: acct.account_id.clone(),
+            event_type: AccountCashflowKind::FundingSettlement,
+            source_event_id: fs.settlement_id.clone(),
+            currency: currency.clone(),
+            amount: fs.amount_usd,
+            symbol: Some(fs.symbol.clone()),
+            event_ts_ms: fs.settle_ts_ms,
+            posted_ms: allocated_ms,
+            raw_voucher_json: Some(raw_voucher_json),
+        };
+
+        let mut sub_entries = Vec::with_capacity(record.allocations.len());
+        for a in &record.allocations {
+            sub_entries.push(StrategySubLedgerEntry {
+                entry_id: format!(
+                    "funding:{}:{}:{}:{}",
+                    fs.settlement_id, a.strategy_instance_id, a.pair_id, a.leg_id
+                ),
+                environment: acct.environment.clone(),
+                venue: acct.venue,
+                account_id: acct.account_id.clone(),
+                source_event_type: AccountCashflowKind::FundingSettlement,
+                source_event_id: fs.settlement_id.clone(),
+                strategy_instance_id: a.strategy_instance_id.clone(),
+                pair_id: a.pair_id.clone(),
+                leg_id: a.leg_id.clone(),
+                symbol: fs.symbol.clone(),
+                currency: currency.clone(),
+                amount: a.amount_usd,
+                event_ts_ms: fs.settle_ts_ms,
+                rule_version: record.rule_version.clone(),
+                basis_json: serde_json::json!({
+                    "position_qty_at_settle": a.position_qty_at_settle.raw(),
+                    "weight_numerator": a.weight_numerator,
+                    "weight_denominator": a.weight_denominator,
+                    "rounding_adjustment_raw": a.rounding_adjustment_raw,
+                    "settlement_mode": record.settlement_mode.as_str(),
+                    "include_same_ms_fills": record.include_same_ms_fills,
+                })
+                .to_string(),
+            });
+        }
+
+        Ok((record, ledger_entry, sub_entries))
+    }
+
+    /// Compute multi-currency settled account general ledger summaries for `acct`
+    /// (never mixes predicted funding into settled totals).
+    pub fn account_currency_summaries(&self, acct: &AccountKey) -> Vec<AccountCurrencySummary> {
+        let mut by_cur: BTreeMap<String, AccountCurrencySummary> = BTreeMap::new();
+        let get_cur = |cur: &str| -> String { normalize_currency(cur) };
+
+        // 1. Replay fills on `acct` per `(currency, symbol)` in deterministic FIFO order.
+        if let Some(acct_fills) = self.fills.get(acct) {
+            let mut by_cur_sym: BTreeMap<(String, String), Vec<&FillRecord>> = BTreeMap::new();
+            for rec in acct_fills.values() {
+                let cur = self
+                    .fill_attributions
+                    .get(&(acct.clone(), rec.fill_id.clone()))
+                    .map(|a| get_cur(&a.currency))
+                    .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+                by_cur_sym
+                    .entry((cur, rec.symbol.clone()))
+                    .or_default()
+                    .push(rec);
+            }
+            for ((cur, _sym), mut recs) in by_cur_sym {
+                recs.sort_by(|a, b| {
+                    (a.settle_ts_ms, a.fill_id.as_str()).cmp(&(b.settle_ts_ms, b.fill_id.as_str()))
+                });
+                let mut q: VecDeque<FifoLot> = VecDeque::new();
+                let mut realized = Usd::ZERO;
+                let mut fees = Usd::ZERO;
+                let count = recs.len();
+                for rec in recs {
+                    let mut rem = rec.qty;
+                    while rem.is_positive() {
+                        let Some(front) = q.front_mut() else {
+                            break;
+                        };
+                        if front.side == rec.side {
+                            break;
+                        }
+                        let m = rem.min(front.qty);
+                        realized += match front.side {
+                            Side::Buy => rec.price.mul_qty(m) - front.price.mul_qty(m),
+                            Side::Sell => front.price.mul_qty(m) - rec.price.mul_qty(m),
+                        };
+                        front.qty = front.qty.saturating_sub(m);
+                        rem = rem.saturating_sub(m);
+                        if front.qty.is_zero() {
+                            q.pop_front();
+                        }
+                    }
+                    if rem.is_positive() {
+                        q.push_back(FifoLot {
+                            side: rec.side,
+                            qty: rem,
+                            price: rec.price,
+                        });
+                    }
+                    fees += rec.fee_status.fee_usd_or_zero();
+                }
+                let summary = by_cur.entry(cur.clone()).or_insert_with(|| {
+                    AccountCurrencySummary {
+                        account: acct.clone(),
+                        currency: cur,
+                        realized_trade_pnl: Usd::ZERO,
+                        actual_fees_paid: Usd::ZERO,
+                        settled_funding: Usd::ZERO,
+                        rebates: Usd::ZERO,
+                        transfers: Usd::ZERO,
+                        adjustments: Usd::ZERO,
+                        net_ledger_delta: Usd::ZERO,
+                        fill_count: 0,
+                        funding_count: 0,
+                        cashflow_count: 0,
+                    }
+                });
+                summary.realized_trade_pnl += realized;
+                summary.actual_fees_paid += fees;
+                summary.fill_count += count;
+            }
+        }
+
+        // 2. Settled funding settlements on `acct` grouped by currency (from voucher/allocation).
+        if let Some(acct_fs) = self.funding_settlements.get(acct) {
+            for fs in acct_fs.values() {
+                let cur = self
+                    .funding_allocations
+                    .get(acct)
+                    .and_then(|m| m.get(&fs.settlement_id))
+                    .map(|a| get_cur(&a.currency))
+                    .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+                let summary = by_cur.entry(cur.clone()).or_insert_with(|| {
+                    AccountCurrencySummary {
+                        account: acct.clone(),
+                        currency: cur,
+                        realized_trade_pnl: Usd::ZERO,
+                        actual_fees_paid: Usd::ZERO,
+                        settled_funding: Usd::ZERO,
+                        rebates: Usd::ZERO,
+                        transfers: Usd::ZERO,
+                        adjustments: Usd::ZERO,
+                        net_ledger_delta: Usd::ZERO,
+                        fill_count: 0,
+                        funding_count: 0,
+                        cashflow_count: 0,
+                    }
+                });
+                summary.settled_funding += fs.amount_usd;
+                summary.funding_count += 1;
+            }
+        }
+
+        // 3. Raw rebates, transfers, adjustments on `acct` grouped by currency.
+        if let Some(cfs) = self.account_cashflows.get(acct) {
+            for cf in cfs.values() {
+                let cur = get_cur(&cf.currency);
+                let summary = by_cur.entry(cur.clone()).or_insert_with(|| {
+                    AccountCurrencySummary {
+                        account: acct.clone(),
+                        currency: cur,
+                        realized_trade_pnl: Usd::ZERO,
+                        actual_fees_paid: Usd::ZERO,
+                        settled_funding: Usd::ZERO,
+                        rebates: Usd::ZERO,
+                        transfers: Usd::ZERO,
+                        adjustments: Usd::ZERO,
+                        net_ledger_delta: Usd::ZERO,
+                        fill_count: 0,
+                        funding_count: 0,
+                        cashflow_count: 0,
+                    }
+                });
+                match cf.kind {
+                    AccountCashflowKind::Rebate => summary.rebates += cf.amount,
+                    AccountCashflowKind::Transfer => summary.transfers += cf.amount,
+                    AccountCashflowKind::Adjustment => summary.adjustments += cf.amount,
+                    AccountCashflowKind::FundingSettlement => summary.settled_funding += cf.amount,
+                    AccountCashflowKind::Fee => summary.actual_fees_paid -= cf.amount,
+                    AccountCashflowKind::TradeFill => summary.realized_trade_pnl += cf.amount,
+                }
+                summary.cashflow_count += 1;
+            }
+        }
+
+        for s in by_cur.values_mut() {
+            s.net_ledger_delta = Usd::from_raw(
+                s.realized_trade_pnl
+                    .raw()
+                    .saturating_sub(s.actual_fees_paid.raw())
+                    .saturating_add(s.settled_funding.raw())
+                    .saturating_add(s.rebates.raw())
+                    .saturating_add(s.transfers.raw())
+                    .saturating_add(s.adjustments.raw()),
+            );
+        }
+
+        by_cur.into_values().collect()
+    }
+
+    /// Compute separate predicted next-settlement funding estimates for an account's open positions.
+    /// These estimates are strictly display-only and NEVER modify settled general-ledger totals.
+    pub fn predict_funding_for_account(
+        &self,
+        acct: &AccountKey,
+        positions: &FxHashMap<String, PairPosition>,
+        market: &crate::market::MarketState,
+        valuation_ts_ms: i64,
+        currency: &str,
+    ) -> Vec<PredictedFundingEstimate> {
+        let cur = normalize_currency(currency);
+        let rule = self.venue_funding_rule(acct.venue);
+        let default_acct = AccountKey::legacy_default(acct.venue);
+        let mut out = Vec::new();
+        for p in positions.values() {
+            if p.is_confirmed_flat() {
+                continue;
+            }
+            let mut push_leg = |leg_venue: Venue,
+                                bound: &Option<AccountKey>,
+                                leg_id: String,
+                                signed_qty: SignedQty| {
+                if leg_venue != acct.venue || signed_qty.is_zero() {
+                    return;
+                }
+                let matches = match bound {
+                    Some(b) => b == acct || *b == default_acct || *acct == default_acct,
+                    None => true,
+                };
+                if !matches {
+                    return;
+                }
+                let Some(fund) = market.funding_fresh(acct.venue, &p.symbol, valuation_ts_ms) else {
+                    return;
+                };
+                let mark_px = if fund.mark_px.is_positive() {
+                    fund.mark_px
+                } else if let Some(vpx) = market.valuation_price(acct.venue, &p.symbol, valuation_ts_ms) {
+                    vpx
+                } else {
+                    return;
+                };
+                // Long pays positive funding rate (`-qty * mark * rate * hours`), short receives (`+`).
+                let abs_qty = Qty::from_raw(signed_qty.raw().abs()).unwrap_or(Qty::ZERO);
+                let notional_raw = mark_px.mul_qty(abs_qty).raw();
+                let signed_notional = if signed_qty.raw() > 0 {
+                    notional_raw
+                } else {
+                    -notional_raw
+                };
+                let est_raw = -(signed_notional
+                    .saturating_mul(fund.rate_1h.raw() as i128)
+                    .saturating_mul(rule.interval_hours as i128)
+                    / crate::fixed::SCALE_I128);
+                out.push(PredictedFundingEstimate {
+                    account: acct.clone(),
+                    symbol: p.symbol.clone(),
+                    currency: cur.clone(),
+                    strategy_instance_id: if p.strategy_instance_id.is_empty() {
+                        None
+                    } else {
+                        Some(p.strategy_instance_id.clone())
+                    },
+                    pair_id: Some(p.economic_id.clone()),
+                    leg_id: Some(leg_id),
+                    position_qty: signed_qty,
+                    mark_px,
+                    rate_1h: fund.rate_1h,
+                    interval_hours: rule.interval_hours,
+                    estimated_next_funding_usd: Usd::from_raw(est_raw),
+                    valuation_ts_ms,
+                });
+            };
+            if p.long_qty.is_positive() {
+                push_leg(
+                    p.long_venue,
+                    &p.long_account,
+                    p.leg_id_for_venue(p.long_venue),
+                    p.long_qty.to_signed(),
+                );
+            }
+            if p.short_qty.is_positive() {
+                push_leg(
+                    p.short_venue,
+                    &p.short_account,
+                    p.leg_id_for_venue(p.short_venue),
+                    -p.short_qty.to_signed(),
+                );
+            }
+        }
+        out.sort_by(|a, b| {
+            (
+                a.symbol.as_str(),
+                a.pair_id.as_deref().unwrap_or(""),
+                a.leg_id.as_deref().unwrap_or(""),
+            )
+                .cmp(&(
+                    b.symbol.as_str(),
+                    b.pair_id.as_deref().unwrap_or(""),
+                    b.leg_id.as_deref().unwrap_or(""),
+                ))
+        });
+        out
+    }
+
+    pub fn account_general_ledger_view(
+        &self,
+        acct: &AccountKey,
+        positions: &FxHashMap<String, PairPosition>,
+        market: &crate::market::MarketState,
+        valuation_ts_ms: i64,
+        default_currency: &str,
+    ) -> AccountGeneralLedgerView {
+        AccountGeneralLedgerView {
+            account: acct.clone(),
+            settled_by_currency: self.account_currency_summaries(acct),
+            predicted_funding: self.predict_funding_for_account(
+                acct,
+                positions,
+                market,
+                valuation_ts_ms,
+                default_currency,
+            ),
+        }
+    }
+
+    /// Compute strategy sub-ledgers at leg granularity `(strategy_instance_id, pair_id, leg_id)`
+    /// using the configured `CostBasisMethod`, separating realized PnL from same-timestamp
+    /// unrealized PnL (never fabricating missing mark prices).
+    pub fn strategy_leg_subledgers(
+        &self,
+        positions: &FxHashMap<String, PairPosition>,
+        orders: &FxHashMap<String, TrackedOrder>,
+        valuation_ts_ms: i64,
+        mark_prices: &FxHashMap<(Venue, String), Price>,
+    ) -> Vec<StrategyLegSubLedger> {
+        let mut ord_by_cid: FxHashMap<&str, &TrackedOrder> = FxHashMap::default();
+        for o in orders.values() {
+            ord_by_cid.insert(o.client_order_id.as_str(), o);
+        }
+        let mut pos_by_pair: FxHashMap<&str, &PairPosition> = FxHashMap::default();
+        for p in positions.values() {
+            pos_by_pair.insert(p.economic_id.as_str(), p);
+            pos_by_pair.insert(p.pair_id.as_str(), p);
+        }
+
+        // Canonical sub-ledger leg key:
+        // (strategy_instance_id, pair_id, leg_id, AccountKey, symbol, currency)
+        type LegKey = (String, String, String, AccountKey, String, String);
+        let mut fills_by_leg: BTreeMap<LegKey, Vec<&FillRecord>> = BTreeMap::new();
+        for (acct, acct_fills) in &self.fills {
+            for rec in acct_fills.values() {
+                let Some(attr) = self
+                    .fill_attributions
+                    .get(&(acct.clone(), rec.fill_id.clone()))
+                    .cloned()
+                    .or_else(|| Self::infer_fill_attribution(rec, &ord_by_cid, &pos_by_pair))
+                else {
+                    continue;
+                };
+                if attr.pair_id.trim().is_empty() && attr.strategy_instance_id.trim().is_empty() {
+                    continue;
+                }
+                let leg_id = if attr.leg_id.trim().is_empty() {
+                    format!("{}:{}", attr.pair_id, rec.venue.as_str())
+                } else {
+                    attr.leg_id.clone()
+                };
+                let cur = normalize_currency(&attr.currency);
+                fills_by_leg
+                    .entry((
+                        attr.strategy_instance_id,
+                        attr.pair_id,
+                        leg_id,
+                        acct.clone(),
+                        rec.symbol.clone(),
+                        cur,
+                    ))
+                    .or_default()
+                    .push(rec);
+            }
+        }
+
+        let mut funding_by_leg: BTreeMap<LegKey, Usd> = BTreeMap::new();
+        for (acct, alloc_map) in &self.funding_allocations {
+            for alloc in alloc_map.values() {
+                let cur = normalize_currency(&alloc.currency);
+                for a in &alloc.allocations {
+                    let key = (
+                        a.strategy_instance_id.clone(),
+                        a.pair_id.clone(),
+                        a.leg_id.clone(),
+                        acct.clone(),
+                        alloc.symbol.clone(),
+                        cur.clone(),
+                    );
+                    *funding_by_leg.entry(key).or_insert(Usd::ZERO) += a.amount_usd;
+                }
+            }
+        }
+        // Fallback for legacy funding settlements without persisted `funding_allocations`.
+        for (acct, fs_map) in &self.funding_settlements {
+            for fs in fs_map.values() {
+                if self
+                    .funding_allocations
+                    .get(acct)
+                    .is_some_and(|m| m.contains_key(&fs.settlement_id))
+                {
+                    continue;
+                }
+                if let Some(ref pid) = fs.pair_id {
+                    let (strat, leg_id) = pos_by_pair
+                        .get(pid.as_str())
+                        .map(|p| (p.strategy_instance_id.clone(), p.leg_id_for_venue(fs.venue)))
+                        .unwrap_or_else(|| {
+                            (String::new(), format!("{pid}:{}", fs.venue.as_str()))
+                        });
+                    let key = (
+                        strat,
+                        pid.clone(),
+                        leg_id,
+                        acct.clone(),
+                        fs.symbol.clone(),
+                        DEFAULT_CURRENCY.to_string(),
+                    );
+                    *funding_by_leg.entry(key).or_insert(Usd::ZERO) += fs.amount_usd;
+                }
+            }
+        }
+
+        let mut rebates_by_leg: BTreeMap<LegKey, Usd> = BTreeMap::new();
+        let mut adj_by_leg: BTreeMap<LegKey, Usd> = BTreeMap::new();
+        for (acct, sub_map) in &self.strategy_subledger_entries {
+            for se in sub_map.values() {
+                let key = (
+                    se.strategy_instance_id.clone(),
+                    se.pair_id.clone(),
+                    se.leg_id.clone(),
+                    acct.clone(),
+                    se.symbol.clone(),
+                    normalize_currency(&se.currency),
+                );
+                match se.source_event_type {
+                    AccountCashflowKind::Rebate => {
+                        *rebates_by_leg.entry(key).or_insert(Usd::ZERO) += se.amount;
+                    }
+                    AccountCashflowKind::Adjustment => {
+                        *adj_by_leg.entry(key).or_insert(Usd::ZERO) += se.amount;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut all_keys: std::collections::BTreeSet<LegKey> = std::collections::BTreeSet::new();
+        for k in fills_by_leg
+            .keys()
+            .chain(funding_by_leg.keys())
+            .chain(rebates_by_leg.keys())
+            .chain(adj_by_leg.keys())
+        {
+            all_keys.insert(k.clone());
+        }
+
+        let mut out = Vec::with_capacity(all_keys.len());
+        for key in all_keys {
+            let (strat, pair_id, leg_id, acct, symbol, currency) = key.clone();
+            let mut realized_trade_pnl = Usd::ZERO;
+            let mut actual_fees_paid = Usd::ZERO;
+            let mut open_signed_raw: i64 = 0;
+            let mut open_cost_basis = Usd::ZERO;
+
+            if let Some(mut recs) = fills_by_leg.remove(&key) {
+                recs.sort_by(|a, b| {
+                    (a.settle_ts_ms, a.fill_id.as_str()).cmp(&(b.settle_ts_ms, b.fill_id.as_str()))
+                });
+                match self.cost_basis_method {
+                    CostBasisMethod::FifoPerLeg => {
+                        let mut q: VecDeque<FifoLot> = VecDeque::new();
+                        for rec in recs {
+                            let mut rem = rec.qty;
+                            while rem.is_positive() {
+                                let Some(front) = q.front_mut() else {
+                                    break;
+                                };
+                                if front.side == rec.side {
+                                    break;
+                                }
+                                let m = rem.min(front.qty);
+                                realized_trade_pnl += match front.side {
+                                    Side::Buy => rec.price.mul_qty(m) - front.price.mul_qty(m),
+                                    Side::Sell => front.price.mul_qty(m) - rec.price.mul_qty(m),
+                                };
+                                front.qty = front.qty.saturating_sub(m);
+                                rem = rem.saturating_sub(m);
+                                if front.qty.is_zero() {
+                                    q.pop_front();
+                                }
+                            }
+                            if rem.is_positive() {
+                                q.push_back(FifoLot {
+                                    side: rec.side,
+                                    qty: rem,
+                                    price: rec.price,
+                                });
+                            }
+                            actual_fees_paid += rec.fee_status.fee_usd_or_zero();
+                        }
+                        for lot in q {
+                            let sign = match lot.side {
+                                Side::Buy => 1i64,
+                                Side::Sell => -1i64,
+                            };
+                            open_signed_raw =
+                                open_signed_raw.saturating_add(sign.saturating_mul(lot.qty.raw()));
+                            open_cost_basis += lot.price.mul_qty(lot.qty);
+                        }
+                    }
+                    CostBasisMethod::WeightedAveragePerLeg => {
+                        let mut pos_raw: i64 = 0;
+                        let mut cost_raw: i128 = 0;
+                        for rec in recs {
+                            let fill_raw = rec.qty.raw();
+                            let fill_notional = rec.price.mul_qty(rec.qty).raw();
+                            let fill_sign = match rec.side {
+                                Side::Buy => 1i64,
+                                Side::Sell => -1i64,
+                            };
+                            if pos_raw == 0 || pos_raw.signum() == fill_sign {
+                                pos_raw =
+                                    pos_raw.saturating_add(fill_sign.saturating_mul(fill_raw));
+                                cost_raw = cost_raw.saturating_add(fill_notional);
+                            } else {
+                                let abs_pos = pos_raw.abs();
+                                let matched = abs_pos.min(fill_raw);
+                                let closed_cost = cost_raw.saturating_mul(matched as i128)
+                                    / (abs_pos as i128);
+                                let matched_notional = rec
+                                    .price
+                                    .mul_qty(Qty::from_raw(matched).unwrap_or(Qty::ZERO))
+                                    .raw();
+                                let pnl_step = if pos_raw > 0 {
+                                    matched_notional - closed_cost
+                                } else {
+                                    closed_cost - matched_notional
+                                };
+                                realized_trade_pnl += Usd::from_raw(pnl_step);
+                                cost_raw = cost_raw.saturating_sub(closed_cost);
+                                let rem_fill = fill_raw - matched;
+                                if rem_fill > 0 {
+                                    pos_raw = fill_sign.saturating_mul(rem_fill);
+                                    cost_raw = rec
+                                        .price
+                                        .mul_qty(Qty::from_raw(rem_fill).unwrap_or(Qty::ZERO))
+                                        .raw();
+                                } else {
+                                    pos_raw = pos_raw.signum().saturating_mul(abs_pos - matched);
+                                    if pos_raw == 0 {
+                                        cost_raw = 0;
+                                    }
+                                }
+                            }
+                            actual_fees_paid += rec.fee_status.fee_usd_or_zero();
+                        }
+                        open_signed_raw = pos_raw;
+                        open_cost_basis = Usd::from_raw(cost_raw);
+                    }
+                }
+            }
+
+            let settled_funding = funding_by_leg.get(&key).copied().unwrap_or(Usd::ZERO);
+            let rebates = rebates_by_leg.get(&key).copied().unwrap_or(Usd::ZERO);
+            let adjustments = adj_by_leg.get(&key).copied().unwrap_or(Usd::ZERO);
+            let realized_net_pnl = Usd::from_raw(
+                realized_trade_pnl
+                    .raw()
+                    .saturating_sub(actual_fees_paid.raw())
+                    .saturating_add(settled_funding.raw())
+                    .saturating_add(rebates.raw())
+                    .saturating_add(adjustments.raw()),
+            );
+
+            let mark_price = mark_prices
+                .get(&(acct.venue, symbol.clone()))
+                .copied()
+                .filter(|p| p.is_positive());
+            let unrealized_pnl = if open_signed_raw == 0 {
+                Some(Usd::ZERO)
+            } else {
+                mark_price.map(|px| {
+                    let abs_qty = Qty::from_raw(open_signed_raw.abs()).unwrap_or(Qty::ZERO);
+                    let mkt_val = px.mul_qty(abs_qty);
+                    if open_signed_raw > 0 {
+                        mkt_val - open_cost_basis
+                    } else {
+                        open_cost_basis - mkt_val
+                    }
+                })
+            };
+
+            out.push(StrategyLegSubLedger {
+                strategy_instance_id: strat,
+                pair_id,
+                leg_id,
+                account: acct,
+                symbol,
+                currency,
+                cost_basis_method: self.cost_basis_method,
+                realized_trade_pnl,
+                actual_fees_paid,
+                settled_funding,
+                rebates,
+                adjustments,
+                realized_net_pnl,
+                open_qty: SignedQty::from_raw(open_signed_raw),
+                open_cost_basis,
+                valuation_ts_ms,
+                mark_price,
+                unrealized_pnl,
+            });
+        }
+        out
+    }
+
+    pub fn strategy_pair_subledger(
+        &self,
+        strategy_instance_id: &str,
+        pair_id: &str,
+        positions: &FxHashMap<String, PairPosition>,
+        orders: &FxHashMap<String, TrackedOrder>,
+        valuation_ts_ms: i64,
+        mark_prices: &FxHashMap<(Venue, String), Price>,
+    ) -> Option<StrategyPairSubLedger> {
+        let legs: Vec<StrategyLegSubLedger> = self
+            .strategy_leg_subledgers(positions, orders, valuation_ts_ms, mark_prices)
+            .into_iter()
+            .filter(|l| l.strategy_instance_id == strategy_instance_id && l.pair_id == pair_id)
+            .collect();
+        if legs.is_empty() {
+            return None;
+        }
+        let symbol = legs[0].symbol.clone();
+        let mut realized_trade_pnl = Usd::ZERO;
+        let mut actual_fees_paid = Usd::ZERO;
+        let mut settled_funding = Usd::ZERO;
+        let mut rebates = Usd::ZERO;
+        let mut adjustments = Usd::ZERO;
+        let mut all_legs_valued = true;
+        let mut unrealized_sum = Usd::ZERO;
+        for l in &legs {
+            realized_trade_pnl += l.realized_trade_pnl;
+            actual_fees_paid += l.actual_fees_paid;
+            settled_funding += l.settled_funding;
+            rebates += l.rebates;
+            adjustments += l.adjustments;
+            match l.unrealized_pnl {
+                Some(u) => unrealized_sum += u,
+                None => all_legs_valued = false,
+            }
+        }
+        let realized_net_pnl = Usd::from_raw(
+            realized_trade_pnl
+                .raw()
+                .saturating_sub(actual_fees_paid.raw())
+                .saturating_add(settled_funding.raw())
+                .saturating_add(rebates.raw())
+                .saturating_add(adjustments.raw()),
+        );
+        Some(StrategyPairSubLedger {
+            strategy_instance_id: strategy_instance_id.to_string(),
+            pair_id: pair_id.to_string(),
+            symbol,
+            cost_basis_method: self.cost_basis_method,
+            realized_trade_pnl,
+            actual_fees_paid,
+            settled_funding,
+            rebates,
+            adjustments,
+            realized_net_pnl,
+            valuation_ts_ms,
+            all_legs_valued,
+            unrealized_pnl: if all_legs_valued {
+                Some(unrealized_sum)
+            } else {
+                None
+            },
+            legs,
+        })
+    }
+
+    pub fn strategy_instance_subledger(
+        &self,
+        strategy_instance_id: &str,
+        positions: &FxHashMap<String, PairPosition>,
+        orders: &FxHashMap<String, TrackedOrder>,
+        valuation_ts_ms: i64,
+        mark_prices: &FxHashMap<(Venue, String), Price>,
+    ) -> StrategyInstanceSubLedger {
+        let legs: Vec<StrategyLegSubLedger> = self
+            .strategy_leg_subledgers(positions, orders, valuation_ts_ms, mark_prices)
+            .into_iter()
+            .filter(|l| l.strategy_instance_id == strategy_instance_id)
+            .collect();
+        let mut realized_trade_pnl = Usd::ZERO;
+        let mut actual_fees_paid = Usd::ZERO;
+        let mut settled_funding = Usd::ZERO;
+        let mut rebates = Usd::ZERO;
+        let mut adjustments = Usd::ZERO;
+        let mut all_legs_valued = true;
+        let mut unrealized_sum = Usd::ZERO;
+        for l in &legs {
+            realized_trade_pnl += l.realized_trade_pnl;
+            actual_fees_paid += l.actual_fees_paid;
+            settled_funding += l.settled_funding;
+            rebates += l.rebates;
+            adjustments += l.adjustments;
+            match l.unrealized_pnl {
+                Some(u) => unrealized_sum += u,
+                None => all_legs_valued = false,
+            }
+        }
+        let realized_net_pnl = Usd::from_raw(
+            realized_trade_pnl
+                .raw()
+                .saturating_sub(actual_fees_paid.raw())
+                .saturating_add(settled_funding.raw())
+                .saturating_add(rebates.raw())
+                .saturating_add(adjustments.raw()),
+        );
+        StrategyInstanceSubLedger {
+            strategy_instance_id: strategy_instance_id.to_string(),
+            cost_basis_method: self.cost_basis_method,
+            realized_trade_pnl,
+            actual_fees_paid,
+            settled_funding,
+            rebates,
+            adjustments,
+            realized_net_pnl,
+            valuation_ts_ms,
+            all_legs_valued,
+            unrealized_pnl: if all_legs_valued {
+                Some(unrealized_sum)
+            } else {
+                None
+            },
+            legs,
         }
     }
 

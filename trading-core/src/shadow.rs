@@ -673,6 +673,14 @@ impl ShadowRunner {
                     .ledger
                     .ingest_funding_settlement(self.engine.oms.storage_mut(), fs.clone())?;
             }
+            CoreEvent::AccountCashflow(cf) => {
+                self.last_ts_ms = self.last_ts_ms.max(cf.ts_ms);
+                let _ = self.engine.ledger.ingest_account_cashflow(
+                    self.engine.oms.storage_mut(),
+                    cf.clone(),
+                    self.last_ts_ms,
+                )?;
+            }
             CoreEvent::OrderUpdate(report) => {
                 self.last_ts_ms = self.last_ts_ms.max(report.ts_ms);
                 self.observed_orders.insert(
@@ -1100,6 +1108,7 @@ impl ShadowStreamItem {
                 | CoreEvent::TimerTick { now_ms: ts_ms } => *ts_ms,
                 CoreEvent::TradeFill(f) => f.settle_ts_ms,
                 CoreEvent::FundingSettlement(fs) => fs.settle_ts_ms,
+                CoreEvent::AccountCashflow(cf) => cf.ts_ms,
                 CoreEvent::OrderUpdate(r) => r.ts_ms,
             },
             ShadowStreamItem::AccountSnapshot(s, _) => s.ts_ms,

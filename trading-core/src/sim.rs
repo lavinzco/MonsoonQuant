@@ -6,10 +6,11 @@
 
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
-    AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, FeeStatus, FillPage, FillRecord,
-    FundingSettlement, FundingSettlementPage, GatewayError, OrderQueryReceipt, OrderQueryRequest,
-    OrderReport, OrderStatus, OrderType, PlaceOrderReceipt, PlaceOrderRequest, Side,
-    SnapshotOpenOrder, Venue, VenueGateway, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
+    normalize_currency, AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, FeeStatus,
+    FillPage, FillRecord, FundingSettlement, FundingSettlementPage, FundingVoucher, GatewayError,
+    OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderStatus, OrderType, PlaceOrderReceipt,
+    PlaceOrderRequest, Side, SnapshotOpenOrder, Venue, VenueGateway, DEFAULT_ACCOUNT_ENV,
+    DEFAULT_ACCOUNT_ID,
 };
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
@@ -171,6 +172,8 @@ struct SimState {
     positions: FxHashMap<String, SignedQty>,
     fills: Vec<FillRecord>,
     funding_settlements: Vec<FundingSettlement>,
+    funding_vouchers: FxHashMap<String, FundingVoucher>,
+    currency_balances: FxHashMap<String, Usd>,
     equity_usd: Usd,
     available_margin_usd: Usd,
     placed_requests: Vec<PlaceOrderRequest>,
@@ -329,6 +332,8 @@ impl SimExchange {
                 positions: FxHashMap::default(),
                 fills: Vec::new(),
                 funding_settlements: Vec::new(),
+                funding_vouchers: FxHashMap::default(),
+                currency_balances: FxHashMap::default(),
                 equity_usd: Usd::from_dollars(10_000),
                 available_margin_usd: Usd::from_dollars(8_000),
                 placed_requests: Vec::new(),
@@ -356,6 +361,25 @@ impl SimExchange {
 
     pub fn push_funding_settlement(&self, fs: FundingSettlement) {
         self.inner.lock().unwrap().funding_settlements.push(fs);
+    }
+
+    pub fn push_funding_settlement_with_voucher(
+        &self,
+        fs: FundingSettlement,
+        voucher: FundingVoucher,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        st.funding_vouchers
+            .insert(fs.settlement_id.clone(), voucher);
+        st.funding_settlements.push(fs);
+    }
+
+    pub fn set_currency_balance(&self, currency: &str, amount: Usd) {
+        self.inner
+            .lock()
+            .unwrap()
+            .currency_balances
+            .insert(normalize_currency(currency), amount);
     }
     pub fn set_auto_fill_maker(&self, auto: bool) {
         self.inner.lock().unwrap().auto_fill_maker = auto;
@@ -929,12 +953,28 @@ impl VenueGateway for SimExchange {
         } else {
             Vec::new()
         };
+        let vouchers: Vec<FundingVoucher> = settlements
+            .iter()
+            .filter_map(|s| st.funding_vouchers.get(&s.settlement_id).cloned())
+            .collect();
         Ok(FundingSettlementPage {
             has_more: end < total,
             settlements,
             next_cursor: Some(end.to_string()),
             has_missing_fields: false,
+            vouchers,
         })
+    }
+
+    fn query_account_balances(&self) -> Result<Vec<(String, Usd)>, GatewayError> {
+        let st = self.inner.lock().unwrap();
+        let mut out: Vec<(String, Usd)> = st
+            .currency_balances
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
 }
 
