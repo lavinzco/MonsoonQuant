@@ -121,6 +121,8 @@ fn replay_01_typical_funding_arb_open_funding_accrual_and_carry_decay_exit() {
 
     // 2. Hourly funding settlement + duplicate replay -> credited exactly ONCE!
     let fs = FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Lighter,
         settlement_id: "fs-sol-h1".into(),
         pair_id: Some(pair_id.into()),
@@ -298,6 +300,8 @@ fn synthetic_replay_03_cl_fill_dedup_fee_backfill_and_watermark() {
     let now_ms = 1_700_000_000_000i64;
     let bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(15));
     bulk.push_external_fill(FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         fill_id: "cl-hist-1".into(),
         client_order_id: Some("cid-cl-1".into()),
@@ -312,6 +316,8 @@ fn synthetic_replay_03_cl_fill_dedup_fee_backfill_and_watermark() {
         backfill_ts_ms: 0,
     });
     bulk.push_external_fill(FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         fill_id: "cl-hist-2".into(),
         client_order_id: Some("cid-cl-2".into()),
@@ -340,6 +346,8 @@ fn synthetic_replay_03_cl_fill_dedup_fee_backfill_and_watermark() {
     // First simulated fill arrived earlier with Missing fee
     engine
         .on_event(CoreEvent::TradeFill(FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Bulk,
             fill_id: "cl-hist-1".into(),
             client_order_id: Some("cid-cl-1".into()),

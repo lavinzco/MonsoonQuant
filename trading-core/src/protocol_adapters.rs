@@ -457,7 +457,9 @@ pub fn decode_bulk_fill_record(v: &Value, backfill_ts_ms: i64) -> Result<FillRec
     }
 
     Ok(FillRecord {
+        environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
         venue: Venue::Bulk,
+        account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
         fill_id,
         client_order_id: scalar_id(v.get("clientOrderId").or_else(|| v.get("client_order_id"))),
         exchange_order_id: scalar_id(

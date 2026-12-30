@@ -1057,6 +1057,8 @@ fn private_stream_reconciler_disconnect_triggers_rest_backfill_zero_missed_zero_
     rec.on_private_event(PrivateStreamEvent::Fill {
         seq: 1,
         fill: trading_core::model::FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Bulk,
             fill_id: "slot:104:1".into(),
             client_order_id: None,

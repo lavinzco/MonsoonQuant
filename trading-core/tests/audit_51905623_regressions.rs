@@ -276,6 +276,8 @@ fn f03_urgent_stop_loss_closes_both_legs_on_maker_only_venue() {
     assert_eq!(e.oms.position("p").unwrap().state, PairState::PairedActive);
 
     e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         settlement_id: "f1".into(),
         pair_id: None,
@@ -436,6 +438,8 @@ fn f07_long_retry_after_does_not_strand_protective_reduce_close() {
 
     b.with_faults(|f| f.push_place(PlaceFault::RateLimited(3_600_000)));
     e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         settlement_id: "f1".into(),
         pair_id: None,
@@ -826,6 +830,8 @@ fn f13_future_stamped_book_event_does_not_poison_engine_clock() {
 fn f14_malformed_funding_settlements_rejected() {
     let (mut e, _, _) = setup_demo(EngineConfig::default(), Box::new(NoopStrategy));
     let blank_id = FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         settlement_id: "   ".into(),
         pair_id: None,
@@ -836,6 +842,8 @@ fn f14_malformed_funding_settlements_rejected() {
     assert!(e.on_event(CoreEvent::FundingSettlement(blank_id)).is_err());
 
     let blank_sym = FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         settlement_id: "s-bad-sym".into(),
         pair_id: None,
@@ -963,6 +971,8 @@ fn f15_identity_lock_auto_clears_and_operator_can_resolve_locks() {
 fn f16_lower_fee_rereport_recorded_idempotently_and_history_recovers() {
     let (mut e, a, b) = setup_demo(EngineConfig::default(), Box::new(DemoOpen::default()));
     let fill = FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         fill_id: "x1".into(),
         client_order_id: None,
@@ -1172,6 +1182,8 @@ fn f17_and_f18_writer_fence_two_way_cid_dedup_and_bounded_receipt_watermark() {
 fn f19_permanently_invalid_fill_quarantined_and_operator_resolvable() {
     let (mut e, a, b) = setup_demo(EngineConfig::default(), Box::new(DemoOpen::default()));
     b.push_external_fill(FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Lighter,
         fill_id: "venue-row-zero-px".into(),
         client_order_id: None,

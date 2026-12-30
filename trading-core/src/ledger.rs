@@ -1,9 +1,12 @@
-//! Independent Ledger module: idempotent `(venue, fill_id)` deduplication, deterministic
-//! timestamp-ordered FIFO PnL, 3-state `FeeStatus` backfill/conflict handling, late order
-//! attribution, and commit-before-publish watermark safety.
+//! Independent Ledger module: idempotent `(environment, venue, account_id, fill_id)` deduplication,
+//! deterministic timestamp-ordered FIFO PnL per account, 3-state `FeeStatus` backfill/conflict
+//! handling, late order attribution, and commit-before-publish account-scoped watermark safety.
 
 use crate::fixed::{Fee, Price, Qty, Usd};
-use crate::model::{CoreError, FeeStatus, FillPage, FillRecord, FundingSettlement, Side, Venue};
+use crate::model::{
+    default_account_env, default_account_id, AccountKey, CoreError, FeeStatus, FillPage,
+    FillRecord, FundingSettlement, Side, Venue, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
+};
 use crate::storage::{AtomicWriteBatch, RecoveredStorageState, Storage, VenueWatermark};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -18,11 +21,22 @@ struct FifoLot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeConflictRecord {
+    #[serde(default = "default_account_env")]
+    pub environment: String,
     pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
     pub fill_id: String,
     pub prev_fee: FeeStatus,
     pub incoming_fee: FeeStatus,
     pub ts_ms: i64,
+}
+
+impl FeeConflictRecord {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,37 +99,36 @@ pub struct WindowPnlReport {
 /// Staged pre-commit representation of a fill update so DB commit happens strictly BEFORE memory publish.
 struct StagedFill {
     record: FillRecord,
-
     mutated: bool,
     fee_conflict: bool,
 }
 
-/// Independent Ledger Engine.
+/// Independent Ledger Engine scoped strictly by `AccountKey = (environment, venue, account_id)`.
 pub struct Ledger {
-    /// Per-venue deduplication maps keyed by `fill_id` (zero-allocation `&str` lookup).
-    fills: [FxHashMap<String, FillRecord>; 6],
+    /// Per-account deduplication maps keyed by `fill_id`.
+    fills: FxHashMap<AccountKey, FxHashMap<String, FillRecord>>,
     total_fill_count: usize,
-    /// Per-venue secondary index `exchange_order_id -> Vec<fill_id>` for late order attribution.
-    oid_fills_index: [FxHashMap<String, Vec<String>>; 6],
-    /// Deduplicated funding settlements keyed by `settlement_id` per venue.
-    funding_ids: [FxHashSet<String>; 6],
-    /// Stored deduplicated funding settlement records per venue (for window PnL decomposition).
-    funding_settlements: [FxHashMap<String, FundingSettlement>; 6],
-    /// Per-venue funding settlement backfill watermarks.
-    funding_watermarks: [Option<VenueWatermark>; 6],
-    /// Per-venue per-symbol FIFO inventory queue.
-    fifo_lots: [FxHashMap<String, VecDeque<FifoLot>>; 6],
-    /// Per-venue per-symbol realized trade PnL (enables exact single-symbol recompute on out-of-order fills).
-    symbol_realized_pnl: [FxHashMap<String, Usd>; 6],
-    /// Last applied FIFO `(settle_ts_ms, fill_id)` per `(venue, symbol)` for fast-path ordering check.
-    last_fifo_order: [FxHashMap<String, (i64, String)>; 6],
-    /// Per-venue pagination watermarks.
-    watermarks: [Option<VenueWatermark>; 6],
+    /// Per-account secondary index `exchange_order_id -> Vec<fill_id>` for late order attribution.
+    oid_fills_index: FxHashMap<AccountKey, FxHashMap<String, Vec<String>>>,
+    /// Deduplicated funding settlements keyed by `settlement_id` per account.
+    funding_ids: FxHashMap<AccountKey, FxHashSet<String>>,
+    /// Stored deduplicated funding settlement records per account.
+    funding_settlements: FxHashMap<AccountKey, FxHashMap<String, FundingSettlement>>,
+    /// Per-account funding settlement backfill watermarks.
+    funding_watermarks: FxHashMap<AccountKey, VenueWatermark>,
+    /// Per-account per-symbol FIFO inventory queue.
+    fifo_lots: FxHashMap<AccountKey, FxHashMap<String, VecDeque<FifoLot>>>,
+    /// Per-account per-symbol realized trade PnL.
+    symbol_realized_pnl: FxHashMap<AccountKey, FxHashMap<String, Usd>>,
+    /// Last applied FIFO `(settle_ts_ms, fill_id)` per `(account_key, symbol)`.
+    last_fifo_order: FxHashMap<AccountKey, FxHashMap<String, (i64, String)>>,
+    /// Per-account fill pagination watermarks.
+    watermarks: FxHashMap<AccountKey, VenueWatermark>,
     /// Per-pair PnL summaries.
     pair_pnls: FxHashMap<String, PairPnlSummary>,
     /// Global realized totals.
     realized_trade_pnl: Usd,
-    pending: [FxHashMap<String, FillRecord>; 6],
+    pending: FxHashMap<AccountKey, FxHashMap<String, FillRecord>>,
     total_fees: Fee,
     total_funding: Usd,
     /// Recorded fee conflicts for audit.
@@ -125,19 +138,19 @@ pub struct Ledger {
 impl Ledger {
     pub fn new() -> Self {
         Self {
-            fills: std::array::from_fn(|_| FxHashMap::default()),
+            fills: FxHashMap::default(),
             total_fill_count: 0,
-            oid_fills_index: std::array::from_fn(|_| FxHashMap::default()),
-            funding_ids: std::array::from_fn(|_| FxHashSet::default()),
-            funding_settlements: std::array::from_fn(|_| FxHashMap::default()),
-            funding_watermarks: std::array::from_fn(|_| None),
-            fifo_lots: std::array::from_fn(|_| FxHashMap::default()),
-            symbol_realized_pnl: std::array::from_fn(|_| FxHashMap::default()),
-            last_fifo_order: std::array::from_fn(|_| FxHashMap::default()),
-            watermarks: std::array::from_fn(|_| None),
+            oid_fills_index: FxHashMap::default(),
+            funding_ids: FxHashMap::default(),
+            funding_settlements: FxHashMap::default(),
+            funding_watermarks: FxHashMap::default(),
+            fifo_lots: FxHashMap::default(),
+            symbol_realized_pnl: FxHashMap::default(),
+            last_fifo_order: FxHashMap::default(),
+            watermarks: FxHashMap::default(),
             pair_pnls: FxHashMap::default(),
             realized_trade_pnl: Usd::ZERO,
-            pending: Default::default(),
+            pending: FxHashMap::default(),
             total_fees: Usd::ZERO,
             total_funding: Usd::ZERO,
             fee_conflicts: Vec::new(),
@@ -147,10 +160,12 @@ impl Ledger {
     pub fn rebuild_from_storage(recovered: &RecoveredStorageState) -> Self {
         let mut ledger = Self::new();
         for wm in &recovered.watermarks {
-            ledger.watermarks[wm.venue.idx()] = Some(wm.clone());
+            ledger.watermarks.insert(wm.account_key(), wm.clone());
         }
         for fwm in &recovered.funding_watermarks {
-            ledger.funding_watermarks[fwm.venue.idx()] = Some(fwm.clone());
+            ledger
+                .funding_watermarks
+                .insert(fwm.account_key(), fwm.clone());
         }
         let locks: FxHashSet<_> = recovered
             .reconcile_locks
@@ -160,10 +175,14 @@ impl Ledger {
         for fill in &recovered.fills {
             let mut fill = fill.clone();
             fill.normalize_ids();
+            let acct = fill.account_key();
             if !fill.fill_id.starts_with("exec:")
-                && locks.contains(
+                && (locks.contains(
+                    crate::oms::SingleWriterOms::pending_key_for_account(&acct, &fill.fill_id)
+                        .as_str(),
+                ) || locks.contains(
                     crate::oms::SingleWriterOms::pending_key(fill.venue, &fill.fill_id).as_str(),
-                )
+                ))
             {
                 ledger.publish_pending(fill);
                 continue;
@@ -174,9 +193,10 @@ impl Ledger {
         }
         for fs in &recovered.funding_settlements {
             let mut checked = fs.clone();
+            checked.normalize_ids();
             if !recovered.positions.is_empty() {
                 checked.pair_id =
-                    crate::oms::SingleWriterOms::funding_owner(recovered.positions.iter(), fs);
+                    crate::oms::SingleWriterOms::funding_owner(recovered.positions.iter(), &checked);
             }
             ledger.apply_funding_in_memory(&checked);
         }
@@ -214,13 +234,13 @@ impl Ledger {
     }
 
     /// Recompute exact 3-state `FeeStatus` counts `(missing, confirmed_zero, reported)` directly
-    /// from the final authoritative deduplicated fills in memory (never stale after fee upgrades!).
+    /// from the final authoritative deduplicated fills in memory.
     pub fn fee_status_counts(&self) -> (usize, usize, usize) {
         let mut missing = 0usize;
         let mut confirmed_zero = 0usize;
         let mut reported = 0usize;
-        for venue_map in &self.fills {
-            for rec in venue_map.values() {
+        for acct_map in self.fills.values() {
+            for rec in acct_map.values() {
                 match rec.fee_status {
                     FeeStatus::Missing => missing += 1,
                     FeeStatus::ConfirmedZero => confirmed_zero += 1,
@@ -231,54 +251,63 @@ impl Ledger {
         (missing, confirmed_zero, reported)
     }
 
-    /// Atomically replace all prior OMS execution fills (`oms_exec`) for exact `(venue, client_order_id)`
+    /// Atomically replace all prior OMS execution fills (`oms_exec`) for exact `(account, client_order_id)`
     /// with exact trade-reconciled execution fills, recomputing BOTH already-closed FIFO realized PnL
-    /// AND remaining open lot cost basis deterministically. Uses exact `client_order_id` equality
-    /// (never substring/wildcard prefix matching!).
+    /// AND remaining open lot cost basis deterministically.
     pub(crate) fn replace_order_execution_fills(
         &mut self,
-        venue: Venue,
+        acct: &AccountKey,
         client_order_id: &str,
         new_fills: Vec<FillRecord>,
     ) {
-        let vi = venue.idx();
-        let old_keys: Vec<String> = self.fills[vi]
-            .iter()
-            .filter(|(k, rec)| {
-                k.starts_with("exec:") && rec.client_order_id.as_deref() == Some(client_order_id)
+        let old_keys: Vec<String> = self
+            .fills
+            .get(acct)
+            .map(|m| {
+                m.iter()
+                    .filter(|(k, rec)| {
+                        k.starts_with("exec:")
+                            && rec.client_order_id.as_deref() == Some(client_order_id)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect()
             })
-            .map(|(k, _)| k.clone())
-            .collect();
+            .unwrap_or_default();
 
         let mut affected_symbols: FxHashSet<String> = FxHashSet::default();
         for k in old_keys {
-            if let Some(old_rec) = self.fills[vi].remove(&k) {
+            if let Some(old_rec) = self.fills.get_mut(acct).and_then(|m| m.remove(&k)) {
                 self.total_fill_count = self.total_fill_count.saturating_sub(1);
                 let old_fee = old_rec.fee_status.fee_usd_or_zero();
                 if !old_fee.is_zero() {
                     self.total_fees -= old_fee;
                 }
                 if let Some(ref oid) = old_rec.exchange_order_id {
-                    if let Some(list) = self.oid_fills_index[vi].get_mut(oid) {
-                        list.retain(|fid| fid != &k);
-                        if list.is_empty() {
-                            self.oid_fills_index[vi].remove(oid);
+                    if let Some(oid_map) = self.oid_fills_index.get_mut(acct) {
+                        if let Some(list) = oid_map.get_mut(oid) {
+                            list.retain(|fid| fid != &k);
+                            if list.is_empty() {
+                                oid_map.remove(oid);
+                            }
                         }
                     }
                 }
                 self.fee_conflicts
-                    .retain(|c| !(c.venue == venue && c.fill_id == k));
+                    .retain(|c| !(c.account_key() == *acct && c.fill_id == k));
                 affected_symbols.insert(old_rec.symbol);
             }
         }
 
-        for nf in new_fills {
+        for mut nf in new_fills {
+            nf.environment = acct.environment.clone();
+            nf.venue = acct.venue;
+            nf.account_id = acct.account_id.clone();
             affected_symbols.insert(nf.symbol.clone());
             self.apply_fill_in_memory(nf);
         }
 
         for sym in affected_symbols {
-            self.recompute_fifo_for_venue_symbol(venue, &sym);
+            self.recompute_fifo_for_account_symbol(acct, &sym);
         }
         self.recompute_all_pair_summaries();
     }
@@ -286,71 +315,187 @@ impl Ledger {
     #[inline]
     pub(crate) fn publish_pending(&mut self, mut f: FillRecord) {
         f.normalize_ids();
-        self.pending[f.venue.idx()].insert(f.fill_id.clone(), f);
+        let acct = f.account_key();
+        self.pending
+            .entry(acct)
+            .or_default()
+            .insert(f.fill_id.clone(), f);
     }
+
+    pub(crate) fn take_pending_for_account(
+        &mut self,
+        acct: &AccountKey,
+        id: &str,
+    ) -> Option<FillRecord> {
+        self.pending.get_mut(acct).and_then(|m| m.remove(id))
+    }
+
     pub(crate) fn take_pending(&mut self, v: Venue, id: &str) -> Option<FillRecord> {
-        self.pending[v.idx()].remove(id)
+        let default_key = AccountKey::legacy_default(v);
+        if let Some(found) = self.take_pending_for_account(&default_key, id) {
+            return Some(found);
+        }
+        let matching_key = self
+            .pending
+            .iter()
+            .find(|(k, m)| k.venue == v && m.contains_key(id))
+            .map(|(k, _)| k.clone());
+        matching_key.and_then(|k| self.pending.get_mut(&k).and_then(|m| m.remove(id)))
     }
+
     /// Remove a previously held raw/pending fill in memory (when superseded by an OMS execution lot)
     /// without reloading all SQLite tables.
-    pub(crate) fn discard_raw_or_pending(&mut self, v: Venue, id: &str) {
-        let vi = v.idx();
-        self.pending[vi].remove(id);
-        if let Some(old_rec) = self.fills[vi].remove(id) {
+    pub(crate) fn discard_raw_or_pending(&mut self, acct: &AccountKey, id: &str) {
+        if let Some(pm) = self.pending.get_mut(acct) {
+            pm.remove(id);
+        }
+        if let Some(old_rec) = self.fills.get_mut(acct).and_then(|m| m.remove(id)) {
             self.total_fill_count = self.total_fill_count.saturating_sub(1);
             let old_fee = old_rec.fee_status.fee_usd_or_zero();
             if !old_fee.is_zero() {
                 self.total_fees -= old_fee;
             }
             if let Some(ref oid) = old_rec.exchange_order_id {
-                if let Some(list) = self.oid_fills_index[vi].get_mut(oid) {
-                    list.retain(|fid| fid != id);
-                    if list.is_empty() {
-                        self.oid_fills_index[vi].remove(oid);
+                if let Some(oid_map) = self.oid_fills_index.get_mut(acct) {
+                    if let Some(list) = oid_map.get_mut(oid) {
+                        list.retain(|fid| fid != id);
+                        if list.is_empty() {
+                            oid_map.remove(oid);
+                        }
                     }
                 }
             }
             self.fee_conflicts
-                .retain(|c| !(c.venue == v && c.fill_id == id));
-            self.recompute_fifo_for_venue_symbol(v, &old_rec.symbol);
+                .retain(|c| !(c.account_key() == *acct && c.fill_id == id));
+            self.recompute_fifo_for_account_symbol(acct, &old_rec.symbol);
             self.recompute_all_pair_summaries();
         }
     }
-    pub(crate) fn is_pending(&self, v: Venue, id: &str) -> bool {
-        self.pending[v.idx()].contains_key(id)
+
+    pub(crate) fn is_pending_for_account(&self, acct: &AccountKey, id: &str) -> bool {
+        self.pending
+            .get(acct)
+            .is_some_and(|m| m.contains_key(id))
     }
+
     pub fn pending_count(&self) -> usize {
-        self.pending.iter().map(|x| x.len()).sum()
+        self.pending.values().map(|x| x.len()).sum()
     }
-    pub(crate) fn venue_pending(&self, v: Venue) -> bool {
-        !self.pending[v.idx()].is_empty()
+
+    pub(crate) fn account_pending(&self, acct: &AccountKey) -> bool {
+        self.pending.get(acct).is_some_and(|m| !m.is_empty())
     }
+
+    pub fn get_fill_for_account(&self, acct: &AccountKey, fill_id: &str) -> Option<&FillRecord> {
+        self.fills
+            .get(acct)
+            .and_then(|m| m.get(fill_id))
+            .or_else(|| self.pending.get(acct).and_then(|m| m.get(fill_id)))
+    }
+
+    /// Single-account convenience lookup: checks legacy default key first, then unique match on `venue`.
     pub fn get_fill(&self, venue: Venue, fill_id: &str) -> Option<&FillRecord> {
-        self.fills[venue.idx()]
-            .get(fill_id)
-            .or_else(|| self.pending[venue.idx()].get(fill_id))
+        let def = AccountKey::legacy_default(venue);
+        if let Some(rec) = self.get_fill_for_account(&def, fill_id) {
+            return Some(rec);
+        }
+        let mut found: Option<&FillRecord> = None;
+        for (k, m) in &self.fills {
+            if k.venue == venue {
+                if let Some(r) = m.get(fill_id) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(r);
+                }
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+        for (k, m) in &self.pending {
+            if k.venue == venue {
+                if let Some(r) = m.get(fill_id) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(r);
+                }
+            }
+        }
+        found
+    }
+
+    pub fn fills_for_account(&self, acct: &AccountKey) -> Vec<&FillRecord> {
+        let mut out: Vec<&FillRecord> = self
+            .fills
+            .get(acct)
+            .map(|m| m.values().collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            (a.settle_ts_ms, a.fill_id.as_str()).cmp(&(b.settle_ts_ms, b.fill_id.as_str()))
+        });
+        out
     }
 
     pub fn fills(&self) -> Vec<&FillRecord> {
-        let mut out: Vec<&FillRecord> = self.fills.iter().flat_map(|m| m.values()).collect();
+        let mut out: Vec<&FillRecord> = self.fills.values().flat_map(|m| m.values()).collect();
         out.sort_by(|a, b| {
-            (a.venue, a.settle_ts_ms, a.fill_id.as_str()).cmp(&(
-                b.venue,
-                b.settle_ts_ms,
-                b.fill_id.as_str(),
-            ))
+            (
+                a.environment.as_str(),
+                a.venue,
+                a.account_id.as_str(),
+                a.settle_ts_ms,
+                a.fill_id.as_str(),
+            )
+                .cmp(&(
+                    b.environment.as_str(),
+                    b.venue,
+                    b.account_id.as_str(),
+                    b.settle_ts_ms,
+                    b.fill_id.as_str(),
+                ))
         });
         out
     }
 
     #[inline]
+    pub fn watermark_for_account(&self, acct: &AccountKey) -> Option<&VenueWatermark> {
+        self.watermarks.get(acct)
+    }
+
     pub fn watermark(&self, venue: Venue) -> Option<&VenueWatermark> {
-        self.watermarks[venue.idx()].as_ref()
+        let def = AccountKey::legacy_default(venue);
+        if let Some(w) = self.watermarks.get(&def) {
+            return Some(w);
+        }
+        let mut iter = self.watermarks.iter().filter(|(k, _)| k.venue == venue);
+        let first = iter.next().map(|(_, w)| w)?;
+        if iter.next().is_some() {
+            return None;
+        }
+        Some(first)
     }
 
     #[inline]
+    pub fn funding_watermark_for_account(&self, acct: &AccountKey) -> Option<&VenueWatermark> {
+        self.funding_watermarks.get(acct)
+    }
+
     pub fn funding_watermark(&self, venue: Venue) -> Option<&VenueWatermark> {
-        self.funding_watermarks[venue.idx()].as_ref()
+        let def = AccountKey::legacy_default(venue);
+        if let Some(w) = self.funding_watermarks.get(&def) {
+            return Some(w);
+        }
+        let mut iter = self
+            .funding_watermarks
+            .iter()
+            .filter(|(k, _)| k.venue == venue);
+        let first = iter.next().map(|(_, w)| w)?;
+        if iter.next().is_some() {
+            return None;
+        }
+        Some(first)
     }
 
     pub fn set_funding_watermark(
@@ -368,35 +513,48 @@ impl Ledger {
     }
 
     pub(crate) fn publish_funding_watermark(&mut self, wm: VenueWatermark) {
-        let vi = wm.venue.idx();
-        self.funding_watermarks[vi] = Some(wm);
+        self.funding_watermarks.insert(wm.account_key(), wm);
+    }
+
+    pub fn funding_settlements_for_account(&self, acct: &AccountKey) -> Vec<&FundingSettlement> {
+        let mut out: Vec<&FundingSettlement> = self
+            .funding_settlements
+            .get(acct)
+            .map(|m| m.values().collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            (a.settle_ts_ms, a.settlement_id.as_str())
+                .cmp(&(b.settle_ts_ms, b.settlement_id.as_str()))
+        });
+        out
     }
 
     pub fn funding_settlements(&self) -> Vec<&FundingSettlement> {
         let mut out: Vec<&FundingSettlement> = self
             .funding_settlements
-            .iter()
+            .values()
             .flat_map(|m| m.values())
             .collect();
         out.sort_by(|a, b| {
-            (a.venue, a.settle_ts_ms, a.settlement_id.as_str()).cmp(&(
-                b.venue,
-                b.settle_ts_ms,
-                b.settlement_id.as_str(),
-            ))
+            (
+                a.environment.as_str(),
+                a.venue,
+                a.account_id.as_str(),
+                a.settle_ts_ms,
+                a.settlement_id.as_str(),
+            )
+                .cmp(&(
+                    b.environment.as_str(),
+                    b.venue,
+                    b.account_id.as_str(),
+                    b.settle_ts_ms,
+                    b.settlement_id.as_str(),
+                ))
         });
         out
     }
 
     /// Compute an exact, non-overlapping PnL report strictly scoped to `[window_start_ms, window_end_ms]`.
-    ///
-    /// - Replays full FIFO lots chronologically so positions carried into the window keep exact
-    ///   entry basis, while accumulating `window_realized_trade_pnl` ONLY from fills settled inside
-    ///   `[window_start_ms, window_end_ms]` (historical cumulative realized PnL is strictly excluded).
-    /// - Computes `unrealized_pnl_delta = end_unrealized_pnl - start_unrealized_pnl`.
-    /// - Sums deduplicated funding settlements inside `[window_start_ms, window_end_ms]`.
-    /// - Sums deduplicated fees inside `[window_start_ms, window_end_ms]` once and flags
-    ///   `fee_verification_pending = true` if any fill in the window has `FeeStatus::Missing`.
     pub fn window_pnl_report(
         &self,
         window_start_ms: i64,
@@ -409,9 +567,9 @@ impl Ledger {
         let mut window_fill_count = 0usize;
         let mut missing_fee_fill_count = 0usize;
 
-        for vi in 0..6 {
+        for acct_fills in self.fills.values() {
             let mut by_sym: FxHashMap<&str, Vec<&FillRecord>> = FxHashMap::default();
-            for rec in self.fills[vi].values() {
+            for rec in acct_fills.values() {
                 if rec.settle_ts_ms <= window_end_ms {
                     by_sym.entry(rec.symbol.as_str()).or_default().push(rec);
                 }
@@ -466,8 +624,8 @@ impl Ledger {
         }
 
         let mut window_funding_usd = Usd::ZERO;
-        for vi in 0..6 {
-            for fs in self.funding_settlements[vi].values() {
+        for acct_fs in self.funding_settlements.values() {
+            for fs in acct_fs.values() {
                 if fs.settle_ts_ms >= window_start_ms && fs.settle_ts_ms <= window_end_ms {
                     window_funding_usd += fs.amount_usd;
                 }
@@ -509,8 +667,24 @@ impl Ledger {
     }
 
     #[inline]
+    pub fn has_funding_settlement_for_account(
+        &self,
+        acct: &AccountKey,
+        settlement_id: &str,
+    ) -> bool {
+        self.funding_ids
+            .get(acct)
+            .is_some_and(|set| set.contains(settlement_id))
+    }
+
     pub fn has_funding_settlement(&self, venue: Venue, settlement_id: &str) -> bool {
-        self.funding_ids[venue.idx()].contains(settlement_id)
+        let def = AccountKey::legacy_default(venue);
+        if self.has_funding_settlement_for_account(&def, settlement_id) {
+            return true;
+        }
+        self.funding_ids
+            .iter()
+            .any(|(k, set)| k.venue == venue && set.contains(settlement_id))
     }
 
     #[inline]
@@ -532,7 +706,7 @@ impl Ledger {
     #[inline]
     fn has_recorded_fee_conflict(
         &self,
-        venue: Venue,
+        acct: &AccountKey,
         fill_id: &str,
         prev_fee: FeeStatus,
         incoming_fee: FeeStatus,
@@ -544,25 +718,28 @@ impl Ledger {
         let prev_n = norm(prev_fee);
         let inc_n = norm(incoming_fee);
         self.fee_conflicts.iter().any(|c| {
-            c.venue == venue
+            c.account_key() == *acct
                 && c.fill_id == fill_id
                 && norm(c.prev_fee) == prev_n
                 && norm(c.incoming_fee) == inc_n
         })
     }
 
-    /// Operator resolution for an external fill fee conflict: commits the accepted fee to SQLite,
-    /// updates in-memory totals/summaries, and removes prior conflict records for `(venue, fill_id)`.
-    pub fn resolve_fee_conflict(
+    /// Operator resolution for an external fill fee conflict scoped to `acct`.
+    pub fn resolve_fee_conflict_for_account(
         &mut self,
         storage: &mut Storage,
-        venue: Venue,
+        acct: &AccountKey,
         fill_id: &str,
         accepted_fee: FeeStatus,
         now_ms: i64,
     ) -> Result<bool, CoreError> {
-        let vi = venue.idx();
-        let Some(orig) = self.fills[vi].get(fill_id).cloned() else {
+        let Some(orig) = self
+            .fills
+            .get(acct)
+            .and_then(|m| m.get(fill_id))
+            .cloned()
+        else {
             return Ok(false);
         };
         let norm_fee = match accepted_fee {
@@ -574,7 +751,7 @@ impl Ledger {
         updated.backfill_ts_ms = updated.backfill_ts_ms.max(now_ms);
         let mut batch = AtomicWriteBatch::default();
         batch.fills.push(&updated);
-        let detail = format!("{venue}:{fill_id} accepted_fee={norm_fee:?}");
+        let detail = format!("{acct}:{fill_id} accepted_fee={norm_fee:?}");
         batch
             .risk_events
             .push(("LEDGER_FEE_CONFLICT_RESOLVED", detail.as_str(), now_ms));
@@ -583,11 +760,51 @@ impl Ledger {
         let old_fee = orig.fee_status.fee_usd_or_zero();
         let new_fee = updated.fee_status.fee_usd_or_zero();
         self.total_fees += new_fee - old_fee;
-        self.fills[vi].insert(fill_id.to_string(), updated);
+        self.fills
+            .entry(acct.clone())
+            .or_default()
+            .insert(fill_id.to_string(), updated);
         self.fee_conflicts
-            .retain(|c| !(c.venue == venue && c.fill_id == fill_id));
+            .retain(|c| !(c.account_key() == *acct && c.fill_id == fill_id));
         self.recompute_all_pair_summaries();
         Ok(true)
+    }
+
+    pub fn resolve_fee_conflict(
+        &mut self,
+        storage: &mut Storage,
+        venue: Venue,
+        fill_id: &str,
+        accepted_fee: FeeStatus,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let def = AccountKey::legacy_default(venue);
+        if self.fills.get(&def).is_some_and(|m| m.contains_key(fill_id)) {
+            return self.resolve_fee_conflict_for_account(
+                storage,
+                &def,
+                fill_id,
+                accepted_fee,
+                now_ms,
+            );
+        }
+        let matching: Vec<AccountKey> = self
+            .fills
+            .iter()
+            .filter(|(k, m)| k.venue == venue && m.contains_key(fill_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if matching.len() == 1 {
+            self.resolve_fee_conflict_for_account(
+                storage,
+                &matching[0],
+                fill_id,
+                accepted_fee,
+                now_ms,
+            )
+        } else {
+            Ok(false)
+        }
     }
 
     /// Stage a single fill against current in-memory state WITHOUT mutating memory.
@@ -600,7 +817,6 @@ impl Ledger {
         match existing {
             None => StagedFill {
                 record: incoming,
-
                 mutated: true,
                 fee_conflict: false,
             },
@@ -628,7 +844,6 @@ impl Ledger {
                 }
                 StagedFill {
                     record: merged,
-
                     mutated,
                     fee_conflict,
                 }
@@ -641,7 +856,14 @@ impl Ledger {
     }
 
     pub(crate) fn compatible(a: &FillRecord, b: &FillRecord) -> bool {
-        a.symbol == b.symbol
+        let aa = a.account_key();
+        let ba = b.account_key();
+        let acct_ok = aa == ba
+            || (a.venue == b.venue
+                && (aa == AccountKey::legacy_default(a.venue)
+                    || ba == AccountKey::legacy_default(b.venue)));
+        acct_ok
+            && a.symbol == b.symbol
             && a.side == b.side
             && a.qty == b.qty
             && a.price == b.price
@@ -669,16 +891,17 @@ impl Ledger {
             )));
         }
 
-        let vi = fill.venue.idx();
+        let acct = fill.account_key();
         if self
-            .get_fill(fill.venue, &fill.fill_id)
+            .get_fill_for_account(&acct, &fill.fill_id)
             .is_some_and(|prev| !Self::compatible(prev, &fill))
         {
             return Err(CoreError::InvariantViolation(
                 "conflicting fill identity".into(),
             ));
         }
-        let staged = Self::stage_fill(self.fills[vi].get(fill.fill_id.as_str()), fill.clone());
+        let existing = self.fills.get(&acct).and_then(|m| m.get(fill.fill_id.as_str()));
+        let staged = Self::stage_fill(existing, fill.clone());
 
         if staged.mutated {
             let mut batch = AtomicWriteBatch::default();
@@ -690,7 +913,7 @@ impl Ledger {
                     staged.record.backfill_ts_ms,
                 ));
             }
-            // CRITICAL P1-7: Commit to SQLite BEFORE publishing in memory!
+            // Commit to SQLite BEFORE publishing in memory!
             storage.commit_batch(&batch)?;
         }
 
@@ -698,32 +921,40 @@ impl Ledger {
         Ok(res)
     }
 
-    /// Commit-before-publish paginated fill ingestion with strict watermark & cursor safety.
-    pub fn ingest_fills_page(
+    /// Commit-before-publish paginated fill ingestion strictly scoped to `acct`.
+    pub fn ingest_fills_page_for_account(
         &mut self,
         storage: &mut Storage,
-        venue: Venue,
+        acct: &AccountKey,
         page: FillPage,
         now_ms: i64,
     ) -> Result<FillPageIngestOutcome, CoreError> {
-        let vi = venue.idx();
         let mut invalid_records = 0usize;
-        let mut max_settle_ts = self.watermarks[vi]
-            .as_ref()
+        let mut max_settle_ts = self
+            .watermarks
+            .get(acct)
             .map(|w| w.last_settle_ts_ms)
             .unwrap_or(0);
 
-        // Stage all valid fills WITHOUT mutating `self` first (handles intra-page duplicates cleanly too).
         let mut staged_map: FxHashMap<String, StagedFill> = FxHashMap::default();
         let mut valid_inputs: Vec<FillRecord> = Vec::with_capacity(page.fills.len());
         let mut new_fee_conflict_ids: Vec<String> = Vec::new();
         let mut newly_quarantined_invalid: Vec<(String, String)> = Vec::new();
 
         for mut rec in page.fills {
-            rec.normalize_ids();
-            if rec.venue != venue || !Self::is_valid_fill_record(&rec) {
+            let explicit_env_conflict = !rec.environment.trim().is_empty()
+                && rec.environment != DEFAULT_ACCOUNT_ENV
+                && rec.environment != acct.environment;
+            let explicit_acct_conflict = !rec.account_id.trim().is_empty()
+                && rec.account_id != DEFAULT_ACCOUNT_ID
+                && rec.account_id != acct.account_id;
+            if rec.venue != acct.venue
+                || explicit_env_conflict
+                || explicit_acct_conflict
+                || !Self::is_valid_fill_record(&rec)
+            {
                 if !rec.fill_id.trim().is_empty()
-                    && storage.is_quarantined_invalid_fill_resolved(venue, &rec.fill_id)?
+                    && storage.is_quarantined_invalid_fill_resolved_for_account(acct, &rec.fill_id)?
                 {
                     continue;
                 }
@@ -732,13 +963,16 @@ impl Ledger {
                     newly_quarantined_invalid.push((
                         rec.fill_id.clone(),
                         format!(
-                            "invalid_fill_record:venue={}:sym={}:qty={}:px={}:ts={}",
+                            "invalid_fill_record:acct={acct}:venue={}:sym={}:qty={}:px={}:ts={}",
                             rec.venue, rec.symbol, rec.qty, rec.price, rec.settle_ts_ms
                         ),
                     ));
                 }
                 continue;
             }
+            rec.environment = acct.environment.clone();
+            rec.account_id = acct.account_id.clone();
+            rec.normalize_ids();
             if rec.backfill_ts_ms == 0 {
                 rec.backfill_ts_ms = now_ms;
             }
@@ -746,15 +980,15 @@ impl Ledger {
             let prev = staged_map
                 .get(rec.fill_id.as_str())
                 .map(|s| &s.record)
-                .or_else(|| self.fills[vi].get(rec.fill_id.as_str()));
+                .or_else(|| self.fills.get(acct).and_then(|m| m.get(rec.fill_id.as_str())));
             if prev.is_some_and(|p| !Self::compatible(p, &rec)) {
-                if storage.is_quarantined_invalid_fill_resolved(venue, &rec.fill_id)? {
+                if storage.is_quarantined_invalid_fill_resolved_for_account(acct, &rec.fill_id)? {
                     continue;
                 }
                 invalid_records += 1;
                 newly_quarantined_invalid.push((
                     rec.fill_id.clone(),
-                    format!("incompatible_duplicate_fill:{venue}:{}", rec.fill_id),
+                    format!("incompatible_duplicate_fill:{acct}:{}", rec.fill_id),
                 ));
                 continue;
             }
@@ -762,11 +996,9 @@ impl Ledger {
             let mut st = Self::stage_fill(prev, rec.clone());
             if st.fee_conflict {
                 let already = prev_fee_before.is_some_and(|pf| {
-                    self.has_recorded_fee_conflict(venue, &rec.fill_id, pf, rec.fee_status)
+                    self.has_recorded_fee_conflict(acct, &rec.fill_id, pf, rec.fee_status)
                 });
                 if already {
-                    // Exact same conflict was already conservatively recorded on a prior poll:
-                    // do not duplicate conflict records or hold the watermark indefinitely.
                     st.fee_conflict = false;
                     if prev.is_some_and(|p| st.record.fee_status == p.fee_status) {
                         st.mutated = false;
@@ -784,45 +1016,40 @@ impl Ledger {
         }
 
         for (fid, reason) in &newly_quarantined_invalid {
-            storage.upsert_quarantined_invalid_fill(venue, fid, reason, now_ms)?;
+            storage.upsert_quarantined_invalid_fill_for_account(acct, fid, reason, now_ms)?;
         }
 
-        let scan_cursor = storage.scan_cursor(venue)?;
-        let pending = self.venue_pending(venue);
+        let scan_cursor = storage.scan_cursor_for_account(acct)?;
+        let pending = self.account_pending(acct);
         let valid = !page.has_missing_fields
             && invalid_records == 0
             && !staged_map.values().any(|s| s.fee_conflict);
         let cursor_ok = match page.next_cursor.as_deref() {
-            Some(token) if !token.trim().is_empty() => !storage.seen_cursor(venue, token)?,
+            Some(token) if !token.trim().is_empty() => !storage.seen_cursor_for_account(acct, token)?,
             _ => false,
         };
-        // A scan is evidence gathering only. Once ownership is established,
-        // replay from the confirmed boundary before committing any new prefix.
         let scanning = pending || scan_cursor.is_some();
         let scan_step = if !scanning {
             None
         } else if !pending {
-            // Pending trades on this venue are resolved: clear scan cursor and replay from watermark.
             Some(None)
         } else if !valid {
-            // Malformed/invalid/conflicting page mid-scan: hold existing scan_cursor to retry in place.
             None
         } else if cursor_ok && page.has_more {
             let token = page.next_cursor.as_deref().unwrap();
-            if !storage.scanned(venue, token)? {
+            if !storage.scanned_for_account(acct, token)? {
                 Some(Some(token.to_owned()))
             } else {
-                // Cursor cycle during scan: reset scan cursor cleanly so next round restarts from watermark.
                 Some(None)
             }
         } else {
-            // Reached end of feed without resolving pending trades: clear scan cursor for next round.
             Some(None)
         };
         let all_already_ingested = staged_map.values().all(|s| !s.mutated);
         let same_cursor = page.next_cursor.is_some()
-            && self.watermarks[vi]
-                .as_ref()
+            && self
+                .watermarks
+                .get(acct)
                 .is_some_and(|w| w.cursor == page.next_cursor);
         let terminal_none_cursor = !page.has_more && page.next_cursor.is_none();
         let can_advance_watermark = !scanning && valid && cursor_ok;
@@ -832,12 +1059,12 @@ impl Ledger {
             && valid
             && (cursor_ok || terminal_none_cursor || (all_already_ingested && same_cursor));
         let new_wm = if watermark_actually_progressed {
-            Some(VenueWatermark {
-                venue,
-                cursor: page.next_cursor,
-                last_settle_ts_ms: max_settle_ts,
-                updated_ms: now_ms,
-            })
+            Some(VenueWatermark::for_account(
+                acct,
+                page.next_cursor,
+                max_settle_ts,
+                now_ms,
+            ))
         } else {
             None
         };
@@ -848,13 +1075,12 @@ impl Ledger {
             .map(|s| &s.record)
             .collect();
 
-        // CRITICAL P1-7: Commit fills + watermark atomically to SQLite BEFORE touching in-memory maps!
         let mut batch = AtomicWriteBatch::default();
-        if !complete || storage.history_incomplete(venue)? {
-            batch.history_state = Some((venue, !complete));
+        if !complete || storage.history_incomplete_for_account(acct)? {
+            batch.history_state = Some((acct.clone(), !complete));
         }
         if let Some(ref step) = scan_step {
-            batch.scan_step = Some((venue, step.as_deref()));
+            batch.scan_step = Some((acct.clone(), step.as_deref()));
         }
         for rec in &mutated_records {
             batch.fills.push(rec);
@@ -867,12 +1093,13 @@ impl Ledger {
                 .risk_events
                 .push(("LEDGER_FEE_CONFLICT", &st.record.fill_id, now_ms));
         }
+        let scope_label = acct.storage_scope();
         if !can_advance_watermark
             && (page.has_missing_fields || invalid_records > 0 || page.has_more)
         {
             batch
                 .risk_events
-                .push(("WATERMARK_HELD_INCOMPLETE_PAGE", venue.as_str(), now_ms));
+                .push(("WATERMARK_HELD_INCOMPLETE_PAGE", scope_label.as_str(), now_ms));
         }
         if batch.history_state.is_some()
             || batch.scan_step.is_some()
@@ -883,7 +1110,6 @@ impl Ledger {
             storage.commit_batch(&batch)?;
         }
 
-        // DB commit succeeded -> NOW publish all staged fills & watermark into memory!
         let mut new_fills = 0usize;
         let mut fee_backfills = 0usize;
         let mut fee_conflicts = 0usize;
@@ -900,7 +1126,7 @@ impl Ledger {
             }
         }
         if let Some(wm) = new_wm {
-            self.watermarks[vi] = Some(wm);
+            self.watermarks.insert(acct.clone(), wm);
         }
 
         Ok(FillPageIngestOutcome {
@@ -913,27 +1139,40 @@ impl Ledger {
         })
     }
 
-    /// Late order attribution: idempotently bind fills sharing `(venue, exchange_order_id)` to
-    /// `(client_order_id, pair_id)`, commit BEFORE publishing, and recompute per-pair gross PnL + fees!
-    #[allow(clippy::too_many_arguments)]
-    pub fn bind_late_order_attribution(
+    pub fn ingest_fills_page(
         &mut self,
         storage: &mut Storage,
         venue: Venue,
+        page: FillPage,
+        now_ms: i64,
+    ) -> Result<FillPageIngestOutcome, CoreError> {
+        self.ingest_fills_page_for_account(storage, &AccountKey::legacy_default(venue), page, now_ms)
+    }
+
+    /// Late order attribution scoped to `acct`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_late_order_attribution_for_account(
+        &mut self,
+        storage: &mut Storage,
+        acct: &AccountKey,
         exchange_order_id: &str,
         client_order_id: &str,
         pair_id: &str,
         optional_fee_backfill: FeeStatus,
         now_ms: i64,
     ) -> Result<usize, CoreError> {
-        let vi = venue.idx();
         if exchange_order_id.trim().is_empty()
             || client_order_id.trim().is_empty()
             || pair_id.trim().is_empty()
         {
             return Err(CoreError::InvariantViolation("blank attribution ID".into()));
         }
-        let Some(fill_ids) = self.oid_fills_index[vi].get(exchange_order_id).cloned() else {
+        let Some(fill_ids) = self
+            .oid_fills_index
+            .get(acct)
+            .and_then(|m| m.get(exchange_order_id))
+            .cloned()
+        else {
             return Ok(0);
         };
 
@@ -943,7 +1182,7 @@ impl Ledger {
         let mut affected_symbols: FxHashSet<String> = FxHashSet::default();
 
         for fid in &fill_ids {
-            let Some(orig) = self.fills[vi].get(fid.as_str()) else {
+            let Some(orig) = self.fills.get(acct).and_then(|m| m.get(fid.as_str())) else {
                 continue;
             };
             if orig.pair_id.as_deref().is_some_and(|p| p != pair_id)
@@ -979,7 +1218,9 @@ impl Ledger {
                     fee_delta = delta;
                     if conflict {
                         conflict_rec = Some(FeeConflictRecord {
-                            venue,
+                            environment: acct.environment.clone(),
+                            venue: acct.venue,
+                            account_id: acct.account_id.clone(),
                             fill_id: rec.fill_id.clone(),
                             prev_fee: prev,
                             incoming_fee: optional_fee_backfill,
@@ -1001,11 +1242,13 @@ impl Ledger {
             for (_, rec, _, _) in &staged_updates {
                 batch.fills.push(rec);
             }
-            // Commit BEFORE mutating memory!
             storage.commit_batch(&batch)?;
 
             for (fid, rec, fee_delta, conflict_rec) in staged_updates {
-                self.fills[vi].insert(fid, rec);
+                self.fills
+                    .entry(acct.clone())
+                    .or_default()
+                    .insert(fid, rec);
                 if !fee_delta.is_zero() {
                     self.total_fees += fee_delta;
                 }
@@ -1013,9 +1256,8 @@ impl Ledger {
                     self.fee_conflicts.push(c);
                 }
             }
-            // Recompute per-pair gross trade PnL & fees deterministically across affected symbols!
             for sym in affected_symbols {
-                self.recompute_fifo_for_venue_symbol(venue, &sym);
+                self.recompute_fifo_for_account_symbol(acct, &sym);
             }
             self.recompute_all_pair_summaries();
         }
@@ -1023,20 +1265,76 @@ impl Ledger {
         Ok(fill_ids.len())
     }
 
-    /// Ingest a deduplicated funding settlement and commit atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_late_order_attribution(
+        &mut self,
+        storage: &mut Storage,
+        venue: Venue,
+        exchange_order_id: &str,
+        client_order_id: &str,
+        pair_id: &str,
+        optional_fee_backfill: FeeStatus,
+        now_ms: i64,
+    ) -> Result<usize, CoreError> {
+        let def = AccountKey::legacy_default(venue);
+        if self
+            .oid_fills_index
+            .get(&def)
+            .is_some_and(|m| m.contains_key(exchange_order_id))
+        {
+            return self.bind_late_order_attribution_for_account(
+                storage,
+                &def,
+                exchange_order_id,
+                client_order_id,
+                pair_id,
+                optional_fee_backfill,
+                now_ms,
+            );
+        }
+        let matching: Vec<AccountKey> = self
+            .oid_fills_index
+            .iter()
+            .filter(|(k, m)| k.venue == venue && m.contains_key(exchange_order_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if matching.len() == 1 {
+            return self.bind_late_order_attribution_for_account(
+                storage,
+                &matching[0],
+                exchange_order_id,
+                client_order_id,
+                pair_id,
+                optional_fee_backfill,
+                now_ms,
+            );
+        }
+        self.bind_late_order_attribution_for_account(
+            storage,
+            &def,
+            exchange_order_id,
+            client_order_id,
+            pair_id,
+            optional_fee_backfill,
+            now_ms,
+        )
+    }
+
+    /// Ingest a deduplicated funding settlement scoped by `(environment, venue, account_id, settlement_id)`.
     pub fn ingest_funding_settlement(
         &mut self,
         storage: &mut Storage,
-        fs: FundingSettlement,
+        mut fs: FundingSettlement,
     ) -> Result<bool, CoreError> {
+        fs.normalize_ids();
         if !Self::is_valid_funding_settlement(&fs) {
             return Err(CoreError::InvariantViolation(format!(
                 "invalid funding settlement: id='{}' sym='{}' settle_ts={}",
                 fs.settlement_id, fs.symbol, fs.settle_ts_ms
             )));
         }
-        let vi = fs.venue.idx();
-        if self.funding_ids[vi].contains(fs.settlement_id.as_str()) {
+        let acct = fs.account_key();
+        if self.has_funding_settlement_for_account(&acct, &fs.settlement_id) {
             return Ok(false);
         }
         let mut batch = AtomicWriteBatch::default();
@@ -1048,20 +1346,30 @@ impl Ledger {
 
     /// Publish an already-committed `FundingSettlement` into in-memory ledger state.
     pub fn publish_committed_funding_settlement(&mut self, fs: &FundingSettlement) -> bool {
-        let vi = fs.venue.idx();
-        if self.funding_ids[vi].contains(fs.settlement_id.as_str()) {
+        let mut fs = fs.clone();
+        fs.normalize_ids();
+        let acct = fs.account_key();
+        if self.has_funding_settlement_for_account(&acct, &fs.settlement_id) {
             return false;
         }
-        self.apply_funding_in_memory(fs);
+        self.apply_funding_in_memory(&fs);
         true
     }
 
     fn apply_funding_in_memory(&mut self, fs: &FundingSettlement) {
-        let vi = fs.venue.idx();
-        if !self.funding_ids[vi].insert(fs.settlement_id.clone()) {
+        let acct = fs.account_key();
+        if !self
+            .funding_ids
+            .entry(acct.clone())
+            .or_default()
+            .insert(fs.settlement_id.clone())
+        {
             return;
         }
-        self.funding_settlements[vi].insert(fs.settlement_id.clone(), fs.clone());
+        self.funding_settlements
+            .entry(acct)
+            .or_default()
+            .insert(fs.settlement_id.clone(), fs.clone());
         self.total_funding += fs.amount_usd;
         if let Some(ref pid) = fs.pair_id {
             self.pair_pnls.entry(pid.clone()).or_default().total_funding += fs.amount_usd;
@@ -1111,9 +1419,13 @@ impl Ledger {
                 fill.fee_status = FeeStatus::ConfirmedZero;
             }
         }
-        let vi = fill.venue.idx();
+        let acct = fill.account_key();
 
-        if let Some(existing) = self.fills[vi].get_mut(fill.fill_id.as_str()) {
+        if let Some(existing) = self
+            .fills
+            .get_mut(&acct)
+            .and_then(|m| m.get_mut(fill.fill_id.as_str()))
+        {
             let prev_fee = existing.fee_status;
             let (merged_fee, fee_delta, fee_conflict) =
                 Self::merge_fill_fee(prev_fee, fill.fee_status);
@@ -1125,7 +1437,6 @@ impl Ledger {
                 existing.client_order_id = fill.client_order_id.clone();
                 mutated = true;
             }
-            // CRITICAL P1-8: Maintain `oid_fills_index` when `exchange_order_id` arrives late!
             let mut newly_indexed_oid: Option<String> = None;
             if existing.exchange_order_id.is_none() {
                 if let Some(ref oid) = fill.exchange_order_id {
@@ -1151,7 +1462,12 @@ impl Ledger {
             let pid_opt = existing.pair_id.clone();
 
             if let Some(oid) = newly_indexed_oid {
-                let entry = self.oid_fills_index[vi].entry(oid).or_default();
+                let entry = self
+                    .oid_fills_index
+                    .entry(acct.clone())
+                    .or_default()
+                    .entry(oid)
+                    .or_default();
                 if !entry.iter().any(|x| x == &fid_clone) {
                     entry.push(fid_clone);
                 }
@@ -1166,19 +1482,21 @@ impl Ledger {
                 }
             }
             if newly_bound_pair {
-                self.recompute_fifo_for_venue_symbol(fill.venue, &sym_clone);
+                self.recompute_fifo_for_account_symbol(&acct, &sym_clone);
                 self.recompute_all_pair_summaries();
             }
             if fee_conflict {
                 let already = self.has_recorded_fee_conflict(
-                    fill.venue,
+                    &acct,
                     &fill.fill_id,
                     prev_fee,
                     fill.fee_status,
                 );
                 if !already {
                     self.fee_conflicts.push(FeeConflictRecord {
-                        venue: fill.venue,
+                        environment: acct.environment.clone(),
+                        venue: acct.venue,
+                        account_id: acct.account_id.clone(),
                         fill_id: fill.fill_id.clone(),
                         prev_fee,
                         incoming_fee: fill.fee_status,
@@ -1198,13 +1516,6 @@ impl Ledger {
             );
         }
 
-        if let FeeStatus::Reported(v) = fill.fee_status {
-            if v.is_zero() {
-                fill.fee_status = FeeStatus::ConfirmedZero;
-            }
-        }
-
-        let venue = fill.venue;
         let sym = fill.symbol.clone();
         let fid = fill.fill_id.clone();
         let settle_ts = fill.settle_ts_ms;
@@ -1216,31 +1527,49 @@ impl Ledger {
 
         if let Some(ref oid) = fill.exchange_order_id {
             if !oid.trim().is_empty() {
-                let entry = self.oid_fills_index[vi].entry(oid.clone()).or_default();
+                let entry = self
+                    .oid_fills_index
+                    .entry(acct.clone())
+                    .or_default()
+                    .entry(oid.clone())
+                    .or_default();
                 if !entry.iter().any(|x| x == &fid) {
                     entry.push(fid.clone());
                 }
             }
         }
 
-        // Check whether this fill arrives in chronological `(settle_ts_ms, fill_id)` order!
-        let in_order = match self.last_fifo_order[vi].get(sym.as_str()) {
+        let in_order = match self
+            .last_fifo_order
+            .get(&acct)
+            .and_then(|m| m.get(sym.as_str()))
+        {
             None => true,
             Some((last_ts, last_fid)) => {
-                settle_ts > *last_ts || (settle_ts == *last_ts && fid.as_str() >= last_fid.as_str())
+                settle_ts > *last_ts
+                    || (settle_ts == *last_ts && fid.as_str() >= last_fid.as_str())
             }
         };
 
-        self.fills[vi].insert(fid.clone(), fill);
+        self.fills
+            .entry(acct.clone())
+            .or_default()
+            .insert(fid.clone(), fill);
         self.total_fill_count += 1;
 
         let realized_delta = if in_order {
-            let d = self.apply_fifo_step(venue, &sym, side, qty, price);
+            let d = self.apply_fifo_step(&acct, &sym, side, qty, price);
             self.realized_trade_pnl += d;
-            *self.symbol_realized_pnl[vi]
+            *self
+                .symbol_realized_pnl
+                .entry(acct.clone())
+                .or_default()
                 .entry(sym.clone())
                 .or_insert(Usd::ZERO) += d;
-            self.last_fifo_order[vi].insert(sym.clone(), (settle_ts, fid));
+            self.last_fifo_order
+                .entry(acct.clone())
+                .or_default()
+                .insert(sym.clone(), (settle_ts, fid));
             if let Some(ref pid) = pair_id_opt {
                 let entry = self.pair_pnls.entry(pid.clone()).or_default();
                 entry.gross_trade_pnl += d;
@@ -1248,10 +1577,8 @@ impl Ledger {
             }
             d
         } else {
-            // CRITICAL P1-8: Out-of-order fill arrived -> deterministically rebuild FIFO sorted by
-            // `(settle_ts_ms ASC, fill_id ASC)` so live PnL ALWAYS converges with post-restart rebuild!
             let prev_total = self.realized_trade_pnl;
-            self.recompute_fifo_for_venue_symbol(venue, &sym);
+            self.recompute_fifo_for_account_symbol(&acct, &sym);
             self.recompute_all_pair_summaries();
             self.realized_trade_pnl - prev_total
         };
@@ -1273,18 +1600,18 @@ impl Ledger {
 
     fn apply_fifo_step(
         &mut self,
-        venue: Venue,
+        acct: &AccountKey,
         symbol: &str,
         side: Side,
         qty: Qty,
         price: Price,
     ) -> Usd {
-        let vi = venue.idx();
-        let queue = if let Some(q) = self.fifo_lots[vi].get_mut(symbol) {
-            q
-        } else {
-            self.fifo_lots[vi].entry(symbol.to_string()).or_default()
-        };
+        let queue = self
+            .fifo_lots
+            .entry(acct.clone())
+            .or_default()
+            .entry(symbol.to_string())
+            .or_default();
         let mut remaining = qty;
         let mut realized = Usd::ZERO;
 
@@ -1319,33 +1646,47 @@ impl Ledger {
         realized
     }
 
-    /// Deterministically recompute FIFO lots and realized trade PnL for `(venue, symbol)`
-    /// strictly ordered by `(settle_ts_ms ASC, fill_id ASC)` matching SQLite recovery order!
-    fn recompute_fifo_for_venue_symbol(&mut self, venue: Venue, symbol: &str) {
-        let vi = venue.idx();
-        let mut sym_fills: Vec<(i64, String, Side, Qty, Price)> = self.fills[vi]
-            .values()
-            .filter(|f| f.symbol == symbol)
-            .map(|f| (f.settle_ts_ms, f.fill_id.clone(), f.side, f.qty, f.price))
-            .collect();
+    /// Deterministically recompute FIFO lots and realized trade PnL for `(acct, symbol)`
+    /// strictly ordered by `(settle_ts_ms ASC, fill_id ASC)`.
+    fn recompute_fifo_for_account_symbol(&mut self, acct: &AccountKey, symbol: &str) {
+        let mut sym_fills: Vec<(i64, String, Side, Qty, Price)> = self
+            .fills
+            .get(acct)
+            .map(|m| {
+                m.values()
+                    .filter(|f| f.symbol == symbol)
+                    .map(|f| (f.settle_ts_ms, f.fill_id.clone(), f.side, f.qty, f.price))
+                    .collect()
+            })
+            .unwrap_or_default();
         sym_fills.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        let old_sym_pnl = self.symbol_realized_pnl[vi]
-            .get(symbol)
+        let old_sym_pnl = self
+            .symbol_realized_pnl
+            .get(acct)
+            .and_then(|m| m.get(symbol))
             .copied()
             .unwrap_or(Usd::ZERO);
-        self.fifo_lots[vi].remove(symbol);
+        if let Some(m) = self.fifo_lots.get_mut(acct) {
+            m.remove(symbol);
+        }
 
         let mut new_sym_pnl = Usd::ZERO;
         let mut last_ord: Option<(i64, String)> = None;
         for (ts, fid, side, qty, price) in sym_fills {
-            new_sym_pnl += self.apply_fifo_step(venue, symbol, side, qty, price);
+            new_sym_pnl += self.apply_fifo_step(acct, symbol, side, qty, price);
             last_ord = Some((ts, fid));
         }
 
-        self.symbol_realized_pnl[vi].insert(symbol.to_string(), new_sym_pnl);
+        self.symbol_realized_pnl
+            .entry(acct.clone())
+            .or_default()
+            .insert(symbol.to_string(), new_sym_pnl);
         if let Some(lo) = last_ord {
-            self.last_fifo_order[vi].insert(symbol.to_string(), lo);
+            self.last_fifo_order
+                .entry(acct.clone())
+                .or_default()
+                .insert(symbol.to_string(), lo);
         }
         self.realized_trade_pnl = self.realized_trade_pnl - old_sym_pnl + new_sym_pnl;
     }
@@ -1363,9 +1704,9 @@ impl Ledger {
             self.pair_pnls.entry(pid).or_default().total_funding = f;
         }
 
-        for vi in 0..6 {
+        for acct_fills in self.fills.values() {
             let mut by_sym: FxHashMap<&str, Vec<&FillRecord>> = FxHashMap::default();
-            for rec in self.fills[vi].values() {
+            for rec in acct_fills.values() {
                 by_sym.entry(rec.symbol.as_str()).or_default().push(rec);
             }
             for (_sym, mut recs) in by_sym {
@@ -1437,7 +1778,9 @@ mod tests {
         backfill_ts: i64,
     ) -> FillRecord {
         FillRecord {
+            environment: DEFAULT_ACCOUNT_ENV.to_string(),
             venue,
+            account_id: DEFAULT_ACCOUNT_ID.to_string(),
             fill_id: fill_id.into(),
             client_order_id: Some("cid-1".into()),
             exchange_order_id: Some("oid-1".into()),
@@ -1550,7 +1893,9 @@ mod tests {
         let bad_page = FillPage {
             has_more: false,
             fills: vec![FillRecord {
+                environment: DEFAULT_ACCOUNT_ENV.to_string(),
                 venue: Venue::Bulk,
+                account_id: DEFAULT_ACCOUNT_ID.to_string(),
                 fill_id: "f-late".into(),
                 client_order_id: None,
                 exchange_order_id: Some("oid-late".into()),

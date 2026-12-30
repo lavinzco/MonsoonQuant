@@ -14,13 +14,15 @@
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::market::MarketState;
 use crate::model::{
-    is_canonical_id, validate_order_status_qty, validate_snapshot_observation, AccountSnapshot,
-    CancelOrderReceipt, CancelOrderRequest, CoreError, FeeStatus, FillRecord, GatewayError,
-    OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderRole, OrderStatus, OrderType,
-    PairExecutionMode, PlaceOrderRequest, ProtectiveReduceProof, Side, StrategyIntent,
+    is_canonical_id, validate_order_status_qty, validate_snapshot_observation, AccountKey,
+    AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, CoreError, FeeStatus, FillRecord,
+    GatewayError, OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderRole, OrderStatus,
+    OrderType, PairExecutionMode, PlaceOrderRequest, ProtectiveReduceProof, Side, StrategyIntent,
     TimestampPrecision, TrackedOrder, Venue, VenueCapabilityTable, VenueGateway,
+    DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
 };
 use crate::oms::{OmsReportResult, PairPosition, PairState, SingleWriterOms};
+use crate::storage::PersistedIntent;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -88,8 +90,11 @@ pub struct Ems {
     pub(crate) wall_clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     pub(crate) defer_hedges: bool,
     pub(crate) entry_risk: crate::risk::RiskManager,
+    pub(crate) default_environment: String,
+    pub(crate) current_run_id: String,
     pub cfg: EmsConfig,
     gateways: FxHashMap<Venue, Arc<dyn VenueGateway>>,
+    account_gateways: FxHashMap<AccountKey, Arc<dyn VenueGateway>>,
     protective_reduce_contexts: FxHashMap<Venue, ProtectiveReduceContext>,
     venue_place_backoff_until_ms: FxHashMap<Venue, i64>,
     /// Shorter rate-limit backoff ceiling for protective orders (reduce-only exits & hedges) so a
@@ -98,8 +103,8 @@ pub struct Ems {
     pair_reject_backoff_until_ms: FxHashMap<(String, Venue), i64>,
     /// Execution fills & fee upgrades synthesized from confirmed order reports for immediate Ledger sync.
     pending_ledger_fills: Vec<FillRecord>,
-    /// Trade-reconciled execution fill replacements `(venue, client_order_id, exact_fills)` for Ledger FIFO repair.
-    pending_ledger_replacements: Vec<(Venue, String, Vec<FillRecord>)>,
+    /// Trade-reconciled execution fill replacements `(account_key, client_order_id, exact_fills)` for Ledger FIFO repair.
+    pending_ledger_replacements: Vec<(AccountKey, String, Vec<FillRecord>)>,
     /// Prevents accumulating two `not_found` clean rounds on the same order within the same timestamp.
     last_not_found_verify_ms: FxHashMap<String, i64>,
     /// Deduplication & periodic summary state for `UNHEDGED_TIMEOUT_WHILE_RECONCILING` keyed by pair generation.
@@ -120,7 +125,10 @@ impl Ems {
             cfg,
             wall_clock: None,
             defer_hedges: false,
+            default_environment: DEFAULT_ACCOUNT_ENV.to_string(),
+            current_run_id: String::new(),
             gateways: FxHashMap::default(),
+            account_gateways: FxHashMap::default(),
             protective_reduce_contexts: FxHashMap::default(),
             venue_place_backoff_until_ms: FxHashMap::default(),
             venue_reduce_backoff_until_ms: FxHashMap::default(),
@@ -478,12 +486,15 @@ impl Ems {
         }
         // Protective reduce-only IOC disposal is always permitted even on maker-only venues so
         // emergency exits and stop-loss closes never deadlock.
-        let Some(gw) = self.gateways.get(&venue).cloned() else {
-            return Err(CoreError::NotFound(format!("gateway {venue}")));
+        let leg_acct = pos
+            .account_for_venue(venue)
+            .unwrap_or_else(|| self.default_account_for_venue(venue));
+        let Some(gw) = self.resolve_gateway_for_account(&leg_acct).cloned() else {
+            return Err(CoreError::NotFound(format!("gateway {leg_acct}")));
         };
         if !gw.ready() {
             return Err(CoreError::Gateway(GatewayError::BusinessError(format!(
-                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED: gateway {venue} not ready"
+                "PROTECTIVE_REDUCE_MANUAL_INTERVENTION_REQUIRED: gateway {leg_acct} not ready"
             ))));
         }
 
@@ -542,7 +553,18 @@ impl Ems {
             req.price,
             req.qty,
             now_ms,
-        )?;
+        )?
+        .with_ownership(
+            pos.strategy_instance_id.clone(),
+            if self.current_run_id.is_empty() {
+                pos.run_id.clone()
+            } else {
+                self.current_run_id.clone()
+            },
+            pos.leg_id_for_venue(venue),
+            &leg_acct,
+            None,
+        );
         oms.register_presubmit_order(None, ord, now_ms)?;
         gw.advance_sim_clock(now_ms);
         match gw.place_protective_reduce_order(&req, &proof) {
@@ -673,6 +695,51 @@ impl Ems {
         self.cfg.venue_capabilities = risk.cfg.venue_capabilities;
     }
 
+    #[inline]
+    pub fn default_account_for_venue(&self, venue: Venue) -> AccountKey {
+        if let Some(gw) = self.gateways.get(&venue) {
+            let acct_id = gw
+                .account_id()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+            let exact = AccountKey::normalized(&self.default_environment, venue, &acct_id);
+            if self.account_gateways.contains_key(&exact) {
+                return exact;
+            }
+        }
+        let matching: Vec<&AccountKey> = self
+            .account_gateways
+            .keys()
+            .filter(|k| k.venue == venue)
+            .collect();
+        if matching.len() == 1 {
+            return matching[0].clone();
+        }
+        AccountKey::normalized(&self.default_environment, venue, DEFAULT_ACCOUNT_ID)
+    }
+
+    pub fn register_gateway_for_account(
+        &mut self,
+        account: AccountKey,
+        gw: Arc<dyn VenueGateway>,
+    ) -> Result<(), CoreError> {
+        if !gw.is_simulated() {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing non-simulated gateway registration for account {account}"
+            )));
+        }
+        if gw.venue() != account.venue {
+            return Err(CoreError::InvariantViolation(format!(
+                "gateway venue {} does not match AccountKey venue {}",
+                gw.venue(),
+                account.venue
+            )));
+        }
+        self.gateways.entry(account.venue).or_insert_with(|| Arc::clone(&gw));
+        self.account_gateways.insert(account, gw);
+        Ok(())
+    }
+
     pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) -> Result<(), CoreError> {
         if !gw.is_simulated() {
             return Err(CoreError::InvariantViolation(format!(
@@ -680,7 +747,13 @@ impl Ems {
                 gw.venue()
             )));
         }
-        self.gateways.insert(gw.venue(), gw);
+        let acct_id = gw
+            .account_id()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+        let account = AccountKey::normalized(&self.default_environment, gw.venue(), &acct_id);
+        self.gateways.insert(gw.venue(), Arc::clone(&gw));
+        self.account_gateways.insert(account, gw);
         Ok(())
     }
 
@@ -721,13 +794,16 @@ impl Ems {
                 lease.epoch
             )));
         }
-        if !gw.account_id().as_deref().is_some_and(is_canonical_id) {
+        let Some(acct_id) = gw.account_id().filter(|s| is_canonical_id(s)) else {
             return Err(CoreError::InvariantViolation(format!(
                 "refusing live gateway registration for venue {}: missing or non-canonical account_id",
                 gw.venue()
             )));
-        }
-        self.gateways.insert(gw.venue(), gw);
+        };
+        let account = AccountKey::new(self.default_environment.clone(), gw.venue(), acct_id)?;
+        let gw_dyn: Arc<dyn VenueGateway> = gw;
+        self.gateways.insert(account.venue, Arc::clone(&gw_dyn));
+        self.account_gateways.insert(account, gw_dyn);
         Ok(())
     }
 
@@ -737,13 +813,16 @@ impl Ems {
         &mut self,
         gw: Arc<crate::readonly_reconcile::ReadOnlyVenueGateway>,
     ) -> Result<(), CoreError> {
-        if !gw.account_id().as_deref().is_some_and(is_canonical_id) {
+        let Some(acct_id) = gw.account_id().filter(|s| is_canonical_id(s)) else {
             return Err(CoreError::InvariantViolation(format!(
                 "refusing readonly gateway registration for venue {}: missing or non-canonical account_id",
                 gw.venue()
             )));
-        }
-        self.gateways.insert(gw.venue(), gw);
+        };
+        let account = AccountKey::new(self.default_environment.clone(), gw.venue(), acct_id)?;
+        let gw_dyn: Arc<dyn VenueGateway> = gw;
+        self.gateways.insert(account.venue, Arc::clone(&gw_dyn));
+        self.account_gateways.insert(account, gw_dyn);
         Ok(())
     }
 
@@ -827,17 +906,54 @@ impl Ems {
             .saturating_sub(oms.inflight_reduce_qty(&p.pair_id, v, side))
     }
     fn pair_ready(&self, p: &PairPosition) -> bool {
-        [p.long_venue, p.short_venue]
-            .iter()
-            .all(|v| self.gateways.get(v).is_some_and(|gw| gw.ready()))
+        let long_acct = p.long_account_key();
+        let short_acct = p.short_account_key();
+        self.resolve_gateway_for_account(&long_acct)
+            .is_some_and(|gw| gw.ready())
+            && self
+                .resolve_gateway_for_account(&short_acct)
+                .is_some_and(|gw| gw.ready())
     }
 
     pub fn gateway(&self, venue: Venue) -> Option<&Arc<dyn VenueGateway>> {
         self.gateways.get(&venue)
     }
 
+    pub fn gateway_for_account(&self, account: &AccountKey) -> Option<&Arc<dyn VenueGateway>> {
+        self.account_gateways.get(account)
+    }
+
+    /// Resolve the gateway bound strictly to `account`. Falls back to the default venue gateway
+    /// ONLY when `account` uses the legacy default sentinel (`account_id == "default"`) and no
+    /// conflicting multi-account gateways exist for `account.venue`.
+    pub fn resolve_gateway_for_account(
+        &self,
+        account: &AccountKey,
+    ) -> Option<&Arc<dyn VenueGateway>> {
+        if let Some(gw) = self.account_gateways.get(account) {
+            return Some(gw);
+        }
+        if account.account_id == DEFAULT_ACCOUNT_ID {
+            let for_venue: Vec<&Arc<dyn VenueGateway>> = self
+                .account_gateways
+                .iter()
+                .filter(|(k, _)| k.venue == account.venue)
+                .map(|(_, g)| g)
+                .collect();
+            if for_venue.len() == 1 {
+                return Some(for_venue[0]);
+            }
+            return self.gateways.get(&account.venue);
+        }
+        None
+    }
+
     pub fn gateways(&self) -> &FxHashMap<Venue, Arc<dyn VenueGateway>> {
         &self.gateways
+    }
+
+    pub fn account_gateways(&self) -> &FxHashMap<AccountKey, Arc<dyn VenueGateway>> {
+        &self.account_gateways
     }
 
     /// Drain execution fills queued by confirmed order reports for immediate `Ledger` ingestion.
@@ -846,7 +962,7 @@ impl Ems {
     }
 
     /// Drain trade-reconciled execution replacement batches for immediate `Ledger` FIFO repair.
-    pub fn drain_execution_replacements(&mut self) -> Vec<(Venue, String, Vec<FillRecord>)> {
+    pub fn drain_execution_replacements(&mut self) -> Vec<(AccountKey, String, Vec<FillRecord>)> {
         std::mem::take(&mut self.pending_ledger_replacements)
     }
 
@@ -885,22 +1001,32 @@ impl Ems {
         }
     }
 
-    /// Execute a validated `OpenPair` intent (Maker-Taker or Dual-Taker).
-    ///
-    /// Convention (P1-9 fixed):
-    /// - `maker_limit_px` is ALWAYS Leg 1's (`maker_venue`, `maker_side`) limit price.
-    /// - `taker_limit_px` is ALWAYS Leg 2's (`taker_venue`, `taker_side`) limit price, stored
-    ///   on `PairPosition::pending_hedge_limit_px` so Leg 2 honors it!
-    pub fn execute_open_pair(
+    /// Execute a validated `OpenPair` intent (Maker-Taker or Dual-Taker) with explicit
+    /// strategy instance ownership, run ID, and per-leg account bindings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_open_pair_owned(
         &mut self,
         oms: &mut SingleWriterOms,
         market: &MarketState,
         intent: StrategyIntent,
+        strategy_instance_id: String,
+        run_id: String,
+        long_leg_id: String,
+        long_account: AccountKey,
+        short_leg_id: String,
+        short_account: AccountKey,
         risk_halted: bool,
         now_ms: i64,
     ) -> Result<(), CoreError> {
         if !matches!(
-            self.entry_risk.check_intent(&intent, oms, market, now_ms),
+            self.entry_risk.check_intent_for_accounts(
+                &intent,
+                Some(&long_account),
+                Some(&short_account),
+                oms,
+                market,
+                now_ms
+            ),
             crate::risk::RiskDecision::Allow
         ) {
             return Ok(());
@@ -920,7 +1046,7 @@ impl Ems {
             target_notional,
             entry_basis_bps,
             ..
-        } = intent
+        } = intent.clone()
         else {
             return Ok(());
         };
@@ -949,10 +1075,36 @@ impl Ems {
             entry_basis_bps,
             now_ms,
         );
+        pos.strategy_instance_id = strategy_instance_id.clone();
+        pos.run_id = run_id.clone();
+        pos.long_leg_id = long_leg_id.clone();
+        pos.short_leg_id = short_leg_id.clone();
+        pos.long_account = Some(long_account.clone());
+        pos.short_account = Some(short_account.clone());
         pos.preferred_maker_venue = Some(maker_venue);
         pos.pending_hedge_limit_px = Some(taker_limit_px);
 
+        let (maker_leg_id, maker_account) = if maker_venue == long_venue {
+            (long_leg_id, long_account)
+        } else {
+            (short_leg_id, short_account)
+        };
+
         let cid = oms.next_client_order_id("ord", now_ms);
+        let intent_id = format!("open:{pair_id}:{cid}");
+        let pi = PersistedIntent {
+            intent_id: intent_id.clone(),
+            pair_id: pair_id.clone(),
+            strategy_instance_id: strategy_instance_id.clone(),
+            run_id: run_id.clone(),
+            leg_id: Some(maker_leg_id.clone()),
+            environment: maker_account.environment.clone(),
+            venue: Some(maker_venue),
+            account_id: maker_account.account_id.clone(),
+            client_order_id: Some(cid.clone()),
+            intent,
+            created_ms: now_ms,
+        };
         let ord = TrackedOrder::new_pending(
             cid,
             pair_id,
@@ -962,12 +1114,56 @@ impl Ems {
             order_type,
             role,
             false,
-            maker_limit_px, // Leg 1 limit price for BOTH MakerTaker & DualTaker!
+            maker_limit_px,
             qty,
             now_ms,
-        )?;
+        )?
+        .with_ownership(
+            strategy_instance_id,
+            run_id,
+            maker_leg_id,
+            &maker_account,
+            Some(intent_id),
+        );
 
-        self.submit_tracked_order(oms, market, Some(pos), ord, risk_halted, now_ms)
+        self.submit_tracked_order_with_intent(oms, market, Some(pos), ord, Some(pi), risk_halted, now_ms)
+    }
+
+    pub fn execute_open_pair(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        intent: StrategyIntent,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let StrategyIntent::OpenPair {
+            ref pair_id,
+            long_venue,
+            short_venue,
+            ..
+        } = intent
+        else {
+            return Ok(());
+        };
+        let long_leg_id = format!("{pair_id}:long:{}", long_venue.as_str());
+        let short_leg_id = format!("{pair_id}:short:{}", short_venue.as_str());
+        let long_account = self.default_account_for_venue(long_venue);
+        let short_account = self.default_account_for_venue(short_venue);
+        let run_id = self.current_run_id.clone();
+        self.execute_open_pair_owned(
+            oms,
+            market,
+            intent,
+            String::new(),
+            run_id,
+            long_leg_id,
+            long_account,
+            short_leg_id,
+            short_account,
+            risk_halted,
+            now_ms,
+        )
     }
 
     /// Execute a `ScaleIn` intent on an existing paired position.
@@ -997,13 +1193,56 @@ impl Ems {
             limit_px,
             reason: String::new(),
         };
+        let pos_opt = oms.position(&pair_id).cloned();
+        let long_acct = pos_opt.as_ref().map(PairPosition::long_account_key);
+        let short_acct = pos_opt.as_ref().map(PairPosition::short_account_key);
         if !matches!(
-            self.entry_risk.check_intent(&intent, oms, market, now_ms),
+            self.entry_risk.check_intent_for_accounts(
+                &intent,
+                long_acct.as_ref(),
+                short_acct.as_ref(),
+                oms,
+                market,
+                now_ms
+            ),
             crate::risk::RiskDecision::Allow
         ) {
             return Ok(());
         }
+        let (strat_id, run_id, leg_id, leg_acct) = match pos_opt {
+            Some(ref p) => (
+                p.strategy_instance_id.clone(),
+                if self.current_run_id.is_empty() {
+                    p.run_id.clone()
+                } else {
+                    self.current_run_id.clone()
+                },
+                p.leg_id_for_venue(venue),
+                p.account_for_venue(venue)
+                    .unwrap_or_else(|| self.default_account_for_venue(venue)),
+            ),
+            None => (
+                String::new(),
+                self.current_run_id.clone(),
+                format!("{pair_id}:scale:{}", venue.as_str()),
+                self.default_account_for_venue(venue),
+            ),
+        };
         let cid = oms.next_client_order_id("scale", now_ms);
+        let intent_id = format!("scale:{pair_id}:{cid}");
+        let pi = PersistedIntent {
+            intent_id: intent_id.clone(),
+            pair_id: pair_id.clone(),
+            strategy_instance_id: strat_id.clone(),
+            run_id: run_id.clone(),
+            leg_id: Some(leg_id.clone()),
+            environment: leg_acct.environment.clone(),
+            venue: Some(venue),
+            account_id: leg_acct.account_id.clone(),
+            client_order_id: Some(cid.clone()),
+            intent,
+            created_ms: now_ms,
+        };
         let ord = TrackedOrder::new_pending(
             cid,
             pair_id,
@@ -1016,8 +1255,9 @@ impl Ems {
             limit_px,
             qty,
             now_ms,
-        )?;
-        self.submit_tracked_order(oms, market, None, ord, risk_halted, now_ms)
+        )?
+        .with_ownership(strat_id, run_id, leg_id, &leg_acct, Some(intent_id));
+        self.submit_tracked_order_with_intent(oms, market, None, ord, Some(pi), risk_halted, now_ms)
     }
 
     /// Execute a targeted single-leg `reduce_only` reduction without collapsing the opposite leg (P1-9).
@@ -1123,6 +1363,37 @@ impl Ems {
         };
 
         let cid = oms.next_client_order_id("reduce", now_ms);
+        let leg_id = pos.leg_id_for_venue(venue);
+        let leg_acct = pos
+            .account_for_venue(venue)
+            .unwrap_or_else(|| self.default_account_for_venue(venue));
+        let run_id = if self.current_run_id.is_empty() {
+            pos.run_id.clone()
+        } else {
+            self.current_run_id.clone()
+        };
+        let intent_id = format!("reduce:{pair_id}:{cid}");
+        let pi = PersistedIntent {
+            intent_id: intent_id.clone(),
+            pair_id: pair_id.to_string(),
+            strategy_instance_id: pos.strategy_instance_id.clone(),
+            run_id: run_id.clone(),
+            leg_id: Some(leg_id.clone()),
+            environment: leg_acct.environment.clone(),
+            venue: Some(venue),
+            account_id: leg_acct.account_id.clone(),
+            client_order_id: Some(cid.clone()),
+            intent: StrategyIntent::ReduceLeg {
+                pair_id: pair_id.to_string(),
+                venue,
+                symbol: symbol.to_string(),
+                side,
+                qty: submit_qty,
+                urgent_ioc: effective_urgent_ioc,
+                reason: "reduce_leg".into(),
+            },
+            created_ms: now_ms,
+        };
         let reduce_ord = TrackedOrder::new_pending(
             cid,
             pair_id.to_string(),
@@ -1135,8 +1406,15 @@ impl Ems {
             limit_px,
             submit_qty,
             now_ms,
-        )?;
-        self.submit_tracked_order(oms, market, None, reduce_ord, true, now_ms)
+        )?
+        .with_ownership(
+            pos.strategy_instance_id.clone(),
+            run_id,
+            leg_id,
+            &leg_acct,
+            Some(intent_id),
+        );
+        self.submit_tracked_order_with_intent(oms, market, None, reduce_ord, Some(pi), true, now_ms)
     }
 
     /// Persist a close intent and initiate reduction immediately.
@@ -1162,6 +1440,131 @@ impl Ems {
         self.drive_closing_pairs(oms, market, now_ms)
     }
 
+    /// Cancel an existing order and submit a replacement preserving exact `strategy_instance_id`,
+    /// `pair_id`, `leg_id`, and `AccountKey`, linking `replaced_from_client_order_id` and persisting
+    /// the replacement intent + new `client_order_id` atomically BEFORE gateway submission.
+    ///
+    /// Returns `Ok(Some(new_cid))` when the replacement order was persisted and submitted, or
+    /// `Ok(None)` if the old order is still non-terminal (`PendingCancel`/`Unknown`) and must
+    /// finish cancelling before a replacement can be safely placed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_order(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        old_client_order_id: &str,
+        new_price: Price,
+        new_qty: Option<Qty>,
+        reason: &str,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<Option<String>, CoreError> {
+        let Some(old_ord) = oms.order(old_client_order_id).cloned() else {
+            return Err(CoreError::NotFound(format!("order {old_client_order_id}")));
+        };
+        if old_ord.status.is_active() {
+            let cancelled = self.request_cancel(
+                oms,
+                market,
+                old_client_order_id,
+                reason,
+                risk_halted,
+                now_ms,
+            )?;
+            if !cancelled {
+                return Ok(None);
+            }
+        }
+        let Some(old_after) = oms.order(old_client_order_id).cloned() else {
+            return Ok(None);
+        };
+        if !old_after.status.is_terminal() {
+            return Ok(None);
+        }
+        let remaining = new_qty.unwrap_or_else(|| old_after.remaining_qty());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+
+        let acct = old_after.account_key();
+        let new_cid = oms.next_client_order_id("rep", now_ms);
+        let run_id = if self.current_run_id.is_empty() {
+            old_after.run_id.clone()
+        } else {
+            self.current_run_id.clone()
+        };
+        let intent_id = format!("replace:{}:{new_cid}", old_after.pair_id);
+        let pi_intent = if old_after.reduce_only {
+            StrategyIntent::ReduceLeg {
+                pair_id: old_after.pair_id.clone(),
+                venue: old_after.venue,
+                symbol: old_after.symbol.clone(),
+                side: old_after.side,
+                qty: remaining,
+                urgent_ioc: old_after.order_type == OrderType::Ioc,
+                reason: format!("replace:{old_client_order_id}:{reason}"),
+            }
+        } else {
+            StrategyIntent::ScaleIn {
+                pair_id: old_after.pair_id.clone(),
+                venue: old_after.venue,
+                symbol: old_after.symbol.clone(),
+                side: old_after.side,
+                qty: remaining,
+                limit_px: new_price,
+                reason: format!("replace:{old_client_order_id}:{reason}"),
+            }
+        };
+        let pi = PersistedIntent {
+            intent_id: intent_id.clone(),
+            pair_id: old_after.pair_id.clone(),
+            strategy_instance_id: old_after.strategy_instance_id.clone(),
+            run_id: run_id.clone(),
+            leg_id: if old_after.leg_id.is_empty() {
+                None
+            } else {
+                Some(old_after.leg_id.clone())
+            },
+            environment: acct.environment.clone(),
+            venue: Some(old_after.venue),
+            account_id: acct.account_id.clone(),
+            client_order_id: Some(new_cid.clone()),
+            intent: pi_intent,
+            created_ms: now_ms,
+        };
+        let mut rep_ord = TrackedOrder::new_pending(
+            new_cid.clone(),
+            old_after.pair_id.clone(),
+            old_after.venue,
+            old_after.symbol.clone(),
+            old_after.side,
+            old_after.order_type,
+            old_after.role,
+            old_after.reduce_only,
+            new_price,
+            remaining,
+            now_ms,
+        )?
+        .with_ownership(
+            old_after.strategy_instance_id.clone(),
+            run_id,
+            old_after.leg_id.clone(),
+            &acct,
+            Some(intent_id),
+        );
+        rep_ord.replaced_from_client_order_id = Some(old_client_order_id.to_string());
+        self.submit_tracked_order_with_intent(
+            oms,
+            market,
+            None,
+            rep_ord,
+            Some(pi),
+            risk_halted,
+            now_ms,
+        )?;
+        Ok(Some(new_cid))
+    }
+
     /// Submit an order via the crash-safe Pre-Submit -> Gateway -> Unified Report pipeline.
     pub fn submit_tracked_order(
         &mut self,
@@ -1169,6 +1572,28 @@ impl Ems {
         market: &MarketState,
         new_position: Option<PairPosition>,
         order: TrackedOrder,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.submit_tracked_order_with_intent(
+            oms,
+            market,
+            new_position,
+            order,
+            None,
+            risk_halted,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_tracked_order_with_intent(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        new_position: Option<PairPosition>,
+        order: TrackedOrder,
+        intent: Option<PersistedIntent>,
         risk_halted: bool,
         now_ms: i64,
     ) -> Result<(), CoreError> {
@@ -1289,8 +1714,9 @@ impl Ems {
                 return Ok(());
             }
         }
-        let Some(gw) = self.gateways.get(&order.venue).cloned() else {
-            return Err(CoreError::NotFound(format!("gateway {}", order.venue)));
+        let order_acct = order.account_key();
+        let Some(gw) = self.resolve_gateway_for_account(&order_acct).cloned() else {
+            return Err(CoreError::NotFound(format!("gateway {order_acct}")));
         };
 
         if !gw.ready() {
@@ -1313,8 +1739,8 @@ impl Ems {
         let mut order = order;
         order.price = req.price;
         order.qty = req.qty;
-        // 1. Pre-submit atomic WAL persist BEFORE touching network/gateway!
-        oms.register_presubmit_order(new_position, order, now_ms)?;
+        // 1. Pre-submit atomic WAL persist (position + intent + ownership + client_order_id) BEFORE touching network/gateway!
+        oms.register_presubmit_order_with_intent(new_position, order, intent, now_ms)?;
 
         gw.advance_sim_clock(now_ms);
         // 2. Dispatch to gateway (standard `place_order` is NEVER relaxed!).
@@ -1612,7 +2038,8 @@ impl Ems {
         if now_ms < ord.cancel_backoff_until_ms {
             return Ok(false);
         }
-        let Some(gw) = self.gateways.get(&ord.venue).cloned() else {
+        let ord_acct = ord.account_key();
+        let Some(gw) = self.resolve_gateway_for_account(&ord_acct).cloned() else {
             return Ok(false);
         };
 
@@ -1936,7 +2363,8 @@ impl Ems {
         self.last_not_found_verify_ms
             .insert(client_order_id.to_string(), now_ms);
 
-        let Some(gw) = self.gateways.get(&ord.venue).cloned() else {
+        let ord_acct = ord.account_key();
+        let Some(gw) = self.resolve_gateway_for_account(&ord_acct).cloned() else {
             return Ok(false);
         };
 
@@ -2141,7 +2569,8 @@ impl Ems {
             if ord.status.is_terminal() {
                 continue;
             }
-            let Some(gw) = self.gateways.get(&ord.venue).cloned() else {
+            let ord_acct = ord.account_key();
+            let Some(gw) = self.resolve_gateway_for_account(&ord_acct).cloned() else {
                 continue;
             };
 
@@ -2298,7 +2727,10 @@ impl Ems {
                 continue;
             };
 
-            let Some(hedge_gw) = self.gateway(hedge_venue).cloned() else {
+            let hedge_acct = pos
+                .account_for_venue(hedge_venue)
+                .unwrap_or_else(|| self.default_account_for_venue(hedge_venue));
+            let Some(hedge_gw) = self.resolve_gateway_for_account(&hedge_acct).cloned() else {
                 continue;
             };
             if !hedge_gw.ready() {
@@ -2322,8 +2754,11 @@ impl Ems {
                         obs.snapshot.account_id.as_deref() == Some(exp.as_str())
                     });
                     if clock_ok.is_ok() && acct_ok {
-                        let clean =
-                            oms.reconcile_venue_snapshot(&obs.snapshot, obs.response_ts_ms)?;
+                        let clean = oms.reconcile_venue_snapshot_for_account(
+                            &hedge_acct,
+                            &obs.snapshot,
+                            obs.response_ts_ms,
+                        )?;
                         if !clean || oms.has_hard_reconcile_lock_for_pair(&pos) {
                             let _ = oms.storage_mut().record_risk_event(
                                 "HEDGE_BLOCKED_BY_PRE_HEDGE_RECONCILE",
@@ -2457,6 +2892,12 @@ impl Ems {
             }
 
             let cid = oms.next_client_order_id("hedge", now_ms);
+            let hedge_leg_id = pos.leg_id_for_venue(hedge_venue);
+            let run_id = if self.current_run_id.is_empty() {
+                pos.run_id.clone()
+            } else {
+                self.current_run_id.clone()
+            };
             let hedge_ord = TrackedOrder::new_pending(
                 cid,
                 pid.clone(),
@@ -2469,7 +2910,14 @@ impl Ems {
                 limit_px,
                 hedge_qty,
                 now_ms,
-            )?;
+            )?
+            .with_ownership(
+                pos.strategy_instance_id.clone(),
+                run_id,
+                hedge_leg_id,
+                &hedge_acct,
+                None,
+            );
 
             self.submit_tracked_order(oms, market, None, hedge_ord, risk_halted, now_ms)?;
         }
@@ -2512,7 +2960,13 @@ impl Ems {
                 return Ok(false);
             }
         }
-        if !self.gateway(exposed_venue).is_some_and(|g| g.ready()) {
+        let exposed_acct = pos
+            .account_for_venue(exposed_venue)
+            .unwrap_or_else(|| self.default_account_for_venue(exposed_venue));
+        if !self
+            .resolve_gateway_for_account(&exposed_acct)
+            .is_some_and(|g| g.ready())
+        {
             return Ok(false);
         }
         let inflight = oms.inflight_reduce_qty(&pos.pair_id, exposed_venue, reduce_side);
@@ -2565,6 +3019,11 @@ impl Ems {
             }
         }
         let cid = oms.next_client_order_id("trim", now_ms);
+        let run_id = if self.current_run_id.is_empty() {
+            pos.run_id.clone()
+        } else {
+            self.current_run_id.clone()
+        };
         let trim_ord = TrackedOrder::new_pending(
             cid,
             pos.pair_id.clone(),
@@ -2577,7 +3036,14 @@ impl Ems {
             limit_px,
             trim_qty,
             now_ms,
-        )?;
+        )?
+        .with_ownership(
+            pos.strategy_instance_id.clone(),
+            run_id,
+            pos.leg_id_for_venue(exposed_venue),
+            &exposed_acct,
+            None,
+        );
         let _ = oms.storage_mut().record_risk_event(
             "HEDGE_UNHEDGEABLE_RESIDUAL_TRIMMED",
             &format!(
@@ -2803,6 +3269,14 @@ impl Ems {
                                         _ => leg_qty,
                                     };
                                 let cid = oms.next_client_order_id("closemk", now_ms);
+                                let close_acct = pos
+                                    .account_for_venue(close_maker_venue)
+                                    .unwrap_or_else(|| self.default_account_for_venue(close_maker_venue));
+                                let run_id = if self.current_run_id.is_empty() {
+                                    pos.run_id.clone()
+                                } else {
+                                    self.current_run_id.clone()
+                                };
                                 match TrackedOrder::new_pending(
                                     cid,
                                     pid.clone(),
@@ -2817,6 +3291,13 @@ impl Ems {
                                     now_ms,
                                 ) {
                                     Ok(mk_close) => {
+                                        let mk_close = mk_close.with_ownership(
+                                            pos.strategy_instance_id.clone(),
+                                            run_id,
+                                            pos.leg_id_for_venue(close_maker_venue),
+                                            &close_acct,
+                                            None,
+                                        );
                                         if let Err(e) = self.submit_tracked_order(
                                             oms, market, None, mk_close, true, now_ms,
                                         ) {
@@ -2906,6 +3387,14 @@ impl Ems {
                 };
 
                 let cid = oms.next_client_order_id("close", now_ms);
+                let close_acct = pos
+                    .account_for_venue(venue)
+                    .unwrap_or_else(|| self.default_account_for_venue(venue));
+                let run_id = if self.current_run_id.is_empty() {
+                    pos.run_id.clone()
+                } else {
+                    self.current_run_id.clone()
+                };
                 let close_ord = match TrackedOrder::new_pending(
                     cid,
                     pid.clone(),
@@ -2919,7 +3408,13 @@ impl Ems {
                     submit_qty,
                     now_ms,
                 ) {
-                    Ok(o) => o,
+                    Ok(o) => o.with_ownership(
+                        pos.strategy_instance_id.clone(),
+                        run_id,
+                        pos.leg_id_for_venue(venue),
+                        &close_acct,
+                        None,
+                    ),
                     Err(e) => {
                         first_err.get_or_insert(e);
                         continue;
@@ -3160,15 +3655,15 @@ impl Ems {
         oms: &mut SingleWriterOms,
         now_ms: i64,
     ) -> Result<(), CoreError> {
-        let venues: Vec<Venue> = self.gateways.keys().copied().collect();
-        for venue in venues {
-            let gw = Arc::clone(&self.gateways[&venue]);
+        let accounts: Vec<AccountKey> = self.account_gateways.keys().cloned().collect();
+        for acct in accounts {
+            let gw = Arc::clone(&self.account_gateways[&acct]);
             match gw.query_account_snapshot() {
                 Ok(snap) => {
-                    oms.reconcile_venue_snapshot(&snap, now_ms)?;
+                    oms.reconcile_venue_snapshot_for_account(&acct, &snap, now_ms)?;
                 }
                 Err(e) => {
-                    oms.record_snapshot_failure(venue, &e.to_string(), now_ms)?;
+                    oms.record_snapshot_failure(acct.venue, &e.to_string(), now_ms)?;
                 }
             }
         }

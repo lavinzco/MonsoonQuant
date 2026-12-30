@@ -261,6 +261,8 @@ fn execute_fixture(fixture: &BaselineFixture) -> ReplaySnapshot {
     assert_eq!(s1_open_short_raw, s1.expected.open_short_qty_raw);
 
     let fs = FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Lighter,
         settlement_id: s1.funding_settlement.settlement_id.clone(),
         pair_id: Some(s1.pair_id.clone()),

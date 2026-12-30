@@ -37,6 +37,17 @@ impl ExecutionEnvironment {
     pub const fn is_mainnet_live(self) -> bool {
         matches!(self, ExecutionEnvironment::MainnetLive { .. })
     }
+
+    /// Canonical non-empty environment identifier used in `AccountKey`.
+    #[inline]
+    pub const fn account_env_slug(self) -> &'static str {
+        match self {
+            ExecutionEnvironment::OfflineSim => "offline_sim",
+            ExecutionEnvironment::Paper => "paper",
+            ExecutionEnvironment::Shadow => "shadow",
+            ExecutionEnvironment::MainnetLive { .. } => "mainnet_live",
+        }
+    }
 }
 
 /// Verified statistical & live trading evidence required to graduate a strategy into `MainnetLive`.
@@ -100,8 +111,32 @@ pub struct StrategyContext<'a> {
 pub trait Strategy: Send {
     fn metadata(&self) -> StrategyMetadata;
 
+    /// Stable logical strategy instance identifier preserved across restarts.
+    /// Defaults to `self.metadata().id` for single-instance strategies.
+    fn strategy_instance_id(&self) -> String {
+        self.metadata().id.to_string()
+    }
+
     /// Evaluate current read-only state and emit zero or more declarative intents.
     fn on_tick(&mut self, ctx: &StrategyContext<'_>, out_intents: &mut Vec<StrategyIntent>);
+
+    /// Evaluate current read-only state and emit strategy requests carrying stable
+    /// `strategy_instance_id` and optional per-leg account/leg bindings validated by core.
+    fn on_tick_requests(
+        &mut self,
+        ctx: &StrategyContext<'_>,
+        out_requests: &mut Vec<crate::model::StrategyRequest>,
+    ) {
+        let mut raw = Vec::new();
+        self.on_tick(ctx, &mut raw);
+        let inst_id = self.strategy_instance_id();
+        for intent in raw {
+            out_requests.push(crate::model::StrategyRequest::from_intent(
+                inst_id.clone(),
+                intent,
+            ));
+        }
+    }
 
     /// Optional reset hook for deterministic replay harnesses.
     fn reset(&mut self) {}

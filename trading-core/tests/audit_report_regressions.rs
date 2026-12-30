@@ -388,6 +388,8 @@ fn audit_01_engine_clock_never_ratchets_to_future_exchange_timestamps() {
         } else {
             engine
                 .on_event(CoreEvent::TradeFill(FillRecord {
+                    environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                    account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                     venue: Venue::Bulk,
                     fill_id: "ext-1".into(),
                     client_order_id: None,
@@ -1293,6 +1295,8 @@ fn audit_15_startup_reconcile_barrier_held_when_persisted_position_venue_lacks_g
         pos.short_notional = Usd::from_dollars(185);
         pos.state = PairState::PairedActive;
         let wm = VenueWatermark {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Bulk,
             cursor: Some("c0".into()),
             last_settle_ts_ms: T0,
@@ -1458,6 +1462,8 @@ fn audit_18_ledger_rebate_rereported_with_zero_fee_preserves_sqlite_and_memory_p
     let mut ledger = Ledger::new();
 
     let fill_rebate = FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         fill_id: "f-1".into(),
         client_order_id: None,
@@ -2584,6 +2590,8 @@ fn arb5_live_review_fixes_precision_created_ms_and_incomplete_funding_watermark(
 
     // Seed an OLD unowned raw fill that predates `ord.created_ms` (even though numeric cidx matches!)
     let pre_creation_unowned_fill = FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Lighter,
         fill_id: "old-pre-creation-fill-1".into(),
         client_order_id: Some(cidx.to_string()),
@@ -2745,6 +2753,8 @@ fn arb5_live_review_fixes_precision_created_ms_and_incomplete_funding_watermark(
             Ok(FundingSettlementPage {
                 has_more,
                 settlements: vec![FundingSettlement {
+                    environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                    account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                     venue: Venue::Lighter,
                     settlement_id: format!("lt-real-page-{page_idx}"),
                     pair_id: None,
@@ -2911,6 +2921,8 @@ fn arb5_live_p0_2_tokyo_incident_unowned_fill_repair_and_replay_idempotency() {
         soxl_pos.state = PairState::Flat;
         soxl_pos.closed_ms = Some(created_ms - 100_000_000);
         let soxl_fill = FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Lighter,
             fill_id: "hist-soxl-1".into(),
             client_order_id: Some("old-soxl-cid".into()),
@@ -2961,6 +2973,8 @@ fn arb5_live_p0_2_tokyo_incident_unowned_fill_repair_and_replay_idempotency() {
         near_gen1.recompute_pending_hedge();
 
         let bulk_entry_fill = FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Bulk,
             fill_id: "exec:mk-1798567230000-1:trade:bulk-4870".into(),
             client_order_id: Some("mk-1798567230000-1".into()),
@@ -3162,6 +3176,8 @@ fn arb5_live_p0_2_tokyo_incident_unowned_fill_repair_and_replay_idempotency() {
 
     // 4. Replay the exact same trade AND cumulative report TWICE -> 100% idempotent!
     let replay_trade = FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Lighter,
         fill_id: "4871".into(),
         client_order_id: Some(cidx_str.clone()),
@@ -3324,6 +3340,8 @@ fn arb5_live_p0_2_trade_first_query_first_partial_cancel_and_collision_locks() {
         .unwrap();
         engine
             .on_event(CoreEvent::TradeFill(FillRecord {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 venue: Venue::Lighter,
                 fill_id: "pf-1".into(),
                 client_order_id: Some(cidx.to_string()),
@@ -3423,6 +3441,8 @@ fn arb5_live_p0_2_trade_first_query_first_partial_cancel_and_collision_locks() {
             .unwrap();
         engine
             .on_event(CoreEvent::TradeFill(FillRecord {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 venue: Venue::Lighter,
                 fill_id: "qf-trade-1".into(),
                 client_order_id: Some(cidx.to_string()),
@@ -3514,6 +3534,8 @@ fn arb5_live_p0_2_trade_first_query_first_partial_cancel_and_collision_locks() {
             "numeric index collision must return Ambiguous, got {res:?}"
         );
         let err = engine.on_event(CoreEvent::TradeFill(FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Lighter,
             fill_id: "col-trade-1".into(),
             client_order_id: Some(shared_cidx.to_string()),
@@ -4030,6 +4052,8 @@ fn arb5_live_p1_funding_settlements_pagination_dedup_restart_and_window_pnl() {
 
         // Pre-window historical realized trade PnL (+$500): MUST NOT appear in overnight window PnL!
         let pre_buy = FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Bulk,
             fill_id: "hist-buy-1".into(),
             client_order_id: None,
@@ -4044,6 +4068,8 @@ fn arb5_live_p1_funding_settlements_pagination_dedup_restart_and_window_pnl() {
             backfill_ts_ms: win_start - 20_000,
         };
         let pre_sell = FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Bulk,
             fill_id: "hist-sell-1".into(),
             client_order_id: None,
@@ -4059,6 +4085,8 @@ fn arb5_live_p1_funding_settlements_pagination_dedup_restart_and_window_pnl() {
         };
         // In-window fills: Bulk fee $0.05 reported, Lighter fee Missing -> fee_verification_pending!
         let win_bulk = FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Bulk,
             fill_id: "win-near-bulk".into(),
             client_order_id: None,
@@ -4073,6 +4101,8 @@ fn arb5_live_p1_funding_settlements_pagination_dedup_restart_and_window_pnl() {
             backfill_ts_ms: win_start + 3_000_000,
         };
         let win_lighter = FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Lighter,
             fill_id: "win-near-lighter".into(),
             client_order_id: None,
@@ -4122,6 +4152,8 @@ fn arb5_live_p1_funding_settlements_pagination_dedup_restart_and_window_pnl() {
 
     // Direct duplicate `commit_funding_settlement_atomic` call MUST NOT double-credit position!
     let dup_fs = FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         settlement_id: bulk_page.settlements[0].settlement_id.clone(),
         pair_id: Some("arb5-b90ce9b4".into()),

@@ -140,6 +140,8 @@ fn mk_fill(
     backfill_ts: i64,
 ) -> FillRecord {
     FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue,
         fill_id: fill_id.into(),
         client_order_id: Some("cid-1".into()),

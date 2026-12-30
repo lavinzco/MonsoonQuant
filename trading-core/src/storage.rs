@@ -1,15 +1,25 @@
-//! Single-transaction atomic SQLite WAL persistence with fault injection support.
+//! Single-transaction atomic SQLite WAL persistence with account-scoped keys,
+//! strategy/run ownership metadata, versioned schema migrations, and fault injection support.
 //!
 //! All OMS, Ledger, Risk, and Watermark mutations commit atomically inside a single
 //! `BEGIN IMMEDIATE ... COMMIT` transaction to guarantee deterministic crash recovery.
 
-use crate::model::{CoreError, FillRecord, FundingSettlement, StrategyIntent, TrackedOrder, Venue};
+use crate::model::{
+    default_account_env, default_account_id, is_canonical_id, AccountKey, CoreError, FillRecord,
+    FundingSettlement, StrategyIntent, TrackedOrder, Venue, DEFAULT_ACCOUNT_ENV,
+    DEFAULT_ACCOUNT_ID,
+};
 use crate::oms::PairPosition;
+use crate::path_guard::{IsolatedSqliteSnapshot, OutputPathGuard};
 use rusqlite::{params, Connection, OptionalExtension};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// Current SQLite schema version (`PRAGMA user_version`).
+pub const CURRENT_SCHEMA_VERSION: i32 = 1;
 
 /// Programmable fault hook for testing DB commit failures and crash boundaries.
 #[derive(Debug, Default)]
@@ -51,13 +61,40 @@ impl StorageFaultHook {
     }
 }
 
-/// Persisted venue fill backfill watermark.
+/// Persisted account-scoped fill or funding backfill watermark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VenueWatermark {
+    #[serde(default = "default_account_env")]
+    pub environment: String,
     pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
     pub cursor: Option<String>,
     pub last_settle_ts_ms: i64,
     pub updated_ms: i64,
+}
+
+impl VenueWatermark {
+    pub fn for_account(
+        account: &AccountKey,
+        cursor: Option<String>,
+        last_settle_ts_ms: i64,
+        updated_ms: i64,
+    ) -> Self {
+        Self {
+            environment: account.environment.clone(),
+            venue: account.venue,
+            account_id: account.account_id.clone(),
+            cursor,
+            last_settle_ts_ms,
+            updated_ms,
+        }
+    }
+
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
 }
 
 /// Persisted in-progress funding backfill continuation state when pagination spans multiple
@@ -65,11 +102,22 @@ pub struct VenueWatermark {
 /// sweep completes (`has_more == false`) and advances `funding_watermarks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingScanProgress {
+    #[serde(default = "default_account_env")]
+    pub environment: String,
     pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
     pub resume_cursor: String,
     pub since_ms: i64,
     pub pending_max_settle_ts_ms: i64,
     pub updated_ms: i64,
+}
+
+impl FundingScanProgress {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
 }
 
 /// Persisted snapshot of per-pair unrealized PnL at the last tick where open pairs were valued.
@@ -136,15 +184,111 @@ pub struct PersistedStopLoss {
     /// Timestamp of the last unmatched snapshot delta per venue (bounded matching window).
     #[serde(default)]
     pub venue_recent_delta_ts_ms: [i64; 6],
+    /// Per-account baseline high-water equities for multi-account margin guard persistence.
+    #[serde(default)]
+    pub account_baseline_equities: Vec<(AccountKey, i128)>,
 }
 
-/// Persisted intent record.
+/// Persisted intent record stored atomically BEFORE order submission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedIntent {
     pub intent_id: String,
     pub pair_id: String,
+    #[serde(default)]
+    pub strategy_instance_id: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub leg_id: Option<String>,
+    #[serde(default = "default_account_env")]
+    pub environment: String,
+    #[serde(default)]
+    pub venue: Option<Venue>,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    #[serde(default)]
+    pub client_order_id: Option<String>,
     pub intent: StrategyIntent,
     pub created_ms: i64,
+}
+
+/// Recorded schema migration audit row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaMigrationRecord {
+    pub version: i32,
+    pub name: String,
+    pub applied_ms: i64,
+    pub details: String,
+}
+
+/// Recorded engine launch/run row separating `run_id` from stable `strategy_instance_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineRunRecord {
+    pub run_seq: i64,
+    pub run_id: String,
+    pub strategy_instance_id: String,
+    pub environment: String,
+    pub started_ms: i64,
+}
+
+/// Historical record whose account/strategy ownership could not be proven during migration.
+/// Original raw rows remain preserved verbatim in their source tables and in `raw_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnattributedRecord {
+    pub id: i64,
+    pub record_type: String,
+    pub environment: String,
+    pub venue: Venue,
+    pub account_id: String,
+    pub record_key: String,
+    pub reason: String,
+    pub raw_json: String,
+    pub status: String,
+    pub created_ms: i64,
+    pub resolved_ms: Option<i64>,
+    pub resolved_by: Option<String>,
+}
+
+/// Options controlling legacy SQLite migration behavior.
+#[derive(Debug, Clone)]
+pub struct MigrationOptions {
+    pub target_environment: String,
+    pub default_account_by_venue: FxHashMap<Venue, String>,
+    pub now_ms: i64,
+}
+
+impl Default for MigrationOptions {
+    fn default() -> Self {
+        Self {
+            target_environment: DEFAULT_ACCOUNT_ENV.to_string(),
+            default_account_by_venue: FxHashMap::default(),
+            now_ms: 0,
+        }
+    }
+}
+
+impl MigrationOptions {
+    fn account_id_for_venue(&self, venue: Venue) -> &str {
+        self.default_account_by_venue
+            .get(&venue)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_ACCOUNT_ID)
+    }
+}
+
+/// Summary report returned after migrating a legacy SQLite database copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationReport {
+    pub from_version: i32,
+    pub to_version: i32,
+    pub source_kind: String,
+    pub preserved_positions: usize,
+    pub preserved_orders: usize,
+    pub preserved_fills: usize,
+    pub preserved_funding_settlements: usize,
+    pub preserved_watermarks: usize,
+    pub unattributed_records_created: usize,
 }
 
 /// Atomic commit bundle executed inside a single SQLite IMMEDIATE transaction.
@@ -157,17 +301,17 @@ pub struct AtomicWriteBatch<'a> {
     pub upsert_locks: Vec<(&'a str, &'a str, i64)>,
     pub delete_locks: Vec<&'a str>,
     pub fills: Vec<&'a FillRecord>,
-    pub replace_raw: Vec<(Venue, &'a str)>,
-    /// Atomic exact-key deletion `(venue, client_order_id)` for replacing OMS execution fills
+    pub replace_raw: Vec<(AccountKey, &'a str)>,
+    /// Atomic exact-key deletion `(account_key, client_order_id)` for replacing OMS execution fills
     /// (`fill_source = 'oms_exec'`) with exact trade-reconciled fills. Never uses SQL `LIKE`!
-    pub replace_order_exec_fills: Vec<(Venue, &'a str)>,
+    pub replace_order_exec_fills: Vec<(AccountKey, &'a str)>,
     pub funding_settlements: Vec<&'a FundingSettlement>,
-    pub history_state: Option<(Venue, bool)>,
-    pub scan_step: Option<(Venue, Option<&'a str>)>,
+    pub history_state: Option<(AccountKey, bool)>,
+    pub scan_step: Option<(AccountKey, Option<&'a str>)>,
     pub watermark: Option<&'a VenueWatermark>,
     pub funding_watermark: Option<&'a VenueWatermark>,
-    /// `Some((venue, Some(&progress)))` upserts continuation cursor; `Some((venue, None))` clears it.
-    pub funding_scan_step: Option<(Venue, Option<&'a FundingScanProgress>)>,
+    /// `Some((account_key, Some(&progress)))` upserts continuation cursor; `Some((account_key, None))` clears it.
+    pub funding_scan_step: Option<(AccountKey, Option<&'a FundingScanProgress>)>,
     pub stop_loss: Option<&'a PersistedStopLoss>,
     pub risk_events: Vec<(&'a str, &'a str, i64)>,
 }
@@ -190,6 +334,878 @@ pub struct RecoveredStorageState {
 pub struct Storage {
     conn: Connection,
     fault_hook: Arc<StorageFaultHook>,
+}
+
+const V1_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_ms INTEGER NOT NULL,
+    details TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS engine_runs (
+    run_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL UNIQUE,
+    strategy_instance_id TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    started_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS unattributed_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_type TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_ms INTEGER NOT NULL,
+    resolved_ms INTEGER,
+    resolved_by TEXT,
+    UNIQUE(record_type, environment, venue, account_id, record_key)
+);
+
+CREATE TABLE IF NOT EXISTS incomplete_history (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    PRIMARY KEY (environment, venue, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS scan_progress (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    UNIQUE(environment, venue, account_id, token)
+);
+
+CREATE TABLE IF NOT EXISTS cursor_history (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    PRIMARY KEY (environment, venue, account_id, token)
+);
+
+CREATE TABLE IF NOT EXISTS positions (
+    pair_id TEXT PRIMARY KEY,
+    strategy_instance_id TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    long_leg_id TEXT NOT NULL DEFAULT '',
+    short_leg_id TEXT NOT NULL DEFAULT '',
+    long_environment TEXT NOT NULL DEFAULT 'default',
+    long_account_id TEXT NOT NULL DEFAULT 'default',
+    short_environment TEXT NOT NULL DEFAULT 'default',
+    short_account_id TEXT NOT NULL DEFAULT 'default',
+    json TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    client_order_id TEXT PRIMARY KEY,
+    environment TEXT NOT NULL DEFAULT 'default',
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT 'default',
+    exchange_order_id TEXT,
+    pair_id TEXT NOT NULL,
+    strategy_instance_id TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    leg_id TEXT NOT NULL DEFAULT '',
+    intent_id TEXT,
+    replaced_from_client_order_id TEXT,
+    is_active INTEGER NOT NULL,
+    json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orders_active ON orders(is_active);
+CREATE INDEX IF NOT EXISTS idx_orders_venue_oid ON orders(venue, exchange_order_id);
+CREATE INDEX IF NOT EXISTS idx_orders_account_oid ON orders(environment, venue, account_id, exchange_order_id);
+CREATE INDEX IF NOT EXISTS idx_orders_strategy_pair_leg ON orders(strategy_instance_id, pair_id, leg_id);
+
+CREATE TABLE IF NOT EXISTS intents (
+    intent_id TEXT PRIMARY KEY,
+    pair_id TEXT NOT NULL,
+    strategy_instance_id TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    leg_id TEXT,
+    environment TEXT NOT NULL DEFAULT 'default',
+    venue TEXT,
+    account_id TEXT NOT NULL DEFAULT 'default',
+    client_order_id TEXT,
+    json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_intents_pair_cid ON intents(pair_id, client_order_id);
+
+CREATE TABLE IF NOT EXISTS reconcile_locks (
+    lock_key TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fills (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    fill_id TEXT NOT NULL,
+    client_order_id TEXT,
+    exchange_order_id TEXT,
+    pair_id TEXT,
+    symbol TEXT NOT NULL,
+    fill_source TEXT NOT NULL DEFAULT 'raw',
+    json TEXT NOT NULL,
+    settle_ts_ms INTEGER NOT NULL,
+    backfill_ts_ms INTEGER NOT NULL,
+    PRIMARY KEY (environment, venue, account_id, fill_id)
+);
+CREATE INDEX IF NOT EXISTS idx_fills_account_cid_source ON fills(environment, venue, account_id, client_order_id, fill_source);
+
+CREATE TABLE IF NOT EXISTS funding_settlements (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    settlement_id TEXT NOT NULL,
+    json TEXT NOT NULL,
+    PRIMARY KEY (environment, venue, account_id, settlement_id)
+);
+
+CREATE TABLE IF NOT EXISTS watermarks (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    cursor TEXT,
+    last_settle_ts_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (environment, venue, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS funding_watermarks (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    cursor TEXT,
+    last_settle_ts_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (environment, venue, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS funding_scan_progress (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    resume_cursor TEXT NOT NULL,
+    since_ms INTEGER NOT NULL,
+    pending_max_settle_ts_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (environment, venue, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS stop_loss_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS risk_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quarantined_invalid_fills (
+    environment TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    fill_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    resolved INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (environment, venue, account_id, fill_id)
+);
+";
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, CoreError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        params![name],
+        |r| r.get::<_, bool>(0),
+    )
+    .map_err(|e| CoreError::Storage(format!("check table {name}: {e}")))
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, CoreError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| CoreError::Storage(format!("pragma table_info({table}): {e}")))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| CoreError::Storage(format!("read {table} cols: {e}")))?;
+    for c in cols {
+        if c.map_err(|e| CoreError::Storage(e.to_string()))? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_trading_core_v0_to_v1(
+    conn: &mut Connection,
+    opts: &MigrationOptions,
+) -> Result<MigrationReport, CoreError> {
+    let env = if opts.target_environment.trim().is_empty() {
+        DEFAULT_ACCOUNT_ENV
+    } else {
+        opts.target_environment.trim()
+    };
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| CoreError::Storage(format!("begin v0->v1 migration tx: {e}")))?;
+
+    // 1. Ensure metadata & pending-reconciliation tables exist.
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_ms INTEGER NOT NULL,
+            details TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS engine_runs (
+            run_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL UNIQUE,
+            strategy_instance_id TEXT NOT NULL,
+            environment TEXT NOT NULL,
+            started_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS unattributed_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            record_type TEXT NOT NULL,
+            environment TEXT NOT NULL,
+            venue TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            record_key TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            raw_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_ms INTEGER NOT NULL,
+            resolved_ms INTEGER,
+            resolved_by TEXT,
+            UNIQUE(record_type, environment, venue, account_id, record_key)
+        );
+        ",
+    )
+    .map_err(|e| CoreError::Storage(format!("v0->v1 create meta tables: {e}")))?;
+
+    let mut unattributed_count = 0usize;
+
+    // 2. Migrate positions table (add ownership/leg columns, preserve JSON, flag unprovable ownership).
+    let mut preserved_positions = 0usize;
+    if table_exists(&tx, "positions")? {
+        for (col, def) in [
+            ("strategy_instance_id", "TEXT NOT NULL DEFAULT ''"),
+            ("run_id", "TEXT NOT NULL DEFAULT ''"),
+            ("long_leg_id", "TEXT NOT NULL DEFAULT ''"),
+            ("short_leg_id", "TEXT NOT NULL DEFAULT ''"),
+            ("long_environment", "TEXT NOT NULL DEFAULT 'default'"),
+            ("long_account_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("short_environment", "TEXT NOT NULL DEFAULT 'default'"),
+            ("short_account_id", "TEXT NOT NULL DEFAULT 'default'"),
+        ] {
+            if !table_has_column(&tx, "positions", col)? {
+                tx.execute(&format!("ALTER TABLE positions ADD COLUMN {col} {def}"), [])
+                    .map_err(|e| {
+                        CoreError::Storage(format!("v0->v1 alter positions.{col}: {e}"))
+                    })?;
+            }
+        }
+        let rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT pair_id, json, updated_ms FROM positions")
+                .map_err(|e| CoreError::Storage(format!("v0->v1 read positions: {e}")))?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| CoreError::Storage(format!("v0->v1 map positions: {e}")))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| CoreError::Storage(format!("v0->v1 collect positions: {e}")))?;
+            out
+        };
+        for (pair_id, raw_json, updated_ms) in rows {
+            preserved_positions += 1;
+            let parsed: Option<PairPosition> = serde_json::from_str(&raw_json).ok();
+            let (long_v, short_v, has_proven_owner) = match parsed.as_ref() {
+                Some(p) => (
+                    p.long_venue,
+                    p.short_venue,
+                    !p.strategy_instance_id.trim().is_empty()
+                        && p.long_account.is_some()
+                        && p.short_account.is_some(),
+                ),
+                None => (Venue::Bulk, Venue::Bulk, false),
+            };
+            let long_acct = opts.account_id_for_venue(long_v);
+            let short_acct = opts.account_id_for_venue(short_v);
+            tx.execute(
+                "UPDATE positions SET long_environment = ?1, long_account_id = ?2, short_environment = ?3, short_account_id = ?4 WHERE pair_id = ?5",
+                params![env, long_acct, env, short_acct, pair_id],
+            )
+            .map_err(|e| CoreError::Storage(format!("v0->v1 update position: {e}")))?;
+            if !has_proven_owner {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO unattributed_records
+                         (record_type, environment, venue, account_id, record_key, reason, raw_json, status, created_ms)
+                         VALUES ('position', ?1, ?2, ?3, ?4, 'legacy_missing_strategy_and_account_ownership', ?5, 'pending', ?6)",
+                        params![
+                            env,
+                            long_v.as_str(),
+                            long_acct,
+                            pair_id,
+                            raw_json,
+                            opts.now_ms.max(updated_ms)
+                        ],
+                    )
+                    .map_err(|e| {
+                        CoreError::Storage(format!("v0->v1 insert unattributed position: {e}"))
+                    })?;
+                unattributed_count += inserted;
+            }
+        }
+    }
+
+    // 3. Migrate orders table.
+    let mut preserved_orders = 0usize;
+    let mut proven_order_cids: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    if table_exists(&tx, "orders")? {
+        for (col, def) in [
+            ("environment", "TEXT NOT NULL DEFAULT 'default'"),
+            ("account_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("strategy_instance_id", "TEXT NOT NULL DEFAULT ''"),
+            ("run_id", "TEXT NOT NULL DEFAULT ''"),
+            ("leg_id", "TEXT NOT NULL DEFAULT ''"),
+            ("intent_id", "TEXT"),
+            ("replaced_from_client_order_id", "TEXT"),
+        ] {
+            if !table_has_column(&tx, "orders", col)? {
+                tx.execute(&format!("ALTER TABLE orders ADD COLUMN {col} {def}"), [])
+                    .map_err(|e| CoreError::Storage(format!("v0->v1 alter orders.{col}: {e}")))?;
+            }
+        }
+        let rows: Vec<(String, String, String, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT client_order_id, venue, json, updated_ms FROM orders")
+                .map_err(|e| CoreError::Storage(format!("v0->v1 read orders: {e}")))?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| CoreError::Storage(format!("v0->v1 map orders: {e}")))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| CoreError::Storage(format!("v0->v1 collect orders: {e}")))?;
+            out
+        };
+        for (cid, venue_str, raw_json, updated_ms) in rows {
+            preserved_orders += 1;
+            let venue = Venue::from_str_opt(&venue_str).unwrap_or(Venue::Bulk);
+            let acct = opts.account_id_for_venue(venue);
+            let parsed: Option<TrackedOrder> = serde_json::from_str(&raw_json).ok();
+            let has_proven_owner = parsed.as_ref().is_some_and(|o| {
+                !o.strategy_instance_id.trim().is_empty()
+                    && !o.leg_id.trim().is_empty()
+                    && !o.account_id.trim().is_empty()
+                    && o.account_id != DEFAULT_ACCOUNT_ID
+            });
+            tx.execute(
+                "UPDATE orders SET environment = ?1, account_id = ?2 WHERE client_order_id = ?3",
+                params![env, acct, cid],
+            )
+            .map_err(|e| CoreError::Storage(format!("v0->v1 update order: {e}")))?;
+            if has_proven_owner {
+                proven_order_cids.insert(cid);
+            } else {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO unattributed_records
+                         (record_type, environment, venue, account_id, record_key, reason, raw_json, status, created_ms)
+                         VALUES ('order', ?1, ?2, ?3, ?4, 'legacy_missing_strategy_leg_account_ownership', ?5, 'pending', ?6)",
+                        params![
+                            env,
+                            venue.as_str(),
+                            acct,
+                            cid,
+                            raw_json,
+                            opts.now_ms.max(updated_ms)
+                        ],
+                    )
+                    .map_err(|e| {
+                        CoreError::Storage(format!("v0->v1 insert unattributed order: {e}"))
+                    })?;
+                unattributed_count += inserted;
+            }
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_orders_account_oid ON orders(environment, venue, account_id, exchange_order_id);
+             CREATE INDEX IF NOT EXISTS idx_orders_strategy_pair_leg ON orders(strategy_instance_id, pair_id, leg_id);",
+        )
+        .map_err(|e| CoreError::Storage(format!("v0->v1 create order indices: {e}")))?;
+    }
+
+    // 4. Migrate intents table.
+    if table_exists(&tx, "intents")? {
+        for (col, def) in [
+            ("strategy_instance_id", "TEXT NOT NULL DEFAULT ''"),
+            ("run_id", "TEXT NOT NULL DEFAULT ''"),
+            ("leg_id", "TEXT"),
+            ("environment", "TEXT NOT NULL DEFAULT 'default'"),
+            ("venue", "TEXT"),
+            ("account_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("client_order_id", "TEXT"),
+        ] {
+            if !table_has_column(&tx, "intents", col)? {
+                tx.execute(&format!("ALTER TABLE intents ADD COLUMN {col} {def}"), [])
+                    .map_err(|e| {
+                        CoreError::Storage(format!("v0->v1 alter intents.{col}: {e}"))
+                    })?;
+            }
+        }
+        tx.execute(
+            "UPDATE intents SET environment = ?1 WHERE environment = '' OR environment = 'default'",
+            params![env],
+        )
+        .map_err(|e| CoreError::Storage(format!("v0->v1 update intents env: {e}")))?;
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_intents_pair_cid ON intents(pair_id, client_order_id)",
+            [],
+        )
+        .map_err(|e| CoreError::Storage(format!("v0->v1 idx_intents_pair_cid: {e}")))?;
+    }
+
+    // 5. Rebuild fills table with PRIMARY KEY (environment, venue, account_id, fill_id).
+    let mut preserved_fills = 0usize;
+    if table_exists(&tx, "fills")? && !table_has_column(&tx, "fills", "account_id")? {
+        let has_fill_source = table_has_column(&tx, "fills", "fill_source")?;
+        let select_sql = if has_fill_source {
+            "SELECT venue, fill_id, client_order_id, exchange_order_id, pair_id, symbol, fill_source, json, settle_ts_ms, backfill_ts_ms FROM fills"
+        } else {
+            "SELECT venue, fill_id, client_order_id, exchange_order_id, pair_id, symbol, CASE WHEN substr(fill_id, 1, 5) = 'exec:' THEN 'oms_exec' ELSE 'raw' END, json, settle_ts_ms, backfill_ts_ms FROM fills"
+        };
+        #[allow(clippy::type_complexity)]
+        let old_fills: Vec<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+        )> = {
+            let mut stmt = tx
+                .prepare(select_sql)
+                .map_err(|e| CoreError::Storage(format!("v0->v1 read fills: {e}")))?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                })
+                .map_err(|e| CoreError::Storage(format!("v0->v1 map fills: {e}")))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| CoreError::Storage(format!("v0->v1 collect fills: {e}")))?;
+            out
+        };
+
+        tx.execute_batch(
+            "DROP TABLE fills;
+             CREATE TABLE fills (
+                environment TEXT NOT NULL,
+                venue TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                fill_id TEXT NOT NULL,
+                client_order_id TEXT,
+                exchange_order_id TEXT,
+                pair_id TEXT,
+                symbol TEXT NOT NULL,
+                fill_source TEXT NOT NULL DEFAULT 'raw',
+                json TEXT NOT NULL,
+                settle_ts_ms INTEGER NOT NULL,
+                backfill_ts_ms INTEGER NOT NULL,
+                PRIMARY KEY (environment, venue, account_id, fill_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_fills_account_cid_source ON fills(environment, venue, account_id, client_order_id, fill_source);",
+        )
+        .map_err(|e| CoreError::Storage(format!("v0->v1 rebuild fills: {e}")))?;
+
+        for (v_str, fid, cid, oid, pid, sym, fsrc, raw_json, settle_ts, backfill_ts) in old_fills {
+            preserved_fills += 1;
+            let venue = Venue::from_str_opt(&v_str).unwrap_or(Venue::Bulk);
+            let acct = opts.account_id_for_venue(venue);
+            let updated_json = match serde_json::from_str::<FillRecord>(&raw_json) {
+                Ok(mut f) => {
+                    f.environment = env.to_string();
+                    f.account_id = acct.to_string();
+                    serde_json::to_string(&f).unwrap_or_else(|_| raw_json.clone())
+                }
+                Err(_) => raw_json.clone(),
+            };
+            tx.execute(
+                "INSERT INTO fills (environment, venue, account_id, fill_id, client_order_id, exchange_order_id, pair_id, symbol, fill_source, json, settle_ts_ms, backfill_ts_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![env, v_str, acct, fid, cid, oid, pid, sym, fsrc, updated_json, settle_ts, backfill_ts],
+            )
+            .map_err(|e| CoreError::Storage(format!("v0->v1 insert migrated fill: {e}")))?;
+
+            let has_proven_owner = cid
+                .as_deref()
+                .is_some_and(|c| proven_order_cids.contains(c))
+                && pid.as_deref().is_some_and(|p| !p.trim().is_empty());
+            if !has_proven_owner {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO unattributed_records
+                         (record_type, environment, venue, account_id, record_key, reason, raw_json, status, created_ms)
+                         VALUES ('fill', ?1, ?2, ?3, ?4, 'legacy_unprovable_fill_ownership', ?5, 'pending', ?6)",
+                        params![
+                            env,
+                            v_str,
+                            acct,
+                            fid,
+                            raw_json,
+                            opts.now_ms.max(backfill_ts.max(settle_ts))
+                        ],
+                    )
+                    .map_err(|e| {
+                        CoreError::Storage(format!("v0->v1 insert unattributed fill: {e}"))
+                    })?;
+                unattributed_count += inserted;
+            }
+        }
+    }
+
+    // 6. Rebuild funding_settlements with PRIMARY KEY (environment, venue, account_id, settlement_id).
+    let mut preserved_funding = 0usize;
+    if table_exists(&tx, "funding_settlements")?
+        && !table_has_column(&tx, "funding_settlements", "account_id")?
+    {
+        let old_fs: Vec<(String, String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT venue, settlement_id, json FROM funding_settlements")
+                .map_err(|e| CoreError::Storage(format!("v0->v1 read funding_settlements: {e}")))?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| CoreError::Storage(format!("v0->v1 map funding_settlements: {e}")))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    CoreError::Storage(format!("v0->v1 collect funding_settlements: {e}"))
+                })?;
+            out
+        };
+        tx.execute_batch(
+            "DROP TABLE funding_settlements;
+             CREATE TABLE funding_settlements (
+                environment TEXT NOT NULL,
+                venue TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                settlement_id TEXT NOT NULL,
+                json TEXT NOT NULL,
+                PRIMARY KEY (environment, venue, account_id, settlement_id)
+             );",
+        )
+        .map_err(|e| CoreError::Storage(format!("v0->v1 rebuild funding_settlements: {e}")))?;
+
+        for (v_str, sid, raw_json) in old_fs {
+            preserved_funding += 1;
+            let venue = Venue::from_str_opt(&v_str).unwrap_or(Venue::Bulk);
+            let acct = opts.account_id_for_venue(venue);
+            let (updated_json, settle_ts) = match serde_json::from_str::<FundingSettlement>(&raw_json)
+            {
+                Ok(mut fs) => {
+                    fs.environment = env.to_string();
+                    fs.account_id = acct.to_string();
+                    let ts = fs.settle_ts_ms;
+                    (
+                        serde_json::to_string(&fs).unwrap_or_else(|_| raw_json.clone()),
+                        ts,
+                    )
+                }
+                Err(_) => (raw_json.clone(), 0),
+            };
+            tx.execute(
+                "INSERT INTO funding_settlements (environment, venue, account_id, settlement_id, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![env, v_str, acct, sid, updated_json],
+            )
+            .map_err(|e| CoreError::Storage(format!("v0->v1 insert migrated funding: {e}")))?;
+
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO unattributed_records
+                     (record_type, environment, venue, account_id, record_key, reason, raw_json, status, created_ms)
+                     VALUES ('funding_settlement', ?1, ?2, ?3, ?4, 'legacy_unprovable_funding_ownership', ?5, 'pending', ?6)",
+                    params![env, v_str, acct, sid, raw_json, opts.now_ms.max(settle_ts)],
+                )
+                .map_err(|e| {
+                    CoreError::Storage(format!("v0->v1 insert unattributed funding: {e}"))
+                })?;
+            unattributed_count += inserted;
+        }
+    }
+
+    // 7. Rebuild watermarks, funding_watermarks, funding_scan_progress, incomplete_history,
+    //    scan_progress, cursor_history, quarantined_invalid_fills with account scope.
+    let mut preserved_watermarks = 0usize;
+    for tbl in ["watermarks", "funding_watermarks"] {
+        if table_exists(&tx, tbl)? && !table_has_column(&tx, tbl, "account_id")? {
+            let old_wm: Vec<(String, Option<String>, i64, i64)> = {
+                let mut stmt = tx
+                    .prepare(&format!(
+                        "SELECT venue, cursor, last_settle_ts_ms, updated_ms FROM {tbl}"
+                    ))
+                    .map_err(|e| CoreError::Storage(format!("v0->v1 read {tbl}: {e}")))?;
+                let out = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map_err(|e| CoreError::Storage(format!("v0->v1 map {tbl}: {e}")))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| CoreError::Storage(format!("v0->v1 collect {tbl}: {e}")))?;
+                out
+            };
+            tx.execute_batch(&format!(
+                "DROP TABLE {tbl};
+                 CREATE TABLE {tbl} (
+                    environment TEXT NOT NULL,
+                    venue TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    cursor TEXT,
+                    last_settle_ts_ms INTEGER NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (environment, venue, account_id)
+                 );"
+            ))
+            .map_err(|e| CoreError::Storage(format!("v0->v1 rebuild {tbl}: {e}")))?;
+            for (v_str, cursor, last_ts, upd_ms) in old_wm {
+                preserved_watermarks += 1;
+                let venue = Venue::from_str_opt(&v_str).unwrap_or(Venue::Bulk);
+                let acct = opts.account_id_for_venue(venue);
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {tbl} (environment, venue, account_id, cursor, last_settle_ts_ms, updated_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                    ),
+                    params![env, v_str, acct, cursor, last_ts, upd_ms],
+                )
+                .map_err(|e| CoreError::Storage(format!("v0->v1 insert {tbl}: {e}")))?;
+            }
+        }
+    }
+
+    if table_exists(&tx, "funding_scan_progress")?
+        && !table_has_column(&tx, "funding_scan_progress", "account_id")?
+    {
+        let old_rows: Vec<(String, String, i64, i64, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT venue, resume_cursor, since_ms, pending_max_settle_ts_ms, updated_ms FROM funding_scan_progress")
+                .map_err(|e| CoreError::Storage(format!("v0->v1 read funding_scan_progress: {e}")))?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map_err(|e| CoreError::Storage(format!("v0->v1 map funding_scan_progress: {e}")))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| CoreError::Storage(format!("v0->v1 collect funding_scan_progress: {e}")))?;
+            out
+        };
+        tx.execute_batch(
+            "DROP TABLE funding_scan_progress;
+             CREATE TABLE funding_scan_progress (
+                environment TEXT NOT NULL,
+                venue TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                resume_cursor TEXT NOT NULL,
+                since_ms INTEGER NOT NULL,
+                pending_max_settle_ts_ms INTEGER NOT NULL,
+                updated_ms INTEGER NOT NULL,
+                PRIMARY KEY (environment, venue, account_id)
+             );",
+        )
+        .map_err(|e| CoreError::Storage(format!("v0->v1 rebuild funding_scan_progress: {e}")))?;
+        for (v_str, rc, since_ms, pmax, upd) in old_rows {
+            let venue = Venue::from_str_opt(&v_str).unwrap_or(Venue::Bulk);
+            let acct = opts.account_id_for_venue(venue);
+            tx.execute(
+                "INSERT INTO funding_scan_progress (environment, venue, account_id, resume_cursor, since_ms, pending_max_settle_ts_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![env, v_str, acct, rc, since_ms, pmax, upd],
+            )
+            .map_err(|e| CoreError::Storage(format!("v0->v1 insert funding_scan_progress: {e}")))?;
+        }
+    }
+
+    if table_exists(&tx, "incomplete_history")?
+        && !table_has_column(&tx, "incomplete_history", "account_id")?
+    {
+        let old_rows: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT venue FROM incomplete_history")
+                .map_err(|e| CoreError::Storage(format!("v0->v1 read incomplete_history: {e}")))?;
+            let out = stmt
+                .query_map([], |r| r.get(0))
+                .map_err(|e| CoreError::Storage(format!("v0->v1 map incomplete_history: {e}")))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| CoreError::Storage(format!("v0->v1 collect incomplete_history: {e}")))?;
+            out
+        };
+        tx.execute_batch(
+            "DROP TABLE incomplete_history;
+             CREATE TABLE incomplete_history (
+                environment TEXT NOT NULL,
+                venue TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                PRIMARY KEY (environment, venue, account_id)
+             );",
+        )
+        .map_err(|e| CoreError::Storage(format!("v0->v1 rebuild incomplete_history: {e}")))?;
+        for v_str in old_rows {
+            let venue = Venue::from_str_opt(&v_str).unwrap_or(Venue::Bulk);
+            let acct = opts.account_id_for_venue(venue);
+            tx.execute(
+                "INSERT OR IGNORE INTO incomplete_history (environment, venue, account_id) VALUES (?1, ?2, ?3)",
+                params![env, v_str, acct],
+            )
+            .map_err(|e| CoreError::Storage(format!("v0->v1 insert incomplete_history: {e}")))?;
+        }
+    }
+
+    for (tbl, uniq_sql) in [
+        (
+            "scan_progress",
+            "UNIQUE(environment, venue, account_id, token)",
+        ),
+        (
+            "cursor_history",
+            "PRIMARY KEY (environment, venue, account_id, token)",
+        ),
+    ] {
+        if table_exists(&tx, tbl)? && !table_has_column(&tx, tbl, "account_id")? {
+            let old_rows: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare(&format!("SELECT venue, token FROM {tbl}"))
+                    .map_err(|e| CoreError::Storage(format!("v0->v1 read {tbl}: {e}")))?;
+                let out = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| CoreError::Storage(format!("v0->v1 map {tbl}: {e}")))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| CoreError::Storage(format!("v0->v1 collect {tbl}: {e}")))?;
+                out
+            };
+            tx.execute_batch(&format!(
+                "DROP TABLE {tbl};
+                 CREATE TABLE {tbl} (
+                    environment TEXT NOT NULL,
+                    venue TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    token TEXT NOT NULL,
+                    {uniq_sql}
+                 );"
+            ))
+            .map_err(|e| CoreError::Storage(format!("v0->v1 rebuild {tbl}: {e}")))?;
+            for (v_str, token) in old_rows {
+                let venue = Venue::from_str_opt(&v_str).unwrap_or(Venue::Bulk);
+                let acct = opts.account_id_for_venue(venue);
+                tx.execute(
+                    &format!("INSERT OR IGNORE INTO {tbl} (environment, venue, account_id, token) VALUES (?1, ?2, ?3, ?4)"),
+                    params![env, v_str, acct, token],
+                )
+                .map_err(|e| CoreError::Storage(format!("v0->v1 insert {tbl}: {e}")))?;
+            }
+        }
+    }
+
+    if table_exists(&tx, "quarantined_invalid_fills")?
+        && !table_has_column(&tx, "quarantined_invalid_fills", "account_id")?
+    {
+        let old_rows: Vec<(String, String, String, i64, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT venue, fill_id, reason, created_ms, resolved FROM quarantined_invalid_fills")
+                .map_err(|e| CoreError::Storage(format!("v0->v1 read quarantined_invalid_fills: {e}")))?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map_err(|e| CoreError::Storage(format!("v0->v1 map quarantined_invalid_fills: {e}")))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| CoreError::Storage(format!("v0->v1 collect quarantined_invalid_fills: {e}")))?;
+            out
+        };
+        tx.execute_batch(
+            "DROP TABLE quarantined_invalid_fills;
+             CREATE TABLE quarantined_invalid_fills (
+                environment TEXT NOT NULL,
+                venue TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                fill_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_ms INTEGER NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (environment, venue, account_id, fill_id)
+             );",
+        )
+        .map_err(|e| CoreError::Storage(format!("v0->v1 rebuild quarantined_invalid_fills: {e}")))?;
+        for (v_str, fid, reason, created_ms, resolved) in old_rows {
+            let venue = Venue::from_str_opt(&v_str).unwrap_or(Venue::Bulk);
+            let acct = opts.account_id_for_venue(venue);
+            tx.execute(
+                "INSERT INTO quarantined_invalid_fills (environment, venue, account_id, fill_id, reason, created_ms, resolved)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![env, v_str, acct, fid, reason, created_ms, resolved],
+            )
+            .map_err(|e| CoreError::Storage(format!("v0->v1 insert quarantined_invalid_fills: {e}")))?;
+        }
+    }
+
+    // Ensure any missing v1 tables are created.
+    tx.execute_batch(V1_SCHEMA_SQL)
+        .map_err(|e| CoreError::Storage(format!("v0->v1 ensure v1 schema: {e}")))?;
+
+    let details = format!(
+        "migrated v0->v1 positions={preserved_positions} orders={preserved_orders} fills={preserved_fills} funding={preserved_funding} watermarks={preserved_watermarks} unattributed={unattributed_count}"
+    );
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            CURRENT_SCHEMA_VERSION,
+            "account_strategy_ownership_v1",
+            opts.now_ms,
+            details
+        ],
+    )
+    .map_err(|e| CoreError::Storage(format!("v0->v1 record schema_migration: {e}")))?;
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+        .map_err(|e| CoreError::Storage(format!("v0->v1 set user_version: {e}")))?;
+
+    tx.commit()
+        .map_err(|e| CoreError::Storage(format!("commit v0->v1 migration: {e}")))?;
+
+    Ok(MigrationReport {
+        from_version: 0,
+        to_version: CURRENT_SCHEMA_VERSION,
+        source_kind: "trading_core_v0".to_string(),
+        preserved_positions,
+        preserved_orders,
+        preserved_fills,
+        preserved_funding_settlements: preserved_funding,
+        preserved_watermarks,
+        unattributed_records_created: unattributed_count,
+    })
 }
 
 impl Storage {
@@ -218,149 +1234,408 @@ impl Storage {
         Self::init(conn, fault_hook)
     }
 
-    fn init(conn: Connection, fault_hook: Arc<StorageFaultHook>) -> Result<Self, CoreError> {
+    /// Verify and apply versioned migration strictly on a fresh copy of `source_db` without
+    /// modifying or creating WAL/SHM sidecars next to `source_db`.
+    pub fn migrate_sqlite_copy(
+        source_db: &Path,
+        target_copy_db: &Path,
+        opts: &MigrationOptions,
+    ) -> Result<MigrationReport, CoreError> {
+        let mut guard = OutputPathGuard::new();
+        guard.protect_readonly_sqlite(source_db)?;
+        guard.prepare_exclusive_sqlite_path(target_copy_db, "migrated_db_copy")?;
+        let snap = IsolatedSqliteSnapshot::from_readonly_source(source_db)?;
+        std::fs::copy(snap.path(), target_copy_db).map_err(|e| {
+            CoreError::Storage(format!(
+                "copy isolated snapshot to {}: {e}",
+                target_copy_db.display()
+            ))
+        })?;
+        let mut conn = Connection::open(target_copy_db)
+            .map_err(|e| CoreError::Storage(format!("open migrated copy: {e}")))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| CoreError::Storage(format!("configure migrated copy pragmas: {e}")))?;
+
+        let user_ver: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| CoreError::Storage(format!("read user_version: {e}")))?;
+        if user_ver > CURRENT_SCHEMA_VERSION {
+            return Err(CoreError::Storage(format!(
+                "unsupported future schema version {user_ver} > {CURRENT_SCHEMA_VERSION}"
+            )));
+        }
+        if user_ver == CURRENT_SCHEMA_VERSION {
+            let count = |tbl: &str| -> Result<usize, CoreError> {
+                if !table_exists(&conn, tbl)? {
+                    return Ok(0);
+                }
+                conn.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map(|n| n.max(0) as usize)
+                .map_err(|e| CoreError::Storage(format!("count {tbl}: {e}")))
+            };
+            return Ok(MigrationReport {
+                from_version: user_ver,
+                to_version: CURRENT_SCHEMA_VERSION,
+                source_kind: "trading_core_v1".to_string(),
+                preserved_positions: count("positions")?,
+                preserved_orders: count("orders")?,
+                preserved_fills: count("fills")?,
+                preserved_funding_settlements: count("funding_settlements")?,
+                preserved_watermarks: count("watermarks")? + count("funding_watermarks")?,
+                unattributed_records_created: 0,
+            });
+        }
+
+        if table_exists(&conn, "fills")? {
+            return migrate_trading_core_v0_to_v1(&mut conn, opts);
+        }
+
+        // Handle legacy `funding-arb-5ex` schema copies (preserve original legacy tables untouched,
+        // create v1 tables alongside them, and route every unprovable historical record into
+        // `unattributed_records` with exact raw JSON!).
+        let env = if opts.target_environment.trim().is_empty() {
+            DEFAULT_ACCOUNT_ENV
+        } else {
+            opts.target_environment.trim()
+        };
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| CoreError::Storage(format!("begin legacy arb5 migration: {e}")))?;
+        tx.execute_batch(V1_SCHEMA_SQL)
+            .map_err(|e| CoreError::Storage(format!("create v1 tables on legacy copy: {e}")))?;
+
+        let mut unattributed_count = 0usize;
+        let mut preserved_fills = 0usize;
+        let mut preserved_funding = 0usize;
+        let mut preserved_positions = 0usize;
+
+        // Import legacy `funding-arb-5ex` `fills` / `trade_fills` / `funding_events` / `positions` if present.
+        if table_exists(&tx, "funding_events")? {
+            let rows: Vec<(String, String, String, f64, i64)> = {
+                let mut stmt = tx
+                    .prepare("SELECT venue, settlement_id, symbol, amount_usd, settle_ts_ms FROM funding_events")
+                    .map_err(|e| CoreError::Storage(format!("read legacy funding_events: {e}")))?;
+                let out = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                    .map_err(|e| CoreError::Storage(format!("map legacy funding_events: {e}")))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| CoreError::Storage(format!("collect legacy funding_events: {e}")))?;
+                out
+            };
+            for (v_str, sid, sym, amt, ts) in rows {
+                let venue = Venue::from_str_opt(&v_str).unwrap_or(Venue::Bulk);
+                let acct = opts.account_id_for_venue(venue);
+                let raw_json = serde_json::json!({
+                    "legacy_table": "funding_events",
+                    "venue": v_str,
+                    "settlement_id": sid,
+                    "symbol": sym,
+                    "amount_usd": amt,
+                    "settle_ts_ms": ts
+                })
+                .to_string();
+                if let Some(amt_usd) = crate::fixed::Usd::from_f64_lossy(amt) {
+                    let fs = FundingSettlement {
+                        environment: env.to_string(),
+                        venue,
+                        account_id: acct.to_string(),
+                        settlement_id: sid.clone(),
+                        pair_id: None,
+                        symbol: sym,
+                        amount_usd: amt_usd,
+                        settle_ts_ms: ts,
+                    };
+                    let fs_json = serde_json::to_string(&fs)
+                        .map_err(|e| CoreError::Storage(format!("serialize legacy funding: {e}")))?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO funding_settlements (environment, venue, account_id, settlement_id, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![env, venue.as_str(), acct, sid, fs_json],
+                    )
+                    .map_err(|e| CoreError::Storage(format!("insert legacy funding: {e}")))?;
+                    preserved_funding += 1;
+                }
+                let ins = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO unattributed_records
+                         (record_type, environment, venue, account_id, record_key, reason, raw_json, status, created_ms)
+                         VALUES ('funding_settlement', ?1, ?2, ?3, ?4, 'legacy_arb5_unprovable_ownership', ?5, 'pending', ?6)",
+                        params![env, venue.as_str(), acct, sid, raw_json, opts.now_ms.max(ts)],
+                    )
+                    .map_err(|e| CoreError::Storage(format!("insert unattributed legacy funding: {e}")))?;
+                unattributed_count += ins;
+            }
+        }
+        if table_exists(&tx, "pair_positions")? {
+            let rows: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT pair_id, symbol FROM pair_positions")
+                    .map_err(|e| CoreError::Storage(format!("read legacy pair_positions: {e}")))?;
+                let out = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| CoreError::Storage(format!("map legacy pair_positions: {e}")))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| CoreError::Storage(format!("collect legacy pair_positions: {e}")))?;
+                out
+            };
+            for (pid, sym) in rows {
+                preserved_positions += 1;
+                let raw_json = serde_json::json!({
+                    "legacy_table": "pair_positions",
+                    "pair_id": pid,
+                    "symbol": sym
+                })
+                .to_string();
+                let ins = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO unattributed_records
+                         (record_type, environment, venue, account_id, record_key, reason, raw_json, status, created_ms)
+                         VALUES ('position', ?1, 'bulk', ?2, ?3, 'legacy_arb5_unprovable_ownership', ?4, 'pending', ?5)",
+                        params![env, DEFAULT_ACCOUNT_ID, pid, raw_json, opts.now_ms],
+                    )
+                    .map_err(|e| CoreError::Storage(format!("insert unattributed legacy position: {e}")))?;
+                unattributed_count += ins;
+            }
+        }
+        let _ = &mut preserved_fills;
+
+        let details = format!(
+            "migrated legacy_arb5->v1 positions={preserved_positions} fills={preserved_fills} funding={preserved_funding} unattributed={unattributed_count}"
+        );
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                CURRENT_SCHEMA_VERSION,
+                "account_strategy_ownership_v1_legacy_arb5",
+                opts.now_ms,
+                details
+            ],
+        )
+        .map_err(|e| CoreError::Storage(format!("record legacy arb5 migration: {e}")))?;
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .map_err(|e| CoreError::Storage(format!("set user_version on legacy copy: {e}")))?;
+        tx.commit()
+            .map_err(|e| CoreError::Storage(format!("commit legacy arb5 migration: {e}")))?;
+
+        Ok(MigrationReport {
+            from_version: 0,
+            to_version: CURRENT_SCHEMA_VERSION,
+            source_kind: "legacy_funding_arb_5ex".to_string(),
+            preserved_positions,
+            preserved_orders: 0,
+            preserved_fills,
+            preserved_funding_settlements: preserved_funding,
+            preserved_watermarks: 0,
+            unattributed_records_created: unattributed_count,
+        })
+    }
+
+    fn init(mut conn: Connection, fault_hook: Arc<StorageFaultHook>) -> Result<Self, CoreError> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
-
-            CREATE TABLE IF NOT EXISTS incomplete_history(venue TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS scan_progress (venue TEXT NOT NULL, token TEXT NOT NULL, UNIQUE(venue,token));
-            CREATE TABLE IF NOT EXISTS cursor_history (venue TEXT NOT NULL, token TEXT NOT NULL, PRIMARY KEY(venue,token));
-            CREATE TABLE IF NOT EXISTS positions (
-                pair_id TEXT PRIMARY KEY,
-                json TEXT NOT NULL,
-                updated_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS orders (
-                client_order_id TEXT PRIMARY KEY,
-                venue TEXT NOT NULL,
-                exchange_order_id TEXT,
-                pair_id TEXT NOT NULL,
-                is_active INTEGER NOT NULL,
-                json TEXT NOT NULL,
-                created_ms INTEGER NOT NULL,
-                updated_ms INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_orders_active ON orders(is_active);
-            CREATE INDEX IF NOT EXISTS idx_orders_venue_oid ON orders(venue, exchange_order_id);
-
-            CREATE TABLE IF NOT EXISTS intents (
-                intent_id TEXT PRIMARY KEY,
-                pair_id TEXT NOT NULL,
-                json TEXT NOT NULL,
-                created_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS reconcile_locks (
-                lock_key TEXT PRIMARY KEY,
-                reason TEXT NOT NULL,
-                created_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS fills (
-                venue TEXT NOT NULL,
-                fill_id TEXT NOT NULL,
-                client_order_id TEXT,
-                exchange_order_id TEXT,
-                pair_id TEXT,
-                symbol TEXT NOT NULL,
-                fill_source TEXT NOT NULL DEFAULT 'raw',
-                json TEXT NOT NULL,
-                settle_ts_ms INTEGER NOT NULL,
-                backfill_ts_ms INTEGER NOT NULL,
-                PRIMARY KEY (venue, fill_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS funding_settlements (
-                venue TEXT NOT NULL,
-                settlement_id TEXT NOT NULL,
-                json TEXT NOT NULL,
-                PRIMARY KEY (venue, settlement_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS watermarks (
-                venue TEXT PRIMARY KEY,
-                cursor TEXT,
-                last_settle_ts_ms INTEGER NOT NULL,
-                updated_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS funding_watermarks (
-                venue TEXT PRIMARY KEY,
-                cursor TEXT,
-                last_settle_ts_ms INTEGER NOT NULL,
-                updated_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS funding_scan_progress (
-                venue TEXT PRIMARY KEY,
-                resume_cursor TEXT NOT NULL,
-                since_ms INTEGER NOT NULL,
-                pending_max_settle_ts_ms INTEGER NOT NULL,
-                updated_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS stop_loss_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                json TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS risk_events (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_type TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                ts_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS quarantined_invalid_fills (
-                venue TEXT NOT NULL,
-                fill_id TEXT NOT NULL,
-                reason TEXT NOT NULL,
-                created_ms INTEGER NOT NULL,
-                resolved INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (venue, fill_id)
-            );
             ",
         )
-        .map_err(|e| CoreError::Storage(format!("init schema: {e}")))?;
+        .map_err(|e| CoreError::Storage(format!("init pragmas: {e}")))?;
 
-        // Idempotent migration for pre-existing DBs created before `fills.fill_source` existed.
-        let mut has_fill_source = false;
-        {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(fills)")
-                .map_err(|e| CoreError::Storage(format!("pragma table_info(fills): {e}")))?;
-            let cols = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| CoreError::Storage(format!("read fills cols: {e}")))?;
-            for c in cols {
-                if c.map_err(|e| CoreError::Storage(e.to_string()))? == "fill_source" {
-                    has_fill_source = true;
-                }
+        let user_ver: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| CoreError::Storage(format!("query user_version: {e}")))?;
+        if user_ver > CURRENT_SCHEMA_VERSION {
+            return Err(CoreError::Storage(format!(
+                "unsupported sqlite schema version {user_ver} > {CURRENT_SCHEMA_VERSION}"
+            )));
+        }
+
+        if user_ver == 0 && table_exists(&conn, "fills")? && !table_has_column(&conn, "fills", "account_id")? {
+            let _ = migrate_trading_core_v0_to_v1(&mut conn, &MigrationOptions::default())?;
+        } else {
+            conn.execute_batch(V1_SCHEMA_SQL)
+                .map_err(|e| CoreError::Storage(format!("init schema: {e}")))?;
+            if user_ver < CURRENT_SCHEMA_VERSION {
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, 0, 'fresh_init')",
+                    params![CURRENT_SCHEMA_VERSION, "account_strategy_ownership_v1"],
+                )
+                .map_err(|e| CoreError::Storage(format!("record fresh schema_migration: {e}")))?;
+                conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+                    .map_err(|e| CoreError::Storage(format!("set user_version: {e}")))?;
             }
         }
-        if !has_fill_source {
-            conn.execute_batch(
-                "ALTER TABLE fills ADD COLUMN fill_source TEXT NOT NULL DEFAULT 'raw';
-                 UPDATE fills SET fill_source = 'oms_exec' WHERE substr(fill_id, 1, 5) = 'exec:';",
-            )
-            .map_err(|e| CoreError::Storage(format!("migrate fills.fill_source: {e}")))?;
-        }
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_fills_venue_cid_source ON fills(venue, client_order_id, fill_source)",
-            [],
-        )
-        .map_err(|e| CoreError::Storage(format!("create idx_fills_venue_cid_source: {e}")))?;
 
         Ok(Self { conn, fault_hook })
     }
 
     pub fn fault_hook(&self) -> Arc<StorageFaultHook> {
         Arc::clone(&self.fault_hook)
+    }
+
+    pub fn schema_version(&self) -> Result<i32, CoreError> {
+        self.conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| CoreError::Storage(format!("query user_version: {e}")))
+    }
+
+    pub fn schema_migrations(&self) -> Result<Vec<SchemaMigrationRecord>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT version, name, applied_ms, details FROM schema_migrations ORDER BY version ASC")
+            .map_err(|e| CoreError::Storage(format!("prepare schema_migrations: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SchemaMigrationRecord {
+                    version: r.get(0)?,
+                    name: r.get(1)?,
+                    applied_ms: r.get(2)?,
+                    details: r.get(3)?,
+                })
+            })
+            .map_err(|e| CoreError::Storage(format!("query schema_migrations: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| CoreError::Storage(format!("row schema_migration: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    /// Register a new engine launch (`run_id`) separated from stable `strategy_instance_id`.
+    pub fn register_engine_run(
+        &mut self,
+        strategy_instance_id: &str,
+        environment: &str,
+        explicit_run_id: Option<&str>,
+        started_ms: i64,
+    ) -> Result<EngineRunRecord, CoreError> {
+        if !is_canonical_id(strategy_instance_id) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid strategy_instance_id: {strategy_instance_id:?}"
+            )));
+        }
+        if !is_canonical_id(environment) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid environment for engine run: {environment:?}"
+            )));
+        }
+        if self.fault_hook.should_fail_commit() {
+            return Err(CoreError::Storage("injected_db_write_failure".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| CoreError::Storage(format!("begin register_engine_run: {e}")))?;
+        let next_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM engine_runs",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(format!("next run_seq: {e}")))?;
+        let run_id = match explicit_run_id {
+            Some(rid) => {
+                if !is_canonical_id(rid) {
+                    return Err(CoreError::InvariantViolation(format!(
+                        "invalid explicit run_id: {rid:?}"
+                    )));
+                }
+                rid.to_string()
+            }
+            None => format!("run-{next_seq}-{started_ms}"),
+        };
+        tx.execute(
+            "INSERT INTO engine_runs (run_id, strategy_instance_id, environment, started_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, strategy_instance_id, environment, started_ms],
+        )
+        .map_err(|e| CoreError::Storage(format!("insert engine_run: {e}")))?;
+        let run_seq = tx.last_insert_rowid();
+        tx.commit()
+            .map_err(|e| CoreError::Storage(format!("commit register_engine_run: {e}")))?;
+        Ok(EngineRunRecord {
+            run_seq,
+            run_id,
+            strategy_instance_id: strategy_instance_id.to_string(),
+            environment: environment.to_string(),
+            started_ms,
+        })
+    }
+
+    pub fn engine_runs(&self) -> Result<Vec<EngineRunRecord>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT run_seq, run_id, strategy_instance_id, environment, started_ms FROM engine_runs ORDER BY run_seq ASC")
+            .map_err(|e| CoreError::Storage(format!("prepare engine_runs: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(EngineRunRecord {
+                    run_seq: r.get(0)?,
+                    run_id: r.get(1)?,
+                    strategy_instance_id: r.get(2)?,
+                    environment: r.get(3)?,
+                    started_ms: r.get(4)?,
+                })
+            })
+            .map_err(|e| CoreError::Storage(format!("query engine_runs: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| CoreError::Storage(format!("row engine_run: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    pub fn unattributed_records(&self) -> Result<Vec<UnattributedRecord>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, record_type, environment, venue, account_id, record_key, reason, raw_json, status, created_ms, resolved_ms, resolved_by
+                 FROM unattributed_records ORDER BY id ASC",
+            )
+            .map_err(|e| CoreError::Storage(format!("prepare unattributed_records: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let v_str: String = r.get(3)?;
+                Ok(UnattributedRecord {
+                    id: r.get(0)?,
+                    record_type: r.get(1)?,
+                    environment: r.get(2)?,
+                    venue: Venue::from_str_opt(&v_str).unwrap_or(Venue::Bulk),
+                    account_id: r.get(4)?,
+                    record_key: r.get(5)?,
+                    reason: r.get(6)?,
+                    raw_json: r.get(7)?,
+                    status: r.get(8)?,
+                    created_ms: r.get(9)?,
+                    resolved_ms: r.get(10)?,
+                    resolved_by: r.get(11)?,
+                })
+            })
+            .map_err(|e| CoreError::Storage(format!("query unattributed_records: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| CoreError::Storage(format!("row unattributed_record: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_unattributed_record(
+        &mut self,
+        id: i64,
+        resolved_by: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE unattributed_records SET status = 'resolved', resolved_ms = ?1, resolved_by = ?2 WHERE id = ?3 AND status = 'pending'",
+                params![now_ms, resolved_by, id],
+            )
+            .map_err(|e| CoreError::Storage(format!("resolve_unattributed_record: {e}")))?;
+        Ok(changed > 0)
     }
 
     /// Execute an entire `AtomicWriteBatch` inside a single SQLite `IMMEDIATE` transaction.
@@ -377,10 +1652,41 @@ impl Storage {
         for pos in &batch.positions {
             let json = serde_json::to_string(pos)
                 .map_err(|e| CoreError::Storage(format!("serialize position: {e}")))?;
+            let long_acct = pos
+                .long_account
+                .clone()
+                .unwrap_or_else(|| AccountKey::legacy_default(pos.long_venue));
+            let short_acct = pos
+                .short_account
+                .clone()
+                .unwrap_or_else(|| AccountKey::legacy_default(pos.short_venue));
             tx.execute(
-                "INSERT INTO positions (pair_id, json, updated_ms) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(pair_id) DO UPDATE SET json = excluded.json, updated_ms = excluded.updated_ms",
-                params![pos.pair_id, json, pos.updated_ms],
+                "INSERT INTO positions (pair_id, strategy_instance_id, run_id, long_leg_id, short_leg_id, long_environment, long_account_id, short_environment, short_account_id, json, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(pair_id) DO UPDATE SET
+                   strategy_instance_id = excluded.strategy_instance_id,
+                   run_id = excluded.run_id,
+                   long_leg_id = excluded.long_leg_id,
+                   short_leg_id = excluded.short_leg_id,
+                   long_environment = excluded.long_environment,
+                   long_account_id = excluded.long_account_id,
+                   short_environment = excluded.short_environment,
+                   short_account_id = excluded.short_account_id,
+                   json = excluded.json,
+                   updated_ms = excluded.updated_ms",
+                params![
+                    pos.pair_id,
+                    pos.strategy_instance_id,
+                    pos.run_id,
+                    pos.long_leg_id,
+                    pos.short_leg_id,
+                    long_acct.environment,
+                    long_acct.account_id,
+                    short_acct.environment,
+                    short_acct.account_id,
+                    json,
+                    pos.updated_ms
+                ],
             )
             .map_err(|e| CoreError::Storage(format!("upsert position: {e}")))?;
         }
@@ -388,24 +1694,39 @@ impl Storage {
         for original in &batch.orders {
             let mut ord = (*original).clone();
             ord.normalize_ids()?;
+            let acct = ord.account_key();
             let json = serde_json::to_string(&ord)
                 .map_err(|e| CoreError::Storage(format!("serialize order: {e}")))?;
             let active_flag: i32 = if ord.status.is_active() { 1 } else { 0 };
             tx.execute(
-                "INSERT INTO orders (client_order_id, venue, exchange_order_id, pair_id, is_active, json, created_ms, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO orders (client_order_id, environment, venue, account_id, exchange_order_id, pair_id, strategy_instance_id, run_id, leg_id, intent_id, replaced_from_client_order_id, is_active, json, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(client_order_id) DO UPDATE SET
+                   environment = excluded.environment,
                    venue = excluded.venue,
+                   account_id = excluded.account_id,
                    exchange_order_id = excluded.exchange_order_id,
                    pair_id = excluded.pair_id,
+                   strategy_instance_id = excluded.strategy_instance_id,
+                   run_id = excluded.run_id,
+                   leg_id = excluded.leg_id,
+                   intent_id = COALESCE(excluded.intent_id, orders.intent_id),
+                   replaced_from_client_order_id = COALESCE(excluded.replaced_from_client_order_id, orders.replaced_from_client_order_id),
                    is_active = excluded.is_active,
                    json = excluded.json,
                    updated_ms = excluded.updated_ms",
                 params![
                     ord.client_order_id,
+                    acct.environment,
                     ord.venue.as_str(),
+                    acct.account_id,
                     ord.exchange_order_id.as_deref(),
                     ord.pair_id,
+                    ord.strategy_instance_id,
+                    ord.run_id,
+                    ord.leg_id,
+                    ord.intent_id.as_deref(),
+                    ord.replaced_from_client_order_id.as_deref(),
                     active_flag,
                     json,
                     ord.created_ms,
@@ -418,10 +1739,43 @@ impl Storage {
         for pi in &batch.upsert_intents {
             let json = serde_json::to_string(pi)
                 .map_err(|e| CoreError::Storage(format!("serialize intent: {e}")))?;
+            let env = if pi.environment.trim().is_empty() {
+                DEFAULT_ACCOUNT_ENV
+            } else {
+                pi.environment.as_str()
+            };
+            let acct = if pi.account_id.trim().is_empty() {
+                DEFAULT_ACCOUNT_ID
+            } else {
+                pi.account_id.as_str()
+            };
             tx.execute(
-                "INSERT INTO intents (intent_id, pair_id, json, created_ms) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(intent_id) DO UPDATE SET pair_id = excluded.pair_id, json = excluded.json, created_ms = excluded.created_ms",
-                params![pi.intent_id, pi.pair_id, json, pi.created_ms],
+                "INSERT INTO intents (intent_id, pair_id, strategy_instance_id, run_id, leg_id, environment, venue, account_id, client_order_id, json, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(intent_id) DO UPDATE SET
+                   pair_id = excluded.pair_id,
+                   strategy_instance_id = excluded.strategy_instance_id,
+                   run_id = excluded.run_id,
+                   leg_id = excluded.leg_id,
+                   environment = excluded.environment,
+                   venue = excluded.venue,
+                   account_id = excluded.account_id,
+                   client_order_id = excluded.client_order_id,
+                   json = excluded.json,
+                   created_ms = excluded.created_ms",
+                params![
+                    pi.intent_id,
+                    pi.pair_id,
+                    pi.strategy_instance_id,
+                    pi.run_id,
+                    pi.leg_id.as_deref(),
+                    env,
+                    pi.venue.map(Venue::as_str),
+                    acct,
+                    pi.client_order_id.as_deref(),
+                    json,
+                    pi.created_ms
+                ],
             )
             .map_err(|e| CoreError::Storage(format!("upsert intent: {e}")))?;
         }
@@ -448,31 +1802,33 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("delete lock: {e}")))?;
         }
 
-        for (venue, id) in &batch.replace_raw {
+        for (acct, id) in &batch.replace_raw {
             tx.execute(
-                "DELETE FROM fills WHERE venue=? AND fill_id=?",
-                params![venue.as_str(), id],
+                "DELETE FROM fills WHERE environment = ?1 AND venue = ?2 AND account_id = ?3 AND fill_id = ?4",
+                params![acct.environment, acct.venue.as_str(), acct.account_id, id],
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
-        for (venue, cid) in &batch.replace_order_exec_fills {
+        for (acct, cid) in &batch.replace_order_exec_fills {
             tx.execute(
-                "DELETE FROM fills WHERE venue = ?1 AND client_order_id = ?2 AND fill_source = 'oms_exec'",
-                params![venue.as_str(), cid],
+                "DELETE FROM fills WHERE environment = ?1 AND venue = ?2 AND account_id = ?3 AND client_order_id = ?4 AND fill_source = 'oms_exec'",
+                params![acct.environment, acct.venue.as_str(), acct.account_id, cid],
             )
             .map_err(|e| CoreError::Storage(format!("delete replaced order exec fills: {e}")))?;
         }
         for original in &batch.fills {
             let mut fill = (*original).clone();
             fill.normalize_ids();
+            let acct = fill.account_key();
             if fill.client_order_id.is_none()
                 || fill.exchange_order_id.is_none()
                 || fill.pair_id.is_none()
             {
                 let prev_ids: Option<(Option<String>, Option<String>, Option<String>)> = tx
                     .query_row(
-                        "SELECT client_order_id, exchange_order_id, pair_id FROM fills WHERE venue = ?1 AND fill_id = ?2",
-                        params![fill.venue.as_str(), fill.fill_id],
+                        "SELECT client_order_id, exchange_order_id, pair_id FROM fills
+                         WHERE environment = ?1 AND venue = ?2 AND account_id = ?3 AND fill_id = ?4",
+                        params![acct.environment, acct.venue.as_str(), acct.account_id, fill.fill_id],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()
@@ -500,9 +1856,9 @@ impl Storage {
             let json = serde_json::to_string(&fill)
                 .map_err(|e| CoreError::Storage(format!("serialize fill: {e}")))?;
             tx.execute(
-                "INSERT INTO fills (venue, fill_id, client_order_id, exchange_order_id, pair_id, symbol, fill_source, json, settle_ts_ms, backfill_ts_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(venue, fill_id) DO UPDATE SET
+                "INSERT INTO fills (environment, venue, account_id, fill_id, client_order_id, exchange_order_id, pair_id, symbol, fill_source, json, settle_ts_ms, backfill_ts_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(environment, venue, account_id, fill_id) DO UPDATE SET
                    client_order_id = COALESCE(excluded.client_order_id, NULLIF(TRIM(fills.client_order_id), '')),
                    exchange_order_id = COALESCE(excluded.exchange_order_id, NULLIF(TRIM(fills.exchange_order_id), '')),
                    pair_id = COALESCE(excluded.pair_id, NULLIF(TRIM(fills.pair_id), '')),
@@ -510,7 +1866,9 @@ impl Storage {
                    json = excluded.json,
                    backfill_ts_ms = excluded.backfill_ts_ms",
                 params![
-                    fill.venue.as_str(),
+                    acct.environment,
+                    acct.venue.as_str(),
+                    acct.account_id,
                     fill.fill_id,
                     fill.client_order_id.as_deref(),
                     fill.exchange_order_id.as_deref(),
@@ -525,67 +1883,89 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("upsert fill: {e}")))?;
         }
 
-        for fs in &batch.funding_settlements {
-            let json = serde_json::to_string(fs)
+        for original_fs in &batch.funding_settlements {
+            let mut fs = (*original_fs).clone();
+            fs.normalize_ids();
+            let acct = fs.account_key();
+            let json = serde_json::to_string(&fs)
                 .map_err(|e| CoreError::Storage(format!("serialize funding: {e}")))?;
             tx.execute(
-                "INSERT OR IGNORE INTO funding_settlements (venue, settlement_id, json) VALUES (?1, ?2, ?3)",
-                params![fs.venue.as_str(), fs.settlement_id, json],
+                "INSERT OR IGNORE INTO funding_settlements (environment, venue, account_id, settlement_id, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![acct.environment, acct.venue.as_str(), acct.account_id, fs.settlement_id, json],
             )
             .map_err(|e| CoreError::Storage(format!("insert funding: {e}")))?;
         }
 
-        if let Some((v, unfinished)) = batch.history_state {
-            let sql = if unfinished {
-                "INSERT OR IGNORE INTO incomplete_history VALUES(?)"
-            } else {
-                "DELETE FROM incomplete_history WHERE venue=?"
-            };
-            tx.execute(sql, params![v.as_str()])
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-        }
-        if let Some((v, step)) = batch.scan_step {
-            if let Some(token) = step {
+        if let Some((ref acct, unfinished)) = batch.history_state {
+            if unfinished {
                 tx.execute(
-                    "INSERT OR IGNORE INTO scan_progress VALUES(?,?)",
-                    params![v.as_str(), token],
+                    "INSERT OR IGNORE INTO incomplete_history (environment, venue, account_id) VALUES (?1, ?2, ?3)",
+                    params![acct.environment, acct.venue.as_str(), acct.account_id],
                 )
             } else {
                 tx.execute(
-                    "DELETE FROM scan_progress WHERE venue=?",
-                    params![v.as_str()],
+                    "DELETE FROM incomplete_history WHERE environment = ?1 AND venue = ?2 AND account_id = ?3",
+                    params![acct.environment, acct.venue.as_str(), acct.account_id],
+                )
+            }
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+        if let Some((ref acct, step)) = batch.scan_step {
+            if let Some(token) = step {
+                tx.execute(
+                    "INSERT OR IGNORE INTO scan_progress (environment, venue, account_id, token) VALUES (?1, ?2, ?3, ?4)",
+                    params![acct.environment, acct.venue.as_str(), acct.account_id, token],
+                )
+            } else {
+                tx.execute(
+                    "DELETE FROM scan_progress WHERE environment = ?1 AND venue = ?2 AND account_id = ?3",
+                    params![acct.environment, acct.venue.as_str(), acct.account_id],
                 )
             }
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
         if let Some(wm) = batch.watermark {
+            let acct = wm.account_key();
             if let Some(token) = &wm.cursor {
                 tx.execute(
-                    "INSERT OR IGNORE INTO cursor_history VALUES(?,?)",
-                    params![wm.venue.as_str(), token],
+                    "INSERT OR IGNORE INTO cursor_history (environment, venue, account_id, token) VALUES (?1, ?2, ?3, ?4)",
+                    params![acct.environment, acct.venue.as_str(), acct.account_id, token],
                 )
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
             }
             tx.execute(
-                "INSERT INTO watermarks (venue, cursor, last_settle_ts_ms, updated_ms) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(venue) DO UPDATE SET
+                "INSERT INTO watermarks (environment, venue, account_id, cursor, last_settle_ts_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(environment, venue, account_id) DO UPDATE SET
                    cursor = excluded.cursor,
                    last_settle_ts_ms = excluded.last_settle_ts_ms,
                    updated_ms = excluded.updated_ms",
-                params![wm.venue.as_str(), wm.cursor.as_deref(), wm.last_settle_ts_ms, wm.updated_ms],
+                params![
+                    acct.environment,
+                    acct.venue.as_str(),
+                    acct.account_id,
+                    wm.cursor.as_deref(),
+                    wm.last_settle_ts_ms,
+                    wm.updated_ms
+                ],
             )
             .map_err(|e| CoreError::Storage(format!("upsert watermark: {e}")))?;
         }
 
         if let Some(fwm) = batch.funding_watermark {
+            let acct = fwm.account_key();
             tx.execute(
-                "INSERT INTO funding_watermarks (venue, cursor, last_settle_ts_ms, updated_ms) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(venue) DO UPDATE SET
+                "INSERT INTO funding_watermarks (environment, venue, account_id, cursor, last_settle_ts_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(environment, venue, account_id) DO UPDATE SET
                    cursor = excluded.cursor,
                    last_settle_ts_ms = excluded.last_settle_ts_ms,
                    updated_ms = excluded.updated_ms",
                 params![
-                    fwm.venue.as_str(),
+                    acct.environment,
+                    acct.venue.as_str(),
+                    acct.account_id,
                     fwm.cursor.as_deref(),
                     fwm.last_settle_ts_ms,
                     fwm.updated_ms
@@ -594,18 +1974,20 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("upsert funding_watermark: {e}")))?;
         }
 
-        if let Some((v, step)) = batch.funding_scan_step {
+        if let Some((ref acct, step)) = batch.funding_scan_step {
             if let Some(prog) = step {
                 tx.execute(
-                    "INSERT INTO funding_scan_progress (venue, resume_cursor, since_ms, pending_max_settle_ts_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(venue) DO UPDATE SET
+                    "INSERT INTO funding_scan_progress (environment, venue, account_id, resume_cursor, since_ms, pending_max_settle_ts_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(environment, venue, account_id) DO UPDATE SET
                        resume_cursor = excluded.resume_cursor,
                        since_ms = excluded.since_ms,
                        pending_max_settle_ts_ms = excluded.pending_max_settle_ts_ms,
                        updated_ms = excluded.updated_ms",
                     params![
-                        v.as_str(),
+                        acct.environment,
+                        acct.venue.as_str(),
+                        acct.account_id,
                         prog.resume_cursor,
                         prog.since_ms,
                         prog.pending_max_settle_ts_ms,
@@ -615,8 +1997,8 @@ impl Storage {
                 .map_err(|e| CoreError::Storage(format!("upsert funding_scan_progress: {e}")))?;
             } else {
                 tx.execute(
-                    "DELETE FROM funding_scan_progress WHERE venue = ?1",
-                    params![v.as_str()],
+                    "DELETE FROM funding_scan_progress WHERE environment = ?1 AND venue = ?2 AND account_id = ?3",
+                    params![acct.environment, acct.venue.as_str(), acct.account_id],
                 )
                 .map_err(|e| CoreError::Storage(format!("delete funding_scan_progress: {e}")))?;
             }
@@ -646,30 +2028,63 @@ impl Storage {
         Ok(())
     }
 
+    pub fn history_incomplete_for_account(&self, acct: &AccountKey) -> Result<bool, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM incomplete_history WHERE environment = ?1 AND venue = ?2 AND account_id = ?3)",
+                params![acct.environment, acct.venue.as_str(), acct.account_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
     pub fn history_incomplete(&self, v: Venue) -> Result<bool, CoreError> {
         self.conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM incomplete_history WHERE venue=?)",
+                "SELECT EXISTS(SELECT 1 FROM incomplete_history WHERE venue = ?1)",
                 params![v.as_str()],
                 |row| row.get(0),
             )
             .map_err(|e| CoreError::Storage(e.to_string()))
     }
-    pub fn scan_cursor(&self, v: Venue) -> Result<Option<String>, CoreError> {
-        self.conn.query_row("SELECT (SELECT token FROM scan_progress WHERE venue=? ORDER BY rowid DESC LIMIT 1)",params![v.as_str()],|row|row.get(0)).map_err(|e|CoreError::Storage(e.to_string()))
+
+    pub fn scan_cursor_for_account(&self, acct: &AccountKey) -> Result<Option<String>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT (SELECT token FROM scan_progress WHERE environment = ?1 AND venue = ?2 AND account_id = ?3 ORDER BY rowid DESC LIMIT 1)",
+                params![acct.environment, acct.venue.as_str(), acct.account_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))
     }
-    pub fn funding_scan_progress(
+
+    pub fn scan_cursor(&self, v: Venue) -> Result<Option<String>, CoreError> {
+        if let Some(tok) = self.scan_cursor_for_account(&AccountKey::legacy_default(v))? {
+            return Ok(Some(tok));
+        }
+        self.conn
+            .query_row(
+                "SELECT (SELECT token FROM scan_progress WHERE venue = ?1 ORDER BY rowid DESC LIMIT 1)",
+                params![v.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    pub fn funding_scan_progress_for_account(
         &self,
-        v: Venue,
+        acct: &AccountKey,
     ) -> Result<Option<FundingScanProgress>, CoreError> {
         self.conn
             .query_row(
                 "SELECT resume_cursor, since_ms, pending_max_settle_ts_ms, updated_ms
-                 FROM funding_scan_progress WHERE venue = ?1",
-                params![v.as_str()],
+                 FROM funding_scan_progress WHERE environment = ?1 AND venue = ?2 AND account_id = ?3",
+                params![acct.environment, acct.venue.as_str(), acct.account_id],
                 |row| {
                     Ok(FundingScanProgress {
-                        venue: v,
+                        environment: acct.environment.clone(),
+                        venue: acct.venue,
+                        account_id: acct.account_id.clone(),
                         resume_cursor: row.get(0)?,
                         since_ms: row.get(1)?,
                         pending_max_settle_ts_ms: row.get(2)?,
@@ -680,24 +2095,63 @@ impl Storage {
             .optional()
             .map_err(|e| CoreError::Storage(format!("query funding_scan_progress: {e}")))
     }
-    pub(crate) fn scanned(&self, v: Venue, t: &str) -> Result<bool, CoreError> {
+
+    pub fn funding_scan_progress(
+        &self,
+        v: Venue,
+    ) -> Result<Option<FundingScanProgress>, CoreError> {
+        if let Some(p) = self.funding_scan_progress_for_account(&AccountKey::legacy_default(v))? {
+            return Ok(Some(p));
+        }
         self.conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM scan_progress WHERE venue=? AND token=?)",
-                params![v.as_str(), t],
+                "SELECT environment, account_id, resume_cursor, since_ms, pending_max_settle_ts_ms, updated_ms
+                 FROM funding_scan_progress WHERE venue = ?1 ORDER BY updated_ms DESC LIMIT 1",
+                params![v.as_str()],
+                |row| {
+                    Ok(FundingScanProgress {
+                        environment: row.get(0)?,
+                        venue: v,
+                        account_id: row.get(1)?,
+                        resume_cursor: row.get(2)?,
+                        since_ms: row.get(3)?,
+                        pending_max_settle_ts_ms: row.get(4)?,
+                        updated_ms: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(format!("query funding_scan_progress: {e}")))
+    }
+
+    pub(crate) fn scanned_for_account(
+        &self,
+        acct: &AccountKey,
+        t: &str,
+    ) -> Result<bool, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM scan_progress WHERE environment = ?1 AND venue = ?2 AND account_id = ?3 AND token = ?4)",
+                params![acct.environment, acct.venue.as_str(), acct.account_id, t],
                 |row| row.get(0),
             )
             .map_err(|e| CoreError::Storage(e.to_string()))
     }
-    pub(crate) fn seen_cursor(&self, venue: Venue, token: &str) -> Result<bool, CoreError> {
+
+    pub(crate) fn seen_cursor_for_account(
+        &self,
+        acct: &AccountKey,
+        token: &str,
+    ) -> Result<bool, CoreError> {
         self.conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM cursor_history WHERE venue=? AND token=?)",
-                params![venue.as_str(), token],
+                "SELECT EXISTS(SELECT 1 FROM cursor_history WHERE environment = ?1 AND venue = ?2 AND account_id = ?3 AND token = ?4)",
+                params![acct.environment, acct.venue.as_str(), acct.account_id, token],
                 |r| r.get(0),
             )
             .map_err(|e| CoreError::Storage(e.to_string()))
     }
+
     pub fn load_all(&self) -> Result<RecoveredStorageState, CoreError> {
         let mut out = RecoveredStorageState::default();
 
@@ -769,15 +2223,26 @@ impl Storage {
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT json FROM fills ORDER BY settle_ts_ms ASC, fill_id ASC")
+                .prepare(
+                    "SELECT environment, account_id, json FROM fills
+                     ORDER BY environment ASC, venue ASC, account_id ASC, settle_ts_ms ASC, fill_id ASC",
+                )
                 .map_err(|e| CoreError::Storage(format!("prepare fills: {e}")))?;
             let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
                 .map_err(|e| CoreError::Storage(format!("query fills: {e}")))?;
             for r in rows {
-                let raw = r.map_err(|e| CoreError::Storage(format!("row fill: {e}")))?;
+                let (env, acct, raw) = r.map_err(|e| CoreError::Storage(format!("row fill: {e}")))?;
                 let mut fill: FillRecord = serde_json::from_str(&raw)
                     .map_err(|e| CoreError::Storage(format!("parse fill: {e}")))?;
+                fill.environment = env;
+                fill.account_id = acct;
                 fill.normalize_ids();
                 out.fills.push(fill);
             }
@@ -786,15 +2251,28 @@ impl Storage {
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT json FROM funding_settlements ORDER BY settlement_id ASC")
+                .prepare(
+                    "SELECT environment, account_id, json FROM funding_settlements
+                     ORDER BY environment ASC, venue ASC, account_id ASC, settlement_id ASC",
+                )
                 .map_err(|e| CoreError::Storage(format!("prepare funding: {e}")))?;
             let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
                 .map_err(|e| CoreError::Storage(format!("query funding: {e}")))?;
             for r in rows {
-                let raw = r.map_err(|e| CoreError::Storage(format!("row funding: {e}")))?;
-                let fs: FundingSettlement = serde_json::from_str(&raw)
+                let (env, acct, raw) =
+                    r.map_err(|e| CoreError::Storage(format!("row funding: {e}")))?;
+                let mut fs: FundingSettlement = serde_json::from_str(&raw)
                     .map_err(|e| CoreError::Storage(format!("parse funding: {e}")))?;
+                fs.environment = env;
+                fs.account_id = acct;
+                fs.normalize_ids();
                 out.funding_settlements.push(fs);
             }
         }
@@ -802,24 +2280,30 @@ impl Storage {
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT venue, cursor, last_settle_ts_ms, updated_ms FROM watermarks")
+                .prepare(
+                    "SELECT environment, venue, account_id, cursor, last_settle_ts_ms, updated_ms FROM watermarks",
+                )
                 .map_err(|e| CoreError::Storage(format!("prepare watermarks: {e}")))?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
                     ))
                 })
                 .map_err(|e| CoreError::Storage(format!("query watermarks: {e}")))?;
             for r in rows {
-                let (v_str, cursor, last_settle_ts_ms, updated_ms) =
+                let (environment, v_str, account_id, cursor, last_settle_ts_ms, updated_ms) =
                     r.map_err(|e| CoreError::Storage(format!("row watermark: {e}")))?;
                 if let Some(venue) = Venue::from_str_opt(&v_str) {
                     out.watermarks.push(VenueWatermark {
+                        environment,
                         venue,
+                        account_id,
                         cursor,
                         last_settle_ts_ms,
                         updated_ms,
@@ -831,24 +2315,30 @@ impl Storage {
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT venue, cursor, last_settle_ts_ms, updated_ms FROM funding_watermarks")
+                .prepare(
+                    "SELECT environment, venue, account_id, cursor, last_settle_ts_ms, updated_ms FROM funding_watermarks",
+                )
                 .map_err(|e| CoreError::Storage(format!("prepare funding_watermarks: {e}")))?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
                     ))
                 })
                 .map_err(|e| CoreError::Storage(format!("query funding_watermarks: {e}")))?;
             for r in rows {
-                let (v_str, cursor, last_settle_ts_ms, updated_ms) =
+                let (environment, v_str, account_id, cursor, last_settle_ts_ms, updated_ms) =
                     r.map_err(|e| CoreError::Storage(format!("row funding_watermark: {e}")))?;
                 if let Some(venue) = Venue::from_str_opt(&v_str) {
                     out.funding_watermarks.push(VenueWatermark {
+                        environment,
                         venue,
+                        account_id,
                         cursor,
                         last_settle_ts_ms,
                         updated_ms,
@@ -897,9 +2387,9 @@ impl Storage {
         Ok(out)
     }
 
-    pub fn upsert_quarantined_invalid_fill(
+    pub fn upsert_quarantined_invalid_fill_for_account(
         &mut self,
-        venue: Venue,
+        acct: &AccountKey,
         fill_id: &str,
         reason: &str,
         now_ms: i64,
@@ -915,17 +2405,32 @@ impl Storage {
         }
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO quarantined_invalid_fills (venue, fill_id, reason, created_ms, resolved)
-                 VALUES (?1, ?2, ?3, ?4, 0)",
-                params![venue.as_str(), fid, reason, now_ms],
+                "INSERT OR IGNORE INTO quarantined_invalid_fills (environment, venue, account_id, fill_id, reason, created_ms, resolved)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                params![acct.environment, acct.venue.as_str(), acct.account_id, fid, reason, now_ms],
             )
             .map_err(|e| CoreError::Storage(format!("upsert_quarantined_invalid_fill: {e}")))?;
         Ok(())
     }
 
-    pub fn is_quarantined_invalid_fill_resolved(
-        &self,
+    pub fn upsert_quarantined_invalid_fill(
+        &mut self,
         venue: Venue,
+        fill_id: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.upsert_quarantined_invalid_fill_for_account(
+            &AccountKey::legacy_default(venue),
+            fill_id,
+            reason,
+            now_ms,
+        )
+    }
+
+    pub fn is_quarantined_invalid_fill_resolved_for_account(
+        &self,
+        acct: &AccountKey,
         fill_id: &str,
     ) -> Result<bool, CoreError> {
         let fid = fill_id.trim();
@@ -935,8 +2440,9 @@ impl Storage {
         let resolved: Option<i64> = self
             .conn
             .query_row(
-                "SELECT resolved FROM quarantined_invalid_fills WHERE venue = ?1 AND fill_id = ?2",
-                params![venue.as_str(), fid],
+                "SELECT resolved FROM quarantined_invalid_fills
+                 WHERE environment = ?1 AND venue = ?2 AND account_id = ?3 AND fill_id = ?4",
+                params![acct.environment, acct.venue.as_str(), acct.account_id, fid],
                 |r| r.get(0),
             )
             .optional()
@@ -946,9 +2452,20 @@ impl Storage {
         Ok(resolved == Some(1))
     }
 
-    pub fn resolve_quarantined_invalid_fill(
-        &mut self,
+    pub fn is_quarantined_invalid_fill_resolved(
+        &self,
         venue: Venue,
+        fill_id: &str,
+    ) -> Result<bool, CoreError> {
+        self.is_quarantined_invalid_fill_resolved_for_account(
+            &AccountKey::legacy_default(venue),
+            fill_id,
+        )
+    }
+
+    pub fn resolve_quarantined_invalid_fill_for_account(
+        &mut self,
+        acct: &AccountKey,
         fill_id: &str,
         operator_reason: &str,
         now_ms: i64,
@@ -969,17 +2486,24 @@ impl Storage {
             .transaction()
             .map_err(|e| CoreError::Storage(format!("begin resolve_quarantined: {e}")))?;
         tx.execute(
-            "INSERT INTO quarantined_invalid_fills (venue, fill_id, reason, created_ms, resolved)
-             VALUES (?1, ?2, ?3, ?4, 1)
-             ON CONFLICT(venue, fill_id) DO UPDATE SET resolved = 1, reason = excluded.reason",
-            params![venue.as_str(), fid, operator_reason, now_ms],
+            "INSERT INTO quarantined_invalid_fills (environment, venue, account_id, fill_id, reason, created_ms, resolved)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
+             ON CONFLICT(environment, venue, account_id, fill_id) DO UPDATE SET resolved = 1, reason = excluded.reason",
+            params![
+                acct.environment,
+                acct.venue.as_str(),
+                acct.account_id,
+                fid,
+                operator_reason,
+                now_ms
+            ],
         )
         .map_err(|e| CoreError::Storage(format!("resolve_quarantined_invalid_fill: {e}")))?;
         tx.execute(
             "INSERT INTO risk_events (event_type, detail, ts_ms) VALUES (?1, ?2, ?3)",
             params![
                 "INVALID_FILL_QUARANTINE_RESOLVED",
-                format!("{venue}:{fid} {operator_reason}"),
+                format!("{acct}:{fid} {operator_reason}"),
                 now_ms
             ],
         )
@@ -987,6 +2511,21 @@ impl Storage {
         tx.commit()
             .map_err(|e| CoreError::Storage(format!("commit resolve_quarantined: {e}")))?;
         Ok(true)
+    }
+
+    pub fn resolve_quarantined_invalid_fill(
+        &mut self,
+        venue: Venue,
+        fill_id: &str,
+        operator_reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.resolve_quarantined_invalid_fill_for_account(
+            &AccountKey::legacy_default(venue),
+            fill_id,
+            operator_reason,
+            now_ms,
+        )
     }
 
     pub fn record_risk_event(

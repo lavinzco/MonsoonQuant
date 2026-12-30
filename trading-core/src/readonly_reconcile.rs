@@ -1404,7 +1404,9 @@ pub fn decode_bulk_fills_page(
             None => parse_fee_status(item, &["fee", "takerFee", "makerFee"])?,
         };
         fills.push(FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Bulk,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id,
             client_order_id: cid,
             exchange_order_id: oid,
@@ -1908,7 +1910,9 @@ pub fn decode_lighter_fills_page(
         )?;
         let fee_status = parse_fee_status(item, &["fee", "taker_fee", "maker_fee"])?;
         fills.push(FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Lighter,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id,
             client_order_id: cid,
             exchange_order_id: oid,
@@ -2281,7 +2285,9 @@ pub fn decode_entropy_fills_page(
         )?;
         let fee_status = parse_fee_status(item, &["fee", "builderFee"])?;
         fills.push(FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::EntropyHl,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id,
             client_order_id: cid,
             exchange_order_id: oid,
@@ -2670,7 +2676,9 @@ pub fn decode_ondo_fills_page(
         )?;
         let fee_status = parse_fee_status(item, &["fee", "totalFee"])?;
         fills.push(FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Ondo,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id,
             client_order_id: cid,
             exchange_order_id: oid,
@@ -4065,7 +4073,9 @@ pub fn decode_bulk_funding_page(
             .unwrap_or_else(|| raw_ts.to_string());
         let settlement_id = format!("account:bulk:{sym}:{key}");
         settlements.push(FundingSettlement {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Bulk,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             settlement_id,
             pair_id: None,
             symbol: sym,
@@ -4154,7 +4164,9 @@ pub fn decode_lighter_funding_page(
         )?;
         let settlement_id = format!("account:lighter:{market_id}:{fid}");
         settlements.push(FundingSettlement {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Lighter,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             settlement_id,
             pair_id: None,
             symbol: sym,
@@ -4230,7 +4242,9 @@ pub fn decode_entropy_funding_page(
             .unwrap_or_else(|| raw_ts.to_string());
         let settlement_id = format!("account:entropy_hl:{sym}:{key}");
         settlements.push(FundingSettlement {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::EntropyHl,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             settlement_id,
             pair_id: None,
             symbol: sym,

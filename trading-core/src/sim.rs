@@ -7,8 +7,9 @@
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
     AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, FeeStatus, FillPage, FillRecord,
-    GatewayError, OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderStatus, OrderType,
-    PlaceOrderReceipt, PlaceOrderRequest, Side, SnapshotOpenOrder, Venue, VenueGateway,
+    FundingSettlement, FundingSettlementPage, GatewayError, OrderQueryReceipt, OrderQueryRequest,
+    OrderReport, OrderStatus, OrderType, PlaceOrderReceipt, PlaceOrderRequest, Side,
+    SnapshotOpenOrder, Venue, VenueGateway, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
 };
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
@@ -169,6 +170,7 @@ struct SimState {
     oid_to_cid: FxHashMap<String, String>,
     positions: FxHashMap<String, SignedQty>,
     fills: Vec<FillRecord>,
+    funding_settlements: Vec<FundingSettlement>,
     equity_usd: Usd,
     available_margin_usd: Usd,
     placed_requests: Vec<PlaceOrderRequest>,
@@ -279,7 +281,12 @@ impl SimState {
             *pos = *pos + signed_delta;
 
             self.fills.push(FillRecord {
+                environment: DEFAULT_ACCOUNT_ENV.to_string(),
                 venue,
+                account_id: self
+                    .account_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string()),
                 fill_id,
                 client_order_id: Some(ord.client_order_id.clone()),
                 exchange_order_id: Some(ord.exchange_order_id.clone()),
@@ -321,6 +328,7 @@ impl SimExchange {
                 oid_to_cid: FxHashMap::default(),
                 positions: FxHashMap::default(),
                 fills: Vec::new(),
+                funding_settlements: Vec::new(),
                 equity_usd: Usd::from_dollars(10_000),
                 available_margin_usd: Usd::from_dollars(8_000),
                 placed_requests: Vec::new(),
@@ -344,6 +352,10 @@ impl SimExchange {
 
     pub fn set_account_id(&self, account_id: Option<impl Into<String>>) {
         self.inner.lock().unwrap().account_id = account_id.map(Into::into);
+    }
+
+    pub fn push_funding_settlement(&self, fs: FundingSettlement) {
+        self.inner.lock().unwrap().funding_settlements.push(fs);
     }
     pub fn set_auto_fill_maker(&self, auto: bool) {
         self.inner.lock().unwrap().auto_fill_maker = auto;
@@ -886,6 +898,42 @@ impl VenueGateway for SimExchange {
             fills,
             next_cursor,
             has_missing_fields: matches!(fault, Some(FillPageFault::MissingFields)),
+        })
+    }
+
+    fn fetch_funding_settlements_page(
+        &self,
+        since_ms: i64,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<FundingSettlementPage, GatewayError> {
+        let st = self.inner.lock().unwrap();
+        let filtered: Vec<FundingSettlement> = st
+            .funding_settlements
+            .iter()
+            .filter(|f| f.settle_ts_ms >= since_ms)
+            .cloned()
+            .collect();
+        let start: usize = cursor
+            .unwrap_or("0")
+            .parse()
+            .map_err(|_| GatewayError::Malformed("invalid funding cursor".into()))?;
+        let limit = limit.max(1);
+        let total = filtered.len();
+        if start > total {
+            return Err(GatewayError::Malformed("funding cursor beyond history".into()));
+        }
+        let end = start.saturating_add(limit).min(total);
+        let settlements = if start < total {
+            filtered[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(FundingSettlementPage {
+            has_more: end < total,
+            settlements,
+            next_cursor: Some(end.to_string()),
+            has_missing_fields: false,
         })
     }
 }

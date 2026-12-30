@@ -144,6 +144,8 @@ fn mk_fill(
     backfill_ts: i64,
 ) -> FillRecord {
     FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue,
         fill_id: fill_id.into(),
         client_order_id: Some("cid-1".into()),
@@ -174,6 +176,8 @@ fn fill() -> FillRecord {
 
 fn fs() -> FundingSettlement {
     FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         settlement_id: "X".into(),
         pair_id: Some("p".into()),
@@ -531,6 +535,8 @@ fn blank() {
     f.exchange_order_id = Some(" ".into());
     e.on_event(CoreEvent::TradeFill(f)).unwrap();
     e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         amount_usd: Usd::from_cents(-14997),
         ..fs()
     }))

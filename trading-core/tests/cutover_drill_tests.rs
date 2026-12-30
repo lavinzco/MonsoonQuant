@@ -101,12 +101,16 @@ fn seed_recovered_core_db(
     });
 
     let wm_bulk = VenueWatermark {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         cursor: Some("wm-b-1".into()),
         last_settle_ts_ms: ts_ms,
         updated_ms: ts_ms,
     };
     let wm_lighter = VenueWatermark {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Lighter,
         cursor: Some("wm-l-1".into()),
         last_settle_ts_ms: ts_ms,
@@ -366,6 +370,8 @@ fn cutover_drill_02_clean_handover_duplicate_idempotency_crash_recovery_and_reco
             seq: 10,
         }),
         CoreEvent::TradeFill(FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Bulk,
             fill_id: "handover-dup-fill-1".into(),
             client_order_id: Some("legacy-cid-9".into()),
@@ -380,6 +386,8 @@ fn cutover_drill_02_clean_handover_duplicate_idempotency_crash_recovery_and_reco
             backfill_ts_ms: T + 601,
         }),
         CoreEvent::FundingSettlement(FundingSettlement {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Lighter,
             settlement_id: "handover-dup-fs-1".into(),
             pair_id: None,

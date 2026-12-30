@@ -164,12 +164,16 @@ fn seed_paired_core_db(core_db: &Path, long_q: f64, short_q: f64, ts_ms: i64) {
     pair.state = PairState::PairedActive;
 
     let wm_b = VenueWatermark {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         cursor: Some("wmb".into()),
         last_settle_ts_ms: ts_ms,
         updated_ms: ts_ms,
     };
     let wm_l = VenueWatermark {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Lighter,
         cursor: Some("wml".into()),
         last_settle_ts_ms: ts_ms,

@@ -138,6 +138,8 @@ fn mk_fill(
     backfill_ts: i64,
 ) -> FillRecord {
     FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue,
         fill_id: fill_id.into(),
         client_order_id: Some("cid-1".into()),
@@ -234,7 +236,8 @@ fn isolation() {
     b.fills.push(&other);
     s.commit_batch(&b).unwrap();
     let mut b = AtomicWriteBatch::default();
-    b.replace_order_exec_fills.push((Venue::Bulk, "ab_1"));
+    b.replace_order_exec_fills
+        .push((trading_core::model::AccountKey::legacy_default(Venue::Bulk), "ab_1"));
     s.commit_batch(&b).unwrap();
     println!(
         "unrelated rows remaining {}",

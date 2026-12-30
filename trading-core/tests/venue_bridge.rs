@@ -182,6 +182,8 @@ fn replay(ambiguous: bool) {
     let (mut e, mut b) = setup(Default::default());
     let mut input = batch();
     let f = FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         settlement_id: "fund".into(),
         pair_id: None,
@@ -198,6 +200,8 @@ fn replay(ambiguous: bool) {
     let h = &mut input.accounts[0].pages;
     h[0].page.has_more = true;
     h[0].page.fills.push(FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         fill_id: "orphan".into(),
         client_order_id: None,

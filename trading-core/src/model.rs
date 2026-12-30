@@ -199,6 +199,274 @@ impl fmt::Display for Venue {
     }
 }
 
+/// Default account environment slug used when legacy callers omit an explicit environment.
+pub const DEFAULT_ACCOUNT_ENV: &str = "default";
+/// Default account identifier used when a single-account gateway omits `account_id`.
+pub const DEFAULT_ACCOUNT_ID: &str = "default";
+/// Canonical separator incorporating subaccount identity into `AccountKey::account_id`.
+pub const SUBACCOUNT_SEPARATOR: &str = "/sub:";
+
+#[inline]
+pub(crate) fn default_account_env() -> String {
+    DEFAULT_ACCOUNT_ENV.to_string()
+}
+
+#[inline]
+pub(crate) fn default_account_id() -> String {
+    DEFAULT_ACCOUNT_ID.to_string()
+}
+
+/// Canonical account identity `(environment, venue, account_id)`.
+///
+/// Subaccounts are canonically incorporated into `account_id` via [`AccountKey::with_subaccount`]
+/// (format: `<parent_account>/sub:<subaccount>`), guaranteeing distinct non-null SQLite primary
+/// keys and uniform scoping across gateway routing, risk limits, fill/funding deduplication, and
+/// backfill cursors.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AccountKey {
+    pub environment: String,
+    pub venue: Venue,
+    pub account_id: String,
+}
+
+impl AccountKey {
+    /// Construct a strictly validated `AccountKey`.
+    pub fn new(
+        environment: impl Into<String>,
+        venue: Venue,
+        account_id: impl Into<String>,
+    ) -> Result<Self, CoreError> {
+        let environment = environment.into();
+        let account_id = account_id.into();
+        if !is_canonical_id(&environment) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid AccountKey environment: {environment:?}"
+            )));
+        }
+        if !is_canonical_id(&account_id) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid AccountKey account_id: {account_id:?}"
+            )));
+        }
+        Ok(Self {
+            environment,
+            venue,
+            account_id,
+        })
+    }
+
+    /// Construct a strictly validated `AccountKey` incorporating a subaccount identifier.
+    pub fn with_subaccount(
+        environment: impl Into<String>,
+        venue: Venue,
+        parent_account_id: impl AsRef<str>,
+        subaccount_id: impl AsRef<str>,
+    ) -> Result<Self, CoreError> {
+        let parent = parent_account_id.as_ref();
+        let sub = subaccount_id.as_ref();
+        if !is_canonical_id(parent) || parent.contains(SUBACCOUNT_SEPARATOR) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid parent account_id: {parent:?}"
+            )));
+        }
+        if !is_canonical_id(sub) || sub.contains(SUBACCOUNT_SEPARATOR) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid subaccount_id: {sub:?}"
+            )));
+        }
+        let composite = format!("{parent}{SUBACCOUNT_SEPARATOR}{sub}");
+        Self::new(environment, venue, composite)
+    }
+
+    /// Legacy/default account key for single-account callers that do not specify an account.
+    #[inline]
+    pub fn legacy_default(venue: Venue) -> Self {
+        Self {
+            environment: DEFAULT_ACCOUNT_ENV.to_string(),
+            venue,
+            account_id: DEFAULT_ACCOUNT_ID.to_string(),
+        }
+    }
+
+    /// Normalize potentially blank `environment` / `account_id` strings into a canonical `AccountKey`.
+    #[inline]
+    pub fn normalized(environment: &str, venue: Venue, account_id: &str) -> Self {
+        let env = environment.trim();
+        let acct = account_id.trim();
+        Self {
+            environment: if env.is_empty() {
+                DEFAULT_ACCOUNT_ENV.to_string()
+            } else {
+                env.to_string()
+            },
+            venue,
+            account_id: if acct.is_empty() {
+                DEFAULT_ACCOUNT_ID.to_string()
+            } else {
+                acct.to_string()
+            },
+        }
+    }
+
+    #[inline]
+    pub fn parent_account_id(&self) -> &str {
+        self.account_id
+            .split_once(SUBACCOUNT_SEPARATOR)
+            .map(|(p, _)| p)
+            .unwrap_or(self.account_id.as_str())
+    }
+
+    #[inline]
+    pub fn subaccount_id(&self) -> Option<&str> {
+        self.account_id
+            .split_once(SUBACCOUNT_SEPARATOR)
+            .map(|(_, s)| s)
+    }
+
+    #[inline]
+    pub fn storage_scope(&self) -> String {
+        format!("{}:{}:{}", self.environment, self.venue, self.account_id)
+    }
+}
+
+impl fmt::Display for AccountKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.environment, self.venue, self.account_id)
+    }
+}
+
+/// Explicit per-leg execution account bindings under a `pair_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairLegBindings {
+    pub strategy_instance_id: String,
+    pub pair_id: String,
+    pub long_leg_id: String,
+    pub long_account: AccountKey,
+    pub short_leg_id: String,
+    pub short_account: AccountKey,
+}
+
+impl PairLegBindings {
+    pub fn validate(&self, long_venue: Venue, short_venue: Venue) -> Result<(), CoreError> {
+        if !is_canonical_id(&self.strategy_instance_id) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid strategy_instance_id: {:?}",
+                self.strategy_instance_id
+            )));
+        }
+        if !is_canonical_id(&self.pair_id) {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid pair_id: {:?}",
+                self.pair_id
+            )));
+        }
+        if !is_canonical_id(&self.long_leg_id) || !is_canonical_id(&self.short_leg_id) {
+            return Err(CoreError::InvariantViolation(
+                "long_leg_id and short_leg_id must be canonical IDs".into(),
+            ));
+        }
+        if self.long_leg_id == self.short_leg_id {
+            return Err(CoreError::InvariantViolation(format!(
+                "long_leg_id and short_leg_id must be distinct for pair {}",
+                self.pair_id
+            )));
+        }
+        if self.long_account.venue != long_venue {
+            return Err(CoreError::InvariantViolation(format!(
+                "long_account venue {} does not match pair long_venue {}",
+                self.long_account.venue, long_venue
+            )));
+        }
+        if self.short_account.venue != short_venue {
+            return Err(CoreError::InvariantViolation(format!(
+                "short_account venue {} does not match pair short_venue {}",
+                self.short_account.venue, short_venue
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Core-enforced authorization policy mapping `strategy_instance_id -> allowed AccountKeys`.
+///
+/// When `enforced == false` and no explicit rules exist (default for single-strategy legacy tests),
+/// registered default accounts remain usable; as soon as any authorization rule is configured or
+/// `strict()` is used, every strategy request MUST match an authorized `(strategy_instance_id, AccountKey)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAuthorizationPolicy {
+    pub enforced: bool,
+    pub grants: std::collections::BTreeMap<String, std::collections::BTreeSet<AccountKey>>,
+}
+
+impl AccountAuthorizationPolicy {
+    pub fn strict() -> Self {
+        Self {
+            enforced: true,
+            grants: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn authorize(&mut self, strategy_instance_id: impl Into<String>, account: AccountKey) {
+        self.enforced = true;
+        self.grants
+            .entry(strategy_instance_id.into())
+            .or_default()
+            .insert(account);
+    }
+
+    pub fn revoke(&mut self, strategy_instance_id: &str, account: &AccountKey) {
+        if let Some(set) = self.grants.get_mut(strategy_instance_id) {
+            set.remove(account);
+        }
+    }
+
+    pub fn is_authorized(&self, strategy_instance_id: &str, account: &AccountKey) -> bool {
+        if !self.enforced {
+            return true;
+        }
+        self.grants
+            .get(strategy_instance_id)
+            .is_some_and(|set| set.contains(account))
+    }
+
+    pub fn authorized_accounts_for_venue(
+        &self,
+        strategy_instance_id: &str,
+        venue: Venue,
+    ) -> Vec<AccountKey> {
+        self.grants
+            .get(strategy_instance_id)
+            .map(|set| set.iter().filter(|k| k.venue == venue).cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Strategy-emitted trading request carrying stable `strategy_instance_id` and optional
+/// per-leg/per-account bindings to be validated by core before persisting and executing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyRequest {
+    pub strategy_instance_id: String,
+    pub intent: StrategyIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_bindings: Option<PairLegBindings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_leg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_account: Option<AccountKey>,
+}
+
+impl StrategyRequest {
+    pub fn from_intent(strategy_instance_id: impl Into<String>, intent: StrategyIntent) -> Self {
+        Self {
+            strategy_instance_id: strategy_instance_id.into(),
+            intent,
+            leg_bindings: None,
+            target_leg_id: None,
+            target_account: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetCategory {
@@ -693,6 +961,27 @@ pub struct TrackedOrder {
     /// `None` if pre-submit or receiptless RPC failure; may start with `"cid:"` for receiptless venue tx.
     pub exchange_order_id: Option<String>,
     pub pair_id: String,
+    /// Stable strategy instance identifier owning this order (preserved across restarts & cancel-replace).
+    #[serde(default)]
+    pub strategy_instance_id: String,
+    /// Unique launch/run identifier of the engine boot that created this order.
+    #[serde(default)]
+    pub run_id: String,
+    /// Canonical leg identifier within `pair_id` (preserved across cancel-replace).
+    #[serde(default)]
+    pub leg_id: String,
+    /// Execution environment slug scoping this order's execution account.
+    #[serde(default = "default_account_env")]
+    pub environment: String,
+    /// Canonical account identifier (incorporating subaccount when present).
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    /// Persisted intent identifier created atomically before order submission.
+    #[serde(default)]
+    pub intent_id: Option<String>,
+    /// Original `client_order_id` if this order was created by cancel-and-replace.
+    #[serde(default)]
+    pub replaced_from_client_order_id: Option<String>,
     pub venue: Venue,
     pub symbol: String,
     pub side: Side,
@@ -786,6 +1075,13 @@ impl TrackedOrder {
             client_order_id,
             exchange_order_id: None,
             pair_id,
+            strategy_instance_id: String::new(),
+            run_id: String::new(),
+            leg_id: String::new(),
+            environment: DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: DEFAULT_ACCOUNT_ID.to_string(),
+            intent_id: None,
+            replaced_from_client_order_id: None,
             venue,
             symbol,
             side,
@@ -816,6 +1112,28 @@ impl TrackedOrder {
             created_ms: now_ms,
             updated_ms: now_ms,
         })
+    }
+
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
+
+    pub fn with_ownership(
+        mut self,
+        strategy_instance_id: impl Into<String>,
+        run_id: impl Into<String>,
+        leg_id: impl Into<String>,
+        account_key: &AccountKey,
+        intent_id: Option<String>,
+    ) -> Self {
+        self.strategy_instance_id = strategy_instance_id.into();
+        self.run_id = run_id.into();
+        self.leg_id = leg_id.into();
+        self.environment = account_key.environment.clone();
+        self.account_id = account_key.account_id.clone();
+        self.intent_id = intent_id;
+        self
     }
 
     #[inline]
@@ -1424,7 +1742,11 @@ pub struct FundingSnapshot {
 /// Individual trade fill record for Ledger deduplication & FIFO PnL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FillRecord {
+    #[serde(default = "default_account_env")]
+    pub environment: String,
     pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
     pub fill_id: String,
     pub client_order_id: Option<String>,
     pub exchange_order_id: Option<String>,
@@ -1446,7 +1768,25 @@ pub(crate) fn normalize_id(id: &mut Option<String>) {
     }
 }
 impl FillRecord {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
+
+    pub fn with_account(mut self, account: &AccountKey) -> Self {
+        self.environment = account.environment.clone();
+        self.venue = account.venue;
+        self.account_id = account.account_id.clone();
+        self
+    }
+
     pub(crate) fn normalize_ids(&mut self) {
+        if self.environment.trim().is_empty() {
+            self.environment = DEFAULT_ACCOUNT_ENV.to_string();
+        }
+        if self.account_id.trim().is_empty() {
+            self.account_id = DEFAULT_ACCOUNT_ID.to_string();
+        }
         normalize_id(&mut self.client_order_id);
         normalize_id(&mut self.exchange_order_id);
         normalize_id(&mut self.pair_id);
@@ -1457,7 +1797,15 @@ impl TrackedOrder {
         if self.client_order_id.trim().is_empty() {
             return Err(CoreError::InvariantViolation("blank order CID".into()));
         }
+        if self.environment.trim().is_empty() {
+            self.environment = DEFAULT_ACCOUNT_ENV.to_string();
+        }
+        if self.account_id.trim().is_empty() {
+            self.account_id = DEFAULT_ACCOUNT_ID.to_string();
+        }
         normalize_id(&mut self.exchange_order_id);
+        normalize_id(&mut self.intent_id);
+        normalize_id(&mut self.replaced_from_client_order_id);
         for f in self
             .trade_observations
             .iter_mut()
@@ -1566,12 +1914,40 @@ pub fn validate_snapshot_observation(
 /// Funding settlement event for exact deduplicated cashflow accounting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingSettlement {
+    #[serde(default = "default_account_env")]
+    pub environment: String,
     pub venue: Venue,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
     pub settlement_id: String,
     pub pair_id: Option<String>,
     pub symbol: String,
     pub amount_usd: Usd,
     pub settle_ts_ms: i64,
+}
+
+impl FundingSettlement {
+    #[inline]
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::normalized(&self.environment, self.venue, &self.account_id)
+    }
+
+    pub fn with_account(mut self, account: &AccountKey) -> Self {
+        self.environment = account.environment.clone();
+        self.venue = account.venue;
+        self.account_id = account.account_id.clone();
+        self
+    }
+
+    pub(crate) fn normalize_ids(&mut self) {
+        if self.environment.trim().is_empty() {
+            self.environment = DEFAULT_ACCOUNT_ENV.to_string();
+        }
+        if self.account_id.trim().is_empty() {
+            self.account_id = DEFAULT_ACCOUNT_ID.to_string();
+        }
+        normalize_id(&mut self.pair_id);
+    }
 }
 
 /// Unified event stream entering the single-writer core.
@@ -1616,6 +1992,47 @@ pub enum PairExecutionMode {
     DualTaker,
 }
 
+mod usd_tagged_serde {
+    use crate::fixed::Usd;
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(val: &Usd, serializer: S) -> Result<S::Ok, S::Error> {
+        let raw = val.raw();
+        if let Ok(v) = i64::try_from(raw) {
+            serializer.serialize_i64(v)
+        } else {
+            serializer.serialize_str(&raw.to_string())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Usd, D::Error> {
+        struct UsdVisitor;
+        impl<'de> Visitor<'de> for UsdVisitor {
+            type Value = Usd;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an integer or string representing fixed-point Usd raw value")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Usd, E> {
+                Ok(Usd::from_raw(v as i128))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Usd, E> {
+                Ok(Usd::from_raw(v as i128))
+            }
+            fn visit_i128<E: de::Error>(self, v: i128) -> Result<Usd, E> {
+                Ok(Usd::from_raw(v))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Usd, E> {
+                v.parse::<i128>()
+                    .map(Usd::from_raw)
+                    .map_err(|e| E::custom(format!("invalid Usd raw string '{v}': {e}")))
+            }
+        }
+        deserializer.deserialize_any(UsdVisitor)
+    }
+}
+
 /// Persistent strategy intents emitted by strategies and routed through Risk + OMS + EMS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1634,6 +2051,7 @@ pub enum StrategyIntent {
         qty: Qty,
         maker_limit_px: Price,
         taker_limit_px: Price,
+        #[serde(with = "usd_tagged_serde")]
         target_notional: Usd,
         entry_basis_bps: Bps,
         reason: String,
