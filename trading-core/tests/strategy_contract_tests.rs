@@ -19,13 +19,29 @@ use trading_core::strategies::{
 
 #[test]
 fn evidence_gate_blocks_unverified_strategies_at_engine_entry_and_rejects_self_attestation() {
-    // 1. Default FundingArbStrategy WITHOUT verified evidence bundle MUST be ObservationOnly
-    // and REJECTED from MainnetLive at TradingEngine::recover!
-    let arb_unverified = FundingArbStrategy::new(FundingArbConfig::default());
-    let arb_meta = arb_unverified.metadata();
+    // 1. FundingArbStrategy requires confirm_mainnet=true for MainnetLive (no evidence JSON required).
+    let arb = FundingArbStrategy::new(FundingArbConfig::default());
+    let arb_meta = arb.metadata();
     assert_eq!(arb_meta.evidence_status, EvidenceStatus::ObservationOnly);
-    assert!(check_production_graduation_gate(&arb_meta, true).is_err());
     assert!(check_production_graduation_gate(&arb_meta, false).is_ok());
+    assert!(check_production_graduation_gate(&arb_meta, true).is_ok());
+
+    let unconfirmed_cfg = EngineConfig {
+        execution_env: ExecutionEnvironment::MainnetLive {
+            confirm_mainnet: false,
+        },
+        ..Default::default()
+    };
+    assert!(
+        TradingEngine::recover(
+            unconfirmed_cfg,
+            Storage::open_in_memory().unwrap(),
+            Box::new(FundingArbStrategy::new(FundingArbConfig::default())),
+            1_700_000_000_000,
+        )
+        .is_err(),
+        "TradingEngine MUST refuse MainnetLive when confirm_mainnet=false!"
+    );
 
     let live_cfg = EngineConfig {
         execution_env: ExecutionEnvironment::MainnetLive {
@@ -40,11 +56,11 @@ fn evidence_gate_blocks_unverified_strategies_at_engine_entry_and_rejects_self_a
             Box::new(FundingArbStrategy::new(FundingArbConfig::default())),
             1_700_000_000_000,
         )
-        .is_err(),
-        "TradingEngine MUST refuse unverified FundingArbStrategy in MainnetLive!"
+        .is_ok(),
+        "TradingEngine allows FundingArbStrategy in MainnetLive when confirm_mainnet=true"
     );
 
-    // 2. ReferenceExample is blocked in MainnetLive even with confirm_mainnet=true!
+    // 2. ReferenceExample is STILL blocked in MainnetLive even with confirm_mainnet=true!
     let example =
         BasisReversionExampleStrategy::new(BasisExampleConfig::default(), Bps::from_int(10));
     let ex_meta = example.metadata();
@@ -54,7 +70,7 @@ fn evidence_gate_blocks_unverified_strategies_at_engine_entry_and_rejects_self_a
     assert!(check_production_graduation_gate(&ex_meta, true).is_err());
     assert!(
         TradingEngine::recover(
-            live_cfg.clone(),
+            live_cfg,
             Storage::open_in_memory().unwrap(),
             Box::new(example),
             1_700_000_000_000,
@@ -63,7 +79,7 @@ fn evidence_gate_blocks_unverified_strategies_at_engine_entry_and_rejects_self_a
         "TradingEngine MUST refuse ReferenceExample in MainnetLive!"
     );
 
-    // 3. Thresholds are necessary. The strategy cannot authenticate its own evidence.
+    // 3. VerifiedEvidenceBundle helper thresholds remain intact and confirm_mainnet=false is rejected.
     let bundle = VerifiedEvidenceBundle {
         live_trade_count: 85,
         net_markout_bps_x10: 14, // +1.4 bps
@@ -74,24 +90,11 @@ fn evidence_gate_blocks_unverified_strategies_at_engine_entry_and_rejects_self_a
     assert!(!bundle.meets_playbook_threshold(100));
     let arb_verified =
         FundingArbStrategy::with_verified_evidence(FundingArbConfig::default(), bundle);
-    assert_eq!(
-        arb_verified.metadata().evidence_status,
-        EvidenceStatus::ObservationOnly
-    );
-    // Missing dual-switch confirm_mainnet=false MUST STILL FAIL!
     assert!(check_execution_env_gate(
         &arb_verified.metadata(),
         ExecutionEnvironment::MainnetLive {
             confirm_mainnet: false
         }
-    )
-    .is_err());
-    // A self-reported summary cannot authorize trading.
-    assert!(TradingEngine::recover(
-        live_cfg,
-        Storage::open_in_memory().unwrap(),
-        Box::new(arb_verified),
-        1_700_000_000_000,
     )
     .is_err());
 }

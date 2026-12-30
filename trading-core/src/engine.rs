@@ -511,7 +511,7 @@ impl TradingEngine {
     /// Open or deterministically recover a `TradingEngine` from SQLite WAL storage.
     ///
     /// Enforces `check_execution_env_gate` immediately on startup (refuses `MainnetLive`
-    /// without `confirm_mainnet == true` AND verified `LiveValidated` strategy evidence!).
+    /// without `confirm_mainnet == true` or for `ReferenceExample` strategies).
     pub fn recover(
         cfg: EngineConfig,
         storage: Storage,
@@ -544,9 +544,8 @@ impl TradingEngine {
             .validate_for_venues(&configured_venues)?;
 
         let meta = strategy.metadata();
-        if let Err(reason) = check_execution_env_gate(&meta, cfg.execution_env) {
-            return Err(CoreError::InvariantViolation(reason));
-        }
+        check_execution_env_gate(&meta, cfg.execution_env)
+            .map_err(CoreError::InvariantViolation)?;
 
         let loaded = storage.load_all()?;
         let mut incomplete_history = [false; 6];
@@ -599,7 +598,8 @@ impl TradingEngine {
     }
 
     pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) -> Result<(), CoreError> {
-        if let Err(reason) = check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
+        if let Err(reason) =
+            check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
         {
             let _ = self.oms.storage_mut().record_risk_event(
                 "GATEWAY_REGISTRATION_REJECTED",
@@ -623,6 +623,90 @@ impl TradingEngine {
         let v = gw.venue();
         self.venue_reconciled[v.idx()] = false;
         self.ems.register_gateway(gw)
+    }
+
+    /// Explicitly register a live non-simulated gateway wrapped in `FencedGateway<G>`.
+    /// Enforces all 3 fail-closed safety gates:
+    /// 1. `ExecutionEnvironment::MainnetLive { confirm_mainnet: true }` (and non-example strategy)
+    /// 2. Dual-switch `MainnetWriteAuthorization::is_authorized()`
+    /// 3. Active `CutoverCoordinator` `WriterOwner::TradingCore` lease & canonical account identity.
+    pub fn register_live_fenced_gateway<G: VenueGateway + 'static>(
+        &mut self,
+        gw: Arc<crate::cutover::FencedGateway<G>>,
+        auth: &crate::venue_write::MainnetWriteAuthorization,
+    ) -> Result<(), CoreError> {
+        let v = gw.venue();
+        if !matches!(
+            self.execution_env,
+            ExecutionEnvironment::MainnetLive {
+                confirm_mainnet: true
+            }
+        ) {
+            let msg = format!(
+                "refusing live gateway registration for venue {v}: engine execution_env must be MainnetLive(confirm_mainnet=true), got {:?}",
+                self.execution_env
+            );
+            let _ = self.oms.storage_mut().record_risk_event(
+                "LIVE_GATEWAY_REGISTRATION_REJECTED",
+                &msg,
+                self.clock_ms,
+            );
+            return Err(CoreError::InvariantViolation(msg));
+        }
+        if !auth.is_authorized() {
+            let msg = format!(
+                "refusing live gateway registration for venue {v}: dual-switch MainnetWriteAuthorization not satisfied"
+            );
+            let _ = self.oms.storage_mut().record_risk_event(
+                "LIVE_GATEWAY_REGISTRATION_REJECTED",
+                &msg,
+                self.clock_ms,
+            );
+            return Err(CoreError::InvariantViolation(msg));
+        }
+        if let Err(reason) =
+            check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
+        {
+            let _ = self.oms.storage_mut().record_risk_event(
+                "LIVE_GATEWAY_REGISTRATION_REJECTED",
+                &format!("venue={v} env_gate_failed: {reason}"),
+                self.clock_ms,
+            );
+            return Err(CoreError::InvariantViolation(reason));
+        }
+        let acct = gw.account_id().unwrap_or_default();
+        let epoch = gw.claimed_epoch();
+        self.ems.register_live_fenced_gateway(gw, auth)?;
+        self.venue_reconciled[v.idx()] = false;
+        let _ = self.oms.storage_mut().record_risk_event(
+            "LIVE_GATEWAY_REGISTERED",
+            &format!("venue={v} account={acct} epoch={epoch}"),
+            self.clock_ms,
+        );
+        Ok(())
+    }
+
+    /// Register a strictly read-only real-protocol gateway (writes physically forbidden) for
+    /// Paper / Shadow live reconciliation without enabling order placement.
+    pub fn register_readonly_gateway(
+        &mut self,
+        gw: Arc<crate::readonly_reconcile::ReadOnlyVenueGateway>,
+    ) -> Result<(), CoreError> {
+        let v = gw.venue();
+        if self.execution_env.is_mainnet_live() {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing readonly gateway registration for venue {v} in MainnetLive mode; use register_live_fenced_gateway"
+            )));
+        }
+        let acct = gw.account_id().unwrap_or_default();
+        self.ems.register_readonly_gateway(gw)?;
+        self.venue_reconciled[v.idx()] = false;
+        let _ = self.oms.storage_mut().record_risk_event(
+            "READONLY_GATEWAY_REGISTERED",
+            &format!("venue={v} account={acct}"),
+            self.clock_ms,
+        );
+        Ok(())
     }
 
     #[inline]
@@ -1787,7 +1871,7 @@ impl TradingEngine {
                         )?;
                         continue;
                     };
-                    self.risk.update_venue_margin(venue, eq, free, now_ms);
+                    self.risk.update_venue_margin(venue, eq, free, snap.ts_ms);
                     self.ems.sync_risk(&self.risk);
                     let clean = self.oms.reconcile_venue_snapshot(&snap, now_ms)?;
                     self.venue_reconciled[venue.idx()] = clean;

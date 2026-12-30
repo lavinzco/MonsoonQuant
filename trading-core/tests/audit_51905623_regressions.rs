@@ -561,8 +561,8 @@ fn f09_l2_deleverage_triggers_pair_close_without_global_l3_halt() {
 // ============================================================================
 // Finding #10 (Medium): Missing or stale margin fails closed in engine & risk
 // ============================================================================
-struct MarginlessGateway(SimExchange);
-impl VenueGateway for MarginlessGateway {
+struct MarginSnapshotGateway(SimExchange, Option<i64>);
+impl VenueGateway for MarginSnapshotGateway {
     fn venue(&self) -> Venue {
         self.0.venue()
     }
@@ -589,12 +589,44 @@ impl VenueGateway for MarginlessGateway {
     }
     fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
         let mut s = self.0.query_account_snapshot()?;
-        s.equity_usd = None;
-        s.available_margin_usd = None;
+        if let Some(delay_ms) = self.1 {
+            s.ts_ms -= delay_ms;
+        } else {
+            s.equity_usd = None;
+            s.available_margin_usd = None;
+        }
         Ok(s)
     }
     fn fetch_fills_page(&self, cursor: Option<&str>, limit: usize) -> Result<FillPage, GatewayError> {
         self.0.fetch_fills_page(cursor, limit)
+    }
+}
+
+#[test]
+fn f10_margin_age_uses_snapshot_time_not_poll_time() {
+    for (delay_ms, may_open) in [(4_000, false), (500, true)] {
+        let mut cfg = EngineConfig::default();
+        cfg.risk.max_margin_age_ms = 1_000;
+        let mut e = TradingEngine::recover(
+            cfg,
+            Storage::open_in_memory().unwrap(),
+            Box::new(DemoOpen::default()),
+            T,
+        )
+        .unwrap();
+        let a = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO);
+        let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+        for v in [&a, &b] {
+            v.set_margin(Usd::from_dollars(10_000), Usd::from_dollars(8_000));
+            e.register_gateway(Arc::new(MarginSnapshotGateway(v.clone(), Some(delay_ms))))
+                .unwrap();
+        }
+        for k in 0..4 {
+            seed(&mut e, &a, &b, k);
+            e.on_tick(T + k * 1_000).unwrap();
+        }
+        let sent = !a.placed_requests().is_empty() || !b.placed_requests().is_empty();
+        assert_eq!(sent, may_open, "snapshot age {delay_ms} ms");
     }
 }
 
@@ -611,9 +643,9 @@ fn f10_missing_or_stale_margin_fails_closed() {
     let b = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
     a.set_margin(Usd::from_dollars(-50), Usd::ZERO);
     b.set_margin(Usd::from_dollars(-50), Usd::ZERO);
-    e.register_gateway(Arc::new(MarginlessGateway(a.clone())))
+    e.register_gateway(Arc::new(MarginSnapshotGateway(a.clone(), None)))
         .unwrap();
-    e.register_gateway(Arc::new(MarginlessGateway(b.clone())))
+    e.register_gateway(Arc::new(MarginSnapshotGateway(b.clone(), None)))
         .unwrap();
     for k in 0..4 {
         seed(&mut e, &a, &b, k);

@@ -32,8 +32,8 @@ use crate::protocol_adapters::{
     quantize_sig_figs_price, VenueBackoffTracker,
 };
 use crate::readonly_reconcile::{
-    check_ondo_envelope, classify_http_json, hex_encode_lower, hmac_sha256, is_canonical_id,
-    loopback_http_request, parse_signed_fixed_1e8, parse_unsigned_fixed_1e8, sha256,
+    check_ondo_envelope, classify_http_json, hex_encode_lower, hmac_sha256, http_request,
+    is_canonical_id, parse_signed_fixed_1e8, parse_unsigned_fixed_1e8, sha256,
     sign_lighter_readonly_token, sign_ondo_hmac, ReadOnlyVenueGateway,
 };
 use rustc_hash::FxHashMap;
@@ -84,17 +84,25 @@ impl WriteEndpointPolicy {
             .as_ref()
             .is_some_and(MainnetWriteAuthorization::is_authorized);
 
-        let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-            r
-        } else if trimmed.starts_with("https://") {
+        let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r)
+        } else if let Some(r) = trimmed.strip_prefix("https://") {
             if !mainnet_ok {
                 return Err(GatewayError::BusinessError(format!(
                     "WRITE_MAINNET_DUAL_SWITCH_REQUIRED: refusing non-loopback write url '{trimmed}'"
                 )));
             }
-            return Err(GatewayError::Transport(
-                "WRITE_MAINNET_TLS_UNWIRED: offline Rust loopback client does not open external TLS sockets".into(),
-            ));
+            #[cfg(not(feature = "live-gateway"))]
+            {
+                let _ = r;
+                return Err(GatewayError::Transport(
+                    "WRITE_MAINNET_TLS_UNWIRED: offline Rust loopback client does not open external TLS sockets".into(),
+                ));
+            }
+            #[cfg(feature = "live-gateway")]
+            {
+                (true, r)
+            }
         } else {
             return Err(GatewayError::Malformed(format!(
                 "unsupported write url scheme: '{trimmed}'"
@@ -105,13 +113,28 @@ impl WriteEndpointPolicy {
             Some((a, p)) => (a, format!("/{p}")),
             None => (rest, String::new()),
         };
-        let (host, port_str) = authority.rsplit_once(':').ok_or_else(|| {
-            GatewayError::Malformed(format!("missing explicit port in write url '{trimmed}'"))
-        })?;
-        let host_clean = host.trim_start_matches('[').trim_end_matches(']');
-        let port: u16 = port_str
-            .parse()
-            .map_err(|_| GatewayError::Malformed(format!("invalid port in write url '{trimmed}'")))?;
+        let (host_raw, port) = if let Some((h, port_str)) = authority.rsplit_once(':') {
+            let p: u16 = port_str.parse().map_err(|_| {
+                GatewayError::Malformed(format!("invalid port in write url '{trimmed}'"))
+            })?;
+            (h, p)
+        } else if use_tls {
+            (authority, 443u16)
+        } else {
+            return Err(GatewayError::Malformed(format!(
+                "missing explicit port in write url '{trimmed}'"
+            )));
+        };
+        let host_clean = host_raw.trim_start_matches('[').trim_end_matches(']');
+        if host_clean.is_empty()
+            || host_clean
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(GatewayError::Malformed(format!(
+                "invalid host in write url '{trimmed}'"
+            )));
+        }
 
         let is_loopback = host_clean.eq_ignore_ascii_case("localhost")
             || host_clean
@@ -123,11 +146,13 @@ impl WriteEndpointPolicy {
                     "WRITE_MAINNET_DUAL_SWITCH_REQUIRED: refusing non-loopback write host '{host_clean}'"
                 )));
             }
-            return Err(GatewayError::Transport(format!(
-                "WRITE_MAINNET_UNENCRYPTED_REFUSED: refusing plaintext http to remote host '{host_clean}'"
-            )));
+            if !use_tls {
+                return Err(GatewayError::Transport(format!(
+                    "WRITE_MAINNET_UNENCRYPTED_REFUSED: refusing plaintext http to remote host '{host_clean}'"
+                )));
+            }
         }
-        Ok((host_clean.to_string(), port, base_path, false))
+        Ok((host_clean.to_string(), port, base_path, use_tls))
     }
 }
 
@@ -245,6 +270,28 @@ pub struct BulkSignedEnvelope {
 pub trait BulkOrderSigner: Send + Sync {
     fn account_pubkey(&self) -> &str;
     fn sign_action(&self, action_bytes: &[u8], nonce_ns: u64) -> Result<BulkSignedEnvelope, GatewayError>;
+
+    /// Optional direct official `bulk-keychain` signed order wire payload for mainnet `POST /api/v1/order`.
+    fn sign_live_order_payload(
+        &self,
+        _raw_symbol: &str,
+        _side: Side,
+        _order_type: OrderType,
+        _price: Price,
+        _qty: Qty,
+        _reduce_only: bool,
+    ) -> Option<Result<Value, GatewayError>> {
+        None
+    }
+
+    /// Optional direct official `bulk-keychain` signed cancel wire payload for mainnet `POST /api/v1/order`.
+    fn sign_live_cancel_payload(
+        &self,
+        _raw_symbol: &str,
+        _exchange_order_id: Option<&str>,
+    ) -> Option<Result<Value, GatewayError>> {
+        None
+    }
 }
 
 /// Isolated offline deterministic HMAC signer for Bulk loopback mock contract verification.
@@ -479,6 +526,35 @@ pub trait EntropyEip712Signer: Send + Sync {
         nonce_ms: u64,
         is_mainnet: bool,
     ) -> Result<EntropyL1Signature, GatewayError>;
+
+    /// Optional typed Hyperliquid L1 order signing preserving exact msgpack field order
+    /// (`type` before `orders` before `grouping`) for mainnet `POST /exchange`.
+    #[allow(clippy::too_many_arguments)]
+    fn sign_live_order_payload(
+        &self,
+        _asset_id: u32,
+        _is_buy: bool,
+        _price_str: &str,
+        _size_str: &str,
+        _reduce_only: bool,
+        _tif: &str,
+        _nonce_ms: u64,
+        _is_mainnet: bool,
+    ) -> Option<Result<Value, GatewayError>> {
+        None
+    }
+
+    /// Optional typed Hyperliquid L1 cancel signing preserving exact msgpack field order
+    /// (`type` before `cancels`) for mainnet `POST /exchange`.
+    fn sign_live_cancel_payload(
+        &self,
+        _asset_id: u32,
+        _oid: u64,
+        _nonce_ms: u64,
+        _is_mainnet: bool,
+    ) -> Option<Result<Value, GatewayError>> {
+        None
+    }
 }
 
 /// Isolated offline deterministic L1 action signer for EntropyHl loopback mock contract verification.
@@ -842,43 +918,59 @@ impl RealProtocolWriteGateway {
         q_px: Price,
         q_qty: Qty,
     ) -> Result<PlaceOrderReceipt, GatewayError> {
-        let tif = match req.order_type {
-            OrderType::Alo => "ALO",
-            OrderType::Ioc => "IOC",
-            OrderType::Gtc => "GTC",
+        let (headers, body) = if let Some(signed_res) = signer.sign_live_order_payload(
+            &spec.raw_symbol,
+            req.side,
+            req.order_type,
+            q_px,
+            q_qty,
+            req.reduce_only,
+        ) {
+            let signed_val = signed_res?;
+            let body = serde_json::to_vec(&signed_val)
+                .map_err(|e| GatewayError::Malformed(format!("marshal bulk live order: {e}")))?;
+            (vec![("Content-Type".into(), "application/json".into())], body)
+        } else {
+            let tif = match req.order_type {
+                OrderType::Alo => "ALO",
+                OrderType::Ioc => "IOC",
+                OrderType::Gtc => "GTC",
+            };
+            let action = json!({
+                "type": "order",
+                "orders": [{
+                    "symbol": spec.raw_symbol,
+                    "isBuy": req.side == Side::Buy,
+                    "price": format_fixed_1e8(q_px.raw()),
+                    "size": format_fixed_1e8(q_qty.raw()),
+                    "tif": tif,
+                    "reduceOnly": req.reduce_only,
+                    "clientOrderId": req.client_order_id,
+                }]
+            });
+            let action_bytes = serde_json::to_vec(&action)
+                .map_err(|e| GatewayError::Malformed(format!("marshal bulk order action: {e}")))?;
+            let nonce_ns = (self.now_ms().max(1) as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add(self.nonce_seq.fetch_add(1, Ordering::SeqCst));
+            let signed = signer.sign_action(&action_bytes, nonce_ns)?;
+            let body = serde_json::to_vec(&json!({
+                "account": signed.account_pubkey,
+                "nonce": signed.nonce_ns,
+                "signature": signed.signature,
+                "action": action,
+            }))
+            .map_err(|e| GatewayError::Malformed(format!("marshal bulk signed body: {e}")))?;
+            let headers = vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-BULK-PUBKEY".into(), signed.account_pubkey),
+                ("X-BULK-NONCE".into(), signed.nonce_ns.to_string()),
+                ("X-BULK-SIGNATURE".into(), signed.signature),
+            ];
+            (headers, body)
         };
-        let action = json!({
-            "type": "order",
-            "orders": [{
-                "symbol": spec.raw_symbol,
-                "isBuy": req.side == Side::Buy,
-                "price": format_fixed_1e8(q_px.raw()),
-                "size": format_fixed_1e8(q_qty.raw()),
-                "tif": tif,
-                "reduceOnly": req.reduce_only,
-                "clientOrderId": req.client_order_id,
-            }]
-        });
-        let action_bytes = serde_json::to_vec(&action)
-            .map_err(|e| GatewayError::Malformed(format!("marshal bulk order action: {e}")))?;
-        let nonce_ns = (self.now_ms().max(1) as u64)
-            .saturating_mul(1_000_000)
-            .saturating_add(self.nonce_seq.fetch_add(1, Ordering::SeqCst));
-        let signed = signer.sign_action(&action_bytes, nonce_ns)?;
-        let body = serde_json::to_vec(&json!({
-            "account": signed.account_pubkey,
-            "nonce": signed.nonce_ns,
-            "signature": signed.signature,
-            "action": action,
-        }))
-        .map_err(|e| GatewayError::Malformed(format!("marshal bulk signed body: {e}")))?;
-        let headers = vec![
-            ("Content-Type".into(), "application/json".into()),
-            ("X-BULK-PUBKEY".into(), signed.account_pubkey),
-            ("X-BULK-NONCE".into(), signed.nonce_ns.to_string()),
-            ("X-BULK-SIGNATURE".into(), signed.signature),
-        ];
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.is_mainnet,
             &self.host,
             self.port,
             "POST",
@@ -897,37 +989,48 @@ impl RealProtocolWriteGateway {
         req: &CancelOrderRequest,
         spec: &VenueMarketSpec,
     ) -> Result<CancelOrderReceipt, GatewayError> {
-        let mut cancel_item = json!({
-            "symbol": spec.raw_symbol,
-            "clientOrderId": req.client_order_id,
-        });
-        if let Some(ref oid) = req.exchange_order_id {
-            cancel_item["orderId"] = Value::String(oid.clone());
-        }
-        let action = json!({
-            "type": "cancel",
-            "cancels": [cancel_item],
-        });
-        let action_bytes = serde_json::to_vec(&action)
-            .map_err(|e| GatewayError::Malformed(format!("marshal bulk cancel action: {e}")))?;
-        let nonce_ns = (self.now_ms().max(1) as u64)
-            .saturating_mul(1_000_000)
-            .saturating_add(self.nonce_seq.fetch_add(1, Ordering::SeqCst));
-        let signed = signer.sign_action(&action_bytes, nonce_ns)?;
-        let body = serde_json::to_vec(&json!({
-            "account": signed.account_pubkey,
-            "nonce": signed.nonce_ns,
-            "signature": signed.signature,
-            "action": action,
-        }))
-        .map_err(|e| GatewayError::Malformed(format!("marshal bulk cancel body: {e}")))?;
-        let headers = vec![
-            ("Content-Type".into(), "application/json".into()),
-            ("X-BULK-PUBKEY".into(), signed.account_pubkey),
-            ("X-BULK-NONCE".into(), signed.nonce_ns.to_string()),
-            ("X-BULK-SIGNATURE".into(), signed.signature),
-        ];
-        let resp = loopback_http_request(
+        let (headers, body) = if let Some(signed_res) =
+            signer.sign_live_cancel_payload(&spec.raw_symbol, req.exchange_order_id.as_deref())
+        {
+            let signed_val = signed_res?;
+            let body = serde_json::to_vec(&signed_val)
+                .map_err(|e| GatewayError::Malformed(format!("marshal bulk live cancel: {e}")))?;
+            (vec![("Content-Type".into(), "application/json".into())], body)
+        } else {
+            let mut cancel_item = json!({
+                "symbol": spec.raw_symbol,
+                "clientOrderId": req.client_order_id,
+            });
+            if let Some(ref oid) = req.exchange_order_id {
+                cancel_item["orderId"] = Value::String(oid.clone());
+            }
+            let action = json!({
+                "type": "cancel",
+                "cancels": [cancel_item],
+            });
+            let action_bytes = serde_json::to_vec(&action)
+                .map_err(|e| GatewayError::Malformed(format!("marshal bulk cancel action: {e}")))?;
+            let nonce_ns = (self.now_ms().max(1) as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add(self.nonce_seq.fetch_add(1, Ordering::SeqCst));
+            let signed = signer.sign_action(&action_bytes, nonce_ns)?;
+            let body = serde_json::to_vec(&json!({
+                "account": signed.account_pubkey,
+                "nonce": signed.nonce_ns,
+                "signature": signed.signature,
+                "action": action,
+            }))
+            .map_err(|e| GatewayError::Malformed(format!("marshal bulk cancel body: {e}")))?;
+            let headers = vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-BULK-PUBKEY".into(), signed.account_pubkey),
+                ("X-BULK-NONCE".into(), signed.nonce_ns.to_string()),
+                ("X-BULK-SIGNATURE".into(), signed.signature),
+            ];
+            (headers, body)
+        };
+        let resp = http_request(
+            self.is_mainnet,
             &self.host,
             self.port,
             "POST",
@@ -953,7 +1056,8 @@ impl RealProtocolWriteGateway {
             signer.account_index(),
             signer.api_key_index()
         );
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.is_mainnet,
             &self.host,
             self.port,
             "GET",
@@ -980,13 +1084,30 @@ impl RealProtocolWriteGateway {
     }
 
     fn lighter_send_tx(&self, tx_type: u8, tx_info_json: &str) -> Result<Value, GatewayError> {
-        let body = serde_json::to_vec(&json!({
-            "tx_type": tx_type,
-            "tx_info": tx_info_json,
-        }))
-        .map_err(|e| GatewayError::Malformed(format!("marshal lighter sendTx: {e}")))?;
-        let headers = vec![("Content-Type".into(), "application/json".into())];
-        let resp = match loopback_http_request(
+        let (headers, body) = if self.is_mainnet {
+            // Mainnet Lighter `/api/v1/sendTx` expects `application/x-www-form-urlencoded` form fields.
+            let encoded = format!(
+                "tx_type={}&tx_info={}",
+                tx_type,
+                percent_encode_form(tx_info_json)
+            );
+            (
+                vec![(
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                )],
+                encoded.into_bytes(),
+            )
+        } else {
+            let body = serde_json::to_vec(&json!({
+                "tx_type": tx_type,
+                "tx_info": tx_info_json,
+            }))
+            .map_err(|e| GatewayError::Malformed(format!("marshal lighter sendTx: {e}")))?;
+            (vec![("Content-Type".into(), "application/json".into())], body)
+        };
+        let resp = match http_request(
+            self.is_mainnet,
             &self.host,
             self.port,
             "POST",
@@ -1163,35 +1284,51 @@ impl RealProtocolWriteGateway {
             OrderType::Ioc => "Ioc",
             OrderType::Gtc => "Gtc",
         };
-        let mut action = json!({
-            "type": "order",
-            "orders": [{
-                "a": asset_id,
-                "b": req.side == Side::Buy,
-                "p": format_fixed_1e8(q_px.raw()),
-                "s": format_fixed_1e8(q_qty.raw()),
-                "r": req.reduce_only,
-                "t": { "limit": { "tif": tif } },
-                "c": req.client_order_id,
-            }],
-            "grouping": "na",
-        });
-        if let Some(dex) = hip3_dex {
-            action["dex"] = Value::String(dex.to_string());
-        }
         let nonce_ms = (self.now_ms().max(1) as u64)
             .saturating_add(self.nonce_seq.fetch_add(1, Ordering::SeqCst));
-        let sig = signer.sign_l1_action(&action, nonce_ms, self.is_mainnet)?;
-        let payload = json!({
-            "action": action,
-            "nonce": nonce_ms,
-            "signature": { "r": sig.r, "s": sig.s, "v": sig.v },
-            "vaultAddress": signer.vault_address(),
-        });
+        let price_str = format_fixed_1e8(q_px.raw());
+        let size_str = format_fixed_1e8(q_qty.raw());
+        let payload = if let Some(live_res) = signer.sign_live_order_payload(
+            asset_id,
+            req.side == Side::Buy,
+            &price_str,
+            &size_str,
+            req.reduce_only,
+            tif,
+            nonce_ms,
+            self.is_mainnet,
+        ) {
+            live_res?
+        } else {
+            let mut action = json!({
+                "type": "order",
+                "orders": [{
+                    "a": asset_id,
+                    "b": req.side == Side::Buy,
+                    "p": price_str,
+                    "s": size_str,
+                    "r": req.reduce_only,
+                    "t": { "limit": { "tif": tif } },
+                    "c": req.client_order_id,
+                }],
+                "grouping": "na",
+            });
+            if let Some(dex) = hip3_dex {
+                action["dex"] = Value::String(dex.to_string());
+            }
+            let sig = signer.sign_l1_action(&action, nonce_ms, self.is_mainnet)?;
+            json!({
+                "action": action,
+                "nonce": nonce_ms,
+                "signature": { "r": sig.r, "s": sig.s, "v": sig.v },
+                "vaultAddress": signer.vault_address(),
+            })
+        };
         let body = serde_json::to_vec(&payload)
             .map_err(|e| GatewayError::Malformed(format!("marshal entropy order: {e}")))?;
         let headers = vec![("Content-Type".into(), "application/json".into())];
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.is_mainnet,
             &self.host,
             self.port,
             "POST",
@@ -1214,35 +1351,54 @@ impl RealProtocolWriteGateway {
         let asset_id: u32 = spec.market_id.parse().map_err(|_| {
             GatewayError::BusinessError(format!("invalid EntropyHl numeric asset_id '{}'", spec.market_id))
         })?;
-        let mut action = if let Some(oid_u64) =
-            req.exchange_order_id.as_deref().and_then(|s| s.parse::<u64>().ok())
-        {
-            json!({
-                "type": "cancel",
-                "cancels": [{ "a": asset_id, "o": oid_u64 }],
-            })
-        } else {
-            json!({
-                "type": "cancelByCloid",
-                "cancels": [{ "asset": asset_id, "cloid": req.client_order_id }],
-            })
-        };
-        if let Some(dex) = hip3_dex {
-            action["dex"] = Value::String(dex.to_string());
-        }
         let nonce_ms = (self.now_ms().max(1) as u64)
             .saturating_add(self.nonce_seq.fetch_add(1, Ordering::SeqCst));
-        let sig = signer.sign_l1_action(&action, nonce_ms, self.is_mainnet)?;
-        let payload = json!({
-            "action": action,
-            "nonce": nonce_ms,
-            "signature": { "r": sig.r, "s": sig.s, "v": sig.v },
-            "vaultAddress": signer.vault_address(),
-        });
+        let oid_u64_opt = req
+            .exchange_order_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok());
+        let payload = if let Some(oid_u64) = oid_u64_opt {
+            if let Some(live_res) =
+                signer.sign_live_cancel_payload(asset_id, oid_u64, nonce_ms, self.is_mainnet)
+            {
+                live_res?
+            } else {
+                let mut action = json!({
+                    "type": "cancel",
+                    "cancels": [{ "a": asset_id, "o": oid_u64 }],
+                });
+                if let Some(dex) = hip3_dex {
+                    action["dex"] = Value::String(dex.to_string());
+                }
+                let sig = signer.sign_l1_action(&action, nonce_ms, self.is_mainnet)?;
+                json!({
+                    "action": action,
+                    "nonce": nonce_ms,
+                    "signature": { "r": sig.r, "s": sig.s, "v": sig.v },
+                    "vaultAddress": signer.vault_address(),
+                })
+            }
+        } else {
+            let mut action = json!({
+                "type": "cancelByCloid",
+                "cancels": [{ "asset": asset_id, "cloid": req.client_order_id }],
+            });
+            if let Some(dex) = hip3_dex {
+                action["dex"] = Value::String(dex.to_string());
+            }
+            let sig = signer.sign_l1_action(&action, nonce_ms, self.is_mainnet)?;
+            json!({
+                "action": action,
+                "nonce": nonce_ms,
+                "signature": { "r": sig.r, "s": sig.s, "v": sig.v },
+                "vaultAddress": signer.vault_address(),
+            })
+        };
         let body = serde_json::to_vec(&payload)
             .map_err(|e| GatewayError::Malformed(format!("marshal entropy cancel: {e}")))?;
         let headers = vec![("Content-Type".into(), "application/json".into())];
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.is_mainnet,
             &self.host,
             self.port,
             "POST",
@@ -1294,7 +1450,8 @@ impl RealProtocolWriteGateway {
             ("ONDO-SIGN".into(), sig),
             ("User-Agent".into(), "fhft-arb5-engine/1.0".into()),
         ];
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.is_mainnet,
             &self.host,
             self.port,
             "POST",
@@ -1334,7 +1491,8 @@ impl RealProtocolWriteGateway {
             ("ONDO-SIGN".into(), sig),
             ("User-Agent".into(), "fhft-arb5-engine/1.0".into()),
         ];
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.is_mainnet,
             &self.host,
             self.port,
             "DELETE",
@@ -1570,6 +1728,23 @@ pub(crate) fn is_safe_url_path_segment(s: &str) -> bool {
         && s != ".."
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn percent_encode_form(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 32);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{other:02X}");
+            }
+        }
+    }
+    out
 }
 
 fn is_rate_limit_error_text(s: &str) -> bool {

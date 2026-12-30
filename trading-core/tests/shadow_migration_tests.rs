@@ -483,6 +483,22 @@ fn shadow_runner_cli_real_diff_mutation_bad_stream_failure_and_hardlink_sidecar_
     assert!(!wal_target.exists());
 
     // 5. Explicit `--legacy-summary` JSON mutation test (detects intent + PnL + risk divergence):
+    // Risk approval requires fresh margin on both venues. Keep the market-only
+    // stream for the database checks above and seed this approval case explicitly.
+    let mut approved_stream = String::new();
+    for venue in [Venue::Bulk, Venue::Lighter] {
+        let snapshot = serde_json::json!({
+            "type": "account_snapshot", "venue": venue, "account_id": "paper:dev:test_acct",
+            "positions": [], "open_orders": [], "ts_ms": 1_700_000_000_000_i64,
+            "equity_usd": Usd::from_dollars(10000),
+            "available_margin_usd": Usd::from_dollars(9000),
+        });
+        approved_stream.push_str(&snapshot.to_string());
+        approved_stream.push('\n');
+    }
+    approved_stream.push_str(&std::fs::read_to_string(&stream_path).unwrap());
+    let stream_path = dir.path().join("approved.ndjson");
+    std::fs::write(&stream_path, approved_stream).unwrap();
     let legacy_sum = EngineStreamSummary {
         intents: vec![ShadowIntentDecision {
             ts_ms: 1_700_000_000_001,

@@ -2832,6 +2832,14 @@ impl<G: VenueGateway> FencedGateway<G> {
         self.claimed_epoch.load(Ordering::SeqCst)
     }
 
+    pub fn owner(&self) -> WriterOwner {
+        self.owner
+    }
+
+    pub fn fence(&self) -> &Arc<WriterFence> {
+        &self.fence
+    }
+
     fn effective_now_ms(&self) -> i64 {
         let sim = self.last_sim_clock_ms.load(Ordering::SeqCst);
         if self.inner.is_simulated() && sim > 0 {

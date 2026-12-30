@@ -536,21 +536,29 @@ pub struct ReadOnlyEndpointPolicy {
 }
 
 impl ReadOnlyEndpointPolicy {
-    /// Parses `http://host:port` (or `https://...` if `allow_mainnet == true`) and rejects any
-    /// non-loopback host unless `allow_mainnet` is explicitly authorized.
-    pub fn parse_http_host_port(&self, raw_url: &str) -> Result<(String, u16, String), GatewayError> {
+    /// Parses `http://host:port` (or `https://host[:port][/path]` when `allow_mainnet == true`
+    /// and the `live-gateway` feature is enabled), rejecting non-loopback hosts unless authorized.
+    pub fn parse_endpoint(&self, raw_url: &str) -> Result<(String, u16, String, bool), GatewayError> {
         let trimmed = raw_url.trim().trim_end_matches('/');
-        let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-            r
-        } else if trimmed.starts_with("https://") {
+        let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r)
+        } else if let Some(r) = trimmed.strip_prefix("https://") {
             if !self.allow_mainnet {
                 return Err(GatewayError::BusinessError(format!(
                     "READONLY_MAINNET_ENDPOINT_FORBIDDEN: {trimmed}"
                 )));
             }
-            return Err(GatewayError::Transport(
-                "TLS transport is delegated to Go/mainnet layer; Rust loopback client supports http://127.0.0.1 only".into(),
-            ));
+            #[cfg(not(feature = "live-gateway"))]
+            {
+                let _ = r;
+                return Err(GatewayError::Transport(
+                    "TLS transport requires `--features live-gateway`; Rust loopback client supports http://127.0.0.1 only".into(),
+                ));
+            }
+            #[cfg(feature = "live-gateway")]
+            {
+                (true, r)
+            }
         } else {
             return Err(GatewayError::Malformed(format!(
                 "unsupported url scheme: {trimmed}"
@@ -561,13 +569,24 @@ impl ReadOnlyEndpointPolicy {
             Some((a, p)) => (a, format!("/{p}")),
             None => (rest, String::new()),
         };
-        let (host, port_str) = authority.rsplit_once(':').ok_or_else(|| {
-            GatewayError::Malformed(format!("missing explicit port in url: {trimmed}"))
-        })?;
-        let host_clean = host.trim_start_matches('[').trim_end_matches(']');
-        let port: u16 = port_str
-            .parse()
-            .map_err(|_| GatewayError::Malformed(format!("invalid port in url: {trimmed}")))?;
+        let (host_raw, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+            let p: u16 = p_str
+                .parse()
+                .map_err(|_| GatewayError::Malformed(format!("invalid port in url: {trimmed}")))?;
+            (h, p)
+        } else if use_tls {
+            (authority, 443u16)
+        } else {
+            return Err(GatewayError::Malformed(format!(
+                "missing explicit port in url: {trimmed}"
+            )));
+        };
+        let host_clean = host_raw.trim_start_matches('[').trim_end_matches(']');
+        if host_clean.is_empty()
+            || host_clean.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(GatewayError::Malformed(format!("invalid host in url: {trimmed}")));
+        }
 
         if !self.allow_mainnet {
             let is_loopback = host_clean.eq_ignore_ascii_case("localhost")
@@ -580,8 +599,19 @@ impl ReadOnlyEndpointPolicy {
                 )));
             }
         }
-        Ok((host_clean.to_string(), port, base_path))
+        Ok((host_clean.to_string(), port, base_path, use_tls))
     }
+
+    /// Backwards-compatible loopback HTTP endpoint parser.
+    pub fn parse_http_host_port(&self, raw_url: &str) -> Result<(String, u16, String), GatewayError> {
+        let (host, port, base_path, _tls) = self.parse_endpoint(raw_url)?;
+        Ok((host, port, base_path))
+    }
+}
+
+/// Optional dynamic Lighter auth token provider (e.g. `lighter-go` `CreateAuthToken` FFI on mainnet).
+pub trait LighterAuthTokenProvider: Send + Sync {
+    fn create_auth_token(&self, deadline_sec: i64) -> Result<String, GatewayError>;
 }
 
 /// Explicit, isolated read-only credentials per venue. Never reads `.env` or process env vars.
@@ -1193,6 +1223,73 @@ fn decode_bulk_order_obj(
     })
 }
 
+fn fill_boundary(
+    flag: Option<&Value>,
+    value: Option<&Value>,
+    label: &str,
+) -> Result<(bool, Option<String>), GatewayError> {
+    let next = optional_canonical_id(value.filter(|x| x.as_str() != Some("")), label)?;
+    let more = match flag {
+        Some(Value::Bool(b)) => *b,
+        None => next.is_some(),
+        _ => {
+            return Err(GatewayError::Malformed(format!(
+                "invalid pagination flag for {label}"
+            )))
+        }
+    };
+    if more && next.is_none() {
+        return Err(GatewayError::Malformed(format!(
+            "missing required id: {label}"
+        )));
+    }
+    Ok((more, next))
+}
+
+// A newest-first API cursor walks towards the past. Only publish the new head
+// after reaching the previously committed trade or the end of the first scan.
+fn reverse_history(
+    previous: Option<&str>,
+    mut fetch: impl FnMut(Option<&str>) -> Result<FillPage, GatewayError>,
+) -> Result<FillPage, GatewayError> {
+    let boundary = previous.and_then(|s| s.strip_prefix("head:v1:"));
+    let mut cursor = None::<String>;
+    let mut seen = FxHashSet::default();
+    let mut fills = Vec::new();
+    for _ in 0..128 {
+        let page = fetch(cursor.as_deref())?;
+        if page.has_missing_fields || (page.has_more && page.fills.is_empty()) {
+            return Err(GatewayError::Malformed("incomplete account history".into()));
+        }
+        let reached = boundary.is_some_and(|id| page.fills.iter().any(|f| f.fill_id == id));
+        fills.extend(page.fills);
+        if reached || !page.has_more {
+            if boundary.is_some() && !reached {
+                return Err(GatewayError::Malformed(
+                    "previous fill checkpoint missing".into(),
+                ));
+            }
+            let next_cursor = fills.first().map(|f| format!("head:v1:{}", f.fill_id));
+            return Ok(FillPage {
+                fills,
+                has_more: false,
+                next_cursor,
+                has_missing_fields: false,
+            });
+        }
+        let next = page
+            .next_cursor
+            .ok_or_else(|| GatewayError::Malformed("missing continuation".into()))?;
+        if !seen.insert(next.clone()) {
+            return Err(GatewayError::Malformed("repeated continuation".into()));
+        }
+        cursor = Some(next);
+    }
+    Err(GatewayError::Malformed(
+        "history page budget exceeded".into(),
+    ))
+}
+
 pub fn decode_bulk_fills_page(
     raw: &Value,
     expected_account_id: &str,
@@ -1212,16 +1309,13 @@ pub fn decode_bulk_fills_page(
         .get("data")
         .and_then(Value::as_array)
         .ok_or_else(|| GatewayError::Malformed("BULK fills missing data array".into()))?;
-    let has_more = raw
-        .pointer("/page/hasMore")
-        .or_else(|| raw.get("hasMore"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let next_cursor = strict_canonical_id(
+    let (has_more, next_cursor) = fill_boundary(
+        raw.pointer("/page/hasMore")
+            .or_else(|| raw.get("hasMore"))
+            .or_else(|| raw.get("has_more")),
         raw.pointer("/page/nextCursor")
             .or_else(|| raw.pointer("/page/next_cursor"))
-            .or_else(|| raw.get("nextCursor"))
-            .or_else(|| raw.get("next_cursor")),
+            .or_else(|| raw.get("next_cursor").or_else(|| raw.get("nextCursor"))),
         "bulk.fills.nextCursor",
     )?;
     if has_more && arr.is_empty() {
@@ -1290,7 +1384,11 @@ pub fn decode_bulk_fills_page(
             first_present_val(Some(item), None, &["clientOrderId", "client_order_id"]),
             "bulk.fill.cid",
         )?;
-        let fee_status = parse_fee_status(item, &["fee", "takerFee", "makerFee"])?;
+        let fee_status = match item.get("isMaker").and_then(Value::as_bool) {
+            Some(true) => parse_fee_status(item, &["makerFee", "fee"])?,
+            Some(false) => parse_fee_status(item, &["takerFee", "fee"])?,
+            None => parse_fee_status(item, &["fee", "takerFee", "makerFee"])?,
+        };
         fills.push(FillRecord {
             venue: Venue::Bulk,
             fill_id,
@@ -1309,7 +1407,7 @@ pub fn decode_bulk_fills_page(
     Ok(FillPage {
         has_more,
         fills,
-        next_cursor: Some(next_cursor),
+        next_cursor,
         has_missing_fields: false,
     })
 }
@@ -1642,15 +1740,11 @@ pub fn decode_lighter_fills_page(
         .get("trades")
         .and_then(Value::as_array)
         .ok_or_else(|| GatewayError::Malformed("Lighter trades missing trades array".into()))?;
-    let next_cursor = strict_canonical_id(
+    let (has_more, next_cursor) = fill_boundary(
+        raw.get("has_more").or_else(|| raw.get("hasMore")),
         raw.get("next_cursor").or_else(|| raw.get("nextCursor")),
         "lighter.trades.next_cursor",
     )?;
-    let has_more = raw
-        .get("has_more")
-        .or_else(|| raw.get("hasMore"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if has_more && arr.is_empty() {
         return Err(GatewayError::Malformed(
             "Lighter trades has_more=true with empty array".into(),
@@ -1700,11 +1794,24 @@ pub fn decode_lighter_fills_page(
             .filter(|t| *t > 0)
             .ok_or_else(|| GatewayError::Malformed("Lighter trade invalid timestamp".into()))?;
         let oid = optional_canonical_id(
-            first_present_val(Some(item), None, &["order_index", "order_id"]),
+            item.get(if side == Side::Buy {
+                "bid_id"
+            } else {
+                "ask_id"
+            })
+            .or_else(|| first_present_val(Some(item), None, &["order_index", "order_id"])),
             "lighter.trade.oid",
         )?;
         let cid = optional_canonical_id(
-            first_present_val(Some(item), None, &["client_order_index", "client_order_id"]),
+            item.get(if side == Side::Buy {
+                "bid_client_id"
+            } else {
+                "ask_client_id"
+            })
+            .filter(|v| parse_i64_val(Some(v)) != Some(0))
+            .or_else(|| {
+                first_present_val(Some(item), None, &["client_order_index", "client_order_id"])
+            }),
             "lighter.trade.cid",
         )?;
         let fee_status = parse_fee_status(item, &["fee", "taker_fee", "maker_fee"])?;
@@ -1726,7 +1833,7 @@ pub fn decode_lighter_fills_page(
     Ok(FillPage {
         has_more,
         fills,
-        next_cursor: Some(next_cursor),
+        next_cursor,
         has_missing_fields: false,
     })
 }
@@ -2020,13 +2127,9 @@ pub fn decode_entropy_fills_page(
         .and_then(Value::as_array)
         .or_else(|| raw.as_array())
         .ok_or_else(|| GatewayError::Malformed("Entropy fills missing array".into()))?;
-    let has_more = raw
-        .get("hasMore")
-        .or_else(|| raw.get("has_more"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let next_cursor = strict_canonical_id(
-        raw.get("nextCursor").or_else(|| raw.get("next_cursor")),
+    let (has_more, next_cursor) = fill_boundary(
+        raw.get("has_more").or_else(|| raw.get("hasMore")),
+        raw.get("next_cursor").or_else(|| raw.get("nextCursor")),
         "entropy.fills.nextCursor",
     )?;
     if has_more && arr.is_empty() {
@@ -2036,10 +2139,21 @@ pub fn decode_entropy_fills_page(
     }
     let mut fills = Vec::with_capacity(arr.len());
     for item in arr {
-        let fill_id = strict_canonical_id(
-            first_present_val(Some(item), None, &["tid", "hash", "fillId", "id"]),
-            "entropy.fill_id",
-        )?;
+        // Spot dust conversions use the sentinel tid=0 across unrelated orders.
+        // Preserve them with their actual order and event identity.
+        let fill_id = if parse_i64_val(item.get("tid")) == Some(0)
+            && item.get("dir").and_then(Value::as_str) == Some("Spot Dust Conversion")
+        {
+            let oid = strict_canonical_id(item.get("oid"), "entropy.dust.oid")?;
+            let ts = strict_canonical_id(item.get("time"), "entropy.dust.time")?;
+            let asset = strict_canonical_id(item.get("coin"), "entropy.dust.coin")?;
+            format!("dust:{oid}:{ts}:{asset}")
+        } else {
+            strict_canonical_id(
+                first_present_val(Some(item), None, &["tid", "hash", "fillId", "id"]),
+                "entropy.fill_id",
+            )?
+        };
         let coin = item
             .get("coin")
             .and_then(Value::as_str)
@@ -2092,7 +2206,7 @@ pub fn decode_entropy_fills_page(
     Ok(FillPage {
         has_more,
         fills,
-        next_cursor: Some(next_cursor),
+        next_cursor,
         has_missing_fields: false,
     })
 }
@@ -2516,6 +2630,104 @@ pub(crate) struct RawHttpResponse {
     pub(crate) body: Vec<u8>,
 }
 
+pub(crate) fn http_request(
+    use_tls: bool,
+    host: &str,
+    port: u16,
+    method: &str,
+    path_with_query: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<RawHttpResponse, GatewayError> {
+    if !use_tls {
+        return loopback_http_request(host, port, method, path_with_query, headers, body, timeout);
+    }
+    #[cfg(not(feature = "live-gateway"))]
+    {
+        let _ = (host, port, method, path_with_query, headers, body, timeout);
+        Err(GatewayError::Transport(
+            "TLS transport requires `--features live-gateway`".into(),
+        ))
+    }
+    #[cfg(feature = "live-gateway")]
+    {
+        tls_http_request(host, port, method, path_with_query, headers, body, timeout)
+    }
+}
+
+#[cfg(feature = "live-gateway")]
+fn tls_http_request(
+    host: &str,
+    port: u16,
+    method: &str,
+    path_with_query: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<RawHttpResponse, GatewayError> {
+    use std::sync::OnceLock;
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .pool_max_idle_per_host(8)
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|e| format!("init rustls blocking http client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| GatewayError::Transport(e.clone()))?;
+
+    let url = if port == 443 {
+        format!("https://{host}{path_with_query}")
+    } else {
+        format!("https://{host}:{port}{path_with_query}")
+    };
+    let req_method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|e| GatewayError::Malformed(format!("invalid HTTP method '{method}': {e}")))?;
+    let mut builder = client.request(req_method, &url).timeout(timeout);
+    for (k, v) in headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    if let Some(b) = body {
+        builder = builder.body(b.to_vec());
+    }
+    let resp = builder.send().map_err(|e| {
+        if e.is_timeout() {
+            GatewayError::TimeoutUnknown(format!("https timeout {method} {url}: {e}"))
+        } else {
+            GatewayError::Transport(format!("https transport {method} {url}: {e}"))
+        }
+    })?;
+    let status = resp.status().as_u16();
+    let mut resp_headers = FxHashMap::default();
+    for (k, v) in resp.headers() {
+        if let Ok(vs) = v.to_str() {
+            resp_headers.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+        }
+    }
+    let mut raw = Vec::new();
+    let mut limited = resp.take((MAX_READONLY_HTTP_BYTES + 1) as u64);
+    limited.read_to_end(&mut raw).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
+            GatewayError::TimeoutUnknown(format!("https read timeout {url}: {e}"))
+        } else {
+            GatewayError::Transport(format!("https read error {url}: {e}"))
+        }
+    })?;
+    if raw.len() > MAX_READONLY_HTTP_BYTES {
+        return Err(GatewayError::Malformed(
+            "https response exceeded MAX_READONLY_HTTP_BYTES".into(),
+        ));
+    }
+    Ok(RawHttpResponse {
+        status,
+        headers: resp_headers,
+        body: raw,
+    })
+}
+
 pub(crate) fn loopback_http_request(
     host: &str,
     port: u16,
@@ -2673,7 +2885,9 @@ pub struct ReadOnlyVenueGateway {
     host: String,
     port: u16,
     base_path: String,
+    use_tls: bool,
     creds: ReadOnlyCredentials,
+    lighter_auth_provider: Option<std::sync::Arc<dyn LighterAuthTokenProvider>>,
     timeout: Duration,
     clock_ms: AtomicI64,
     nonce_seq: AtomicU64,
@@ -2688,16 +2902,28 @@ impl ReadOnlyVenueGateway {
         initial_now_ms: i64,
     ) -> Result<Self, GatewayError> {
         creds.validate()?;
-        let (host, port, base_path) = policy.parse_http_host_port(rest_url)?;
+        let (host, port, base_path, use_tls) = policy.parse_endpoint(rest_url)?;
         Ok(Self {
             host,
             port,
             base_path,
+            use_tls,
             creds,
+            lighter_auth_provider: None,
             timeout,
             clock_ms: AtomicI64::new(initial_now_ms),
             nonce_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Attach a dynamic Lighter auth-token provider (e.g. `RealLighterFfiSigner` using
+    /// `CreateAuthToken` FFI on mainnet).
+    pub fn with_lighter_auth_token_provider(
+        mut self,
+        provider: std::sync::Arc<dyn LighterAuthTokenProvider>,
+    ) -> Self {
+        self.lighter_auth_provider = Some(provider);
+        self
     }
 
     pub fn set_clock_ms(&self, now_ms: i64) {
@@ -2744,7 +2970,8 @@ impl ReadOnlyVenueGateway {
             ("X-BULK-NONCE".into(), nonce),
             ("X-BULK-SIGNATURE".into(), sig),
         ];
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.use_tls,
             &self.host,
             self.port,
             "POST",
@@ -2770,8 +2997,11 @@ impl ReadOnlyVenueGateway {
         let mut headers = Vec::new();
         let full_query = if authed {
             let deadline = (self.now_ms() / 1000) + (*token_ttl_sec).max(60);
-            let tok =
-                sign_lighter_readonly_token(token_secret, deadline, *account_index, *api_key_index);
+            let tok = if let Some(ref provider) = self.lighter_auth_provider {
+                provider.create_auth_token(deadline)?
+            } else {
+                sign_lighter_readonly_token(token_secret, deadline, *account_index, *api_key_index)
+            };
             headers.push(("Authorization".into(), tok.clone()));
             if query.is_empty() {
                 format!("auth={tok}")
@@ -2782,7 +3012,8 @@ impl ReadOnlyVenueGateway {
             query.to_string()
         };
         let target = format!("{}?{full_query}", self.full_path(path));
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.use_tls,
             &self.host,
             self.port,
             "GET",
@@ -2813,7 +3044,8 @@ impl ReadOnlyVenueGateway {
             headers.push(("X-HL-TIMESTAMP".into(), ts.to_string()));
             headers.push(("X-HL-DIGEST".into(), digest));
         }
-        let resp = loopback_http_request(
+        let resp = http_request(
+            self.use_tls,
             &self.host,
             self.port,
             "POST",
@@ -2843,7 +3075,8 @@ impl ReadOnlyVenueGateway {
             ("ONDO-SIGN".into(), sig),
             ("User-Agent".into(), "fhft-arb5-readonly/1.0".into()),
         ];
-        loopback_http_request(
+        http_request(
+            self.use_tls,
             &self.host,
             self.port,
             "GET",
@@ -3160,6 +3393,19 @@ impl VenueGateway for ReadOnlyVenueGateway {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<FillPage, GatewayError> {
+        if self.use_tls && matches!(self.venue(), Venue::Bulk | Venue::Lighter) {
+            return reverse_history(cursor, |token| self.fetch_history_page(token, limit));
+        }
+        self.fetch_history_page(cursor, limit)
+    }
+}
+
+impl ReadOnlyVenueGateway {
+    fn fetch_history_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<FillPage, GatewayError> {
         let now = self.now_ms();
         match &self.creds {
             ReadOnlyCredentials::Bulk { account_pubkey, .. } => {
@@ -3175,9 +3421,19 @@ impl VenueGateway for ReadOnlyVenueGateway {
                 decode_bulk_fills_page(&raw, account_pubkey, now)
             }
             ReadOnlyCredentials::Lighter { account_index, .. } => {
-                let mut q = format!("account_index={account_index}&limit={}", limit.max(1));
+                let mut q = format!(
+                    "account_index={account_index}&limit={}&sort_by=timestamp&sort_dir=desc",
+                    limit.clamp(1, 100)
+                );
                 if let Some(c) = cursor {
-                    q.push_str(&format!("&cursor={c}"));
+                    q.push_str("&cursor=");
+                    for b in c.bytes() {
+                        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                            q.push(b as char)
+                        } else {
+                            q.push_str(&format!("%{b:02X}"))
+                        }
+                    }
                 }
                 let raw = self.lighter_get("/api/v1/trades", &q, true)?;
                 decode_lighter_fills_page(&raw, *account_index, now)
@@ -3187,21 +3443,39 @@ impl VenueGateway for ReadOnlyVenueGateway {
                 hip3_dex,
                 ..
             } => {
+                let start = cursor
+                    .and_then(|s| s.strip_prefix("time:"))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
                 let mut payload = json!({
                     "type": "userFillsByTime",
                     "user": user_address,
-                    "startTime": 0,
+                    "startTime": start,
                     "aggregateByTime": false,
                     "limit": limit.max(1),
                 });
                 if let Some(ref dex) = hip3_dex {
                     payload["dex"] = Value::String(dex.clone());
                 }
-                if let Some(c) = cursor {
+                if let Some(c) = cursor.filter(|_| start == 0) {
                     payload["cursor"] = Value::String(c.to_string());
                 }
+                if self.use_tls {
+                    payload.as_object_mut().unwrap().remove("limit");
+                }
                 let raw = self.entropy_post_info(&payload)?;
-                decode_entropy_fills_page(&raw, user_address, now)
+                let mut page = decode_entropy_fills_page(&raw, user_address, now)?;
+                if raw.is_array() && page.fills.len() >= 2000 {
+                    let last = page.fills.iter().map(|f| f.settle_ts_ms).max().unwrap();
+                    if last <= start {
+                        return Err(GatewayError::Malformed(
+                            "entropy time pagination stalled".into(),
+                        ));
+                    }
+                    page.has_more = true;
+                    page.next_cursor = Some(format!("time:{last}"));
+                }
+                Ok(page)
             }
             ReadOnlyCredentials::Ondo {
                 account_id_label, ..
@@ -3600,5 +3874,89 @@ mod unit_tests {
         assert!(policy
             .parse_http_host_port("http://127.0.0.1:18080")
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod account_history_tests {
+    use super::*;
+
+    #[test]
+    fn dust_conversions_with_zero_trade_id_keep_distinct_identities() {
+        let raw = json!([
+            {"tid":0,"oid":41,"dir":"Spot Dust Conversion","time":1700000000000i64,
+             "coin":"@166","px":"1.0","sz":"0.002","side":"A","fee":"0.0"},
+            {"tid":0,"oid":42,"dir":"Spot Dust Conversion","time":1700000000001i64,
+             "coin":"@334","px":"0.1","sz":"0.01","side":"A","fee":"0.0"}
+        ]);
+        let who = "0x1111111111111111111111111111111111111111";
+        let page = decode_entropy_fills_page(&raw, who, 1700000000100).unwrap();
+        assert_ne!(page.fills[0].fill_id, page.fills[1].fill_id);
+        assert_eq!(page.fills[0].fill_id, "dust:41:1700000000000:@166");
+    }
+
+    #[test]
+    fn terminal_pages_can_omit_cursor_but_continuations_cannot() {
+        assert!(
+            !decode_bulk_fills_page(&json!({"data":[],"page":{"hasMore":false}}), "a", 1)
+                .unwrap()
+                .has_more
+        );
+        assert!(decode_entropy_fills_page(
+            &json!([]),
+            "0x1111111111111111111111111111111111111111",
+            1
+        )
+        .unwrap()
+        .next_cursor
+        .is_none());
+        assert!(
+            !decode_lighter_fills_page(&json!({"trades":[],"next_cursor":""}), 1, 1)
+                .unwrap()
+                .has_more
+        );
+        for x in [json!(null), json!(""), json!(" "), json!([])] {
+            assert!(fill_boundary(Some(&json!(true)), Some(&x), "test").is_err());
+        }
+        assert!(fill_boundary(None, Some(&json!("next")), "test").unwrap().0);
+        assert!(fill_boundary(Some(&json!("false")), None, "test").is_err());
+    }
+
+    fn trade(id: i64, next: &str) -> FillPage {
+        decode_lighter_fills_page(
+            &json!({
+                "next_cursor": next,
+                "trades":[{"trade_id":id,"market_symbol":"WTI","bid_account_id":77,
+                  "ask_account_id":99,"bid_id":31,"ask_id":41,"bid_client_id":15,"ask_client_id":25,
+                  "timestamp":1700000000000i64,"price":"80","size":"0.2"}]
+            }),
+            77,
+            1700000000001,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn newest_first_restarts_from_head_and_requires_overlap() {
+        let p = reverse_history(None, |token| {
+            Ok(if token.is_none() {
+                trade(2, "older")
+            } else {
+                trade(1, "")
+            })
+        })
+        .unwrap();
+        assert_eq!(p.next_cursor.as_deref(), Some("head:v1:2"));
+        assert_eq!(p.fills.len(), 2);
+        assert_eq!(p.fills[0].exchange_order_id.as_deref(), Some("31"));
+        assert_eq!(p.fills[0].client_order_id.as_deref(), Some("15"));
+        let q = reverse_history(p.next_cursor.as_deref(), |token| {
+            assert!(token.is_none());
+            Ok(trade(2, "older"))
+        })
+        .unwrap();
+        assert_eq!(p.next_cursor, q.next_cursor);
+        assert!(reverse_history(p.next_cursor.as_deref(), |_| Ok(trade(3, ""))).is_err());
+        assert!(reverse_history(None, |_| Ok(trade(3, "cycle"))).is_err());
     }
 }
