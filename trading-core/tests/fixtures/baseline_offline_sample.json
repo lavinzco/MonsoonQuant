@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "description": "Sanitized deterministic offline baseline replay sample covering (1) full open/hedge/close cycle, (2) funding settlement with duplicate replay, and (3) partial fill followed by SQLite WAL restart and clean recovery/close.",
+  "baseline_commit": "9e2908c86110ee528458b740bbfff3f25581a9ae",
+  "sanitized": true,
+  "venues": {
+    "maker_venue": "bulk",
+    "taker_venue": "lighter",
+    "bulk_fees_bps": { "maker": 0.0, "taker": 3.5 },
+    "lighter_fees_bps": { "maker": 0.0, "taker": 0.0 }
+  },
+  "scenario_1_open_funding_close": {
+    "symbol": "SOL",
+    "pair_id": "SOL:bulk:lighter",
+    "start_ts_ms": 1700000000000,
+    "open_market": {
+      "mid_px": 185.0,
+      "half_spread": 0.02,
+      "depth_qty": 500.0,
+      "bulk_rate_1h": -0.00005,
+      "lighter_rate_1h": 0.00025
+    },
+    "funding_settlement": {
+      "venue": "lighter",
+      "settlement_id": "sample-fs-sol-h1",
+      "amount_cents": 150,
+      "settle_ts_ms": 1700003600000,
+      "redeliver_count": 2
+    },
+    "close_market": {
+      "mid_px": 185.0,
+      "half_spread": 0.02,
+      "depth_qty": 500.0,
+      "bulk_rate_1h": 0.0,
+      "lighter_rate_1h": 0.0,
+      "confirm_ticks": 2
+    },
+    "expected": {
+      "open_long_qty_raw": 270000000,
+      "open_short_qty_raw": 270000000,
+      "final_state": "flat",
+      "final_bulk_pos_raw": 0,
+      "final_lighter_pos_raw": 0,
+      "total_funding_raw": 150000000,
+      "total_fees_raw": 17480610,
+      "min_orders_count": 4
+    }
+  },
+  "scenario_2_partial_fill_then_restart": {
+    "symbol": "ETH",
+    "pair_id": "ETH:bulk:lighter",
+    "start_ts_ms": 1700010000000,
+    "mid_px": 2000.0,
+    "half_spread": 0.5,
+    "order_qty": 0.2,
+    "partial_fill_1_qty": 0.1,
+    "partial_fill_1_px": 1999.5,
+    "partial_fill_2_qty": 0.1,
+    "partial_fill_2_px": 1999.5,
+    "expected": {
+      "pre_restart_long_qty_raw": 10000000,
+      "pre_restart_short_qty_raw": 10000000,
+      "post_restart_long_qty_raw": 20000000,
+      "post_restart_short_qty_raw": 20000000,
+      "final_state": "flat",
+      "final_bulk_pos_raw": 0,
+      "final_lighter_pos_raw": 0
+    }
+  }
+}
