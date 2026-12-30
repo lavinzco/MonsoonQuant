@@ -1,5 +1,6 @@
 //! `trading-core` — MonsoonQuant deterministic single-writer Rust modular monolith.
 
+pub mod bootstrap;
 pub mod cutover;
 pub mod ems;
 pub mod engine;

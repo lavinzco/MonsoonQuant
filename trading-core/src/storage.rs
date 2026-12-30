@@ -309,6 +309,7 @@ pub struct AtomicWriteBatch<'a> {
     /// (`fill_source = 'oms_exec'`) with exact trade-reconciled fills. Never uses SQL `LIKE`!
     pub replace_order_exec_fills: Vec<(AccountKey, &'a str)>,
     pub funding_settlements: Vec<&'a FundingSettlement>,
+    pub delete_funding_settlements: Vec<(AccountKey, &'a str)>,
     pub funding_allocations: Vec<&'a FundingAllocationRecord>,
     pub funding_allocation_revisions: Vec<&'a FundingAllocationRevision>,
     /// Delete stale funding sub-ledger entries for `(account_key, settlement_id)` before inserting revised rows.
@@ -327,6 +328,7 @@ pub struct AtomicWriteBatch<'a> {
     pub history_state: Option<(AccountKey, bool)>,
     pub scan_step: Option<(AccountKey, Option<&'a str>)>,
     pub watermark: Option<&'a VenueWatermark>,
+    pub watermarks: Vec<&'a VenueWatermark>,
     pub funding_watermark: Option<&'a VenueWatermark>,
     /// `Some((account_key, Some(&progress)))` upserts continuation cursor; `Some((account_key, None))` clears it.
     pub funding_scan_step: Option<(AccountKey, Option<&'a FundingScanProgress>)>,
@@ -2586,7 +2588,15 @@ impl Storage {
             }
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
-        if let Some(wm) = batch.watermark {
+        for (acct, sid) in &batch.delete_funding_settlements {
+            tx.execute(
+                "DELETE FROM funding_settlements
+                 WHERE environment = ?1 AND venue = ?2 AND account_id = ?3 AND settlement_id = ?4",
+                params![acct.environment, acct.venue.as_str(), acct.account_id, sid],
+            )
+            .map_err(|e| CoreError::Storage(format!("delete funding settlement: {e}")))?;
+        }
+        for wm in batch.watermark.into_iter().chain(batch.watermarks.iter().copied()) {
             let acct = wm.account_key();
             if let Some(token) = &wm.cursor {
                 tx.execute(

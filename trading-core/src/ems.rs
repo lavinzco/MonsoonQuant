@@ -813,15 +813,42 @@ impl Ems {
         &mut self,
         gw: Arc<crate::readonly_reconcile::ReadOnlyVenueGateway>,
     ) -> Result<(), CoreError> {
-        let Some(acct_id) = gw.account_id().filter(|s| is_canonical_id(s)) else {
+        let Some(acct_id) = gw.account_id().filter(|s| {
+            is_canonical_id(s) && !s.trim().eq_ignore_ascii_case(DEFAULT_ACCOUNT_ID)
+        }) else {
             return Err(CoreError::InvariantViolation(format!(
-                "refusing readonly gateway registration for venue {}: missing or non-canonical account_id",
+                "refusing readonly gateway registration for venue {}: missing, default, or non-canonical account_id",
                 gw.venue()
             )));
         };
         let account = AccountKey::new(self.default_environment.clone(), gw.venue(), acct_id)?;
+        self.register_readonly_gateway_for_account(account, gw)
+    }
+
+    /// Register a strictly read-only gateway indexed by full `AccountKey` (supports multiple
+    /// distinct accounts on the same venue without overwriting prior accounts).
+    pub fn register_readonly_gateway_for_account(
+        &mut self,
+        account: AccountKey,
+        gw: Arc<crate::readonly_reconcile::ReadOnlyVenueGateway>,
+    ) -> Result<(), CoreError> {
+        let Some(acct_id) = gw.account_id().filter(|s| {
+            is_canonical_id(s) && !s.trim().eq_ignore_ascii_case(DEFAULT_ACCOUNT_ID)
+        }) else {
+            return Err(CoreError::InvariantViolation(format!(
+                "refusing readonly gateway registration for {account}: missing, default, or non-canonical account_id"
+            )));
+        };
+        let resolved = AccountKey::new(self.default_environment.clone(), gw.venue(), acct_id)?;
+        if account != resolved {
+            return Err(CoreError::InvariantViolation(format!(
+                "conflicting readonly gateway account identity: expected={account} resolved={resolved}"
+            )));
+        }
         let gw_dyn: Arc<dyn VenueGateway> = gw;
-        self.gateways.insert(account.venue, Arc::clone(&gw_dyn));
+        self.gateways
+            .entry(account.venue)
+            .or_insert_with(|| Arc::clone(&gw_dyn));
         self.account_gateways.insert(account, gw_dyn);
         Ok(())
     }

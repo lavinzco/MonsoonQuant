@@ -671,69 +671,28 @@ fn spawn_feed_reader(
     })
 }
 
-// For a new observation DB, collect history before the first rolling PnL
-// sample. Never rebase a recovered session or modify its stop-loss state.
+// For a new observation DB, collect history, per-account watermarks, and initial R03 balance
+// baselines using the exact same verified `AccountKey` scheme as subsequent backfill.
+// Never rebases a recovered session or modifies existing persisted state.
 fn bootstrap_readonly_history<G: trading_core::model::VenueGateway>(
     storage: &mut Storage,
-    readers: &FxHashMap<Venue, Arc<G>>,
+    env: ExecutionEnvironment,
+    readers: &std::collections::BTreeMap<trading_core::model::AccountKey, Arc<G>>,
+    now_ms: i64,
 ) -> Result<(), String> {
-    use trading_core::{ledger::Ledger, storage::AtomicWriteBatch};
-    let old = storage.load_all().map_err(|e| e.to_string())?;
-    if old.stop_loss.is_some()
-        || !old.fills.is_empty()
-        || !old.orders.is_empty()
-        || !old.intents.is_empty()
-        || !old.watermarks.is_empty()
-        || !old.funding_settlements.is_empty()
-        || !old.reconcile_locks.is_empty()
-    {
-        return Ok(());
+    let summary = trading_core::bootstrap::bootstrap_readonly_history_for_accounts(
+        storage, env, readers, now_ms,
+    )
+    .map_err(|e| e.to_string())?;
+    if !summary.skipped_non_empty_db {
+        eprintln!(
+            "[live_runner] initialized readonly history accounts={} fills={} watermarks={} balance_baselines={}",
+            summary.accounts_bootstrapped.len(),
+            summary.fills_persisted,
+            summary.watermarks_persisted,
+            summary.balance_baselines_persisted
+        );
     }
-    let mut scratch = Storage::open_in_memory().map_err(|e| e.to_string())?;
-    let mut ledger = Ledger::new();
-    let mut venues: Vec<_> = readers.keys().copied().collect();
-    venues.sort();
-    for venue in venues {
-        let gw = &readers[&venue];
-        let mut cursor = None;
-        let mut complete = false;
-        for _ in 0..64 {
-            gw.advance_sim_clock(now_epoch_ms());
-            let page = gw
-                .fetch_fills_page(cursor.as_deref(), 256)
-                .map_err(|_| format!("readonly initial history query failed on {venue}"))?;
-            let more = page.has_more;
-            cursor = page.next_cursor.clone();
-            let outcome = ledger
-                .ingest_fills_page(&mut scratch, venue, page, now_epoch_ms())
-                .map_err(|e| e.to_string())?;
-            if outcome.invalid_records != 0
-                || outcome.fee_conflicts != 0
-                || (more && !outcome.watermark_advanced)
-            {
-                return Err(format!("ambiguous readonly initial history on {venue}"));
-            }
-            if !more {
-                complete = outcome.complete;
-                break;
-            }
-        }
-        if !complete {
-            return Err(format!("incomplete readonly initial history on {venue}"));
-        }
-    }
-    let mut batch = AtomicWriteBatch::default();
-    batch.fills = ledger.fills();
-    batch.risk_events.push((
-        "READONLY_OPENING_HISTORY",
-        "historical fills before initial observation",
-        now_epoch_ms(),
-    ));
-    storage.commit_batch(&batch).map_err(|e| e.to_string())?;
-    eprintln!(
-        "[live_runner] initialized readonly history fills={}",
-        batch.fills.len()
-    );
     Ok(())
 }
 
@@ -807,7 +766,10 @@ fn run() -> Result<(), String> {
     let mut storage = Storage::open_file(&cli.state_db)
         .map_err(|e| format!("open state DB {}: {e}", cli.state_db.display()))?;
     let strategy = Box::new(FundingArbStrategy::new(strat_cfg));
-    let mut readers = FxHashMap::default();
+    let mut readers: std::collections::BTreeMap<
+        trading_core::model::AccountKey,
+        Arc<ReadOnlyVenueGateway>,
+    > = std::collections::BTreeMap::new();
     let http_timeout = Duration::from_millis(cli.http_timeout_ms);
     if cli.mode == RunMode::ReadOnly {
         use trading_core::strategies::Strategy;
@@ -815,6 +777,7 @@ fn run() -> Result<(), String> {
         venues.extend(strategy.configured_venues());
         venues.sort();
         venues.dedup();
+        let mut raw_readers = Vec::with_capacity(venues.len());
         for venue in venues {
             let (ro, _) = build_venue_gateways(
                 venue,
@@ -826,9 +789,19 @@ fn run() -> Result<(), String> {
                 http_timeout,
                 now_epoch_ms(),
             )?;
-            readers.insert(venue, ro);
+            raw_readers.push(ro);
         }
-        bootstrap_readonly_history(&mut storage, &readers)?;
+        readers = trading_core::bootstrap::build_readonly_readers_map(
+            engine_cfg.execution_env,
+            raw_readers,
+        )
+        .map_err(|e| format!("build readonly readers map: {e}"))?;
+        bootstrap_readonly_history(
+            &mut storage,
+            engine_cfg.execution_env,
+            &readers,
+            now_epoch_ms(),
+        )?;
     }
     let start_ms = now_epoch_ms();
     let mut engine = TradingEngine::recover(engine_cfg, storage, strategy, start_ms)
@@ -839,33 +812,32 @@ fn run() -> Result<(), String> {
     if enabled_venues.is_empty() {
         return Err("no enabled venues configured in TOML".into());
     }
-    for &venue in &enabled_venues {
-        let m_opt = markets_by_venue.as_ref().and_then(|m| m.get(&venue));
-        let native_ro = cli.native_reduce_only_venues.contains(&venue);
-        let (ro, wr_opt) = if cli.mode == RunMode::ReadOnly {
-            (
-                readers.remove(&venue).ok_or("readonly gateway absent")?,
-                None,
-            )
-        } else {
-            build_venue_gateways(
-                venue,
-                cli.mode,
-                &write_policy,
-                readonly_policy,
-                m_opt,
-                native_ro,
-                http_timeout,
-                start_ms,
-            )?
-        };
-        match cli.mode {
-            RunMode::ReadOnly => {
-                engine
-                    .register_readonly_gateway(ro)
-                    .map_err(|e| format!("register readonly {venue}: {e}"))?;
+    match cli.mode {
+        RunMode::ReadOnly => {
+            if readers.is_empty() {
+                return Err("no readonly account gateways constructed".into());
             }
-            RunMode::MainnetLive => {
+            for (acct, ro) in readers {
+                engine
+                    .register_readonly_gateway_for_account(acct.clone(), ro)
+                    .map_err(|e| format!("register readonly {acct}: {e}"))?;
+                eprintln!("[live_runner] registered account={acct} mode={:?}", cli.mode);
+            }
+        }
+        RunMode::MainnetLive => {
+            for &venue in &enabled_venues {
+                let m_opt = markets_by_venue.as_ref().and_then(|m| m.get(&venue));
+                let native_ro = cli.native_reduce_only_venues.contains(&venue);
+                let (_ro, wr_opt) = build_venue_gateways(
+                    venue,
+                    cli.mode,
+                    &write_policy,
+                    readonly_policy,
+                    m_opt,
+                    native_ro,
+                    http_timeout,
+                    start_ms,
+                )?;
                 let wr = wr_opt.expect("write gateway constructed in MainnetLive");
                 let coord = live_coord_opt.as_ref().expect("lease coordinator open");
                 let epoch = coord.current_lease().epoch;
@@ -875,12 +847,22 @@ fn run() -> Result<(), String> {
                     epoch,
                     coord.fence(),
                 ));
+                let acct = trading_core::bootstrap::resolve_gateway_account_key(
+                    ExecutionEnvironment::MainnetLive {
+                        confirm_mainnet: true,
+                    },
+                    fenced.as_ref(),
+                )
+                .map_err(|e| format!("resolve live gateway account for {venue}: {e}"))?;
                 engine
                     .register_live_fenced_gateway(fenced, &write_auth)
                     .map_err(|e| format!("register live fenced {venue}: {e}"))?;
+                engine
+                    .bootstrap_account_balance_baselines_from_gateway(&acct, start_ms)
+                    .map_err(|e| format!("bootstrap live balance baseline {acct}: {e}"))?;
+                eprintln!("[live_runner] registered account={acct} mode={:?}", cli.mode);
             }
         }
-        eprintln!("[live_runner] registered venue={venue} mode={:?}", cli.mode);
     }
 
     let (tx, rx) = mpsc::sync_channel::<FeedMsg>(2048);

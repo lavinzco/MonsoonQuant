@@ -942,20 +942,36 @@ impl TradingEngine {
         &mut self,
         gw: Arc<crate::readonly_reconcile::ReadOnlyVenueGateway>,
     ) -> Result<(), CoreError> {
+        let account_key =
+            crate::bootstrap::resolve_gateway_account_key(self.execution_env, gw.as_ref())?;
+        self.register_readonly_gateway_for_account(account_key, gw)
+    }
+
+    /// Register a strictly read-only real-protocol gateway under an explicit verified `AccountKey`,
+    /// supporting multiple accounts on the same venue.
+    pub fn register_readonly_gateway_for_account(
+        &mut self,
+        account_key: AccountKey,
+        gw: Arc<crate::readonly_reconcile::ReadOnlyVenueGateway>,
+    ) -> Result<(), CoreError> {
         let v = gw.venue();
         if self.execution_env.is_mainnet_live() {
             return Err(CoreError::InvariantViolation(format!(
-                "refusing readonly gateway registration for venue {v} in MainnetLive mode; use register_live_fenced_gateway"
+                "refusing readonly gateway registration for {account_key} in MainnetLive mode; use register_live_fenced_gateway"
             )));
         }
-        let acct = gw.account_id().unwrap_or_default();
-        let account_key = AccountKey::normalized(self.account_env_slug(), v, &acct);
-        self.ems.register_readonly_gateway(gw)?;
+        crate::bootstrap::validate_gateway_account_identity(
+            &account_key,
+            self.execution_env,
+            gw.as_ref(),
+        )?;
+        self.ems
+            .register_readonly_gateway_for_account(account_key.clone(), gw)?;
         self.venue_reconciled[v.idx()] = false;
-        self.account_reconciled.insert(account_key, false);
+        self.account_reconciled.insert(account_key.clone(), false);
         let _ = self.oms.storage_mut().record_risk_event(
             "READONLY_GATEWAY_REGISTERED",
-            &format!("venue={v} account={acct}"),
+            &format!("account={account_key}"),
             self.clock_ms,
         );
         Ok(())

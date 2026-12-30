@@ -1390,3 +1390,368 @@ fn r01_tracked_orders_on_same_venue_isolate_fill_42_and_missing_order_id_never_t
         );
     }
 }
+
+/// R04 Acceptance Test (after fix):
+/// Empty DB readonly startup bootstrap (`bootstrap_readonly_history_for_accounts`) imports 1 fill,
+/// followed by regular engine backfill reading the same fill, then restart.
+/// Real account holds exactly 1 fill, default account has 0 copies, fees & position count once!
+#[test]
+fn r04_readonly_bootstrap_then_backfill_and_restart_has_single_fill_no_default_duplicate() {
+    use trading_core::bootstrap::{
+        bootstrap_readonly_history_for_accounts, build_readonly_readers_map,
+    };
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("r04_bootstrap_unified.db");
+    let t0 = T0;
+    let real_acct = AccountKey::new("paper", Venue::Bulk, "acct-real-a").unwrap();
+    let default_acct = AccountKey::legacy_default(Venue::Bulk);
+
+    let gw = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw.set_account_id(Some("acct-real-a"));
+    gw.set_time(t0);
+    gw.set_margin(Usd::from_dollars(10_000), Usd::from_dollars(9_000));
+    gw.push_external_fill(FillRecord {
+        environment: "default".into(),
+        venue: Venue::Bulk,
+        account_id: "default".into(),
+        fill_id: "fill-r04-1".into(),
+        client_order_id: None,
+        exchange_order_id: Some("oid-r04-1".into()),
+        pair_id: None,
+        symbol: "SOL".into(),
+        side: Side::Buy,
+        qty: Qty::from_int(2).unwrap(),
+        price: Price::from_int(150).unwrap(),
+        fee_status: FeeStatus::Reported(Usd::from_cents(100)),
+        settle_ts_ms: t0 - 1_000,
+        backfill_ts_ms: t0 - 1_000,
+    });
+
+    // Unified R04 startup bootstrap (exact code path called by `live_runner.rs`)
+    {
+        let mut storage = Storage::open_file(&db_path).unwrap();
+        let readers =
+            build_readonly_readers_map(ExecutionEnvironment::Paper, [gw.clone()]).unwrap();
+        assert!(readers.contains_key(&real_acct));
+        let summary = bootstrap_readonly_history_for_accounts(
+            &mut storage,
+            ExecutionEnvironment::Paper,
+            &readers,
+            t0,
+        )
+        .unwrap();
+        assert!(!summary.skipped_non_empty_db);
+        assert_eq!(summary.fills_persisted, 1);
+        assert_eq!(summary.watermarks_persisted, 1);
+        assert_eq!(summary.balance_baselines_persisted, 1);
+    }
+
+    // Subsequent regular engine backfill using real AccountKey (paper:bulk:acct-real-a)
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::Paper;
+        let mut engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(ScriptedRequestStrategy::new("strat-r04", vec![])),
+            t0 + 1_000,
+        )
+        .unwrap();
+        engine
+            .register_gateway_for_account(real_acct.clone(), gw.clone())
+            .unwrap();
+        engine.on_tick(t0 + 1_000).unwrap();
+    }
+
+    // Restart and inspect persisted ledger
+    {
+        let storage = Storage::open_file(&db_path).unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.execution_env = ExecutionEnvironment::Paper;
+        let engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(ScriptedRequestStrategy::new("strat-r04", vec![])),
+            t0 + 2_000,
+        )
+        .unwrap();
+        assert_eq!(
+            engine.ledger.fills_for_account(&default_acct).len(),
+            0,
+            "default account must have ZERO duplicate copies"
+        );
+        assert_eq!(
+            engine.ledger.fills_for_account(&real_acct).len(),
+            1,
+            "real account must have exactly ONE fill"
+        );
+        assert_eq!(
+            engine.ledger.total_fees(),
+            Usd::from_cents(100),
+            "fees must be counted exactly once ($1.00)"
+        );
+        let summaries = engine.ledger.account_currency_summaries(&real_acct);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].fill_count, 1);
+        assert_eq!(summaries[0].actual_fees_paid, Usd::from_cents(100));
+    }
+}
+
+/// R04 Acceptance Test:
+/// - Two accounts on the SAME venue both have fill ID "42" -> `build_readonly_readers_map` keeps
+///   both via full `AccountKey`, bootstrap persists both without collision, backfill & restart preserve both.
+/// - Missing, `"default"`, or conflicting gateway identities fail closed with explicit errors.
+/// - Copy-based historical default-account audit/migration deduplicates provable duplicates, migrates
+///   provable records, leaves ambiguous records in `unattributed_records`, never touches source DB,
+///   and is idempotent on repeat runs.
+#[test]
+fn r04_same_venue_multi_account_fill_42_identity_validation_and_default_copy_audit() {
+    use std::collections::BTreeMap;
+    use trading_core::bootstrap::{
+        audit_and_migrate_default_account_records_on_copy, bootstrap_readonly_history_for_accounts,
+        build_readonly_readers_map, resolve_gateway_account_key,
+    };
+    use trading_core::storage::AtomicWriteBatch;
+
+    let dir = tempdir().unwrap();
+    let t0 = T0;
+    let acct_a = AccountKey::new("paper", Venue::Bulk, "acct-a").unwrap();
+    let acct_b = AccountKey::new("paper", Venue::Bulk, "acct-b").unwrap();
+
+    // 1. Missing / default / conflicting identities fail closed!
+    let gw_missing = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw_missing.set_account_id(None::<&str>);
+    assert!(resolve_gateway_account_key(ExecutionEnvironment::Paper, gw_missing.as_ref()).is_err());
+    let gw_default = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw_default.set_account_id(Some("default"));
+    assert!(resolve_gateway_account_key(ExecutionEnvironment::Paper, gw_default.as_ref()).is_err());
+
+    let gw_a = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw_a.set_account_id(Some("acct-a"));
+    gw_a.set_time(t0);
+    gw_a.set_margin(Usd::from_dollars(10_000), Usd::from_dollars(9_000));
+    gw_a.push_external_fill(FillRecord {
+        environment: "default".into(),
+        venue: Venue::Bulk,
+        account_id: "default".into(),
+        fill_id: "42".into(),
+        client_order_id: None,
+        exchange_order_id: Some("oid-a-42".into()),
+        pair_id: None,
+        symbol: "SOL".into(),
+        side: Side::Buy,
+        qty: Qty::from_int(1).unwrap(),
+        price: Price::from_int(100).unwrap(),
+        fee_status: FeeStatus::Reported(Usd::from_cents(25)),
+        settle_ts_ms: t0 - 1_000,
+        backfill_ts_ms: t0 - 1_000,
+    });
+
+    let gw_b = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    gw_b.set_account_id(Some("acct-b"));
+    gw_b.set_time(t0);
+    gw_b.set_margin(Usd::from_dollars(12_000), Usd::from_dollars(11_000));
+    gw_b.push_external_fill(FillRecord {
+        environment: "default".into(),
+        venue: Venue::Bulk,
+        account_id: "default".into(),
+        fill_id: "42".into(),
+        client_order_id: None,
+        exchange_order_id: Some("oid-b-42".into()),
+        pair_id: None,
+        symbol: "SOL".into(),
+        side: Side::Sell,
+        qty: Qty::from_int(3).unwrap(),
+        price: Price::from_int(101).unwrap(),
+        fee_status: FeeStatus::Reported(Usd::from_cents(45)),
+        settle_ts_ms: t0 - 900,
+        backfill_ts_ms: t0 - 900,
+    });
+
+    // Duplicate AccountKey in readers map fails closed
+    assert!(build_readonly_readers_map(ExecutionEnvironment::Paper, [gw_a.clone(), gw_a.clone()]).is_err());
+
+    // Conflicting map key vs gateway identity fails closed
+    let mut bad_readers = BTreeMap::new();
+    bad_readers.insert(acct_a.clone(), gw_b.clone());
+    let mut mem_storage = Storage::open_in_memory().unwrap();
+    assert!(bootstrap_readonly_history_for_accounts(
+        &mut mem_storage,
+        ExecutionEnvironment::Paper,
+        &bad_readers,
+        t0,
+    )
+    .is_err());
+
+    // 2. Same-venue two accounts with fill #42 -> both preserved and attributed properly!
+    let db_multi = dir.path().join("r04_multi_acct_42.db");
+    {
+        let mut storage = Storage::open_file(&db_multi).unwrap();
+        let readers =
+            build_readonly_readers_map(ExecutionEnvironment::Paper, [gw_a.clone(), gw_b.clone()])
+                .unwrap();
+        assert_eq!(readers.len(), 2);
+        let summary = bootstrap_readonly_history_for_accounts(
+            &mut storage,
+            ExecutionEnvironment::Paper,
+            &readers,
+            t0,
+        )
+        .unwrap();
+        assert_eq!(summary.fills_persisted, 2);
+        assert_eq!(summary.watermarks_persisted, 2);
+        assert_eq!(summary.balance_baselines_persisted, 2);
+    }
+    {
+        let storage = Storage::open_file(&db_multi).unwrap();
+        let mut cfg = EngineConfig::production_aligned();
+        cfg.execution_env = ExecutionEnvironment::Paper;
+        let mut engine = TradingEngine::recover(
+            cfg,
+            storage,
+            Box::new(ScriptedRequestStrategy::new("strat-r04-multi", vec![])),
+            t0 + 1_000,
+        )
+        .unwrap();
+        engine
+            .register_gateway_for_account(acct_a.clone(), gw_a.clone())
+            .unwrap();
+        engine
+            .register_gateway_for_account(acct_b.clone(), gw_b.clone())
+            .unwrap();
+        engine.on_tick(t0 + 1_000).unwrap();
+
+        let fa = engine.ledger.get_fill_for_account(&acct_a, "42").unwrap();
+        let fb = engine.ledger.get_fill_for_account(&acct_b, "42").unwrap();
+        assert_eq!(fa.qty, Qty::from_int(1).unwrap());
+        assert_eq!(fb.qty, Qty::from_int(3).unwrap());
+        assert_eq!(
+            engine
+                .ledger
+                .fills_for_account(&AccountKey::legacy_default(Venue::Bulk))
+                .len(),
+            0
+        );
+        assert_eq!(engine.ledger.total_fees(), Usd::from_cents(70));
+    }
+
+    // 3. Copy-based audit & migration of historical default-account records
+    let legacy_src = dir.path().join("r04_legacy_default_src.db");
+    let copy_1 = dir.path().join("r04_legacy_default_copy1.db");
+    let copy_2 = dir.path().join("r04_legacy_default_copy2.db");
+    let lt_real = AccountKey::new("paper", Venue::Lighter, "acct-lt-only").unwrap();
+    {
+        let mut s = Storage::open_file(&legacy_src).unwrap();
+        // Bulk (2 accounts -> ambiguous!): default fill stays unattributed
+        let f_bulk_def = FillRecord {
+            environment: "default".into(),
+            venue: Venue::Bulk,
+            account_id: "default".into(),
+            fill_id: "ambig-1".into(),
+            client_order_id: None,
+            exchange_order_id: Some("oid-ambig".into()),
+            pair_id: None,
+            symbol: "SOL".into(),
+            side: Side::Buy,
+            qty: Qty::from_int(1).unwrap(),
+            price: Price::from_int(100).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(10)),
+            settle_ts_ms: t0 - 5_000,
+            backfill_ts_ms: t0 - 5_000,
+        };
+        // Lighter (1 provable account): 1 duplicate of real row + 1 unique default row
+        let f_lt_real = FillRecord {
+            environment: lt_real.environment.clone(),
+            venue: Venue::Lighter,
+            account_id: lt_real.account_id.clone(),
+            fill_id: "dup-1".into(),
+            client_order_id: None,
+            exchange_order_id: Some("oid-dup".into()),
+            pair_id: None,
+            symbol: "SOL".into(),
+            side: Side::Sell,
+            qty: Qty::from_int(2).unwrap(),
+            price: Price::from_int(100).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(50)),
+            settle_ts_ms: t0 - 4_000,
+            backfill_ts_ms: t0 - 4_000,
+        };
+        let f_lt_def_dup = FillRecord {
+            environment: "default".into(),
+            account_id: "default".into(),
+            ..f_lt_real.clone()
+        };
+        let f_lt_def_unique = FillRecord {
+            environment: "default".into(),
+            venue: Venue::Lighter,
+            account_id: "default".into(),
+            fill_id: "mig-1".into(),
+            client_order_id: None,
+            exchange_order_id: Some("oid-mig".into()),
+            pair_id: None,
+            symbol: "SOL".into(),
+            side: Side::Buy,
+            qty: Qty::from_int(1).unwrap(),
+            price: Price::from_int(100).unwrap(),
+            fee_status: FeeStatus::Reported(Usd::from_cents(20)),
+            settle_ts_ms: t0 - 3_000,
+            backfill_ts_ms: t0 - 3_000,
+        };
+        let mut batch = AtomicWriteBatch::default();
+        batch.fills = vec![&f_bulk_def, &f_lt_real, &f_lt_def_dup, &f_lt_def_unique];
+        s.commit_batch(&batch).unwrap();
+    }
+    let src_bytes_before = std::fs::read(&legacy_src).unwrap();
+    let mut provable = BTreeMap::new();
+    provable.insert(Venue::Bulk, vec![acct_a.clone(), acct_b.clone()]); // ambiguous (>1)
+    provable.insert(Venue::Lighter, vec![lt_real.clone()]); // single provable account
+
+    let rep1 = audit_and_migrate_default_account_records_on_copy(
+        &legacy_src,
+        &copy_1,
+        &provable,
+        t0 + 5_000,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&legacy_src).unwrap(),
+        src_bytes_before,
+        "source DB must remain byte-for-byte untouched"
+    );
+    assert_eq!(rep1.default_fills_scanned, 3);
+    assert_eq!(rep1.fills_deduplicated, 1);
+    assert_eq!(rep1.fills_migrated, 1);
+    assert_eq!(rep1.records_queued_unattributed, 1);
+    assert_eq!(rep1.total_fills_before, 4);
+    assert_eq!(rep1.total_fills_after, 3);
+    assert_eq!(rep1.total_fees_before, Usd::from_cents(130)); // double-counted 50c
+    assert_eq!(rep1.total_fees_after, Usd::from_cents(80)); // exact single-counted fees!
+
+    let s_after = Storage::open_file(&copy_1).unwrap();
+    let unattr: Vec<_> = s_after
+        .unattributed_records()
+        .unwrap()
+        .into_iter()
+        .filter(|u| u.status == "pending")
+        .collect();
+    assert_eq!(unattr.len(), 1);
+    assert_eq!(unattr[0].record_key, "ambig-1");
+    drop(s_after);
+
+    // Repeat run on migrated copy MUST be idempotent (0 new migrations/dedups; totals unchanged)
+    let rep2 = audit_and_migrate_default_account_records_on_copy(
+        &copy_1,
+        &copy_2,
+        &provable,
+        t0 + 6_000,
+    )
+    .unwrap();
+    assert_eq!(rep2.fills_deduplicated, 0);
+    assert_eq!(rep2.fills_migrated, 0);
+    assert_eq!(rep2.total_fills_before, 3);
+    assert_eq!(rep2.total_fills_after, 3);
+    assert_eq!(rep2.total_fees_before, Usd::from_cents(80));
+    assert_eq!(rep2.total_fees_after, Usd::from_cents(80));
+}
