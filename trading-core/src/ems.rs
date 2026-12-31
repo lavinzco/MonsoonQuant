@@ -1249,6 +1249,17 @@ impl Ems {
         {
             return Ok(());
         }
+        // Suppress replacement churn after a short-lived unfilled maker.
+        // Never throttle a hedge, a subsequent partial fill or a risk exit.
+        if self.live_execution && order.role == OrderRole::EntryMaker
+            && oms.orders().values().any(|old| {
+                old.role == OrderRole::EntryMaker && old.symbol == order.symbol
+                    && old.status.is_terminal() && old.cum_filled_qty.is_zero()
+                    && short_quote_cooling(old.created_ms, old.updated_ms, now_ms)
+            })
+        {
+            return Ok(());
+        }
         let is_protective = order.reduce_only || order.role == OrderRole::HedgeTaker;
         if is_protective {
             if let Some(&until) = self.venue_reduce_backoff_until_ms.get(&order.venue) {
@@ -1634,6 +1645,14 @@ impl Ems {
             exchange_order_id: ord.exchange_order_id.clone(),
         };
 
+        if self.live_execution && ord.role == OrderRole::EntryMaker && ord.cancel_attempts == 0 {
+            let _ = oms.storage_mut().record_risk_event(
+                "ENTRY_MAKER_CANCEL",
+                &format!("cid={} symbol={} reason={} age_ms={}", ord.client_order_id,
+                    ord.symbol, reason, now_ms.saturating_sub(ord.created_ms)),
+                now_ms,
+            );
+        }
         let next_attempts = ord.cancel_attempts.saturating_add(1);
         gw.advance_sim_clock(now_ms);
         let cancel_res = match gw.cancel_order(&req) {
@@ -3603,4 +3622,16 @@ mod tests {
         assert_eq!(p.long_qty, Qty::from_int(1).unwrap());
         assert_eq!(p.short_qty, Qty::from_int(1).unwrap());
     }
+}
+
+
+fn short_quote_cooling(created: i64, ended: i64, now: i64) -> bool {
+    ended.saturating_sub(created) < 30_000 && now.saturating_sub(ended) < 60_000
+}
+
+#[test]
+fn short_quote_cooldown_is_bounded() {
+    assert!(short_quote_cooling(1000, 3000, 62999));
+    assert!(!short_quote_cooling(1000, 3000, 63000));
+    assert!(!short_quote_cooling(1000, 31000, 31001));
 }
