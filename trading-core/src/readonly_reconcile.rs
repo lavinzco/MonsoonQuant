@@ -4893,3 +4893,70 @@ fn bulk_taker_trade_uses_own_order() {
     let f = decode_bulk_fills_page(&raw, "own", 1798705370500).unwrap();
     assert_eq!(f.fills[0].exchange_order_id.as_deref(), Some("our-id"));
 }
+
+
+impl ReadOnlyVenueGateway {
+    // Verify an ambiguous Bulk IOC from independent account history. Never
+    // resubmit, and never add together unrelated entries in the POST response.
+    pub(crate) fn verified_bulk_ioc(&self, req: &PlaceOrderRequest, qty: Qty,
+        limit: Price, sent: i64) -> Option<PlaceOrderReceipt> {
+        let ReadOnlyCredentials::Bulk { account_pubkey, .. } = &self.creds else {return None};
+        let history = self.bulk_post(EndpointKind::OrderQuery,
+            &json!({"type":"orderHistory","user":account_pubkey,"limit":100})).ok()?;
+        let mut rows = history.get("data").unwrap_or(&history).as_array()?.iter().filter(|o| {
+            let t = parse_i64_val(o.get("timestamp")).map(normalize_ts_to_ms).unwrap_or(0);
+            t >= sent && t <= sent.saturating_add(5000)
+                && o["reduceOnly"] == req.reduce_only && o["tif"] == "ioc"
+                && o["status"] == "filled"
+                && o["symbol"].as_str().is_some_and(|v| normalize_symbol(v) == req.symbol)
+                && parse_side_val(o.get("side"), o.get("isBuy")).ok() == Some(req.side)
+                && parse_unsigned_fixed_1e8(&o["originalSize"]).ok() == Some(qty.raw())
+                && parse_unsigned_fixed_1e8(&o["price"]).ok() == Some(limit.raw())
+        });
+        let row = rows.next()?;
+        if rows.next().is_some() {return None}
+        let oid = row["orderId"].as_str()?;
+        let query = OrderQueryRequest {venue:Venue::Bulk, symbol:req.symbol.clone(),
+            client_order_id:req.client_order_id.clone(), exchange_order_id:Some(oid.to_owned())};
+        let OrderQueryReceipt::Found(r) = decode_bulk_order_query_receipt(
+            None, Some(&history), &query, account_pubkey, sent).ok()? else {return None};
+        if r.status != OrderStatus::Filled || r.cum_filled_qty != qty {return None}
+        let page = self.fetch_history_page(None, 100).ok()?;
+        if page.has_missing_fields {return None}
+        let mut parts = Vec::new();
+        for f in page.fills.iter().filter(|f| f.exchange_order_id.as_deref() == Some(oid)) {
+            if f.venue != Venue::Bulk || f.symbol != req.symbol || f.side != req.side
+                || f.settle_ts_ms < sent || f.settle_ts_ms > r.ts_ms
+                || (req.side == Side::Buy && f.price > limit)
+                || (req.side == Side::Sell && f.price < limit) {return None}
+            parts.push((f.fill_id.as_str(), f.qty.raw(), f.price.raw()));
+        }
+        let avg = bulk_verified_average(&parts, qty.raw())?;
+        Some(PlaceOrderReceipt {client_order_id:req.client_order_id.clone(),
+            exchange_order_id:Some(oid.to_owned()), status:r.status, cum_filled_qty:qty,
+            avg_fill_px:Price::from_raw(avg)?, fee_status:FeeStatus::Missing,
+            ts_ms:r.ts_ms, reason:Some("bulk_verified_split_ioc".into())})
+    }
+}
+
+fn bulk_verified_average(parts: &[(&str,i64,i64)], expected: i64) -> Option<i64> {
+    let mut ids = std::collections::HashSet::new();
+    let mut total = 0i64;
+    let mut value = 0i128;
+    for &(id,q,px) in parts {
+        if id.is_empty() || !ids.insert(id) || q <= 0 || px <= 0 {return None}
+        total = total.checked_add(q)?;
+        value = value.checked_add(q as i128 * px as i128)?;
+    }
+    if total != expected || total == 0 {return None}
+    i64::try_from(value / total as i128).ok()
+}
+
+#[test]
+fn split_bulk_exit_requires_exact_unique_fills() {
+    let parts = [("17",145876956,33882900000),("19",66405373,33882800000),("21",83017671,33882500000)];
+    assert!(bulk_verified_average(&parts,295300000).is_some());
+    assert!(bulk_verified_average(&parts[..1],295300000).is_none());
+    assert!(bulk_verified_average(&[parts[0],parts[0]],291753912).is_none());
+    assert!(bulk_verified_average(&parts,145876956).is_none());
+}

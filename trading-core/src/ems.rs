@@ -85,6 +85,7 @@ struct UnhedgedReconcileAlertState {
 
 /// Execution Management System coordinating gateways with single-writer OMS.
 pub struct Ems {
+    pub held_symbols: std::collections::HashSet<String>,
     pub live_execution: bool,
     pub(crate) defer_hedges: bool,
     pub(crate) entry_risk: crate::risk::RiskManager,
@@ -109,6 +110,7 @@ pub struct Ems {
 impl Ems {
     pub fn new(cfg: EmsConfig) -> Self {
         Self {
+            held_symbols: Default::default(),
             live_execution: false,
             entry_risk: crate::risk::RiskManager::new(
                 crate::risk::RiskConfig {
@@ -1260,6 +1262,12 @@ impl Ems {
         {
             return Ok(());
         }
+        // Never replay a stale close after the venue reports a position mismatch.
+        if self.live_execution && order.reduce_only
+            && oms.reconcile_locks().contains_key(&format!("pos_mismatch:{}:{}", order.venue, order.symbol))
+        {
+            return Ok(());
+        }
         let is_protective = order.reduce_only || order.role == OrderRole::HedgeTaker;
         if is_protective {
             if let Some(&until) = self.venue_reduce_backoff_until_ms.get(&order.venue) {
@@ -1466,7 +1474,11 @@ impl Ems {
                 {
                     oms.mark_order_unknown(&req.client_order_id, &msg, now_ms)?;
                 } else {
-                    let wait = self.compute_backoff_ms(0, None);
+                    let wait = if self.live_execution && req.reduce_only && is_local_fence_reject {
+                        15_000
+                    } else {
+                        self.compute_backoff_ms(0, None)
+                    };
                     self.pair_reject_backoff_until_ms.insert(
                         (pair_id_for_backoff, req.venue),
                         now_ms.saturating_add(wait),

@@ -980,6 +980,8 @@ impl RealProtocolWriteGateway {
             ];
             (headers, body)
         };
+        let sent = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as i64;
         let resp = http_request(
             self.is_mainnet,
             &self.host,
@@ -991,7 +993,19 @@ impl RealProtocolWriteGateway {
             self.timeout,
         )?;
         let val = self.handle_write_http_json(Venue::Bulk, resp)?;
-        decode_bulk_place_receipt(req, q_qty, &val, self.now_ms())
+        let result = decode_bulk_place_receipt(req, q_qty, &val, self.now_ms());
+        if self.is_mainnet && req.order_type == OrderType::Ioc
+            && matches!(&result, Err(GatewayError::Malformed(s)) if
+                s.contains("RECEIPT_FILLED_QTY_CONTRADICTION") || s.contains("RECEIPT_OVERFILL")) {
+            for delay in [40, 220, 600] {
+                std::thread::sleep(Duration::from_millis(delay));
+                if let Some(r) = self.readonly.verified_bulk_ioc(req, q_qty, q_px, sent) {
+                    validate_place_receipt_consistency(req, q_qty, &r)?;
+                    return Ok(r);
+                }
+            }
+        }
+        result
     }
 
     fn bulk_cancel_order(
