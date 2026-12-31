@@ -205,6 +205,7 @@ fn price_repair() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();
@@ -263,6 +264,7 @@ fn partial() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();
@@ -321,6 +323,7 @@ fn equal_cost() {
         avg_fill_px: p(184.97),
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();

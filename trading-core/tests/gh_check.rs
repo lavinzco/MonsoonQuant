@@ -297,6 +297,7 @@ fn vwap() {
         avg_fill_px: p(100.),
         fee_status: FeeStatus::ConfirmedZero,
         ts_ms: T,
+        ts_precision: Default::default(),
         reason: None,
     });
     assert_eq!(r1.delta_fill_qty, q(1000.));
@@ -312,6 +313,7 @@ fn vwap() {
         avg_fill_px: p(100.01),
         fee_status: FeeStatus::ConfirmedZero,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     });
     assert_eq!(r2.delta_fill_qty, q(0.1));
@@ -367,6 +369,7 @@ fn vwap() {
         avg_fill_px: p(150.),
         fee_status: FeeStatus::ConfirmedZero,
         ts_ms: T + 2,
+        ts_precision: Default::default(),
         reason: None,
     });
     assert_eq!(bad.delta_fill_qty, Qty::ZERO);
@@ -402,6 +405,7 @@ fn coarse() {
         avg_fill_px: p(1.01),
         fee_status: FeeStatus::ConfirmedZero,
         ts_ms: T,
+        ts_precision: Default::default(),
         reason: None,
     });
     assert_eq!(r1.delta_fill_qty, q(100000.));
@@ -416,6 +420,7 @@ fn coarse() {
         avg_fill_px: p(1.0),
         fee_status: FeeStatus::ConfirmedZero,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     });
     assert_eq!(

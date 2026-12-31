@@ -19,15 +19,18 @@ use trading_core::ledger::Ledger;
 use trading_core::market::{MarketConfig, MarketState};
 use trading_core::model::{
     AccountSnapshot, AssetCategory, BookLevel, BookSnapshot, CancelOrderReceipt,
-    CancelOrderRequest, CoreError, CoreEvent, FeeStatus, FillPage, FillRecord, FundingSnapshot,
-    GatewayError, OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderRole, OrderStatus,
-    OrderType, PairExecutionMode, PlaceOrderReceipt, PlaceOrderRequest, Side, StrategyIntent,
+    CancelOrderRequest, CoreError, CoreEvent, FeeStatus, FillPage, FillRecord, FundingSettlement,
+    FundingSettlementPage, FundingSnapshot, GatewayError, OrderQueryReceipt, OrderQueryRequest,
+    OrderReport, OrderRole, OrderStatus, OrderType, PairExecutionMode, PlaceOrderReceipt,
+    PlaceOrderRequest, Side, SnapshotObservation, StrategyIntent, TimestampPrecision, TrackedOrder,
     Venue, VenueAccountCapability, VenueGateway,
 };
-use trading_core::oms::{PairPosition, PairState, SingleWriterOms};
+use trading_core::oms::{OrderIdentityResolution, PairPosition, PairState, SingleWriterOms};
 use trading_core::protocol_adapters::decode_bulk_account_snapshot;
 use trading_core::readonly_reconcile::{
-    decode_lighter_order_lookup, ReadOnlyCredentials, ReadOnlyEndpointPolicy, ReadOnlyVenueGateway,
+    decode_bulk_funding_page, decode_entropy_funding_page, decode_lighter_fills_page,
+    decode_lighter_funding_page, decode_lighter_order_lookup, EndpointKind, ReadOnlyCredentials,
+    ReadOnlyEndpointPolicy, ReadOnlyVenueGateway,
 };
 use trading_core::risk::{MarginGuardLevel, RiskAction, RiskConfig, RiskDecision, RiskManager};
 use trading_core::shadow::inspect_legacy_arb5_sqlite_readonly;
@@ -378,6 +381,7 @@ fn audit_01_engine_clock_never_ratchets_to_future_exchange_timestamps() {
                     avg_fill_px: Price::ZERO,
                     fee_status: FeeStatus::ConfirmedZero,
                     ts_ms: T0 + 3_600_000,
+                    ts_precision: Default::default(),
                     reason: None,
                 }))
                 .unwrap();
@@ -845,6 +849,7 @@ fn audit_08_cumulative_maker_rebates_book_negative_deltas_without_fee_conflict()
             avg_fill_px: p(184.98),
             fee_status: FeeStatus::Reported(Usd::from_cents(-1)),
             ts_ms: T0 + 1,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -858,6 +863,7 @@ fn audit_08_cumulative_maker_rebates_book_negative_deltas_without_fee_conflict()
             avg_fill_px: p(184.98),
             fee_status: FeeStatus::Reported(Usd::from_cents(-2)),
             ts_ms: T0 + 2,
+            ts_precision: Default::default(),
             reason: None,
         }))
         .unwrap();
@@ -1041,6 +1047,7 @@ fn audit_11_stale_report_predating_cancel_attempt_books_fill_increment_and_hedge
             avg_fill_px: p(184.98),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T0 - 1, // Predates creation: no booking or hedge.
+            ts_precision: TimestampPrecision::Milliseconds,
             reason: None,
         }))
         .unwrap();
@@ -1058,6 +1065,7 @@ fn audit_11_stale_report_predating_cancel_attempt_books_fill_increment_and_hedge
             avg_fill_px: p(184.98),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T0 + 900, // Stamped before cancel attempt at T0 + 1_000!
+            ts_precision: TimestampPrecision::Milliseconds,
             reason: None,
         }))
         .unwrap();
@@ -2129,4 +2137,2158 @@ fn audit_31_register_gateway_returns_err_and_records_risk_event_for_non_simulate
     let res = engine.register_gateway(Arc::new(NonSimulatedGateway));
     assert!(matches!(res, Err(CoreError::InvariantViolation(_))));
     assert!(engine.ems.gateway(Venue::Bulk).is_none());
+}
+
+// ============================================================================
+// 2026-12-30 Tokyo 3-Venue Live Overnight Audit Regressions (arb5-live.md)
+// ============================================================================
+
+/// P0 (2.1): Lighter order lookup timestamp precision (`transaction_time` > coarse seconds),
+/// same-second truncation acceptance with verified identity, cross-second & exact-ms old report
+/// rejection, missing-timestamp fail-closed (never overwritten with local clock), and coarse-ts
+/// ambiguous identity rejection.
+#[test]
+fn arb5_live_p0_1_lighter_query_timestamp_precision_and_coarse_truncation() {
+    let created_ms = 1_798_567_231_275_i64;
+    let cid = "hedge-1798567231275-4";
+    let cidx = derive_lighter_client_order_index(cid);
+    let cid_oid = format!("cid:{cidx}:0xdeadbeef");
+    let now_ms = created_ms + 5_000;
+
+    // 1. Exact ms `transaction_time` takes priority over coarse second `timestamp`
+    let exact_body = json!({
+        "account_index": 42,
+        "orders": [{
+            "order_index": "9001001",
+            "client_order_index": cidx,
+            "symbol": "NEAR",
+            "status": "filled",
+            "filled_base_amount": "110",
+            "filled_quote_amount": "249.8573",
+            "timestamp": 1_798_567_231_i64,
+            "transaction_time": 1_798_567_231_751_i64
+        }]
+    });
+    let req = OrderQueryRequest {
+        venue: Venue::Lighter,
+        symbol: "NEAR".into(),
+        client_order_id: cid.into(),
+        exchange_order_id: Some(cid_oid.clone()),
+    };
+    let exact_rcpt = decode_lighter_order_lookup(&exact_body, &req, 42, false, now_ms).unwrap();
+    let OrderQueryReceipt::Found(exact_rep) = exact_rcpt else {
+        panic!("expected Found for exact transaction_time");
+    };
+    assert_eq!(exact_rep.ts_ms, 1_798_567_231_751);
+    assert_eq!(exact_rep.exchange_order_id.as_deref(), Some("9001001"));
+    assert_eq!(exact_rep.status, OrderStatus::Filled);
+
+    // 2. Same-second truncation (`timestamp = 1798567231` -> `1798567231000`, diff = 275ms)
+    // preserves exchange timestamp (NEVER overwritten with `now_ms`) and is accepted end-to-end
+    // when identity is unambiguous.
+    let same_sec_body = json!({
+        "account_index": 42,
+        "orders": [{
+            "order_index": "9001001",
+            "client_order_index": cidx,
+            "symbol": "NEAR",
+            "status": "filled",
+            "filled_base_amount": "110",
+            "filled_quote_amount": "249.8573",
+            "timestamp": 1_798_567_231_i64
+        }]
+    });
+    let OrderQueryReceipt::Found(same_sec_rep) =
+        decode_lighter_order_lookup(&same_sec_body, &req, 42, false, now_ms).unwrap()
+    else {
+        panic!("expected Found for same-second truncated timestamp");
+    };
+    assert_eq!(
+        same_sec_rep.ts_ms, 1_798_567_231_000,
+        "must preserve exchange timestamp, never overwrite with fallback_now_ms"
+    );
+
+    // 3. Missing timestamp field MUST NOT fabricate fallback_now_ms -> returns Unknown (continue reconciling)
+    let missing_ts_body = json!({
+        "account_index": 42,
+        "orders": [{
+            "order_index": "9001001",
+            "client_order_index": cidx,
+            "symbol": "NEAR",
+            "status": "filled",
+            "filled_base_amount": "110",
+            "filled_quote_amount": "249.8573"
+        }]
+    });
+    let missing_rcpt =
+        decode_lighter_order_lookup(&missing_ts_body, &req, 42, false, now_ms).unwrap();
+    assert!(
+        matches!(missing_rcpt, OrderQueryReceipt::Unknown(ref r) if r.contains("missing_timestamp")),
+        "missing exchange timestamp must yield Unknown, got {missing_rcpt:?}"
+    );
+
+    // 4. Coarse timestamp with ambiguous identity (no cid:/oid receipt AND missing symbol, OR multiple candidates)
+    let coarse_ambig_body = json!({
+        "account_index": 42,
+        "orders": [{
+            "order_index": "9001001",
+            "client_order_index": cidx,
+            "status": "filled",
+            "filled_base_amount": "110",
+            "filled_quote_amount": "249.8573",
+            "timestamp": 1_798_567_231_i64
+        }]
+    });
+    let req_no_oid = OrderQueryRequest {
+        venue: Venue::Lighter,
+        symbol: "NEAR".into(),
+        client_order_id: cid.into(),
+        exchange_order_id: None,
+    };
+    let coarse_ambig =
+        decode_lighter_order_lookup(&coarse_ambig_body, &req_no_oid, 42, false, now_ms).unwrap();
+    assert!(
+        matches!(coarse_ambig, OrderQueryReceipt::Unknown(_)),
+        "coarse timestamp without clear identity must not claim fill, got {coarse_ambig:?}"
+    );
+
+    let multi_cand_body = json!({
+        "account_index": 42,
+        "orders": [
+            {
+                "order_index": "9001001",
+                "client_order_index": cidx,
+                "symbol": "NEAR",
+                "status": "filled",
+                "filled_base_amount": "110",
+                "filled_quote_amount": "249.8573",
+                "timestamp": 1_798_567_231_i64
+            },
+            {
+                "order_index": "9001002",
+                "client_order_index": cidx,
+                "symbol": "NEAR",
+                "status": "cancelled",
+                "filled_base_amount": "0",
+                "filled_quote_amount": "0",
+                "timestamp": 1_798_567_231_i64
+            }
+        ]
+    });
+    let multi_rcpt = decode_lighter_order_lookup(&multi_cand_body, &req, 42, false, now_ms).unwrap();
+    assert!(
+        matches!(multi_rcpt, OrderQueryReceipt::Unknown(ref r) if r.contains("multiple_candidates")),
+        "multiple matching candidates must yield Unknown, got {multi_rcpt:?}"
+    );
+
+    // 5. End-to-end EMS/OMS replay: cross-second old report & exact-ms old report REJECTED;
+    //    same-second coarse report with verified identity ACCEPTED!
+    struct ScriptedQueryGateway {
+        receipts: Mutex<VecDeque<OrderQueryReceipt>>,
+    }
+    impl VenueGateway for ScriptedQueryGateway {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn venue(&self) -> Venue {
+            Venue::Lighter
+        }
+        fn account_id(&self) -> Option<String> {
+            Some("lighter:42".into())
+        }
+        fn place_order(&self, _req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
+            panic!("must not place orders during reconcile replay")
+        }
+        fn cancel_order(&self, _req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError> {
+            panic!("must not cancel orders during reconcile replay")
+        }
+        fn query_order(&self, _req: &OrderQueryRequest) -> Result<OrderQueryReceipt, GatewayError> {
+            Ok(self
+                .receipts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(OrderQueryReceipt::NotFound))
+        }
+        fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
+            Ok(AccountSnapshot {
+                venue: Venue::Lighter,
+                account_id: Some("lighter:42".into()),
+                positions: vec![("NEAR".into(), -q(110.0).to_signed())],
+                open_orders: vec![],
+                equity_usd: Some(Usd::from_dollars(1000)),
+                available_margin_usd: Some(Usd::from_dollars(900)),
+                ts_ms: 1_798_567_236_275,
+            })
+        }
+        fn fetch_fills_page(&self, _cursor: Option<&str>, _limit: usize) -> Result<FillPage, GatewayError> {
+            Ok(FillPage {
+                has_more: false,
+                fills: vec![],
+                next_cursor: Some("c0".into()),
+                has_missing_fields: false,
+            })
+        }
+    }
+
+    let mut storage = Storage::open_in_memory().unwrap();
+    let mut near_pos = PairPosition::new(
+        "NEAR:bulk:lighter".into(),
+        "NEAR".into(),
+        AssetCategory::Crypto,
+        Venue::Bulk,
+        Venue::Lighter,
+        Usd::from_dollars(250),
+        Bps::ZERO,
+        created_ms - 1_000,
+    );
+    near_pos.economic_id = "generation:1:NEAR:bulk:lighter".into();
+    near_pos.long_qty = q(110.0);
+    near_pos.long_notional = p(2.2688).mul_qty(q(110.0));
+    near_pos.state = PairState::ReconcileRequired;
+
+    let mut ord = TrackedOrder::new_pending(
+        cid.into(),
+        "NEAR:bulk:lighter".into(),
+        Venue::Lighter,
+        "NEAR".into(),
+        Side::Sell,
+        OrderType::Ioc,
+        OrderRole::HedgeTaker,
+        false,
+        p(2.27),
+        q(110.0),
+        created_ms,
+    )
+    .unwrap();
+    ord.status = OrderStatus::Submitted;
+    ord.exchange_order_id = Some(cid_oid.clone());
+    ord.last_report_ts_ms = created_ms;
+
+    let mut batch = AtomicWriteBatch::default();
+    batch.positions.push(&near_pos);
+    batch.orders.push(&ord);
+    storage.commit_batch(&batch).unwrap();
+
+    let mut engine = TradingEngine::recover(
+        EngineConfig::default(),
+        storage,
+        Box::new(NoopStrategy),
+        now_ms,
+    )
+    .unwrap();
+
+    let cross_sec_old = OrderReport {
+        ts_ms: 1_798_567_230_000, // cross-second predates created_ms!
+        ..same_sec_rep.clone()
+    };
+    let exact_ms_old = OrderReport {
+        ts_ms: 1_798_567_231_100, // exact ms predates created_ms (1275)!
+        ..same_sec_rep.clone()
+    };
+    let coarse_no_real_oid = OrderReport {
+        exchange_order_id: Some(cid_oid.clone()), // still receiptless cid:...
+        ..same_sec_rep.clone()
+    };
+    let gw = Arc::new(ScriptedQueryGateway {
+        receipts: Mutex::new(VecDeque::from([
+            OrderQueryReceipt::Found(cross_sec_old),
+            OrderQueryReceipt::Found(exact_ms_old),
+            OrderQueryReceipt::Found(coarse_no_real_oid),
+            OrderQueryReceipt::Found(same_sec_rep.clone()),
+        ])),
+    });
+    engine.register_gateway(gw).unwrap();
+
+    // Poll 1: cross-second old report MUST be rejected!
+    engine
+        .ems
+        .poll_active_orders(&mut engine.oms, &engine.market, false, now_ms)
+        .unwrap();
+    assert_eq!(engine.oms.order(cid).unwrap().status, OrderStatus::Submitted);
+    assert_eq!(engine.oms.order(cid).unwrap().cum_filled_qty, Qty::ZERO);
+
+    // Poll 2: exact-ms old report MUST be rejected!
+    engine
+        .ems
+        .poll_active_orders(&mut engine.oms, &engine.market, false, now_ms + 100)
+        .unwrap();
+    assert_eq!(engine.oms.order(cid).unwrap().status, OrderStatus::Submitted);
+
+    // Poll 3: coarse-second report without real exchange_order_id MUST be rejected!
+    engine
+        .ems
+        .poll_active_orders(&mut engine.oms, &engine.market, false, now_ms + 200)
+        .unwrap();
+    assert_eq!(engine.oms.order(cid).unwrap().status, OrderStatus::Submitted);
+
+    // Poll 4: verified same-second truncated report with real OID MUST be accepted!
+    engine
+        .ems
+        .poll_active_orders(&mut engine.oms, &engine.market, false, now_ms + 300)
+        .unwrap();
+    engine.flush_execution_fills().unwrap();
+    let final_ord = engine.oms.order(cid).unwrap();
+    assert_eq!(final_ord.status, OrderStatus::Filled);
+    assert_eq!(final_ord.cum_filled_qty, q(110.0));
+    assert_eq!(final_ord.exchange_order_id.as_deref(), Some("9001001"));
+    let final_pos = engine.oms.position("NEAR:bulk:lighter").unwrap();
+    assert_eq!(final_pos.long_qty, q(110.0));
+    assert_eq!(final_pos.short_qty, q(110.0));
+}
+
+/// Review regression:
+/// 1. Exact millisecond Lighter timestamp landing on `.000` (`TimestampPrecision::Milliseconds`)
+///    predating `created_ms` MUST be rejected in BOTH EMS and OMS (never confused with coarse seconds).
+/// 2. Historical unowned fill predating `ord.created_ms` MUST NOT be claimed on recovery or TradeFill.
+/// 3. Incomplete funding pagination (`has_more = true` past 32-page cap) MUST NOT advance funding watermark.
+#[test]
+fn arb5_live_review_fixes_precision_created_ms_and_incomplete_funding_watermark() {
+    // --- 1. Exact ms timestamp landing on `.000` MUST NOT be treated as coarse-second truncated ---
+    let created_ms = 1_798_567_231_275_i64;
+    let cid = "hedge-exact-zero-ms-1";
+    let cidx = derive_lighter_client_order_index(cid);
+    let cid_oid = format!("cid:{cidx}:0xexact");
+    let now_ms = created_ms + 5_000;
+
+    let exact_zero_ms_body = json!({
+        "account_index": 42,
+        "orders": [{
+            "order_index": "9005555",
+            "client_order_index": cidx,
+            "symbol": "NEAR",
+            "status": "filled",
+            "filled_base_amount": "110",
+            "filled_quote_amount": "249.8573",
+            "transaction_time": 1_798_567_231_000_i64 // exact ms ending in .000, predates created_ms!
+        }]
+    });
+    let req = OrderQueryRequest {
+        venue: Venue::Lighter,
+        symbol: "NEAR".into(),
+        client_order_id: cid.into(),
+        exchange_order_id: Some(cid_oid.clone()),
+    };
+    let OrderQueryReceipt::Found(exact_zero_ms_rep) =
+        decode_lighter_order_lookup(&exact_zero_ms_body, &req, 42, false, now_ms).unwrap()
+    else {
+        panic!("expected Found");
+    };
+    assert_eq!(exact_zero_ms_rep.ts_ms, 1_798_567_231_000);
+    assert_eq!(exact_zero_ms_rep.ts_precision, TimestampPrecision::Milliseconds);
+
+    // Coarse second timestamp preserves TimestampPrecision::Seconds
+    let coarse_sec_body = json!({
+        "account_index": 42,
+        "orders": [{
+            "order_index": "9005555",
+            "client_order_index": cidx,
+            "symbol": "NEAR",
+            "status": "filled",
+            "filled_base_amount": "110",
+            "filled_quote_amount": "249.8573",
+            "timestamp": 1_798_567_231_i64 // raw seconds -> Seconds precision
+        }]
+    });
+    let OrderQueryReceipt::Found(coarse_sec_rep) =
+        decode_lighter_order_lookup(&coarse_sec_body, &req, 42, false, now_ms).unwrap()
+    else {
+        panic!("expected Found");
+    };
+    assert_eq!(coarse_sec_rep.ts_ms, 1_798_567_231_000);
+    assert_eq!(coarse_sec_rep.ts_precision, TimestampPrecision::Seconds);
+
+    struct ExactVsCoarseGateway {
+        receipts: Mutex<VecDeque<OrderQueryReceipt>>,
+    }
+    impl VenueGateway for ExactVsCoarseGateway {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn venue(&self) -> Venue {
+            Venue::Lighter
+        }
+        fn place_order(&self, _req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn cancel_order(&self, _req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn query_order(&self, _req: &OrderQueryRequest) -> Result<OrderQueryReceipt, GatewayError> {
+            Ok(self
+                .receipts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(OrderQueryReceipt::NotFound))
+        }
+        fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
+            Ok(AccountSnapshot {
+                venue: Venue::Lighter,
+                account_id: None,
+                positions: vec![],
+                open_orders: vec![],
+                equity_usd: Some(Usd::from_dollars(1000)),
+                available_margin_usd: Some(Usd::from_dollars(1000)),
+                ts_ms: 1_798_567_236_275,
+            })
+        }
+        fn fetch_fills_page(&self, _cursor: Option<&str>, _limit: usize) -> Result<FillPage, GatewayError> {
+            Ok(FillPage {
+                has_more: false,
+                fills: vec![],
+                next_cursor: Some("c0".into()),
+                has_missing_fields: false,
+            })
+        }
+    }
+
+    let mut storage = Storage::open_in_memory().unwrap();
+    let mut pos = PairPosition::new(
+        "NEAR:bulk:lighter".into(),
+        "NEAR".into(),
+        AssetCategory::Crypto,
+        Venue::Bulk,
+        Venue::Lighter,
+        Usd::from_dollars(250),
+        Bps::ZERO,
+        created_ms - 1_000,
+    );
+    pos.long_qty = q(110.0);
+    pos.long_notional = p(2.2688).mul_qty(q(110.0));
+    pos.state = PairState::ReconcileRequired;
+
+    let mut ord = TrackedOrder::new_pending(
+        cid.into(),
+        "NEAR:bulk:lighter".into(),
+        Venue::Lighter,
+        "NEAR".into(),
+        Side::Sell,
+        OrderType::Ioc,
+        OrderRole::HedgeTaker,
+        false,
+        p(2.27),
+        q(110.0),
+        created_ms,
+    )
+    .unwrap();
+    ord.status = OrderStatus::Submitted;
+    ord.exchange_order_id = Some(cid_oid.clone());
+    ord.last_report_ts_ms = created_ms;
+
+    // Seed an OLD unowned raw fill that predates `ord.created_ms` (even though numeric cidx matches!)
+    let pre_creation_unowned_fill = FillRecord {
+        venue: Venue::Lighter,
+        fill_id: "old-pre-creation-fill-1".into(),
+        client_order_id: Some(cidx.to_string()),
+        exchange_order_id: Some("8800111".into()),
+        pair_id: None,
+        symbol: "NEAR".into(),
+        side: Side::Sell,
+        qty: q(110.0),
+        price: p(2.25),
+        fee_status: FeeStatus::ConfirmedZero,
+        settle_ts_ms: created_ms - 5_000, // strictly predates ord.created_ms!
+        backfill_ts_ms: created_ms - 4_000,
+    };
+
+    let mut batch = AtomicWriteBatch::default();
+    batch.positions.push(&pos);
+    batch.orders.push(&ord);
+    batch.fills.push(&pre_creation_unowned_fill);
+    storage.commit_batch(&batch).unwrap();
+
+    // --- 2. Recovery MUST NOT claim pre-creation unowned fill! ---
+    let mut engine = TradingEngine::recover(
+        EngineConfig::default(),
+        storage,
+        Box::new(NoopStrategy),
+        now_ms,
+    )
+    .unwrap();
+    assert_eq!(
+        engine.oms.order(cid).unwrap().status,
+        OrderStatus::Submitted,
+        "historical unowned fill predating ord.created_ms must NOT be claimed"
+    );
+    assert_eq!(engine.oms.order(cid).unwrap().cum_filled_qty, Qty::ZERO);
+    assert_eq!(engine.oms.position("NEAR:bulk:lighter").unwrap().short_qty, Qty::ZERO);
+    assert!(engine
+        .oms
+        .storage()
+        .risk_events()
+        .unwrap()
+        .iter()
+        .any(|(t, _, _)| t == "UNOWNED_FILL_PREDATES_ORDER_CREATION"));
+
+    // Direct replay of that pre-creation TradeFill MUST also be rejected!
+    assert!(engine
+        .on_event(CoreEvent::TradeFill(pre_creation_unowned_fill))
+        .is_err());
+    assert_eq!(engine.oms.order(cid).unwrap().cum_filled_qty, Qty::ZERO);
+
+    // Direct OMS application of exact-ms `.000` report predating created_ms MUST be rejected!
+    assert!(engine
+        .oms
+        .apply_order_report(&exact_zero_ms_rep, now_ms)
+        .unwrap()
+        .is_none());
+    assert_eq!(engine.oms.order(cid).unwrap().status, OrderStatus::Submitted);
+
+    // EMS query poll with exact-ms `.000` report MUST be rejected, while Seconds precision IS accepted!
+    let gw = Arc::new(ExactVsCoarseGateway {
+        receipts: Mutex::new(VecDeque::from([
+            OrderQueryReceipt::Found(exact_zero_ms_rep),
+            OrderQueryReceipt::Found(coarse_sec_rep),
+        ])),
+    });
+    engine.register_gateway(gw).unwrap();
+
+    engine
+        .ems
+        .poll_active_orders(&mut engine.oms, &engine.market, false, now_ms)
+        .unwrap();
+    assert_eq!(
+        engine.oms.order(cid).unwrap().status,
+        OrderStatus::Submitted,
+        "exact Milliseconds `.000` report predating created_ms must be rejected by EMS"
+    );
+
+    engine
+        .ems
+        .poll_active_orders(&mut engine.oms, &engine.market, false, now_ms + 100)
+        .unwrap();
+    assert_eq!(
+        engine.oms.order(cid).unwrap().status,
+        OrderStatus::Filled,
+        "true Seconds-precision same-second report must be accepted"
+    );
+
+    // --- 3. Real stateless cursor-indexed 34-page funding pagination (reverse-chronological):
+    // Round 1 ingests pages 1..=32, holds watermark & persists resume cursor `cur-32`;
+    // Restarting from SQLite DB -> Round 2 resumes from `cur-32`, ingests pages 33..=34 (2 new!),
+    // clears resume cursor, and advances watermark to true newest timestamp (page 1)! ---
+    struct RealCursorFundingGateway {
+        total_pages: usize,
+        observed_cursors: Mutex<Vec<Option<String>>>,
+    }
+    impl VenueGateway for RealCursorFundingGateway {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn venue(&self) -> Venue {
+            Venue::Lighter
+        }
+        fn place_order(&self, _req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn cancel_order(&self, _req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn query_order(&self, _req: &OrderQueryRequest) -> Result<OrderQueryReceipt, GatewayError> {
+            Ok(OrderQueryReceipt::NotFound)
+        }
+        fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
+            Ok(AccountSnapshot {
+                venue: Venue::Lighter,
+                account_id: None,
+                positions: vec![],
+                open_orders: vec![],
+                equity_usd: Some(Usd::from_dollars(1000)),
+                available_margin_usd: Some(Usd::from_dollars(1000)),
+                ts_ms: T0,
+            })
+        }
+        fn fetch_fills_page(&self, _cursor: Option<&str>, _limit: usize) -> Result<FillPage, GatewayError> {
+            Ok(FillPage {
+                has_more: false,
+                fills: vec![],
+                next_cursor: Some("c0".into()),
+                has_missing_fields: false,
+            })
+        }
+        fn fetch_funding_settlements_page(
+            &self,
+            _since_ms: i64,
+            cursor: Option<&str>,
+            _limit: usize,
+        ) -> Result<FundingSettlementPage, GatewayError> {
+            self.observed_cursors
+                .lock()
+                .unwrap()
+                .push(cursor.map(str::to_string));
+            // Stateless real-cursor lookup: None -> page 1, "cur-k" -> page k+1
+            let page_idx = match cursor {
+                None => 1usize,
+                Some(c) => c
+                    .strip_prefix("cur-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map(|k| k + 1)
+                    .expect("valid cur-<n> cursor"),
+            };
+            assert!(
+                page_idx <= self.total_pages,
+                "cursor overshot total_pages: page_idx={page_idx}"
+            );
+            let has_more = page_idx < self.total_pages;
+            // Reverse chronological like Lighter: page 1 is newest (T0 + 34_000), page 34 is oldest (T0 + 1_000)
+            let settle_ts_ms = T0 + ((self.total_pages + 1 - page_idx) as i64) * 1_000;
+            Ok(FundingSettlementPage {
+                has_more,
+                settlements: vec![FundingSettlement {
+                    venue: Venue::Lighter,
+                    settlement_id: format!("lt-real-page-{page_idx}"),
+                    pair_id: None,
+                    symbol: "NEAR".into(),
+                    amount_usd: Usd::from_cents(1),
+                    settle_ts_ms,
+                }],
+                next_cursor: if has_more {
+                    Some(format!("cur-{page_idx}"))
+                } else {
+                    Some(format!("cur-{page_idx}"))
+                },
+                has_missing_fields: false,
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let fdb_path = dir.path().join("funding_resume_34p.db");
+    let fgw = Arc::new(RealCursorFundingGateway {
+        total_pages: 34,
+        observed_cursors: Mutex::new(Vec::new()),
+    });
+    {
+        let mut eng_f = TradingEngine::recover(
+            EngineConfig::default(),
+            Storage::open_file(&fdb_path).unwrap(),
+            Box::new(NoopStrategy),
+            T0 + 100_000,
+        )
+        .unwrap();
+        eng_f.register_gateway(fgw.clone()).unwrap();
+
+        // Round 1: ingests pages 1..=32 (32 settlements), holds watermark, saves resume cursor "cur-32"
+        let count1 = eng_f
+            .backfill_funding_settlements(Venue::Lighter, 100, T0 + 100_000)
+            .unwrap();
+        assert_eq!(count1, 32);
+        assert!(
+            eng_f.ledger.funding_watermark(Venue::Lighter).is_none(),
+            "incomplete funding pagination MUST NOT advance watermark"
+        );
+        let prog = eng_f
+            .oms
+            .storage()
+            .funding_scan_progress(Venue::Lighter)
+            .unwrap()
+            .expect("resume cursor must be persisted after hitting 32-page cap");
+        assert_eq!(prog.resume_cursor, "cur-32");
+        assert_eq!(prog.pending_max_settle_ts_ms, T0 + 34_000);
+        assert!(eng_f
+            .oms
+            .storage()
+            .risk_events()
+            .unwrap()
+            .iter()
+            .any(|(t, _, _)| t == "FUNDING_BACKFILL_PAGINATION_INCOMPLETE"));
+    }
+
+    // Restart engine from SQLite DB -> Round 2 MUST resume from "cur-32" and ingest the 2 remaining pages!
+    {
+        fgw.observed_cursors.lock().unwrap().clear();
+        let mut eng_f2 = TradingEngine::recover(
+            EngineConfig::default(),
+            Storage::open_file(&fdb_path).unwrap(),
+            Box::new(NoopStrategy),
+            T0 + 101_000,
+        )
+        .unwrap();
+        eng_f2.register_gateway(fgw.clone()).unwrap();
+
+        let count2 = eng_f2
+            .backfill_funding_settlements(Venue::Lighter, 100, T0 + 101_000)
+            .unwrap();
+        assert_eq!(
+            count2, 2,
+            "Round 2 MUST resume from cur-32 and ingest pages 33 and 34"
+        );
+        assert_eq!(
+            *fgw.observed_cursors.lock().unwrap(),
+            vec![Some("cur-32".to_string()), Some("cur-33".to_string())]
+        );
+        assert!(
+            eng_f2
+                .oms
+                .storage()
+                .funding_scan_progress(Venue::Lighter)
+                .unwrap()
+                .is_none(),
+            "resume cursor must be cleared once pagination completes"
+        );
+        let wm = eng_f2
+            .ledger
+            .funding_watermark(Venue::Lighter)
+            .expect("watermark must advance after full 34-page completion");
+        assert_eq!(
+            wm.last_settle_ts_ms,
+            T0 + 34_000,
+            "watermark must preserve newest settle_ts from page 1 across reverse-chronological continuation"
+        );
+        assert_eq!(eng_f2.ledger.funding_settlements().len(), 34);
+        assert_eq!(eng_f2.ledger.total_funding(), Usd::from_cents(34));
+
+        // Round 3 starts fresh from cursor = None and is 100% idempotent (0 new settlements)
+        fgw.observed_cursors.lock().unwrap().clear();
+        let count3 = eng_f2
+            .backfill_funding_settlements(Venue::Lighter, 100, T0 + 102_000)
+            .unwrap();
+        assert_eq!(count3, 0);
+        assert_eq!(fgw.observed_cursors.lock().unwrap()[0], None);
+    }
+}
+
+/// P0 (2.2a): Isolated Tokyo incident DB replica with CL, historical SOXL, archived NEAR gen 0,
+/// active NEAR gen 1 (`reconcile_required`, long 110 / short 0), `hedge-1798567231275-4` (`Submitted`,
+/// `cid:<cidx>:<tx>`), and already-ingested unowned raw Lighter fill for 110 NEAR.
+/// Verifies atomic idempotent repair on recovery, double-replay + restart idempotency,
+/// snapshot-gated release of `receiptless:` and `pos_mismatch:`, and zero extra orders/cancels.
+#[test]
+fn arb5_live_p0_2_tokyo_incident_unowned_fill_repair_and_replay_idempotency() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("tokyo_incident_copy.db");
+    let created_ms = 1_798_567_231_275_i64;
+    let fill_ts_ms = 1_798_567_231_751_i64;
+    let recover_ms = 1_798_570_000_000_i64;
+
+    let cid = "hedge-1798567231275-4";
+    let cidx = derive_lighter_client_order_index(cid);
+    let cidx_str = cidx.to_string();
+
+    // Seed isolated incident DB matching Section 1 baseline
+    {
+        let mut storage = Storage::open_file(&db_path).unwrap();
+
+        // 1. Pre-existing CL pair (`arb5-b90ce9b4`, Bulk -3.138, Lighter +3.138)
+        let mut cl_pos = PairPosition::new(
+            "arb5-b90ce9b4".into(),
+            "CL".into(),
+            AssetCategory::Rwa,
+            Venue::Lighter,
+            Venue::Bulk,
+            Usd::from_dollars(250),
+            Bps::ZERO,
+            created_ms - 86_400_000,
+        );
+        cl_pos.long_qty = q(3.138);
+        cl_pos.long_notional = p(70.0).mul_qty(q(3.138));
+        cl_pos.short_qty = q(3.138);
+        cl_pos.short_notional = p(70.1).mul_qty(q(3.138));
+        cl_pos.state = PairState::PairedActive;
+
+        // 2. Historical SOXL archived pair + fill (must stay 100% untouched)
+        let mut soxl_pos = PairPosition::new(
+            "retired:0:SOXL:bulk:lighter".into(),
+            "SOXL".into(),
+            AssetCategory::Rwa,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(100),
+            Bps::ZERO,
+            created_ms - 172_800_000,
+        );
+        soxl_pos.economic_id = "SOXL:bulk:lighter".into();
+        soxl_pos.state = PairState::Flat;
+        soxl_pos.closed_ms = Some(created_ms - 100_000_000);
+        let soxl_fill = FillRecord {
+            venue: Venue::Lighter,
+            fill_id: "hist-soxl-1".into(),
+            client_order_id: Some("old-soxl-cid".into()),
+            exchange_order_id: Some("111000".into()),
+            pair_id: Some("SOXL:bulk:lighter".into()),
+            symbol: "SOXL".into(),
+            side: Side::Sell,
+            qty: q(5.0),
+            price: p(30.0),
+            fee_status: FeeStatus::ConfirmedZero,
+            settle_ts_ms: created_ms - 150_000_000,
+            backfill_ts_ms: created_ms - 150_000_000,
+        };
+
+        // 3. Archived NEAR generation 0 (must stay 100% untouched!)
+        let mut near_gen0 = PairPosition::new(
+            "retired:0:NEAR:bulk:lighter".into(),
+            "NEAR".into(),
+            AssetCategory::Crypto,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(200),
+            Bps::ZERO,
+            created_ms - 50_000_000,
+        );
+        near_gen0.economic_id = "NEAR:bulk:lighter".into();
+        near_gen0.strategy_pair = "NEAR:bulk:lighter".into();
+        near_gen0.state = PairState::Flat;
+        near_gen0.closed_ms = Some(created_ms - 10_000_000);
+
+        // 4. Active NEAR generation 1 (`reconcile_required`, Bulk +110, Lighter 0)
+        let mut near_gen1 = PairPosition::new(
+            "NEAR:bulk:lighter".into(),
+            "NEAR".into(),
+            AssetCategory::Crypto,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(250),
+            Bps::ZERO,
+            created_ms - 1_000,
+        );
+        near_gen1.economic_id = "generation:1:NEAR:bulk:lighter".into();
+        near_gen1.strategy_pair = "NEAR:bulk:lighter".into();
+        near_gen1.exit_epoch = 1;
+        near_gen1.long_qty = q(110.0);
+        near_gen1.long_notional = p(2.2688).mul_qty(q(110.0));
+        near_gen1.state = PairState::ReconcileRequired;
+        near_gen1.recompute_pending_hedge();
+
+        let bulk_entry_fill = FillRecord {
+            venue: Venue::Bulk,
+            fill_id: "exec:mk-1798567230000-1:trade:bulk-4870".into(),
+            client_order_id: Some("mk-1798567230000-1".into()),
+            exchange_order_id: Some("bulk-oid-1".into()),
+            pair_id: Some("generation:1:NEAR:bulk:lighter".into()),
+            symbol: "NEAR".into(),
+            side: Side::Buy,
+            qty: q(110.0),
+            price: p(2.2688),
+            fee_status: FeeStatus::ConfirmedZero,
+            settle_ts_ms: created_ms - 699,
+            backfill_ts_ms: created_ms - 600,
+        };
+
+        // 5. Stuck Lighter hedge order + unowned raw Lighter fill in SQLite!
+        let mut hedge_ord = TrackedOrder::new_pending(
+            cid.into(),
+            "NEAR:bulk:lighter".into(),
+            Venue::Lighter,
+            "NEAR".into(),
+            Side::Sell,
+            OrderType::Ioc,
+            OrderRole::HedgeTaker,
+            false,
+            p(2.27),
+            q(110.0),
+            created_ms,
+        )
+        .unwrap();
+        hedge_ord.order_epoch = 1;
+        hedge_ord.status = OrderStatus::Submitted;
+        hedge_ord.exchange_order_id = Some(format!("cid:{cidx}:0xtxhash4"));
+        hedge_ord.last_report_ts_ms = created_ms;
+
+        // Decode Lighter trade payload exactly as `/api/v1/trades` returns it!
+        let lighter_trades_json = json!({
+            "account_index": 77,
+            "trades": [{
+                "trade_id": "4871",
+                "symbol": "NEAR",
+                "bid_account_id": 999,
+                "ask_account_id": 77,
+                "bid_id": "111",
+                "ask_id": "281474976710655",
+                "bid_client_id": 0,
+                "ask_client_id": cidx,
+                "size": "110",
+                "price": "2.27143",
+                "timestamp": fill_ts_ms
+            }],
+            "has_more": false,
+            "next_cursor": "lt-4871"
+        });
+        let page = decode_lighter_fills_page(&lighter_trades_json, 77, fill_ts_ms + 100).unwrap();
+        let unowned_lighter_fill = page.fills[0].clone();
+        assert_eq!(unowned_lighter_fill.side, Side::Sell);
+        assert_eq!(
+            unowned_lighter_fill.client_order_id.as_deref(),
+            Some(cidx_str.as_str())
+        );
+        assert_eq!(
+            unowned_lighter_fill.exchange_order_id.as_deref(),
+            Some("281474976710655")
+        );
+        assert!(unowned_lighter_fill.pair_id.is_none());
+
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&cl_pos);
+        batch.positions.push(&soxl_pos);
+        batch.positions.push(&near_gen0);
+        batch.positions.push(&near_gen1);
+        batch.orders.push(&hedge_ord);
+        batch.fills.push(&soxl_fill);
+        batch.fills.push(&bulk_entry_fill);
+        batch.fills.push(&unowned_lighter_fill);
+        batch.upsert_locks.push((
+            "receiptless:lighter:hedge-1798567231275-4",
+            "recovered receiptless order",
+            created_ms,
+        ));
+        batch.upsert_locks.push((
+            "pos_mismatch:lighter:NEAR",
+            "position mismatch on lighter NEAR: expected=0, actual=-110",
+            created_ms + 1_000,
+        ));
+        storage.commit_batch(&batch).unwrap();
+    }
+
+    // Read-only mock gateway (panics on any place_order / cancel_order!)
+    struct IncidentReplayGateway {
+        venue: Venue,
+        acct: String,
+        positions: Vec<(String, SignedQty)>,
+        replay_fills: Vec<FillRecord>,
+        query_rep: Option<OrderReport>,
+        place_calls: AtomicUsize,
+        cancel_calls: AtomicUsize,
+    }
+    impl VenueGateway for IncidentReplayGateway {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn venue(&self) -> Venue {
+            self.venue
+        }
+        fn account_id(&self) -> Option<String> {
+            Some(self.acct.clone())
+        }
+        fn place_order(&self, _req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
+            self.place_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("ZERO extra orders permitted during incident verification!");
+        }
+        fn cancel_order(&self, _req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError> {
+            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("ZERO extra cancels permitted during incident verification!");
+        }
+        fn query_order(&self, _req: &OrderQueryRequest) -> Result<OrderQueryReceipt, GatewayError> {
+            Ok(match &self.query_rep {
+                Some(r) => OrderQueryReceipt::Found(r.clone()),
+                None => OrderQueryReceipt::NotFound,
+            })
+        }
+        fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
+            Ok(AccountSnapshot {
+                venue: self.venue,
+                account_id: Some(self.acct.clone()),
+                positions: self.positions.clone(),
+                open_orders: vec![],
+                equity_usd: Some(Usd::from_dollars(1000)),
+                available_margin_usd: Some(Usd::from_dollars(900)),
+                ts_ms: 1_798_570_005_000,
+            })
+        }
+        fn fetch_fills_page(&self, _cursor: Option<&str>, _limit: usize) -> Result<FillPage, GatewayError> {
+            Ok(FillPage {
+                has_more: false,
+                fills: self.replay_fills.clone(),
+                next_cursor: Some("wm-final".into()),
+                has_missing_fields: false,
+            })
+        }
+    }
+
+    // Recover engine on the isolated DB copy!
+    let storage = Storage::open_file(&db_path).unwrap();
+    let mut engine = TradingEngine::recover(
+        EngineConfig::default(),
+        storage,
+        Box::new(NoopStrategy),
+        recover_ms,
+    )
+    .unwrap();
+
+    // Immediately after recovery repair (BEFORE fresh snapshot arrives):
+    // 1. NEAR gen1 is now balanced +110 / -110, order is Filled with real OID, economic fill counted ONCE!
+    let near = engine.oms.position("NEAR:bulk:lighter").unwrap();
+    assert_eq!(near.economic_id, "generation:1:NEAR:bulk:lighter");
+    assert_eq!(near.long_qty, q(110.0));
+    assert_eq!(near.short_qty, q(110.0));
+    assert_eq!(near.pending_hedge_qty, Qty::ZERO);
+    let ord = engine.oms.order(cid).unwrap();
+    assert_eq!(ord.status, OrderStatus::Filled);
+    assert_eq!(ord.cum_filled_qty, q(110.0));
+    assert_eq!(ord.exchange_order_id.as_deref(), Some("281474976710655"));
+    assert_eq!(
+        engine
+            .ledger
+            .fills()
+            .into_iter()
+            .filter(|f| f.venue == Venue::Lighter && f.symbol == "NEAR")
+            .count(),
+        1,
+        "Lighter NEAR economic fill must be counted exactly once"
+    );
+    // 2. Archived NEAR gen 0, CL, and historical SOXL remain 100% untouched!
+    assert_eq!(
+        engine.oms.position("retired:0:NEAR:bulk:lighter").unwrap().state,
+        PairState::Flat
+    );
+    let cl = engine.oms.position("arb5-b90ce9b4").unwrap();
+    assert_eq!(cl.long_qty, q(3.138));
+    assert_eq!(cl.short_qty, q(3.138));
+    assert_eq!(cl.state, PairState::PairedActive);
+    assert!(engine.ledger.get_fill(Venue::Lighter, "hist-soxl-1").is_some());
+
+    // 3. BOTH `receiptless:lighter:hedge-1798567231275-4` AND `pos_mismatch:lighter:NEAR`
+    //    MUST REMAIN LOCKED until a fresh account snapshot confirms agreement!
+    assert!(engine
+        .oms
+        .reconcile_locks()
+        .contains_key("receiptless:lighter:hedge-1798567231275-4"));
+    assert!(engine
+        .oms
+        .reconcile_locks()
+        .contains_key("pos_mismatch:lighter:NEAR"));
+
+    // 4. Replay the exact same trade AND cumulative report TWICE -> 100% idempotent!
+    let replay_trade = FillRecord {
+        venue: Venue::Lighter,
+        fill_id: "4871".into(),
+        client_order_id: Some(cidx_str.clone()),
+        exchange_order_id: Some("281474976710655".into()),
+        pair_id: None,
+        symbol: "NEAR".into(),
+        side: Side::Sell,
+        qty: q(110.0),
+        price: p(2.27143),
+        fee_status: FeeStatus::Missing,
+        settle_ts_ms: fill_ts_ms,
+        backfill_ts_ms: recover_ms + 1_000,
+    };
+    let cumulative_report = OrderReport {
+        venue: Venue::Lighter,
+        client_order_id: cid.into(),
+        exchange_order_id: Some("281474976710655".into()),
+        status: OrderStatus::Filled,
+        cum_filled_qty: q(110.0),
+        avg_fill_px: p(2.27143),
+        fee_status: FeeStatus::Missing,
+        ts_ms: fill_ts_ms,
+        ts_precision: Default::default(),
+        reason: None,
+    };
+    for _ in 0..2 {
+        engine
+            .on_event(CoreEvent::TradeFill(replay_trade.clone()))
+            .unwrap();
+        engine
+            .on_event(CoreEvent::OrderUpdate(cumulative_report.clone()))
+            .unwrap();
+    }
+    assert_eq!(engine.oms.position("NEAR:bulk:lighter").unwrap().short_qty, q(110.0));
+    assert_eq!(engine.oms.order(cid).unwrap().cum_filled_qty, q(110.0));
+    assert_eq!(
+        engine
+            .ledger
+            .fills()
+            .into_iter()
+            .filter(|f| f.venue == Venue::Lighter && f.symbol == "NEAR")
+            .count(),
+        1
+    );
+
+    // 5. Restart engine from persisted SQLite DB and deliver fresh snapshots matching exchange state!
+    drop(engine);
+    let storage2 = Storage::open_file(&db_path).unwrap();
+    let mut engine2 = TradingEngine::recover(
+        EngineConfig::default(),
+        storage2,
+        Box::new(NoopStrategy),
+        recover_ms + 5_000,
+    )
+    .unwrap();
+    let bulk_gw = Arc::new(IncidentReplayGateway {
+        venue: Venue::Bulk,
+        acct: "bulk-acct".into(),
+        positions: vec![
+            ("CL".into(), -q(3.138).to_signed()),
+            ("NEAR".into(), q(110.0).to_signed()),
+        ],
+        replay_fills: vec![],
+        query_rep: None,
+        place_calls: AtomicUsize::new(0),
+        cancel_calls: AtomicUsize::new(0),
+    });
+    let lighter_gw = Arc::new(IncidentReplayGateway {
+        venue: Venue::Lighter,
+        acct: "lighter:77".into(),
+        positions: vec![
+            ("CL".into(), q(3.138).to_signed()),
+            ("NEAR".into(), -q(110.0).to_signed()),
+        ],
+        replay_fills: vec![replay_trade],
+        query_rep: Some(cumulative_report),
+        place_calls: AtomicUsize::new(0),
+        cancel_calls: AtomicUsize::new(0),
+    });
+    engine2.register_gateway(bulk_gw.clone()).unwrap();
+    engine2.register_gateway(lighter_gw.clone()).unwrap();
+
+    engine2.on_tick(recover_ms + 5_000).unwrap();
+    // Fresh snapshots agreed -> BOTH locks released, NEAR transitions to PairedActive, ZERO orders/cancels!
+    assert!(!engine2
+        .oms
+        .reconcile_locks()
+        .contains_key("receiptless:lighter:hedge-1798567231275-4"));
+    assert!(!engine2
+        .oms
+        .reconcile_locks()
+        .contains_key("pos_mismatch:lighter:NEAR"));
+    let near2 = engine2.oms.position("NEAR:bulk:lighter").unwrap();
+    assert_eq!(near2.long_qty, q(110.0));
+    assert_eq!(near2.short_qty, q(110.0));
+    assert_eq!(near2.state, PairState::PairedActive);
+    assert_eq!(bulk_gw.place_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(lighter_gw.place_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bulk_gw.cancel_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(lighter_gw.cancel_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        engine2
+            .ledger
+            .fills()
+            .into_iter()
+            .filter(|f| f.venue == Venue::Lighter && f.symbol == "NEAR")
+            .count(),
+        1
+    );
+}
+
+/// P0 (2.2b): Covers trade-first, query-first, partial-fill-then-cancel, and Lighter numeric
+/// `client_order_index` collision / `exchange_order_id` conflict retaining locks & recording reason.
+#[test]
+fn arb5_live_p0_2_trade_first_query_first_partial_cancel_and_collision_locks() {
+    // Part A: Partial fill (40 of 110) via Lighter numeric cidx trade, then Cancelled via query -> exact 40!
+    {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut pos = PairPosition::new(
+            "NEAR:bulk:lighter".into(),
+            "NEAR".into(),
+            AssetCategory::Crypto,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(250),
+            Bps::ZERO,
+            T0,
+        );
+        pos.long_qty = q(110.0);
+        pos.long_notional = p(2.26).mul_qty(q(110.0));
+        let cid = "hedge-partial-1";
+        let cidx = derive_lighter_client_order_index(cid);
+        let mut ord = TrackedOrder::new_pending(
+            cid.into(),
+            "NEAR:bulk:lighter".into(),
+            Venue::Lighter,
+            "NEAR".into(),
+            Side::Sell,
+            OrderType::Ioc,
+            OrderRole::HedgeTaker,
+            false,
+            p(2.27),
+            q(110.0),
+            T0 + 100,
+        )
+        .unwrap();
+        ord.status = OrderStatus::Submitted;
+        ord.exchange_order_id = Some(format!("cid:{cidx}:0xpartial"));
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&pos);
+        batch.orders.push(&ord);
+        storage.commit_batch(&batch).unwrap();
+
+        let mut engine = TradingEngine::recover(
+            EngineConfig::default(),
+            storage,
+            Box::new(NoopStrategy),
+            T0 + 200,
+        )
+        .unwrap();
+        engine
+            .on_event(CoreEvent::TradeFill(FillRecord {
+                venue: Venue::Lighter,
+                fill_id: "pf-1".into(),
+                client_order_id: Some(cidx.to_string()),
+                exchange_order_id: Some("777001".into()),
+                pair_id: None,
+                symbol: "NEAR".into(),
+                side: Side::Sell,
+                qty: q(40.0),
+                price: p(2.271),
+                fee_status: FeeStatus::ConfirmedZero,
+                settle_ts_ms: T0 + 150,
+                backfill_ts_ms: T0 + 200,
+            }))
+            .unwrap();
+        assert_eq!(engine.oms.order(cid).unwrap().status, OrderStatus::PartiallyFilled);
+        assert_eq!(engine.oms.order(cid).unwrap().cum_filled_qty, q(40.0));
+
+        // Now terminal Cancelled cumulative report arrives for the same 40 qty
+        engine
+            .on_event(CoreEvent::OrderUpdate(OrderReport {
+                venue: Venue::Lighter,
+                client_order_id: cid.into(),
+                exchange_order_id: Some("777001".into()),
+                status: OrderStatus::Cancelled,
+                cum_filled_qty: q(40.0),
+                avg_fill_px: p(2.271),
+                fee_status: FeeStatus::ConfirmedZero,
+                ts_ms: T0 + 250,
+                ts_precision: Default::default(),
+                reason: Some("ioc_unfilled_cancelled".into()),
+            }))
+            .unwrap();
+        assert_eq!(engine.oms.order(cid).unwrap().status, OrderStatus::Cancelled);
+        assert_eq!(engine.oms.order(cid).unwrap().cum_filled_qty, q(40.0));
+        assert_eq!(engine.oms.position("NEAR:bulk:lighter").unwrap().short_qty, q(40.0));
+        assert_eq!(engine.ledger.fill_count(), 1);
+    }
+
+    // Part B: Query arrives first (`Filled`, 110), then trade arrives with numeric cidx -> exact replacement, count=1!
+    {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut pos = PairPosition::new(
+            "NEAR:bulk:lighter".into(),
+            "NEAR".into(),
+            AssetCategory::Crypto,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(250),
+            Bps::ZERO,
+            T0,
+        );
+        pos.long_qty = q(110.0);
+        pos.long_notional = p(2.26).mul_qty(q(110.0));
+        let cid = "hedge-qfirst-1";
+        let cidx = derive_lighter_client_order_index(cid);
+        let mut ord = TrackedOrder::new_pending(
+            cid.into(),
+            "NEAR:bulk:lighter".into(),
+            Venue::Lighter,
+            "NEAR".into(),
+            Side::Sell,
+            OrderType::Ioc,
+            OrderRole::HedgeTaker,
+            false,
+            p(2.27),
+            q(110.0),
+            T0 + 100,
+        )
+        .unwrap();
+        ord.status = OrderStatus::Submitted;
+        ord.exchange_order_id = Some(format!("cid:{cidx}:0xqfirst"));
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&pos);
+        batch.orders.push(&ord);
+        storage.commit_batch(&batch).unwrap();
+
+        let mut engine = TradingEngine::recover(
+            EngineConfig::default(),
+            storage,
+            Box::new(NoopStrategy),
+            T0 + 200,
+        )
+        .unwrap();
+        engine
+            .on_event(CoreEvent::OrderUpdate(OrderReport {
+                venue: Venue::Lighter,
+                client_order_id: cid.into(),
+                exchange_order_id: Some("888001".into()),
+                status: OrderStatus::Filled,
+                cum_filled_qty: q(110.0),
+                avg_fill_px: p(2.2714),
+                fee_status: FeeStatus::Missing,
+                ts_ms: T0 + 180,
+                ts_precision: Default::default(),
+                reason: None,
+            }))
+            .unwrap();
+        engine
+            .on_event(CoreEvent::TradeFill(FillRecord {
+                venue: Venue::Lighter,
+                fill_id: "qf-trade-1".into(),
+                client_order_id: Some(cidx.to_string()),
+                exchange_order_id: Some("888001".into()),
+                pair_id: None,
+                symbol: "NEAR".into(),
+                side: Side::Sell,
+                qty: q(110.0),
+                price: p(2.27143),
+                fee_status: FeeStatus::Reported(Usd::from_cents(5)),
+                settle_ts_ms: T0 + 180,
+                backfill_ts_ms: T0 + 220,
+            }))
+            .unwrap();
+        assert_eq!(engine.oms.position("NEAR:bulk:lighter").unwrap().short_qty, q(110.0));
+        assert_eq!(engine.ledger.fill_count(), 1);
+        assert_eq!(engine.ledger.total_fees(), Usd::from_cents(5));
+    }
+
+    // Part C: Numeric `client_order_index` collision across two Lighter orders MUST hold lock & record reason!
+    {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let pos = PairPosition::new(
+            "NEAR:bulk:lighter".into(),
+            "NEAR".into(),
+            AssetCategory::Crypto,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(250),
+            Bps::ZERO,
+            T0,
+        );
+        let shared_cidx = 123456789_i64;
+        let mut ord1 = TrackedOrder::new_pending(
+            "hedge-col-1".into(),
+            "NEAR:bulk:lighter".into(),
+            Venue::Lighter,
+            "NEAR".into(),
+            Side::Sell,
+            OrderType::Ioc,
+            OrderRole::HedgeTaker,
+            false,
+            p(2.27),
+            q(50.0),
+            T0 + 100,
+        )
+        .unwrap();
+        ord1.status = OrderStatus::Submitted;
+        ord1.exchange_order_id = Some(format!("cid:{shared_cidx}:0xaa"));
+        let mut ord2 = TrackedOrder::new_pending(
+            "hedge-col-2".into(),
+            "NEAR:bulk:lighter".into(),
+            Venue::Lighter,
+            "NEAR".into(),
+            Side::Sell,
+            OrderType::Ioc,
+            OrderRole::HedgeTaker,
+            false,
+            p(2.27),
+            q(50.0),
+            T0 + 110,
+        )
+        .unwrap();
+        ord2.status = OrderStatus::Submitted;
+        ord2.exchange_order_id = Some(format!("cid:{shared_cidx}:0xbb"));
+
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&pos);
+        batch.orders.push(&ord1);
+        batch.orders.push(&ord2);
+        storage.commit_batch(&batch).unwrap();
+
+        let mut engine = TradingEngine::recover(
+            EngineConfig::default(),
+            storage,
+            Box::new(NoopStrategy),
+            T0 + 200,
+        )
+        .unwrap();
+        let res = engine.oms.resolve_order_identity(
+            Venue::Lighter,
+            Some("NEAR"),
+            Some(Side::Sell),
+            Some(&shared_cidx.to_string()),
+            Some("999001"),
+        );
+        assert!(
+            matches!(res, OrderIdentityResolution::Ambiguous { ref reason, .. } if reason.contains("lighter_client_order_index_collision")),
+            "numeric index collision must return Ambiguous, got {res:?}"
+        );
+        let err = engine.on_event(CoreEvent::TradeFill(FillRecord {
+            venue: Venue::Lighter,
+            fill_id: "col-trade-1".into(),
+            client_order_id: Some(shared_cidx.to_string()),
+            exchange_order_id: Some("999001".into()),
+            pair_id: None,
+            symbol: "NEAR".into(),
+            side: Side::Sell,
+            qty: q(50.0),
+            price: p(2.27),
+            fee_status: FeeStatus::ConfirmedZero,
+            settle_ts_ms: T0 + 150,
+            backfill_ts_ms: T0 + 200,
+        }));
+        assert!(err.is_err());
+        assert!(engine
+            .oms
+            .reconcile_locks()
+            .contains_key("identity_conflict:lighter:col-trade-1"));
+        assert_eq!(engine.oms.order("hedge-col-1").unwrap().cum_filled_qty, Qty::ZERO);
+        assert_eq!(engine.oms.order("hedge-col-2").unwrap().cum_filled_qty, Qty::ZERO);
+    }
+}
+
+/// P1 (3a/3b): Lighter consecutive HTTP 405 WAF backoff + low-frequency probe + history recovery
+/// (never treating 405/empty as flat), per-venue concurrency limiting, and Entropy HL 429
+/// `Retry-After` isolation so healthy venues continue reconciling while affected venue keeps locks.
+#[test]
+fn arb5_live_p1_lighter_405_backoff_probe_recovery_and_entropy_429_isolation() {
+    // 1. Mock Lighter server returning 405 with AWS WAF headers, then empty 200, then valid 200 recovery!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(Mutex::new("405".to_string()));
+    let hits_srv = hits.clone();
+    let mode_srv = mode.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let req_line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let cur_mode = mode_srv.lock().unwrap().clone();
+            let resp = match cur_mode.as_str() {
+                "405" => "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/html\r\nx-amzn-waf-action: challenge\r\nAllow: GET\r\nContent-Length: 17\r\nConnection: close\r\n\r\n<html>waf</html>".to_string(),
+                "empty_200" => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                _ if req_line.contains("/api/v1/trades") => {
+                    let body = json!({
+                        "account_index": 7,
+                        "trades": [{
+                            "trade_id": "lt-rec-1",
+                            "symbol": "NEAR",
+                            "ask_account_id": 7,
+                            "ask_id": "5001",
+                            "ask_client_id": 777,
+                            "size": "10",
+                            "price": "2.27",
+                            "fee": "0",
+                            "timestamp": T0 + 10_000
+                        }],
+                        "has_more": false,
+                        "next_cursor": "lt-rec-cur"
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                _ if req_line.contains("/api/v1/accountActiveOrders") => {
+                    let body = json!({"account_index": 7, "orders": []}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                _ => {
+                    let body = json!({
+                        "accounts": [{
+                            "account_index": 7,
+                            "total_asset_value": "1000",
+                            "available_balance": "900",
+                            "positions": [{"market_id": 12, "symbol": "NEAR", "position": "10", "sign": -1}]
+                        }],
+                        "timestamp": T0 + 10_000
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let gw = ReadOnlyVenueGateway::new(
+        &format!("http://{addr}"),
+        ReadOnlyCredentials::Lighter {
+            account_index: 7,
+            api_key_index: 1,
+            account_id_label: "lighter:7".into(),
+            token_secret: b"sec".to_vec(),
+            token_ttl_sec: 600,
+        },
+        ReadOnlyEndpointPolicy::default(),
+        Duration::from_secs(2),
+        T0,
+    )
+    .unwrap()
+    .with_max_concurrency(1)
+    .with_endpoint_backoff(2_000, 30_000);
+
+    // 1st call hits wire -> HTTP 405 WAF -> arms backoff (>= 2s)
+    let err1 = gw.fetch_fills_page(None, 50).unwrap_err();
+    assert!(matches!(err1, GatewayError::RateLimited { .. }));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 1 second later: MUST NOT hit wire (consecutive 405 no longer retries every second!)
+    gw.set_clock_ms(T0 + 1_000);
+    let err2 = gw.fetch_fills_page(None, 50).unwrap_err();
+    assert!(matches!(err2, GatewayError::RateLimited { .. }));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "backed-off endpoint MUST NOT send HTTP request every second"
+    );
+    let st = gw.endpoint_stat(EndpointKind::FillsHistory);
+    assert_eq!(st.http_405, 1);
+    assert_eq!(st.requests_skipped_backoff, 1);
+    assert_eq!(st.last_content_type.as_deref(), Some("text/html"));
+    assert!(st
+        .last_waf_hint
+        .as_deref()
+        .is_some_and(|w| w.contains("x-amzn-waf-action=challenge")));
+
+    // Empty 200 response on snapshot endpoint MUST fail closed (never treated as flat/zero position!)
+    *mode.lock().unwrap() = "empty_200".into();
+    let empty_err = gw.query_account_snapshot().unwrap_err();
+    assert!(matches!(empty_err, GatewayError::Malformed(_)));
+
+    // After backoff expires and server recovers -> probe succeeds and backfills history!
+    *mode.lock().unwrap() = "ok".into();
+    gw.set_clock_ms(T0 + 10_000);
+    let page = gw.fetch_fills_page(None, 50).unwrap();
+    assert_eq!(page.fills.len(), 1);
+    assert_eq!(page.fills[0].fill_id, "lt-rec-1");
+    assert_eq!(gw.endpoint_stat(EndpointKind::FillsHistory).consecutive_405, 0);
+
+    // 2. Entropy HL 429 isolation: Entropy returns 429 Retry-After: 5 while Bulk stays healthy!
+    struct RateLimitedEntropyGateway {
+        calls: AtomicUsize,
+    }
+    impl VenueGateway for RateLimitedEntropyGateway {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn venue(&self) -> Venue {
+            Venue::EntropyHl
+        }
+        fn account_id(&self) -> Option<String> {
+            Some("0x1111111111111111111111111111111111111111".into())
+        }
+        fn place_order(&self, _req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn cancel_order(&self, _req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn query_order(&self, _req: &OrderQueryRequest) -> Result<OrderQueryReceipt, GatewayError> {
+            Ok(OrderQueryReceipt::NotFound)
+        }
+        fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(GatewayError::RateLimited {
+                retry_after_ms: Some(5_000),
+                message: "entropy 429".into(),
+            })
+        }
+        fn fetch_fills_page(&self, _cursor: Option<&str>, _limit: usize) -> Result<FillPage, GatewayError> {
+            Ok(FillPage {
+                has_more: false,
+                fills: vec![],
+                next_cursor: Some("e0".into()),
+                has_missing_fields: false,
+            })
+        }
+    }
+
+    let bulk = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO));
+    let entropy = Arc::new(RateLimitedEntropyGateway {
+        calls: AtomicUsize::new(0),
+    });
+    let mut cfg = EngineConfig::production_aligned();
+    cfg.snapshot_reconcile_interval_ms = 15_000;
+    let mut eng = TradingEngine::recover(
+        cfg,
+        Storage::open_in_memory().unwrap(),
+        Box::new(NoopStrategy),
+        T0,
+    )
+    .unwrap();
+    eng.register_gateway(bulk).unwrap();
+    eng.register_gateway(entropy.clone()).unwrap();
+
+    // Tick at T0: Bulk reconciles cleanly; Entropy hits 429 (Retry-After 5s) -> snapshot_failed:entropy_hl
+    eng.on_tick(T0).unwrap();
+    assert!(eng.is_venue_reconciled(Venue::Bulk));
+    assert!(!eng.is_venue_reconciled(Venue::EntropyHl));
+    assert!(eng
+        .oms
+        .reconcile_locks()
+        .contains_key("snapshot_failed:entropy_hl"));
+    assert_eq!(entropy.calls.load(Ordering::SeqCst), 1);
+
+    // Ticks at T0+1s, T0+2s, T0+3s: Entropy is backed off (0 extra calls!), Bulk stays reconciled!
+    for sec in 1..=3 {
+        eng.on_tick(T0 + sec * 1_000).unwrap();
+    }
+    assert_eq!(
+        entropy.calls.load(Ordering::SeqCst),
+        1,
+        "Entropy 429 Retry-After backoff must prevent 1s polling storms"
+    );
+    assert!(eng.is_venue_reconciled(Venue::Bulk));
+    assert!(eng
+        .oms
+        .reconcile_locks()
+        .contains_key("snapshot_failed:entropy_hl"));
+}
+
+/// P1 (3c): Separated request, response, and exchange clocks for account snapshots:
+/// - Normal slow response (response 2.5s after tick start, exchange_ts = req + 2.0s) is NOT stale!
+/// - Genuinely stale snapshot (`response - exchange > 5s`) IS rejected and cannot unlock!
+/// - Future exchange clock skew (`exchange > response`) IS rejected and cannot unlock!
+#[test]
+fn arb5_live_p1_stale_snapshot_clock_slow_response_vs_stale_vs_future_skew() {
+    struct ClockScenarioGateway {
+        next_obs: Mutex<SnapshotObservation>,
+    }
+    impl VenueGateway for ClockScenarioGateway {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn venue(&self) -> Venue {
+            Venue::Bulk
+        }
+        fn account_id(&self) -> Option<String> {
+            Some("bulk-acct".into())
+        }
+        fn place_order(&self, _req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn cancel_order(&self, _req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn query_order(&self, _req: &OrderQueryRequest) -> Result<OrderQueryReceipt, GatewayError> {
+            Ok(OrderQueryReceipt::NotFound)
+        }
+        fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
+            Ok(self.next_obs.lock().unwrap().snapshot.clone())
+        }
+        fn query_account_snapshot_observed(
+            &self,
+            _request_ts_ms: i64,
+        ) -> Result<SnapshotObservation, GatewayError> {
+            Ok(self.next_obs.lock().unwrap().clone())
+        }
+        fn fetch_fills_page(&self, _cursor: Option<&str>, _limit: usize) -> Result<FillPage, GatewayError> {
+            Ok(FillPage {
+                has_more: false,
+                fills: vec![],
+                next_cursor: Some("c0".into()),
+                has_missing_fields: false,
+            })
+        }
+    }
+
+    let mk_obs = |req: i64, resp: i64, exch: i64| SnapshotObservation {
+        snapshot: AccountSnapshot {
+            venue: Venue::Bulk,
+            account_id: Some("bulk-acct".into()),
+            positions: vec![],
+            open_orders: vec![],
+            equity_usd: Some(Usd::from_dollars(1000)),
+            available_margin_usd: Some(Usd::from_dollars(1000)),
+            ts_ms: exch,
+        },
+        request_ts_ms: req,
+        response_ts_ms: resp,
+        exchange_ts_ms: exch,
+    };
+
+    let gw = Arc::new(ClockScenarioGateway {
+        // Case 1: Slow response — tick started at T0, request took 2.5s, exchange stamped at T0 + 2.0s!
+        // Previously falsely rejected because `T0 - (T0 + 2000) = -2000`!
+        next_obs: Mutex::new(mk_obs(T0, T0 + 2_500, T0 + 2_000)),
+    });
+    let mut eng = TradingEngine::recover(
+        EngineConfig::default(),
+        Storage::open_in_memory().unwrap(),
+        Box::new(NoopStrategy),
+        T0,
+    )
+    .unwrap();
+    eng.register_gateway(gw.clone()).unwrap();
+
+    eng.reconcile_snapshots(T0).unwrap();
+    assert!(
+        eng.is_venue_reconciled(Venue::Bulk),
+        "normal slow response must NOT be misjudged as stale snapshot"
+    );
+    let timing = eng.last_snapshot_timing(Venue::Bulk).unwrap();
+    assert_eq!(timing.request_ts_ms, T0);
+    assert_eq!(timing.response_ts_ms, T0 + 2_500);
+    assert_eq!(timing.exchange_ts_ms, T0 + 2_000);
+
+    // Case 2: Genuinely stale snapshot (`response - exchange = 10s > 5s`) -> REJECTED, locks!
+    *gw.next_obs.lock().unwrap() = mk_obs(T0 + 10_000, T0 + 10_200, T0 + 200);
+    eng.reconcile_snapshots(T0 + 10_000).unwrap();
+    assert!(!eng.is_venue_reconciled(Venue::Bulk));
+    assert!(eng.oms.reconcile_locks().contains_key("snapshot_failed:bulk"));
+
+    // Case 3: Future exchange clock skew (`exchange = response + 2s`) -> REJECTED, cannot unlock!
+    *gw.next_obs.lock().unwrap() = mk_obs(T0 + 20_000, T0 + 20_200, T0 + 22_200);
+    eng.reconcile_snapshots(T0 + 20_000).unwrap();
+    assert!(!eng.is_venue_reconciled(Venue::Bulk));
+    assert!(eng.oms.reconcile_locks().contains_key("snapshot_failed:bulk"));
+}
+
+/// P1 (4): Live funding settlement decoders & paginated backfill across Bulk, Lighter (`market_id`
+/// mapping `WTI -> CL`, `NEAR -> NEAR`), and Entropy HL with cross-page duplicates, disconnect
+/// backfill, restart idempotency, `commit_funding_settlement_atomic` dedup, and strict window PnL
+/// decomposition (excluding pre-window realized PnL and flagging missing fees).
+#[test]
+fn arb5_live_p1_funding_settlements_pagination_dedup_restart_and_window_pnl() {
+    let win_start = 1_798_563_388_516_i64;
+    let win_end = win_start + 38_000_000;
+
+    // 1. Verify decoders for Bulk, Lighter (with market_id->symbol map), and Entropy HL
+    let bulk_page = decode_bulk_funding_page(
+        &json!({
+            "user": "bulk-u1",
+            "data": [
+                {"timestamp": (win_start + 3_600_000) * 1_000_000, "symbol": "WTI-USD", "payment": "0.27787593"},
+                {"timestamp": (win_start + 7_200_000) * 1_000_000, "symbol": "NEAR-USD", "payment": "-0.02825477"}
+            ],
+            "page": {"hasMore": false, "nextCursor": "bf-1"}
+        }),
+        "bulk-u1",
+        win_start,
+    )
+    .unwrap();
+    assert_eq!(bulk_page.settlements.len(), 2);
+    assert_eq!(bulk_page.settlements[0].symbol, "CL");
+    assert_eq!(bulk_page.settlements[1].symbol, "NEAR");
+
+    let mut lighter_map = rustc_hash::FxHashMap::default();
+    lighter_map.insert("101".into(), "WTI".into());
+    lighter_map.insert("102".into(), "NEAR".into());
+    let lighter_page1 = decode_lighter_funding_page(
+        &json!({
+            "account_index": 77,
+            "position_fundings": [
+                {"timestamp": (win_start + 7_200_000) / 1000, "market_id": 102, "funding_id": 502, "change": "0.027163"},
+                {"timestamp": (win_start + 3_600_000) / 1000, "market_id": 101, "funding_id": 501, "change": "-0.010882"}
+            ],
+            "has_more": true,
+            "next_cursor": "lf-p2"
+        }),
+        77,
+        &lighter_map,
+        win_start,
+    )
+    .unwrap();
+    // Page 2 duplicates funding_id 501 across page boundary!
+    let lighter_page2 = decode_lighter_funding_page(
+        &json!({
+            "account_index": 77,
+            "position_fundings": [
+                {"timestamp": (win_start + 3_600_000) / 1000, "market_id": 101, "funding_id": 501, "change": "-0.010882"}
+            ],
+            "has_more": false,
+            "next_cursor": ""
+        }),
+        77,
+        &lighter_map,
+        win_start,
+    )
+    .unwrap();
+    assert_eq!(lighter_page1.settlements[0].symbol, "NEAR");
+    assert_eq!(lighter_page1.settlements[1].symbol, "CL");
+
+    let entropy_page = decode_entropy_funding_page(
+        &json!([{
+            "time": win_start + 3_600_000,
+            "hash": "0xef1",
+            "delta": {"coin": "io:CL", "usdc": "0.050000"}
+        }]),
+        "0x1111111111111111111111111111111111111111",
+        win_start,
+    )
+    .unwrap();
+    assert_eq!(entropy_page.settlements[0].symbol, "CL");
+    assert_eq!(entropy_page.settlements[0].amount_usd, Usd::from_cents(5));
+
+    // 2. Full engine funding backfill + cross-page duplicate + restart + direct OMS dedup!
+    struct FundingGateway {
+        venue: Venue,
+        pages: Vec<FundingSettlementPage>,
+    }
+    impl VenueGateway for FundingGateway {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn venue(&self) -> Venue {
+            self.venue
+        }
+        fn place_order(&self, _req: &PlaceOrderRequest) -> Result<PlaceOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn cancel_order(&self, _req: &CancelOrderRequest) -> Result<CancelOrderReceipt, GatewayError> {
+            Err(GatewayError::BusinessError("ro".into()))
+        }
+        fn query_order(&self, _req: &OrderQueryRequest) -> Result<OrderQueryReceipt, GatewayError> {
+            Ok(OrderQueryReceipt::NotFound)
+        }
+        fn query_account_snapshot(&self) -> Result<AccountSnapshot, GatewayError> {
+            Ok(AccountSnapshot {
+                venue: self.venue,
+                account_id: None,
+                positions: vec![],
+                open_orders: vec![],
+                equity_usd: Some(Usd::from_dollars(1000)),
+                available_margin_usd: Some(Usd::from_dollars(1000)),
+                ts_ms: 1_798_563_388_516,
+            })
+        }
+        fn fetch_fills_page(&self, _cursor: Option<&str>, _limit: usize) -> Result<FillPage, GatewayError> {
+            Ok(FillPage {
+                has_more: false,
+                fills: vec![],
+                next_cursor: Some("c0".into()),
+                has_missing_fields: false,
+            })
+        }
+        fn fetch_funding_settlements_page(
+            &self,
+            _since_ms: i64,
+            cursor: Option<&str>,
+            _limit: usize,
+        ) -> Result<FundingSettlementPage, GatewayError> {
+            Ok(if cursor.is_none() {
+                self.pages[0].clone()
+            } else {
+                self.pages.get(1).cloned().unwrap_or_default()
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("funding_window.db");
+    {
+        let mut storage = Storage::open_file(&db_path).unwrap();
+        let mut cl_pos = PairPosition::new(
+            "arb5-b90ce9b4".into(),
+            "CL".into(),
+            AssetCategory::Rwa,
+            Venue::Lighter,
+            Venue::Bulk,
+            Usd::from_dollars(250),
+            Bps::ZERO,
+            win_start - 10_000_000,
+        );
+        cl_pos.long_qty = q(3.138);
+        cl_pos.short_qty = q(3.138);
+        cl_pos.state = PairState::PairedActive;
+
+        let mut near_pos = PairPosition::new(
+            "NEAR:bulk:lighter".into(),
+            "NEAR".into(),
+            AssetCategory::Crypto,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(250),
+            Bps::ZERO,
+            win_start + 1_000,
+        );
+        near_pos.long_qty = q(110.0);
+        near_pos.short_qty = q(110.0);
+        near_pos.state = PairState::PairedActive;
+
+        // Pre-window historical realized trade PnL (+$500): MUST NOT appear in overnight window PnL!
+        let pre_buy = FillRecord {
+            venue: Venue::Bulk,
+            fill_id: "hist-buy-1".into(),
+            client_order_id: None,
+            exchange_order_id: None,
+            pair_id: None,
+            symbol: "SOXL".into(),
+            side: Side::Buy,
+            qty: q(10.0),
+            price: p(10.0),
+            fee_status: FeeStatus::Reported(Usd::from_dollars(1)),
+            settle_ts_ms: win_start - 20_000,
+            backfill_ts_ms: win_start - 20_000,
+        };
+        let pre_sell = FillRecord {
+            venue: Venue::Bulk,
+            fill_id: "hist-sell-1".into(),
+            client_order_id: None,
+            exchange_order_id: None,
+            pair_id: None,
+            symbol: "SOXL".into(),
+            side: Side::Sell,
+            qty: q(10.0),
+            price: p(60.0),
+            fee_status: FeeStatus::Reported(Usd::from_dollars(1)),
+            settle_ts_ms: win_start - 10_000,
+            backfill_ts_ms: win_start - 10_000,
+        };
+        // In-window fills: Bulk fee $0.05 reported, Lighter fee Missing -> fee_verification_pending!
+        let win_bulk = FillRecord {
+            venue: Venue::Bulk,
+            fill_id: "win-near-bulk".into(),
+            client_order_id: None,
+            exchange_order_id: None,
+            pair_id: Some("NEAR:bulk:lighter".into()),
+            symbol: "NEAR".into(),
+            side: Side::Buy,
+            qty: q(110.0),
+            price: p(2.2688),
+            fee_status: FeeStatus::Reported(Usd::from_cents(5)),
+            settle_ts_ms: win_start + 3_000_000,
+            backfill_ts_ms: win_start + 3_000_000,
+        };
+        let win_lighter = FillRecord {
+            venue: Venue::Lighter,
+            fill_id: "win-near-lighter".into(),
+            client_order_id: None,
+            exchange_order_id: None,
+            pair_id: Some("NEAR:bulk:lighter".into()),
+            symbol: "NEAR".into(),
+            side: Side::Sell,
+            qty: q(110.0),
+            price: p(2.27143),
+            fee_status: FeeStatus::Missing,
+            settle_ts_ms: win_start + 3_001_000,
+            backfill_ts_ms: win_start + 3_001_000,
+        };
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&cl_pos);
+        batch.positions.push(&near_pos);
+        batch.fills.push(&pre_buy);
+        batch.fills.push(&pre_sell);
+        batch.fills.push(&win_bulk);
+        batch.fills.push(&win_lighter);
+        storage.commit_batch(&batch).unwrap();
+    }
+
+    let mut eng = TradingEngine::recover(
+        EngineConfig::default(),
+        Storage::open_file(&db_path).unwrap(),
+        Box::new(NoopStrategy),
+        win_end,
+    )
+    .unwrap();
+    eng.register_gateway(Arc::new(FundingGateway {
+        venue: Venue::Bulk,
+        pages: vec![bulk_page.clone()],
+    }))
+    .unwrap();
+    eng.register_gateway(Arc::new(FundingGateway {
+        venue: Venue::Lighter,
+        pages: vec![lighter_page1.clone(), lighter_page2.clone()],
+    }))
+    .unwrap();
+
+    // Backfill twice (simulating disconnect overlap + cross-page duplicate)
+    assert_eq!(eng.backfill_funding_settlements(Venue::Bulk, 100, win_end).unwrap(), 2);
+    assert_eq!(eng.backfill_funding_settlements(Venue::Lighter, 100, win_end).unwrap(), 2);
+    assert_eq!(eng.backfill_funding_settlements(Venue::Bulk, 100, win_end + 1_000).unwrap(), 0);
+    assert_eq!(eng.backfill_funding_settlements(Venue::Lighter, 100, win_end + 1_000).unwrap(), 0);
+
+    // Direct duplicate `commit_funding_settlement_atomic` call MUST NOT double-credit position!
+    let dup_fs = FundingSettlement {
+        venue: Venue::Bulk,
+        settlement_id: bulk_page.settlements[0].settlement_id.clone(),
+        pair_id: Some("arb5-b90ce9b4".into()),
+        symbol: "CL".into(),
+        amount_usd: bulk_page.settlements[0].amount_usd,
+        settle_ts_ms: bulk_page.settlements[0].settle_ts_ms,
+    };
+    let cl_funding_before = eng.oms.position("arb5-b90ce9b4").unwrap().accrued_funding_usd;
+    eng.oms
+        .commit_funding_settlement_atomic(&dup_fs, win_end + 2_000)
+        .unwrap();
+    assert_eq!(
+        eng.oms.position("arb5-b90ce9b4").unwrap().accrued_funding_usd,
+        cl_funding_before
+    );
+
+    // Expected total funding = +0.27787593 - 0.02825477 - 0.010882 + 0.027163 = +0.26590216
+    let expected_funding = Usd::from_raw(27_787_593 - 2_825_477 - 1_088_200 + 2_716_300);
+    assert_eq!(eng.ledger.total_funding(), expected_funding);
+    assert_eq!(
+        eng.oms.position("arb5-b90ce9b4").unwrap().accrued_funding_usd,
+        Usd::from_raw(27_787_593 - 1_088_200)
+    );
+    assert_eq!(
+        eng.oms.position("NEAR:bulk:lighter").unwrap().accrued_funding_usd,
+        Usd::from_raw(-2_825_477 + 2_716_300)
+    );
+
+    // Restart from SQLite DB -> funding totals & watermarks persist cleanly!
+    drop(eng);
+    let eng2 = TradingEngine::recover(
+        EngineConfig::default(),
+        Storage::open_file(&db_path).unwrap(),
+        Box::new(NoopStrategy),
+        win_end + 5_000,
+    )
+    .unwrap();
+    assert_eq!(eng2.ledger.total_funding(), expected_funding);
+    assert!(eng2.ledger.funding_watermark(Venue::Lighter).is_some());
+
+    // Verify Window PnL decomposition:
+    // - Pre-window +$500 realized SOXL PnL is EXCLUDED (`window_realized_trade_pnl == 0`)!
+    // - Start unrealized ($0.20 pre-startup CL gain) subtracted from end unrealized ($0.256455) -> delta = +$0.056455!
+    // - Window fees ($0.05) deducted once, Lighter missing fee flagged `fee_verification_pending == true`!
+    let report = eng2.window_pnl_report(
+        win_start,
+        win_end,
+        Usd::from_raw(20_000_000), // $0.20 start unrealized (e.g. pre-startup CL gain)
+        Usd::from_raw(25_645_500), // $0.256455 end unrealized
+    );
+    assert_eq!(report.window_realized_trade_pnl, Usd::ZERO);
+    assert_eq!(report.unrealized_pnl_delta, Usd::from_raw(5_645_500));
+    assert_eq!(report.window_funding_usd, expected_funding);
+    assert_eq!(report.window_fees_usd, Usd::from_cents(5));
+    assert_eq!(report.missing_fee_fill_count, 1);
+    assert!(report.fee_verification_pending);
+    assert_eq!(
+        report.net_window_pnl,
+        Usd::from_raw(5_645_500 + expected_funding.raw() - 5_000_000)
+    );
+}
+
+/// P2 (5): `UNHEDGED_TIMEOUT_WHILE_RECONCILING` deduplicates repeated ticks per pair generation
+/// and reason, keeps first event + periodic summary (duration & repeat_count) + immediate alert
+/// on imbalance/state change + recovery event, while executing risk checks every tick.
+#[test]
+fn arb5_live_p2_unhedged_timeout_while_reconciling_dedup_summary_and_recovery() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let mut pos = PairPosition::new(
+        "NEAR:bulk:lighter".into(),
+        "NEAR".into(),
+        AssetCategory::Crypto,
+        Venue::Bulk,
+        Venue::Lighter,
+        Usd::from_dollars(250),
+        Bps::ZERO,
+        T0,
+    );
+    pos.economic_id = "generation:1:NEAR:bulk:lighter".into();
+    pos.long_qty = q(110.0);
+    pos.long_notional = p(2.2688).mul_qty(q(110.0));
+    pos.unhedged_since_ms = Some(T0);
+    pos.state = PairState::ReconcileRequired;
+
+    let mut batch = AtomicWriteBatch::default();
+    batch.positions.push(&pos);
+    storage.commit_batch(&batch).unwrap();
+
+    let mut cfg = EngineConfig::default();
+    cfg.ems.unhedged_timeout_ms = 5_000;
+    cfg.ems.unhedged_reconcile_summary_interval_ms = 60_000;
+    let mut eng =
+        TradingEngine::recover(cfg, storage, Box::new(NoopStrategy), T0 + 10_000).unwrap();
+
+    // Replay 180 consecutive 1-second ticks while locked in ReconcileRequired!
+    for s in 0..180_i64 {
+        let now = T0 + 10_000 + s * 1_000;
+        eng.ems
+            .check_unhedged_timeouts(&mut eng.oms, &eng.market, now)
+            .unwrap();
+    }
+
+    let events = eng.oms.storage().risk_events().unwrap();
+    let first_events: Vec<_> = events
+        .iter()
+        .filter(|(t, _, _)| t == "UNHEDGED_TIMEOUT_WHILE_RECONCILING")
+        .collect();
+    let summary_events: Vec<_> = events
+        .iter()
+        .filter(|(t, _, _)| t == "UNHEDGED_TIMEOUT_WHILE_RECONCILING_SUMMARY")
+        .collect();
+    assert_eq!(
+        first_events.len(),
+        1,
+        "must emit exactly 1 initial event during steady state, got {first_events:?}"
+    );
+    assert!(
+        (2..=3).contains(&summary_events.len()),
+        "180s at 60s summary interval must emit 2-3 summaries (not 180 rows!), got {}",
+        summary_events.len()
+    );
+    assert!(summary_events.last().unwrap().1.contains("repeat_count="));
+    assert!(summary_events.last().unwrap().1.contains("duration_ms="));
+
+    // Simulate new risk (imbalance increases from 110 to 150) -> MUST report IMMEDIATELY!
+    let mut pos_inc = eng.oms.position("NEAR:bulk:lighter").unwrap().clone();
+    pos_inc.long_qty = q(150.0);
+    pos_inc.updated_ms = T0 + 191_000;
+    {
+        let mut b = AtomicWriteBatch::default();
+        b.positions.push(&pos_inc);
+        eng.oms.storage_mut().commit_batch(&b).unwrap();
+    }
+    // Re-open OMS view by syncing position through an order fill or directly checking via recover:
+    // Use `record_snapshot_failure` to trigger a reason state change (`hard_reconcile_lock` added!) immediately!
+    eng.oms
+        .record_snapshot_failure(Venue::Bulk, "forced reason change", T0 + 191_000)
+        .unwrap();
+    eng.ems
+        .check_unhedged_timeouts(&mut eng.oms, &eng.market, T0 + 191_000)
+        .unwrap();
+    let events_after_change = eng.oms.storage().risk_events().unwrap();
+    assert_eq!(
+        events_after_change
+            .iter()
+            .filter(|(t, _, _)| t == "UNHEDGED_TIMEOUT_WHILE_RECONCILING")
+            .count(),
+        2,
+        "state/reason change must emit UNHEDGED_TIMEOUT_WHILE_RECONCILING immediately"
+    );
+
+    // Clear imbalance via fresh pair reconciliation (both legs flat/balanced) -> recovery event emitted!
+    let mut storage_rec = Storage::open_in_memory().unwrap();
+    let mut pos_rec = pos.clone();
+    pos_rec.short_qty = q(110.0);
+    pos_rec.unhedged_since_ms = None;
+    pos_rec.state = PairState::PairedActive;
+    let mut b2 = AtomicWriteBatch::default();
+    b2.positions.push(&pos_rec);
+    storage_rec.commit_batch(&b2).unwrap();
+    let mut oms_rec = SingleWriterOms::recover(storage_rec, T0 + 200_000).unwrap();
+    eng.ems
+        .check_unhedged_timeouts(&mut oms_rec, &eng.market, T0 + 200_000)
+        .unwrap();
+    let rec_events = oms_rec.storage().risk_events().unwrap();
+    assert!(
+        rec_events
+            .iter()
+            .any(|(t, d, _)| t == "UNHEDGED_TIMEOUT_WHILE_RECONCILING_RECOVERED"
+                && d.contains("generation:1:NEAR:bulk:lighter")
+                && d.contains("repeat_count=")),
+        "recovery event must be emitted when pair exits reconciling-timeout state: {rec_events:?}"
+    );
 }

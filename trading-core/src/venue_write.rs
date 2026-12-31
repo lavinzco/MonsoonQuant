@@ -793,6 +793,17 @@ impl RealProtocolWriteGateway {
             )));
         }
         let (host, port, base_path, is_mainnet) = cfg.policy.parse_write_host_port(&cfg.rest_url)?;
+        if venue == Venue::Lighter {
+            let mut mid_map = FxHashMap::default();
+            for (sym, spec) in &cfg.markets {
+                if !spec.market_id.trim().is_empty() {
+                    mid_map.insert(spec.market_id.clone(), sym.clone());
+                }
+            }
+            if !mid_map.is_empty() {
+                cfg.readonly.register_lighter_market_symbols(&mid_map);
+            }
+        }
         Ok(Self {
             host,
             port,
@@ -969,6 +980,8 @@ impl RealProtocolWriteGateway {
             ];
             (headers, body)
         };
+        let sent = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as i64;
         let resp = http_request(
             self.is_mainnet,
             &self.host,
@@ -980,7 +993,19 @@ impl RealProtocolWriteGateway {
             self.timeout,
         )?;
         let val = self.handle_write_http_json(Venue::Bulk, resp)?;
-        decode_bulk_place_receipt(req, q_qty, &val, self.now_ms())
+        let result = decode_bulk_place_receipt(req, q_qty, &val, self.now_ms());
+        if self.is_mainnet && req.order_type == OrderType::Ioc
+            && matches!(&result, Err(GatewayError::Malformed(s)) if
+                s.contains("RECEIPT_FILLED_QTY_CONTRADICTION") || s.contains("RECEIPT_OVERFILL")) {
+            for delay in [40, 220, 600] {
+                std::thread::sleep(Duration::from_millis(delay));
+                if let Some(r) = self.readonly.verified_bulk_ioc(req, q_qty, q_px, sent) {
+                    validate_place_receipt_consistency(req, q_qty, &r)?;
+                    return Ok(r);
+                }
+            }
+        }
+        result
     }
 
     fn bulk_cancel_order(
@@ -1176,8 +1201,71 @@ impl RealProtocolWriteGateway {
             api_key_index: signer.api_key_index(),
             account_index: signer.account_index(),
         })?;
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
         let val = self.lighter_send_tx(signed.tx_type, &signed.tx_info_json)?;
-        decode_lighter_send_tx_place_receipt(req, client_order_index, &val, self.now_ms())
+        let ack =
+            decode_lighter_send_tx_place_receipt(req, client_order_index, &val, self.now_ms())?;
+        if !self.is_mainnet || req.order_type != OrderType::Ioc {
+            return Ok(ack);
+        }
+        // Submitted is not proof. Never resubmit. Only accept a fresh authenticated
+        // terminal response for the same order; retain the original fence otherwise.
+        let query = OrderQueryRequest {
+            venue: Venue::Lighter,
+            symbol: req.symbol.clone(),
+            client_order_id: req.client_order_id.clone(),
+            exchange_order_id: ack.exchange_order_id.clone(),
+        };
+        let wait = std::time::Instant::now();
+        for delay in [80, 150, 270, 400, 500, 600, 700, 800] {
+            if wait.elapsed() > std::time::Duration::from_millis(3500) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            match self.readonly.query_order(&query) {
+                Ok(OrderQueryReceipt::NotFound) => continue,
+                Ok(OrderQueryReceipt::Found(r)) => {
+                    if !r.status.is_terminal() {
+                        continue;
+                    }
+                    if r.venue != Venue::Lighter
+                        || r.client_order_id != req.client_order_id
+                        || !r
+                            .exchange_order_id
+                            .as_deref()
+                            .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
+                        || r.ts_ms < started
+                        || r.cum_filled_qty > q_qty
+                        || (r.status == OrderStatus::Filled && r.cum_filled_qty != q_qty)
+                        || !matches!(
+                            r.status,
+                            OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Expired
+                        )
+                        || (r.cum_filled_qty.is_positive()
+                            && (!r.avg_fill_px.is_positive()
+                                || (req.side == Side::Buy && r.avg_fill_px > q_px)
+                                || (req.side == Side::Sell && r.avg_fill_px < q_px)))
+                    {
+                        break;
+                    }
+                    return Ok(PlaceOrderReceipt {
+                        client_order_id: r.client_order_id,
+                        exchange_order_id: r.exchange_order_id,
+                        status: r.status,
+                        cum_filled_qty: r.cum_filled_qty,
+                        avg_fill_px: r.avg_fill_px,
+                        fee_status: r.fee_status,
+                        ts_ms: r.ts_ms,
+                        reason: Some("lighter_verified_ioc".into()),
+                    });
+                }
+                _ => break,
+            }
+        }
+        Ok(ack)
     }
 
     fn lighter_cancel_order(
@@ -1683,8 +1771,25 @@ impl VenueGateway for RealProtocolWriteGateway {
         self.readonly.query_account_snapshot()
     }
 
+    fn query_account_snapshot_observed(
+        &self,
+        request_ts_ms: i64,
+    ) -> Result<crate::model::SnapshotObservation, GatewayError> {
+        self.readonly.query_account_snapshot_observed(request_ts_ms)
+    }
+
     fn fetch_fills_page(&self, cursor: Option<&str>, limit: usize) -> Result<FillPage, GatewayError> {
         self.readonly.fetch_fills_page(cursor, limit)
+    }
+
+    fn fetch_funding_settlements_page(
+        &self,
+        since_ms: i64,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::model::FundingSettlementPage, GatewayError> {
+        self.readonly
+            .fetch_funding_settlements_page(since_ms, cursor, limit)
     }
 }
 

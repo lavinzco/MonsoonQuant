@@ -3394,12 +3394,27 @@ impl<G: VenueGateway> VenueGateway for FencedGateway<G> {
         // A snapshot alone cannot correlate a query with a particular cancel attempt.
         self.inner.query_account_snapshot()
     }
+    fn query_account_snapshot_observed(
+        &self,
+        request_ts_ms: i64,
+    ) -> Result<crate::model::SnapshotObservation, GatewayError> {
+        self.inner.query_account_snapshot_observed(request_ts_ms)
+    }
     fn fetch_fills_page(
         &self,
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<FillPage, GatewayError> {
         self.inner.fetch_fills_page(cursor, limit)
+    }
+    fn fetch_funding_settlements_page(
+        &self,
+        since_ms: i64,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::model::FundingSettlementPage, GatewayError> {
+        self.inner
+            .fetch_funding_settlements_page(since_ms, cursor, limit)
     }
 }
 

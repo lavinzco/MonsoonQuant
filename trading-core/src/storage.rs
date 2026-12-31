@@ -60,6 +60,18 @@ pub struct VenueWatermark {
     pub updated_ms: i64,
 }
 
+/// Persisted in-progress funding backfill continuation state when pagination spans multiple
+/// batches (e.g. >32 pages or transient mid-pagination failure). Cleared atomically once a full
+/// sweep completes (`has_more == false`) and advances `funding_watermarks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingScanProgress {
+    pub venue: Venue,
+    pub resume_cursor: String,
+    pub since_ms: i64,
+    pub pending_max_settle_ts_ms: i64,
+    pub updated_ms: i64,
+}
+
 /// Persisted snapshot of per-pair unrealized PnL at the last tick where open pairs were valued.
 /// Used for exact same-valuation-set drawdown reconstruction when a pair loses valuation or across restarts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +165,9 @@ pub struct AtomicWriteBatch<'a> {
     pub history_state: Option<(Venue, bool)>,
     pub scan_step: Option<(Venue, Option<&'a str>)>,
     pub watermark: Option<&'a VenueWatermark>,
+    pub funding_watermark: Option<&'a VenueWatermark>,
+    /// `Some((venue, Some(&progress)))` upserts continuation cursor; `Some((venue, None))` clears it.
+    pub funding_scan_step: Option<(Venue, Option<&'a FundingScanProgress>)>,
     pub stop_loss: Option<&'a PersistedStopLoss>,
     pub risk_events: Vec<(&'a str, &'a str, i64)>,
 }
@@ -167,6 +182,7 @@ pub struct RecoveredStorageState {
     pub fills: Vec<FillRecord>,
     pub funding_settlements: Vec<FundingSettlement>,
     pub watermarks: Vec<VenueWatermark>,
+    pub funding_watermarks: Vec<VenueWatermark>,
     pub stop_loss: Option<PersistedStopLoss>,
 }
 
@@ -270,6 +286,21 @@ impl Storage {
                 venue TEXT PRIMARY KEY,
                 cursor TEXT,
                 last_settle_ts_ms INTEGER NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS funding_watermarks (
+                venue TEXT PRIMARY KEY,
+                cursor TEXT,
+                last_settle_ts_ms INTEGER NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS funding_scan_progress (
+                venue TEXT PRIMARY KEY,
+                resume_cursor TEXT NOT NULL,
+                since_ms INTEGER NOT NULL,
+                pending_max_settle_ts_ms INTEGER NOT NULL,
                 updated_ms INTEGER NOT NULL
             );
 
@@ -546,6 +577,51 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("upsert watermark: {e}")))?;
         }
 
+        if let Some(fwm) = batch.funding_watermark {
+            tx.execute(
+                "INSERT INTO funding_watermarks (venue, cursor, last_settle_ts_ms, updated_ms) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(venue) DO UPDATE SET
+                   cursor = excluded.cursor,
+                   last_settle_ts_ms = excluded.last_settle_ts_ms,
+                   updated_ms = excluded.updated_ms",
+                params![
+                    fwm.venue.as_str(),
+                    fwm.cursor.as_deref(),
+                    fwm.last_settle_ts_ms,
+                    fwm.updated_ms
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("upsert funding_watermark: {e}")))?;
+        }
+
+        if let Some((v, step)) = batch.funding_scan_step {
+            if let Some(prog) = step {
+                tx.execute(
+                    "INSERT INTO funding_scan_progress (venue, resume_cursor, since_ms, pending_max_settle_ts_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(venue) DO UPDATE SET
+                       resume_cursor = excluded.resume_cursor,
+                       since_ms = excluded.since_ms,
+                       pending_max_settle_ts_ms = excluded.pending_max_settle_ts_ms,
+                       updated_ms = excluded.updated_ms",
+                    params![
+                        v.as_str(),
+                        prog.resume_cursor,
+                        prog.since_ms,
+                        prog.pending_max_settle_ts_ms,
+                        prog.updated_ms,
+                    ],
+                )
+                .map_err(|e| CoreError::Storage(format!("upsert funding_scan_progress: {e}")))?;
+            } else {
+                tx.execute(
+                    "DELETE FROM funding_scan_progress WHERE venue = ?1",
+                    params![v.as_str()],
+                )
+                .map_err(|e| CoreError::Storage(format!("delete funding_scan_progress: {e}")))?;
+            }
+        }
+
         if let Some(sl) = batch.stop_loss {
             let json = serde_json::to_string(sl)
                 .map_err(|e| CoreError::Storage(format!("serialize stop_loss: {e}")))?;
@@ -581,6 +657,28 @@ impl Storage {
     }
     pub fn scan_cursor(&self, v: Venue) -> Result<Option<String>, CoreError> {
         self.conn.query_row("SELECT (SELECT token FROM scan_progress WHERE venue=? ORDER BY rowid DESC LIMIT 1)",params![v.as_str()],|row|row.get(0)).map_err(|e|CoreError::Storage(e.to_string()))
+    }
+    pub fn funding_scan_progress(
+        &self,
+        v: Venue,
+    ) -> Result<Option<FundingScanProgress>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT resume_cursor, since_ms, pending_max_settle_ts_ms, updated_ms
+                 FROM funding_scan_progress WHERE venue = ?1",
+                params![v.as_str()],
+                |row| {
+                    Ok(FundingScanProgress {
+                        venue: v,
+                        resume_cursor: row.get(0)?,
+                        since_ms: row.get(1)?,
+                        pending_max_settle_ts_ms: row.get(2)?,
+                        updated_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(format!("query funding_scan_progress: {e}")))
     }
     pub(crate) fn scanned(&self, v: Venue, t: &str) -> Result<bool, CoreError> {
         self.conn
@@ -721,6 +819,35 @@ impl Storage {
                     r.map_err(|e| CoreError::Storage(format!("row watermark: {e}")))?;
                 if let Some(venue) = Venue::from_str_opt(&v_str) {
                     out.watermarks.push(VenueWatermark {
+                        venue,
+                        cursor,
+                        last_settle_ts_ms,
+                        updated_ms,
+                    });
+                }
+            }
+        }
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT venue, cursor, last_settle_ts_ms, updated_ms FROM funding_watermarks")
+                .map_err(|e| CoreError::Storage(format!("prepare funding_watermarks: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| CoreError::Storage(format!("query funding_watermarks: {e}")))?;
+            for r in rows {
+                let (v_str, cursor, last_settle_ts_ms, updated_ms) =
+                    r.map_err(|e| CoreError::Storage(format!("row funding_watermark: {e}")))?;
+                if let Some(venue) = Venue::from_str_opt(&v_str) {
+                    out.funding_watermarks.push(VenueWatermark {
                         venue,
                         cursor,
                         last_settle_ts_ms,

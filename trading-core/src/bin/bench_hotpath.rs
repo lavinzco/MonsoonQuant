@@ -214,6 +214,7 @@ fn seed_two_active_pairs(oms: &mut SingleWriterOms, now_ms: i64) {
                 avg_fill_px: Price::ZERO,
                 fee_status: FeeStatus::ConfirmedZero,
                 ts_ms: now_ms,
+                ts_precision: Default::default(),
                 reason: None,
             },
             now_ms,
@@ -303,6 +304,7 @@ fn main() {
             avg_fill_px: Price::from_int(100).unwrap(),
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: now_ms + 10,
+            ts_precision: Default::default(),
             reason: None,
         };
         results.push(measure_batched(

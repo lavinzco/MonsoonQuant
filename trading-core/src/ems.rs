@@ -14,11 +14,11 @@
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::market::MarketState;
 use crate::model::{
-    is_canonical_id, validate_order_status_qty, AccountSnapshot, CancelOrderReceipt,
-    CancelOrderRequest, CoreError, FeeStatus, FillRecord, GatewayError, OrderQueryReceipt,
-    OrderQueryRequest, OrderReport, OrderRole, OrderStatus, OrderType, PairExecutionMode,
-    PlaceOrderRequest, ProtectiveReduceProof, Side, StrategyIntent, TrackedOrder, Venue,
-    VenueCapabilityTable, VenueGateway,
+    is_canonical_id, validate_order_status_qty, validate_snapshot_observation, AccountSnapshot,
+    CancelOrderReceipt, CancelOrderRequest, CoreError, FeeStatus, FillRecord, GatewayError,
+    OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderRole, OrderStatus, OrderType,
+    PairExecutionMode, PlaceOrderRequest, ProtectiveReduceProof, Side, StrategyIntent,
+    TimestampPrecision, TrackedOrder, Venue, VenueCapabilityTable, VenueGateway,
 };
 use crate::oms::{OmsReportResult, PairPosition, PairState, SingleWriterOms};
 use rustc_hash::FxHashMap;
@@ -32,6 +32,8 @@ pub struct EmsConfig {
     pub taker_max_slippage_bps: Bps,
     pub maker_quote_timeout_ms: i64,
     pub unhedged_timeout_ms: i64,
+    /// Periodic summary interval (ms) for deduplicated `UNHEDGED_TIMEOUT_WHILE_RECONCILING` alerts.
+    pub unhedged_reconcile_summary_interval_ms: i64,
     pub maker_exit_enabled: bool,
     pub max_unhedged_usd: Usd,
     /// Config-driven per-venue account execution capabilities (e.g. Lighter 300ms passive maker restriction).
@@ -47,6 +49,7 @@ impl Default for EmsConfig {
             taker_max_slippage_bps: Bps::from_int(20),
             maker_quote_timeout_ms: 8_000,
             unhedged_timeout_ms: 5_000,
+            unhedged_reconcile_summary_interval_ms: 60_000,
             maker_exit_enabled: true,
             max_unhedged_usd: Usd::from_dollars(500),
             venue_capabilities: VenueCapabilityTable::default(),
@@ -70,8 +73,20 @@ pub struct ProtectiveReduceContext {
     pub reason: String,
 }
 
+#[derive(Debug, Clone)]
+struct UnhedgedReconcileAlertState {
+    pair_id: String,
+    first_ts_ms: i64,
+    last_emit_ts_ms: i64,
+    repeat_count: u64,
+    last_imbalance: Qty,
+    last_reason: String,
+}
+
 /// Execution Management System coordinating gateways with single-writer OMS.
 pub struct Ems {
+    pub held_symbols: std::collections::HashSet<String>,
+    pub live_execution: bool,
     pub(crate) defer_hedges: bool,
     pub(crate) entry_risk: crate::risk::RiskManager,
     pub cfg: EmsConfig,
@@ -88,11 +103,15 @@ pub struct Ems {
     pending_ledger_replacements: Vec<(Venue, String, Vec<FillRecord>)>,
     /// Prevents accumulating two `not_found` clean rounds on the same order within the same timestamp.
     last_not_found_verify_ms: FxHashMap<String, i64>,
+    /// Deduplication & periodic summary state for `UNHEDGED_TIMEOUT_WHILE_RECONCILING` keyed by pair generation.
+    unhedged_reconcile_alerts: FxHashMap<String, UnhedgedReconcileAlertState>,
 }
 
 impl Ems {
     pub fn new(cfg: EmsConfig) -> Self {
         Self {
+            held_symbols: Default::default(),
+            live_execution: false,
             entry_risk: crate::risk::RiskManager::new(
                 crate::risk::RiskConfig {
                     max_unhedged_usd: cfg.max_unhedged_usd,
@@ -111,6 +130,7 @@ impl Ems {
             pending_ledger_fills: Vec::with_capacity(16),
             pending_ledger_replacements: Vec::new(),
             last_not_found_verify_ms: FxHashMap::default(),
+            unhedged_reconcile_alerts: FxHashMap::default(),
         }
     }
 
@@ -182,11 +202,24 @@ impl Ems {
                 report.ts_ms
             ));
         }
+        let same_second_coarse_verified = report.venue == Venue::Lighter
+            && report.ts_precision == TimestampPrecision::Seconds
+            && report.ts_ms > 0
+            && report.ts_ms % 1_000 == 0
+            && report.status != OrderStatus::Unknown
+            && report
+                .exchange_order_id
+                .as_deref()
+                .is_some_and(|oid| is_canonical_id(oid) && !oid.starts_with("cid:"));
         if report.ts_ms < ord.created_ms {
-            return Err(format!(
-                "query_predates_order_creation:ts_ms={}:created_ms={}",
-                report.ts_ms, ord.created_ms
-            ));
+            let same_second_truncation = same_second_coarse_verified
+                && report.ts_ms.div_euclid(1_000) == ord.created_ms.div_euclid(1_000);
+            if !same_second_truncation {
+                return Err(format!(
+                    "query_predates_order_creation:ts_ms={}:created_ms={}",
+                    report.ts_ms, ord.created_ms
+                ));
+            }
         }
         if ord.last_cancel_attempt_ms > 0 && report.ts_ms < ord.last_cancel_attempt_ms {
             return Err(format!(
@@ -195,10 +228,17 @@ impl Ems {
             ));
         }
         if ord.last_report_ts_ms > 0 && report.ts_ms < ord.last_report_ts_ms {
-            return Err(format!(
-                "query_ts_regression:ts_ms={}:last_report_ts_ms={}",
-                report.ts_ms, ord.last_report_ts_ms
-            ));
+            let same_second_progress = same_second_coarse_verified
+                && report.ts_ms.div_euclid(1_000) == ord.last_report_ts_ms.div_euclid(1_000)
+                && (ord.is_receiptless()
+                    || report.cum_filled_qty > ord.cum_filled_qty
+                    || (report.status.is_terminal() && !ord.status.is_terminal()));
+            if !same_second_progress {
+                return Err(format!(
+                    "query_ts_regression:ts_ms={}:last_report_ts_ms={}",
+                    report.ts_ms, ord.last_report_ts_ms
+                ));
+            }
         }
         Ok(())
     }
@@ -538,6 +578,7 @@ impl Ems {
                             avg_fill_px: Price::ZERO,
                             fee_status: FeeStatus::ConfirmedZero,
                             ts_ms: now_ms,
+                            ts_precision: Default::default(),
                             reason: Some(msg),
                         };
                         let _ = self.process_order_report(oms, market, &report, true, now_ms)?;
@@ -614,6 +655,7 @@ impl Ems {
             avg_fill_px: receipt.avg_fill_px,
             fee_status: receipt.fee_status,
             ts_ms: receipt.ts_ms.max(now_ms),
+            ts_precision: Default::default(),
             reason: receipt.reason,
         };
         self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
@@ -1209,6 +1251,23 @@ impl Ems {
         {
             return Ok(());
         }
+        // Suppress replacement churn after a short-lived unfilled maker.
+        // Never throttle a hedge, a subsequent partial fill or a risk exit.
+        if self.live_execution && order.role == OrderRole::EntryMaker
+            && oms.orders().values().any(|old| {
+                old.role == OrderRole::EntryMaker && old.symbol == order.symbol
+                    && old.status.is_terminal() && old.cum_filled_qty.is_zero()
+                    && short_quote_cooling(old.created_ms, old.updated_ms, now_ms)
+            })
+        {
+            return Ok(());
+        }
+        // Never replay a stale close after the venue reports a position mismatch.
+        if self.live_execution && order.reduce_only
+            && oms.reconcile_locks().contains_key(&format!("pos_mismatch:{}:{}", order.venue, order.symbol))
+        {
+            return Ok(());
+        }
         let is_protective = order.reduce_only || order.role == OrderRole::HedgeTaker;
         if is_protective {
             if let Some(&until) = self.venue_reduce_backoff_until_ms.get(&order.venue) {
@@ -1278,11 +1337,29 @@ impl Ems {
                 // P1 end-to-end protective reduce routing: ONLY for explicit risk-reducing orders
                 // backed by a freshly verified external independent snapshot context!
                 if req.reduce_only && req.role.requires_reduce_only() {
-                    let ctx_opt = self.protective_reduce_contexts.get(&req.venue).cloned();
+                    let mut proof_time = now_ms;
+                    let ctx_opt = self
+                        .protective_reduce_contexts
+                        .get(&req.venue)
+                        .cloned()
+                        .or_else(|| {
+                            if !self.live_execution || !gw.supports_native_reduce_only() {
+                                return None;
+                            }
+                            let obs = gw.query_account_snapshot_observed(now_ms).ok()?;
+                            validate_snapshot_observation(req.venue, &obs, 5000).ok()?;
+                            proof_time = obs.response_ts_ms.max(now_ms);
+                            Some(ProtectiveReduceContext {
+                                independent_snapshot: obs.snapshot,
+                                coupled_legs: Vec::new(),
+                                max_snapshot_age_ms: 5000,
+                                reason: "fresh authenticated account read after write fence".into(),
+                            })
+                        });
                     match ctx_opt {
                         Some(ref ctx) => {
                             match Self::build_protective_reduce_proof_from_context(
-                                oms, &gw, &req, ctx, now_ms,
+                                oms, &gw, &req, ctx, proof_time,
                             ) {
                                 Ok(proof) => {
                                     gw.advance_sim_clock(now_ms);
@@ -1379,6 +1456,7 @@ impl Ems {
                     avg_fill_px: Price::ZERO,
                     fee_status: FeeStatus::ConfirmedZero,
                     ts_ms: now_ms,
+                    ts_precision: Default::default(),
                     reason: Some(message),
                 };
                 self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
@@ -1396,7 +1474,11 @@ impl Ems {
                 {
                     oms.mark_order_unknown(&req.client_order_id, &msg, now_ms)?;
                 } else {
-                    let wait = self.compute_backoff_ms(0, None);
+                    let wait = if self.live_execution && req.reduce_only && is_local_fence_reject {
+                        15_000
+                    } else {
+                        self.compute_backoff_ms(0, None)
+                    };
                     self.pair_reject_backoff_until_ms.insert(
                         (pair_id_for_backoff, req.venue),
                         now_ms.saturating_add(wait),
@@ -1410,6 +1492,7 @@ impl Ems {
                         avg_fill_px: Price::ZERO,
                         fee_status: FeeStatus::ConfirmedZero,
                         ts_ms: now_ms,
+                        ts_precision: Default::default(),
                         reason: Some(msg),
                     };
                     self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
@@ -1567,6 +1650,23 @@ impl Ems {
             return Ok(false);
         };
 
+        // A retry must be justified by an actual open remainder. Keep
+        // polling for terminal evidence even when cancel writes are suppressed.
+        if self.live_execution && ord.venue == Venue::Bulk && ord.cancel_attempts > 0 {
+            let live = gw.query_account_snapshot_observed(now_ms).ok().is_some_and(|obs| {
+                validate_snapshot_observation(ord.venue, &obs, 5000).is_ok()
+                    && gw.account_id().is_some() && obs.snapshot.account_id == gw.account_id()
+                    && obs.snapshot.open_orders.iter().any(|o| o.symbol == ord.symbol
+                        && o.side == ord.side && o.remaining_qty.is_positive()
+                        && ord.exchange_order_id.as_ref() == Some(&o.exchange_order_id))
+            });
+            if !live {
+                oms.update_cancel_state(&ord.client_order_id, true, false, ord.cancel_attempts,
+                    now_ms.saturating_add(15_000), ord.cancel_not_found_clean_rounds, now_ms)?;
+                return Ok(false);
+            }
+        }
+
         let req = CancelOrderRequest {
             venue: ord.venue,
             symbol: ord.symbol.clone(),
@@ -1574,6 +1674,14 @@ impl Ems {
             exchange_order_id: ord.exchange_order_id.clone(),
         };
 
+        if self.live_execution && ord.role == OrderRole::EntryMaker && ord.cancel_attempts == 0 {
+            let _ = oms.storage_mut().record_risk_event(
+                "ENTRY_MAKER_CANCEL",
+                &format!("cid={} symbol={} reason={} age_ms={}", ord.client_order_id,
+                    ord.symbol, reason, now_ms.saturating_sub(ord.created_ms)),
+                now_ms,
+            );
+        }
         let next_attempts = ord.cancel_attempts.saturating_add(1);
         gw.advance_sim_clock(now_ms);
         let cancel_res = match gw.cancel_order(&req) {
@@ -1771,6 +1879,7 @@ impl Ems {
                     avg_fill_px: final_px,
                     fee_status,
                     ts_ms: now_ms,
+                    ts_precision: Default::default(),
                     reason: Some(reason.to_string()),
                 };
                 let res = self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
@@ -1800,6 +1909,7 @@ impl Ems {
                     avg_fill_px,
                     fee_status,
                     ts_ms: now_ms,
+                    ts_precision: Default::default(),
                     reason: Some("cancel_already_filled".into()),
                 };
                 let res = self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
@@ -1958,16 +2068,14 @@ impl Ems {
         }
 
         gw.advance_sim_clock(now_ms);
-        let snap = match gw.query_account_snapshot() {
-            Ok(s)
-                if s.venue == ord.venue && (0..=5000).contains(&now_ms.saturating_sub(s.ts_ms)) =>
-            {
-                s
-            }
-            Ok(_) => {
-                oms.record_snapshot_failure(ord.venue, "stale snapshot", now_ms)?;
-                return Ok(false);
-            }
+        let snap = match gw.query_account_snapshot_observed(now_ms) {
+            Ok(obs) => match validate_snapshot_observation(ord.venue, &obs, 5_000) {
+                Ok(()) => obs.snapshot,
+                Err(clock_err) => {
+                    oms.record_snapshot_failure(ord.venue, &clock_err, obs.response_ts_ms)?;
+                    return Ok(false);
+                }
+            },
             Err(e) => {
                 oms.record_snapshot_failure(ord.venue, &e.to_string(), now_ms)?;
                 oms.update_cancel_state(
@@ -1985,6 +2093,9 @@ impl Ems {
 
         let seen_open = snap.open_orders.iter().any(|o| {
             o.client_order_id.as_deref() == Some(ord.client_order_id.as_str())
+                || o.client_order_id
+                    .as_deref()
+                    .is_some_and(|c| oms.matches_lighter_client_order_index(&ord, c))
                 || ord
                     .exchange_order_id
                     .as_deref()
@@ -2047,6 +2158,7 @@ impl Ems {
                 avg_fill_px: ord.price,
                 fee_status: ord.fee_status,
                 ts_ms: now_ms,
+                ts_precision: Default::default(),
                 reason: Some("not_found_dual_source_verified".into()),
             };
             self.process_order_report(oms, market, &report, risk_halted, now_ms)?;
@@ -2101,6 +2213,38 @@ impl Ems {
             gw.advance_sim_clock(now_ms);
             match gw.query_order(&qreq) {
                 Ok(OrderQueryReceipt::Found(report)) => {
+                    // History reports the original cancellation event time. A fresh account
+                    // read can corroborate a terminal remainder, never a new execution.
+                    let mut report = report;
+                    if self.live_execution
+                        && ord.venue == Venue::Bulk
+                        && ord.cancel_requested
+                        && report.status == OrderStatus::Cancelled
+                        && report.ts_ms >= ord.created_ms
+                        && report.ts_ms <= now_ms
+                        && ord.exchange_order_id.is_some()
+                        && report.exchange_order_id == ord.exchange_order_id
+                        && report.cum_filled_qty == ord.cum_filled_qty
+                        && ord.cum_filled_qty.is_positive()
+                        && report.avg_fill_px == ord.last_reported_avg_px
+                        && Self::validate_query_report(&ord, &report, now_ms).is_err()
+                    {
+                        if let Ok(obs) = gw.query_account_snapshot_observed(now_ms) {
+                            if validate_snapshot_observation(ord.venue, &obs, 5000).is_ok()
+                                && gw.account_id().is_some()
+                                && obs.snapshot.account_id == gw.account_id()
+                                && obs
+                                    .snapshot
+                                    .open_orders
+                                    .iter()
+                                    .all(|o| o.symbol != ord.symbol)
+                                && oms
+                                    .reconcile_venue_snapshot(&obs.snapshot, obs.response_ts_ms)?
+                            {
+                                report.ts_ms = now_ms;
+                            }
+                        }
+                    }
                     if let Err(err_reason) = Self::validate_query_report(&ord, &report, now_ms) {
                         let _ = oms.storage_mut().record_risk_event(
                             "QUERY_REPORT_REJECTED",
@@ -2164,8 +2308,25 @@ impl Ems {
                 self.request_cancel(oms, market, &cid, "maker_exit_timeout", true, now_ms)?;
                 continue;
             }
+            // Preserve queue priority at the touch, with a finite stale quote bound.
+            let age = now_ms.saturating_sub(ord_after.created_ms);
+            let moved = || {
+                market
+                    .check_book_usable(ord_after.venue, &ord_after.symbol, now_ms)
+                    .ok()
+                    .and_then(|b| {
+                        if ord_after.side == Side::Buy {
+                            b.best_bid()
+                        } else {
+                            b.best_ask()
+                        }
+                    })
+                    .and_then(|px| px.bps_diff_from(ord_after.price))
+                    .is_none_or(|d| d.abs() >= Bps::from_int(3))
+            };
             let timed_out_maker = ord_after.role == OrderRole::EntryMaker
-                && now_ms.saturating_sub(ord_after.created_ms) >= self.cfg.maker_quote_timeout_ms;
+                && age >= self.cfg.maker_quote_timeout_ms
+                && (!self.live_execution || age >= 120_000 || (age >= 30_000 && moved()));
 
             if ord_after.cancel_requested || timed_out_maker {
                 let reason = if timed_out_maker {
@@ -2177,6 +2338,39 @@ impl Ems {
             }
         }
         Ok(())
+    }
+
+    fn carryable(p: &PairPosition, m: &MarketState, now: i64) -> bool {
+        let q = p.imbalance_qty();
+        if !q.is_positive()
+            || p.pending_hedge_qty != q
+            || p.close_intent_active
+            || p.reduction_only
+            || p.state == PairState::ReconcileRequired
+            || q.raw() as i128 * 10 > p.long_qty.min(p.short_qty).raw() as i128
+        {
+            return false;
+        }
+        let Some(v) = p.pending_hedge_venue else {
+            return false;
+        };
+        let Some(step) = m.known_step_size(v, &p.symbol).filter(|s| s.is_positive()) else {
+            return false;
+        };
+        let Some(px) = m
+            .book_raw(v, &p.symbol)
+            .and_then(|b| b.mid())
+            .filter(|x| x.is_positive())
+        else {
+            return false;
+        };
+        let units = q.quantize_floor(step);
+        let mark = m.valuation_price(v, &p.symbol, now).unwrap_or(px).max(px);
+        mark.mul_qty(q) <= Usd::from_dollars(6)
+            && (units.is_zero()
+                || m.known_min_qty(v, &p.symbol).is_some_and(|x| units < x)
+                || m.known_min_notional(v, &p.symbol)
+                    .is_some_and(|x| px.mul_qty(units) < x))
     }
 
     /// Drive incremental hedging for any pair with `pending_hedge_qty > 0`.
@@ -2210,6 +2404,9 @@ impl Ems {
                 continue;
             }
 
+            if oms.active_orders_for_pair(&pid).iter().any(|o| o.reduce_only) {
+                continue;
+            }
             if !self.pair_ready(&pos) {
                 continue;
             }
@@ -2242,6 +2439,10 @@ impl Ems {
                 continue;
             };
 
+            if Self::carryable(&pos, market, now_ms) {
+                oms.carry_hedge_dust(&pid, now_ms)?;
+                continue;
+            }
             let Some(hedge_gw) = self.gateway(hedge_venue).cloned() else {
                 continue;
             };
@@ -2259,34 +2460,34 @@ impl Ems {
             // any discrepancy (e.g. already externally hedged/closed) or snapshot error, lock OMS
             // immediately and NEVER double-sell / over-hedge!
             hedge_gw.advance_sim_clock(now_ms);
-            match hedge_gw.query_account_snapshot() {
-                Ok(snap)
-                    if snap.venue == hedge_venue
-                        && hedge_gw
-                            .account_id()
-                            .is_none_or(|exp| snap.account_id.as_deref() == Some(exp.as_str()))
-                        && (0..=5_000).contains(&now_ms.saturating_sub(snap.ts_ms)) =>
-                {
-                    let clean = oms.reconcile_venue_snapshot(&snap, now_ms)?;
-                    if !clean || oms.has_hard_reconcile_lock_for_pair(&pos) {
-                        let _ = oms.storage_mut().record_risk_event(
-                            "HEDGE_BLOCKED_BY_PRE_HEDGE_RECONCILE",
-                            &format!(
-                                "pair={} venue={} pending_qty={}",
-                                pid, hedge_venue, pos.pending_hedge_qty
-                            ),
-                            now_ms,
-                        );
+            match hedge_gw.query_account_snapshot_observed(now_ms) {
+                Ok(obs) => {
+                    let clock_ok = validate_snapshot_observation(hedge_venue, &obs, 5_000);
+                    let acct_ok = hedge_gw.account_id().is_none_or(|exp| {
+                        obs.snapshot.account_id.as_deref() == Some(exp.as_str())
+                    });
+                    if clock_ok.is_ok() && acct_ok {
+                        let clean =
+                            oms.reconcile_venue_snapshot(&obs.snapshot, obs.response_ts_ms)?;
+                        if !clean || oms.has_hard_reconcile_lock_for_pair(&pos) {
+                            let _ = oms.storage_mut().record_risk_event(
+                                "HEDGE_BLOCKED_BY_PRE_HEDGE_RECONCILE",
+                                &format!(
+                                    "pair={} venue={} pending_qty={}",
+                                    pid, hedge_venue, pos.pending_hedge_qty
+                                ),
+                                obs.response_ts_ms,
+                            );
+                            continue;
+                        }
+                    } else {
+                        let detail = match clock_ok {
+                            Err(err) => format!("pre-hedge {err}"),
+                            Ok(()) => "mismatched-account pre-hedge snapshot".into(),
+                        };
+                        oms.record_snapshot_failure(hedge_venue, &detail, obs.response_ts_ms)?;
                         continue;
                     }
-                }
-                Ok(_) => {
-                    oms.record_snapshot_failure(
-                        hedge_venue,
-                        "stale or mismatched-account pre-hedge snapshot",
-                        now_ms,
-                    )?;
-                    continue;
                 }
                 Err(e) => {
                     oms.record_snapshot_failure(
@@ -2930,6 +3131,10 @@ impl Ems {
     }
 
     /// Check unhedged timeout alerts / emergency flatten for pairs stuck unhedged.
+    ///
+    /// Executes risk checks on EVERY tick while deduplicating `UNHEDGED_TIMEOUT_WHILE_RECONCILING`
+    /// events by pair generation and reason (emitting first event, immediate state/risk changes,
+    /// periodic summaries with duration + repeat_count, and explicit recovery events).
     pub fn check_unhedged_timeouts(
         &mut self,
         oms: &mut SingleWriterOms,
@@ -2943,8 +3148,19 @@ impl Ems {
             .cloned()
             .collect();
 
+        let mut active_reconciling_gens: rustc_hash::FxHashSet<String> =
+            rustc_hash::FxHashSet::default();
+        let summary_interval = self.cfg.unhedged_reconcile_summary_interval_ms.max(1_000);
         let mut first_err: Option<CoreError> = None;
+
         for pos in pairs {
+            if !oms.has_inflight_hedge(&pos.pair_id)
+                && !oms.has_hard_reconcile_lock_for_pair(&pos)
+                && Self::carryable(&pos, market, now_ms)
+            {
+                oms.carry_hedge_dust(&pos.pair_id, now_ms)?;
+                continue;
+            }
             let since = pos.unhedged_since_ms.unwrap();
             if now_ms.saturating_sub(since) < self.cfg.unhedged_timeout_ms {
                 continue;
@@ -2954,16 +3170,118 @@ impl Ems {
             } else {
                 pos.short_venue
             };
-            if pos.state == PairState::ReconcileRequired
-                || oms.has_inflight_hedge(&pos.pair_id)
-                || oms.has_hard_reconcile_lock_for_venue_symbol(exposed_venue, &pos.symbol)
-            {
-                let _ = oms.storage_mut().record_risk_event(
-                    "UNHEDGED_TIMEOUT_WHILE_RECONCILING",
-                    &format!("pair={} imbalance={}", pos.pair_id, pos.imbalance_qty()),
-                    now_ms,
-                );
+            let is_reconcile_state = pos.state == PairState::ReconcileRequired;
+            let has_inflight = oms.has_inflight_hedge(&pos.pair_id);
+            let has_hard_lock =
+                oms.has_hard_reconcile_lock_for_venue_symbol(exposed_venue, &pos.symbol);
+
+            if is_reconcile_state || has_inflight || has_hard_lock {
+                let gen_key = if !pos.economic_id.is_empty() {
+                    pos.economic_id.clone()
+                } else {
+                    format!("{}:{}", pos.pair_id, pos.exit_epoch)
+                };
+                active_reconciling_gens.insert(gen_key.clone());
+
+                let mut reasons = Vec::with_capacity(3);
+                if is_reconcile_state {
+                    reasons.push("pair_reconcile_required");
+                }
+                if has_inflight {
+                    reasons.push("inflight_hedge");
+                }
+                if has_hard_lock {
+                    reasons.push("hard_reconcile_lock");
+                }
+                let reason = reasons.join("+");
+                let imbalance = pos.imbalance_qty();
+
+                match self.unhedged_reconcile_alerts.get_mut(&gen_key) {
+                    None => {
+                        let _ = oms.storage_mut().record_risk_event(
+                            "UNHEDGED_TIMEOUT_WHILE_RECONCILING",
+                            &format!(
+                                "pair={} generation={} reason={} imbalance={} repeat_count=1 duration_ms=0",
+                                pos.pair_id, gen_key, reason, imbalance
+                            ),
+                            now_ms,
+                        );
+                        self.unhedged_reconcile_alerts.insert(
+                            gen_key,
+                            UnhedgedReconcileAlertState {
+                                pair_id: pos.pair_id.clone(),
+                                first_ts_ms: now_ms,
+                                last_emit_ts_ms: now_ms,
+                                repeat_count: 1,
+                                last_imbalance: imbalance,
+                                last_reason: reason,
+                            },
+                        );
+                    }
+                    Some(st) => {
+                        st.repeat_count = st.repeat_count.saturating_add(1);
+                        let duration_ms = now_ms.saturating_sub(st.first_ts_ms);
+                        let risk_or_state_changed =
+                            imbalance != st.last_imbalance || reason != st.last_reason;
+                        if risk_or_state_changed {
+                            let _ = oms.storage_mut().record_risk_event(
+                                "UNHEDGED_TIMEOUT_WHILE_RECONCILING",
+                                &format!(
+                                    "pair={} generation={} change=risk_or_state reason={} prev_reason={} imbalance={} prev_imbalance={} repeat_count={} duration_ms={}",
+                                    pos.pair_id,
+                                    gen_key,
+                                    reason,
+                                    st.last_reason,
+                                    imbalance,
+                                    st.last_imbalance,
+                                    st.repeat_count,
+                                    duration_ms
+                                ),
+                                now_ms,
+                            );
+                            st.last_emit_ts_ms = now_ms;
+                            st.last_imbalance = imbalance;
+                            st.last_reason = reason;
+                        } else if now_ms.saturating_sub(st.last_emit_ts_ms) >= summary_interval {
+                            let _ = oms.storage_mut().record_risk_event(
+                                "UNHEDGED_TIMEOUT_WHILE_RECONCILING_SUMMARY",
+                                &format!(
+                                    "pair={} generation={} reason={} imbalance={} repeat_count={} duration_ms={}",
+                                    pos.pair_id,
+                                    gen_key,
+                                    reason,
+                                    imbalance,
+                                    st.repeat_count,
+                                    duration_ms
+                                ),
+                                now_ms,
+                            );
+                            st.last_emit_ts_ms = now_ms;
+                        }
+                    }
+                }
             } else {
+                // Preserve matched inventory after a failed scale-in. Stop adding
+                // exposure, then reduce only the excess once the maker is terminal.
+                if self.live_execution && pos.long_qty.is_positive() && pos.short_qty.is_positive()
+                    && !pos.close_intent_active && !pos.reduction_only
+                    && pos.pending_hedge_qty == pos.imbalance_qty()
+                {
+                    let active = oms.active_orders_for_pair(&pos.pair_id);
+                    if !active.is_empty() {
+                        let makers: Vec<_> = active.into_iter()
+                            .filter(|o| o.role == OrderRole::EntryMaker)
+                            .map(|o| o.client_order_id.clone()).collect();
+                        for id in makers {
+                            self.request_cancel(oms, market, &id, "stop_unhedged_scale", false, now_ms)?;
+                        }
+                        continue;
+                    }
+                    if !oms.has_hard_reconcile_lock_for_pair(&pos) {
+                        self.try_trim_unhedgeable_residual(oms, market, &pos, now_ms)?;
+                    }
+                    continue;
+                }
                 let _ = oms.storage_mut().record_risk_event(
                     "UNHEDGED_EMERGENCY_FLATTEN",
                     &format!("pair={} imbalance={}", pos.pair_id, pos.imbalance_qty()),
@@ -2981,6 +3299,32 @@ impl Ems {
                 }
             }
         }
+
+        let recovered_keys: Vec<String> = self
+            .unhedged_reconcile_alerts
+            .keys()
+            .filter(|k| !active_reconciling_gens.contains(*k))
+            .cloned()
+            .collect();
+        for gen_key in recovered_keys {
+            if let Some(st) = self.unhedged_reconcile_alerts.remove(&gen_key) {
+                let duration_ms = now_ms.saturating_sub(st.first_ts_ms);
+                let _ = oms.storage_mut().record_risk_event(
+                    "UNHEDGED_TIMEOUT_WHILE_RECONCILING_RECOVERED",
+                    &format!(
+                        "pair={} generation={} last_reason={} last_imbalance={} repeat_count={} duration_ms={}",
+                        st.pair_id,
+                        gen_key,
+                        st.last_reason,
+                        st.last_imbalance,
+                        st.repeat_count,
+                        duration_ms
+                    ),
+                    now_ms,
+                );
+            }
+        }
+
         first_err.map_or(Ok(()), Err)
     }
 
@@ -3124,6 +3468,86 @@ mod tests {
             .unwrap();
         assert!(!cancelled2);
         assert_eq!(oms.order(&cid).unwrap().status, OrderStatus::PendingCancel);
+    }
+
+    #[test]
+    fn carry_dust_requires_two_legs_and_bounded_untradeable_gap() {
+        let now = 1700000000000;
+        let m = setup_market(now);
+        let mut p = PairPosition::new(
+            "dust".into(),
+            "SOL".into(),
+            AssetCategory::Crypto,
+            Venue::Bulk,
+            Venue::Lighter,
+            Usd::from_dollars(250),
+            Bps::ZERO,
+            now,
+        );
+        for (a, b, ok) in [
+            (18461274, 18400000, true),
+            (61274, 0, false),
+            (110000000, 100000000, false),
+            (109000000, 100000000, false),
+            (100000000, 100000000, false),
+            (18400000, 18461274, true),
+        ] {
+            p.long_qty = Qty::from_raw(a).unwrap();
+            p.short_qty = Qty::from_raw(b).unwrap();
+            p.recompute_pending_hedge();
+            assert_eq!(Ems::carryable(&p, &m, now), ok);
+        }
+    }
+    #[test]
+    fn live_timeout_reduces_only_incremental_exposure() {
+        let now_ms = 1_700_000_000_000i64;
+        let bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
+        let lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+        for ex in [&bulk, &lighter] {
+            ex.set_book(
+                "SOL",
+                Price::from_f64_lossy(184.95).unwrap(),
+                Price::from_f64_lossy(185.05).unwrap(),
+                Qty::from_int(100).unwrap(),
+            );
+        }
+
+        let mut ems = Ems::new(EmsConfig::default());
+        for v in [Venue::Bulk, Venue::Lighter] {
+            ems.entry_risk.update_venue_margin(
+                v,
+                Usd::from_dollars(10_000),
+                Usd::from_dollars(8_000),
+                now_ms,
+            );
+        }
+        ems.register_gateway(Arc::new(bulk.clone())).unwrap();
+        ems.register_gateway(Arc::new(lighter.clone())).unwrap();
+
+        ems.live_execution = true;
+        let mut p = PairPosition::new("excess".into(), "SOL".into(), AssetCategory::Crypto,
+            Venue::Bulk, Venue::Lighter, Usd::from_dollars(370), Bps::ZERO, now_ms - 10000);
+        p.long_qty = Qty::from_int(2).unwrap();
+        p.short_qty = Qty::from_int(1).unwrap();
+        p.long_notional = Usd::from_dollars(370);
+        p.short_notional = Usd::from_dollars(185);
+        p.state = PairState::Hedging;
+        p.unhedged_since_ms = Some(now_ms - 6000);
+        p.recompute_pending_hedge();
+        bulk.set_position("SOL", p.long_qty.to_signed());
+        lighter.set_position("SOL", -p.short_qty.to_signed());
+        let mut st = Storage::open_in_memory().unwrap();
+        let mut batch = crate::storage::AtomicWriteBatch::default();
+        batch.positions.push(&p);
+        st.commit_batch(&batch).unwrap();
+        let mut oms = SingleWriterOms::recover(st, now_ms).unwrap();
+        ems.check_unhedged_timeouts(&mut oms, &setup_market(now_ms), now_ms).unwrap();
+        let sent = bulk.placed_requests();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].reduce_only);
+        assert_eq!(sent[0].qty, Qty::from_int(1).unwrap());
+        assert!(lighter.placed_requests().is_empty());
+        assert!(!oms.position("excess").unwrap().close_intent_active);
     }
 
     #[test]
@@ -3303,4 +3727,16 @@ mod tests {
         assert_eq!(p.long_qty, Qty::from_int(1).unwrap());
         assert_eq!(p.short_qty, Qty::from_int(1).unwrap());
     }
+}
+
+
+fn short_quote_cooling(created: i64, ended: i64, now: i64) -> bool {
+    ended.saturating_sub(created) < 30_000 && now.saturating_sub(ended) < 60_000
+}
+
+#[test]
+fn short_quote_cooldown_is_bounded() {
+    assert!(short_quote_cooling(1000, 3000, 62999));
+    assert!(!short_quote_cooling(1000, 3000, 63000));
+    assert!(!short_quote_cooling(1000, 31000, 31001));
 }

@@ -494,6 +494,7 @@ fn p0_1_cancel_immediate_query_and_all_channels_reject_stale_pre_attempt_future_
             avg_fill_px: Price::ZERO,
             fee_status: FeeStatus::ConfirmedZero,
             ts_ms: T,
+            ts_precision: Default::default(),
             reason: Some("stale_ws_cancel".into()),
         }))
         .unwrap();
@@ -693,6 +694,7 @@ fn p0_2_half_filled_preserves_credible_increment_tracks_remainder_locks_fence_re
             avg_fill_px: p(184.98),
             fee_status: FeeStatus::Missing,
             ts_ms: T + 100,
+            ts_precision: Default::default(),
             reason: Some("duplicate_contradictory_half_fill".into()),
         };
         e.on_event(CoreEvent::OrderUpdate(dup_report)).unwrap();
@@ -720,6 +722,7 @@ fn p0_2_half_filled_preserves_credible_increment_tracks_remainder_locks_fence_re
                 avg_fill_px: p(184.98),
                 fee_status: FeeStatus::ConfirmedZero,
                 ts_ms: T + 5_000,
+                ts_precision: Default::default(),
                 reason: Some("reconciled_full_fill".into()),
             }))
             .unwrap();
@@ -749,6 +752,7 @@ fn p0_2_half_filled_preserves_credible_increment_tracks_remainder_locks_fence_re
                 avg_fill_px: p(184.98),
                 fee_status: FeeStatus::ConfirmedZero,
                 ts_ms: T + 5_000,
+                ts_precision: Default::default(),
                 reason: Some("reconciled_remainder_cancelled".into()),
             }))
             .unwrap();
@@ -952,6 +956,7 @@ fn p0_2_half_filled_preserves_credible_increment_tracks_remainder_locks_fence_re
                 },
                 fee_status: FeeStatus::Missing,
                 ts_ms: T + 10,
+                ts_precision: Default::default(),
                 reason: None,
             });
             assert!(
@@ -1302,6 +1307,7 @@ fn p1_e2e_protective_reduce_through_trading_engine_ems_and_fenced_gateway() {
                     avg_fill_px: Price::ZERO,
                     fee_status: FeeStatus::ConfirmedZero,
                     ts_ms: T,
+                    ts_precision: Default::default(),
                     reason: None,
                 },
                 T,

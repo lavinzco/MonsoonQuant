@@ -159,6 +159,7 @@ fn price_repair_late_fee_never_double_counts_and_persists() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();
@@ -247,6 +248,7 @@ fn partial_close_before_trade_repair_unifies_oms_and_fifo_remaining_cost() {
         avg_fill_px: p(184.98),
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();
@@ -305,6 +307,7 @@ fn equal_total_cost_trade_split_still_rebuilds_fifo_and_unifies_oms_cost() {
         avg_fill_px: p(184.97),
         fee_status: FeeStatus::Missing,
         ts_ms: T + 1,
+        ts_precision: Default::default(),
         reason: None,
     }))
     .unwrap();
