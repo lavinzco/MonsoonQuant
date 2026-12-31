@@ -2375,6 +2375,9 @@ impl Ems {
                 continue;
             }
 
+            if oms.active_orders_for_pair(&pid).iter().any(|o| o.reduce_only) {
+                continue;
+            }
             if !self.pair_ready(&pos) {
                 continue;
             }
@@ -3229,6 +3232,27 @@ impl Ems {
                     }
                 }
             } else {
+                // Preserve matched inventory after a failed scale-in. Stop adding
+                // exposure, then reduce only the excess once the maker is terminal.
+                if self.live_execution && pos.long_qty.is_positive() && pos.short_qty.is_positive()
+                    && !pos.close_intent_active && !pos.reduction_only
+                    && pos.pending_hedge_qty == pos.imbalance_qty()
+                {
+                    let active = oms.active_orders_for_pair(&pos.pair_id);
+                    if !active.is_empty() {
+                        let makers: Vec<_> = active.into_iter()
+                            .filter(|o| o.role == OrderRole::EntryMaker)
+                            .map(|o| o.client_order_id.clone()).collect();
+                        for id in makers {
+                            self.request_cancel(oms, market, &id, "stop_unhedged_scale", false, now_ms)?;
+                        }
+                        continue;
+                    }
+                    if !oms.has_hard_reconcile_lock_for_pair(&pos) {
+                        self.try_trim_unhedgeable_residual(oms, market, &pos, now_ms)?;
+                    }
+                    continue;
+                }
                 let _ = oms.storage_mut().record_risk_event(
                     "UNHEDGED_EMERGENCY_FLATTEN",
                     &format!("pair={} imbalance={}", pos.pair_id, pos.imbalance_qty()),
@@ -3445,6 +3469,58 @@ mod tests {
             assert_eq!(Ems::carryable(&p, &m, now), ok);
         }
     }
+    #[test]
+    fn live_timeout_reduces_only_incremental_exposure() {
+        let now_ms = 1_700_000_000_000i64;
+        let bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35));
+        let lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+        for ex in [&bulk, &lighter] {
+            ex.set_book(
+                "SOL",
+                Price::from_f64_lossy(184.95).unwrap(),
+                Price::from_f64_lossy(185.05).unwrap(),
+                Qty::from_int(100).unwrap(),
+            );
+        }
+
+        let mut ems = Ems::new(EmsConfig::default());
+        for v in [Venue::Bulk, Venue::Lighter] {
+            ems.entry_risk.update_venue_margin(
+                v,
+                Usd::from_dollars(10_000),
+                Usd::from_dollars(8_000),
+                now_ms,
+            );
+        }
+        ems.register_gateway(Arc::new(bulk.clone())).unwrap();
+        ems.register_gateway(Arc::new(lighter.clone())).unwrap();
+
+        ems.live_execution = true;
+        let mut p = PairPosition::new("excess".into(), "SOL".into(), AssetCategory::Crypto,
+            Venue::Bulk, Venue::Lighter, Usd::from_dollars(370), Bps::ZERO, now_ms - 10000);
+        p.long_qty = Qty::from_int(2).unwrap();
+        p.short_qty = Qty::from_int(1).unwrap();
+        p.long_notional = Usd::from_dollars(370);
+        p.short_notional = Usd::from_dollars(185);
+        p.state = PairState::Hedging;
+        p.unhedged_since_ms = Some(now_ms - 6000);
+        p.recompute_pending_hedge();
+        bulk.set_position("SOL", p.long_qty.to_signed());
+        lighter.set_position("SOL", -p.short_qty.to_signed());
+        let mut st = Storage::open_in_memory().unwrap();
+        let mut batch = crate::storage::AtomicWriteBatch::default();
+        batch.positions.push(&p);
+        st.commit_batch(&batch).unwrap();
+        let mut oms = SingleWriterOms::recover(st, now_ms).unwrap();
+        ems.check_unhedged_timeouts(&mut oms, &setup_market(now_ms), now_ms).unwrap();
+        let sent = bulk.placed_requests();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].reduce_only);
+        assert_eq!(sent[0].qty, Qty::from_int(1).unwrap());
+        assert!(lighter.placed_requests().is_empty());
+        assert!(!oms.position("excess").unwrap().close_intent_active);
+    }
+
     #[test]
     fn incremental_fill_during_cancel_drives_exact_hedge_and_recovers_after_disconnect() {
         let now_ms = 1_700_000_000_000i64;

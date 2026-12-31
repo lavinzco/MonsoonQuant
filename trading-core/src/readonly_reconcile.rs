@@ -1386,11 +1386,20 @@ pub fn decode_bulk_fills_page(
         .map(normalize_ts_to_ms)
         .filter(|t| *t > 0)
         .ok_or_else(|| GatewayError::Malformed("BULK fill missing/invalid timestamp".into()))?;
+        let maker_role = item.get("isMaker").and_then(Value::as_bool).or_else(|| {
+            let maker = item["maker"].as_str() == Some(expected_account_id);
+            let taker = item["taker"].as_str() == Some(expected_account_id);
+            (maker != taker).then_some(maker)
+        });
         let oid = optional_canonical_id(
             first_present_val(
                 Some(item),
                 None,
-                &["orderId", "oid", "orderIdMaker", "orderIdTaker"],
+                match maker_role {
+                    Some(false) => &["orderIdTaker", "orderId", "oid"],
+                    Some(true) => &["orderIdMaker", "orderId", "oid"],
+                    None => &["orderId", "oid", "orderIdMaker", "orderIdTaker"],
+                },
             ),
             "bulk.fill.oid",
         )?;
@@ -1398,7 +1407,7 @@ pub fn decode_bulk_fills_page(
             first_present_val(Some(item), None, &["clientOrderId", "client_order_id"]),
             "bulk.fill.cid",
         )?;
-        let fee_status = match item.get("isMaker").and_then(Value::as_bool) {
+        let fee_status = match maker_role {
             Some(true) => parse_fee_status(item, &["makerFee", "fee"])?,
             Some(false) => parse_fee_status(item, &["takerFee", "fee"])?,
             None => parse_fee_status(item, &["fee", "takerFee", "makerFee"])?,
@@ -3885,11 +3894,20 @@ impl VenueGateway for ReadOnlyVenueGateway {
         &self,
         request_ts_ms: i64,
     ) -> Result<SnapshotObservation, GatewayError> {
+        // A tick can spend hundreds of ms polling other venues before this call.
+        // Measure the actual HTTP interval on live endpoints. Keep the simulated
+        // clock for replay and never use the exchange timestamp as our clock.
+        let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64).unwrap_or(0);
+        let request_ts_ms = if self.use_tls { wall() } else { request_ts_ms };
         self.advance_sim_clock(request_ts_ms);
         let started = Instant::now();
         let snapshot = self.query_live_account_snapshot()?.snapshot;
-        let elapsed_ms = started.elapsed().as_millis() as i64;
-        let response_ts_ms = request_ts_ms.saturating_add(elapsed_ms);
+        let response_ts_ms = if self.use_tls {
+            wall()
+        } else {
+            request_ts_ms.saturating_add(started.elapsed().as_millis() as i64)
+        };
         let exchange_ts_ms = snapshot.ts_ms;
         Ok(SnapshotObservation {
             snapshot,
@@ -4862,4 +4880,16 @@ fn standard_zero_requires_matching_tier_and_time() {
     v["current_taker_fee_tick"] = serde_json::json!(1);
     assert!(!standard_zero(&v, 11000));
     assert!(!standard_zero(&Value::Null, 11000));
+}
+
+#[test]
+fn bulk_taker_trade_uses_own_order() {
+    let raw = serde_json::json!({"data":[{
+        "slot":42, "sequence":19, "symbol":"AAPL-USD", "isBuy":false,
+        "maker":"other", "taker":"own", "orderIdMaker":"their-id",
+        "orderIdTaker":"our-id", "amount":"0.184", "price":"338.45",
+        "timestamp":1798705370454i64, "makerFee":"0.001", "takerFee":"-0.003"
+    }],"hasMore":false});
+    let f = decode_bulk_fills_page(&raw, "own", 1798705370500).unwrap();
+    assert_eq!(f.fills[0].exchange_order_id.as_deref(), Some("our-id"));
 }
