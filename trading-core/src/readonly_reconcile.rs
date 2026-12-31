@@ -4278,8 +4278,49 @@ impl ReadOnlyVenueGateway {
                         }
                     }
                 }
-                let raw = self.lighter_get(EndpointKind::FillsHistory, "/api/v1/trades", &q, true)?;
-                decode_lighter_fills_page(&raw, *account_index, now)
+                let raw =
+                    self.lighter_get(EndpointKind::FillsHistory, "/api/v1/trades", &q, true)?;
+                let mut page = decode_lighter_fills_page(&raw, *account_index, now)?;
+                // Only authenticated, unchanged standard-tier perp rates can fill an
+                // omitted fee. Preserve explicit fees, older tiers and unknown products.
+                if self.use_tls
+                    && page
+                        .fills
+                        .iter()
+                        .any(|f| f.fee_status == FeeStatus::Missing)
+                {
+                    if let Ok(limits) = self.lighter_get(
+                        EndpointKind::FillsHistory,
+                        "/api/v1/accountLimits",
+                        &format!("account_index={account_index}"),
+                        true,
+                    ) {
+                        for f in &mut page.fills {
+                            if f.fee_status != FeeStatus::Missing
+                                || !standard_zero(&limits, f.settle_ts_ms)
+                            {
+                                continue;
+                            }
+                            let Some(trade) = raw["trades"].as_array().and_then(|ts| {
+                                ts.iter().find(|t| {
+                                    scalar_id(t.get("trade_id")).as_deref()
+                                        == Some(f.fill_id.as_str())
+                                })
+                            }) else {
+                                continue;
+                            };
+                            if trade["market_id"].as_u64().is_some_and(|id| id < 2048)
+                                && trade["type"] == "trade"
+                                && trade.get("integrator_fee").is_none()
+                                && trade.get("taker_integrator_fee").is_none()
+                                && trade.get("maker_integrator_fee").is_none()
+                            {
+                                f.fee_status = FeeStatus::ConfirmedZero;
+                            }
+                        }
+                    }
+                }
+                Ok(page)
             }
             ReadOnlyCredentials::EntropyHl {
                 user_address,
@@ -4802,4 +4843,23 @@ mod account_history_tests {
         assert!(reverse_history(p.next_cursor.as_deref(), |_| Ok(trade(3, ""))).is_err());
         assert!(reverse_history(None, |_| Ok(trade(3, "cycle"))).is_err());
     }
+}
+
+fn standard_zero(v: &Value, ts: i64) -> bool {
+    v["user_tier"] == "standard"
+        && v["current_maker_fee_tick"] == 0
+        && v["current_taker_fee_tick"] == 0
+        && v["user_tier_last_update"]
+            .as_i64()
+            .is_some_and(|t| t > 0 && t < ts / 1000)
+}
+
+#[test]
+fn standard_zero_requires_matching_tier_and_time() {
+    let mut v = serde_json::json!({"user_tier":"standard","current_maker_fee_tick":0,"current_taker_fee_tick":0,"user_tier_last_update":10});
+    assert!(standard_zero(&v, 11000));
+    assert!(!standard_zero(&v, 10000));
+    v["current_taker_fee_tick"] = serde_json::json!(1);
+    assert!(!standard_zero(&v, 11000));
+    assert!(!standard_zero(&Value::Null, 11000));
 }

@@ -833,6 +833,7 @@ fn run() -> Result<(), String> {
     let mut engine = TradingEngine::recover(engine_cfg, storage, strategy, start_ms)
         .map_err(|e| format!("recover TradingEngine: {e}"))?
         .with_wall_clock(Arc::new(now_epoch_ms));
+    engine.ems.live_execution = cli.mode == RunMode::MainnetLive;
 
     let enabled_venues: Vec<Venue> = engine.configured_venues().to_vec();
     if enabled_venues.is_empty() {

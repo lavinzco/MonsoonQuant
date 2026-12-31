@@ -955,6 +955,35 @@ impl SingleWriterOms {
             .collect()
     }
 
+    pub(crate) fn carry_hedge_dust(&mut self, id: &str, now: i64) -> Result<(), CoreError> {
+        let mut p = self.positions[id].clone();
+        let resting = self
+            .active_orders_for_pair(id)
+            .iter()
+            .any(|o| o.role == OrderRole::EntryMaker);
+        let state = if resting {
+            PairState::MakerResting
+        } else {
+            PairState::PairedActive
+        };
+        if p.state == state && p.unhedged_since_ms.is_none() {
+            return Ok(());
+        }
+        // Preserve actual quantities AND pending risk. The next execution recomputes
+        // the cumulative gap and starts a new timer for an actionable hedge.
+        p.state = state;
+        p.unhedged_since_ms = None;
+        if !resting {
+            p.pending_hedge_limit_px = None;
+        }
+        p.updated_ms = now;
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&p);
+        self.storage.commit_batch(&batch)?;
+        self.positions.insert(id.to_owned(), p);
+        Ok(())
+    }
+
     /// True if there is ANY active (including `PendingSubmit`/`Submitted`/`Unknown`) hedge order for this pair.
     /// Prevents double-hedging across ticks or restarts!
     pub fn has_inflight_hedge(&self, pair_id: &str) -> bool {
