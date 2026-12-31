@@ -1005,7 +1005,10 @@ impl FundingArbStrategy {
                         && ctx.now_ms.saturating_sub(last_si) >= self.cfg.scale_in_cooldown_ms
                         && remaining_notional >= f_long.min_notional.max(f_short.min_notional)
                     {
-                        let add_notional = remaining_notional.min(self.cfg.max_slice_notional);
+                        let total_left = self.cfg.target_pair_notional.min(ctx.risk.cfg.max_pair_notional)
+                            .saturating_sub(cur_notional);
+                        let add_notional = reserve_final_slice(total_left, remaining_notional.min(self.cfg.max_slice_notional),
+                            f_long.min_notional.max(f_short.min_notional));
                         let common_step = Qty::common_step(f_long.step_size, f_short.step_size);
                         let ref_mid = Price::midpoint(ml, ms);
                         let qty = Qty::from_notional_floor(add_notional, ref_mid)
@@ -1564,5 +1567,26 @@ impl Strategy for FundingArbStrategy {
 
     fn config_validation_error(&self) -> Option<&str> {
         self.cfg.config_validation_error.as_deref()
+    }
+}
+
+
+// Leave a tradable final slice when the excess over a full slice is too
+// small for either venue. Never exceed the slice limit or the pair budget.
+fn reserve_final_slice(left: Usd, cap: Usd, minimum: Usd) -> Usd {
+    let next = left.min(cap);
+    let tail = left.saturating_sub(next);
+    let reserve = minimum + Usd::from_dollars(1);
+    if tail > Usd::ZERO && tail < reserve && left >= reserve + reserve {
+        return left.saturating_sub(reserve).min(next);
+    }
+    next
+}
+
+#[test]
+fn brent_top_up_does_not_leave_an_eight_dollar_tail() {
+    let u = Usd::from_dollars;
+    for (left, expected) in [(508,250),(258,207),(51,51),(250,250),(400,250)] {
+        assert_eq!(reserve_final_slice(u(left),u(250),u(50)), u(expected));
     }
 }

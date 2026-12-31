@@ -1650,6 +1650,23 @@ impl Ems {
             return Ok(false);
         };
 
+        // A retry must be justified by an actual open remainder. Keep
+        // polling for terminal evidence even when cancel writes are suppressed.
+        if self.live_execution && ord.venue == Venue::Bulk && ord.cancel_attempts > 0 {
+            let live = gw.query_account_snapshot_observed(now_ms).ok().is_some_and(|obs| {
+                validate_snapshot_observation(ord.venue, &obs, 5000).is_ok()
+                    && gw.account_id().is_some() && obs.snapshot.account_id == gw.account_id()
+                    && obs.snapshot.open_orders.iter().any(|o| o.symbol == ord.symbol
+                        && o.side == ord.side && o.remaining_qty.is_positive()
+                        && ord.exchange_order_id.as_ref() == Some(&o.exchange_order_id))
+            });
+            if !live {
+                oms.update_cancel_state(&ord.client_order_id, true, false, ord.cancel_attempts,
+                    now_ms.saturating_add(15_000), ord.cancel_not_found_clean_rounds, now_ms)?;
+                return Ok(false);
+            }
+        }
+
         let req = CancelOrderRequest {
             venue: ord.venue,
             symbol: ord.symbol.clone(),

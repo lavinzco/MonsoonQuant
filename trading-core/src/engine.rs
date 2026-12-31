@@ -1885,7 +1885,8 @@ impl TradingEngine {
             // Operator-managed inventory: block ordinary strategy decisions only.
             // Account stop-loss and mandatory risk actions run separately.
             if self.ems.live_execution && match &intent {
-                StrategyIntent::OpenPair {symbol,..} | StrategyIntent::ScaleIn {symbol,..}
+                StrategyIntent::ScaleIn {..} => false,
+                StrategyIntent::OpenPair {symbol,..}
                 | StrategyIntent::ReduceLeg {symbol,..} => self.ems.held_symbols.contains(symbol),
                 StrategyIntent::ClosePair {pair_id,..} => self.oms.position(pair_id)
                     .is_some_and(|p| self.ems.held_symbols.contains(&p.symbol)),

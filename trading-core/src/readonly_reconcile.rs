@@ -3798,7 +3798,16 @@ impl VenueGateway for ReadOnlyVenueGateway {
                     EndpointKind::OrderQuery,
                     &json!({"type": "orderHistory", "user": account_pubkey, "limit": 100}),
                 )?;
-                decode_bulk_order_query_receipt(None, Some(&hist_raw), req, account_pubkey, now)
+                let mut result = decode_bulk_order_query_receipt(
+                    None, Some(&hist_raw), req, account_pubkey, now)?;
+                // The live account read just verified absence. The history timestamp
+                // is the event time, not the time of this authenticated observation.
+                if self.use_tls {
+                    if let OrderQueryReceipt::Found(ref mut r) = result {
+                        observe_bulk_cancel(req, r, now);
+                    }
+                }
+                Ok(result)
             }
             ReadOnlyCredentials::Lighter { account_index, .. } => {
                 let active_raw = self.lighter_get(
@@ -4959,4 +4968,37 @@ fn split_bulk_exit_requires_exact_unique_fills() {
     assert!(bulk_verified_average(&parts[..1],295300000).is_none());
     assert!(bulk_verified_average(&[parts[0],parts[0]],291753912).is_none());
     assert!(bulk_verified_average(&parts,145876956).is_none());
+}
+
+
+fn observe_bulk_cancel(req: &OrderQueryRequest, r: &mut OrderReport, observed: i64) {
+    if r.venue == Venue::Bulk && req.venue == Venue::Bulk
+        && r.status == OrderStatus::Cancelled && r.client_order_id == req.client_order_id
+        && req.exchange_order_id.as_deref().is_some_and(|id| is_canonical_id(id) && !id.starts_with("cid:"))
+        && req.exchange_order_id == r.exchange_order_id
+        && r.ts_ms > 0 && r.ts_ms < observed
+    {
+        r.reason = Some(format!("bulk_cancel_history_event_ms={}", r.ts_ms));
+        r.ts_ms = observed;
+    }
+}
+
+#[test]
+fn historic_bulk_cancel_needs_exact_id_and_terminal_status() {
+    let q = OrderQueryRequest { venue: Venue::Bulk, symbol: "BRENT".into(),
+        client_order_id: "scale".into(), exchange_order_id: Some("oid".into()) };
+    let mut r = OrderReport { venue: Venue::Bulk, client_order_id: "scale".into(),
+        exchange_order_id: Some("other".into()), status: OrderStatus::Cancelled,
+        cum_filled_qty: Qty::from_raw(271640000).unwrap(), avg_fill_px: Price::from_raw(8928800000).unwrap(),
+        fee_status: FeeStatus::ConfirmedZero, ts_ms: 100, ts_precision: Default::default(), reason: None };
+    observe_bulk_cancel(&q, &mut r, 60000);
+    assert_eq!(r.ts_ms, 100);
+    r.exchange_order_id = q.exchange_order_id.clone();
+    r.status = OrderStatus::PartiallyFilled;
+    observe_bulk_cancel(&q, &mut r, 60000);
+    assert_eq!(r.ts_ms, 100);
+    r.status = OrderStatus::Cancelled;
+    observe_bulk_cancel(&q, &mut r, 60000);
+    assert_eq!(r.ts_ms, 60000);
+    assert_eq!(r.cum_filled_qty.raw(), 271640000);
 }
