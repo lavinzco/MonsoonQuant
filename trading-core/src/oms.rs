@@ -1045,6 +1045,25 @@ impl SingleWriterOms {
         !self.reconcile_locks.is_empty()
     }
 
+    // A zero venue balance with an unresolved reduce-only exit still consumes
+    // the full ledger budget. Keep that symbol blocked. All other locks stay global.
+    pub fn blocks_entry(&self, symbol: &str) -> bool {
+        self.reconcile_locks.iter().any(|(key, detail)| {
+            let Some(affected) = key.strip_prefix("pos_mismatch:bulk:") else { return true };
+            if affected == symbol || !detail.ends_with(", actual=0") { return true; }
+            !self.active_orders().iter().any(|o| {
+                o.venue == Venue::Bulk && o.symbol == affected && o.reduce_only
+                    && o.order_type == crate::model::OrderType::Ioc
+                    && o.status == OrderStatus::Resting && o.cum_filled_qty.is_zero()
+                    && self.positions.get(&o.pair_id).is_some_and(|p| {
+                        p.close_intent_active && p.symbol == affected
+                            && ((p.long_venue == Venue::Bulk && p.long_qty == o.qty && p.short_qty.is_zero())
+                            || (p.short_venue == Venue::Bulk && p.short_qty == o.qty && p.long_qty.is_zero()))
+                    })
+            })
+        })
+    }
+
     /// True if any reconcile lock affects `venue` (or is a global `db_write_failure:` lock).
     pub fn has_reconcile_lock_for_venue(&self, venue: Venue) -> bool {
         let v_str = venue.as_str();

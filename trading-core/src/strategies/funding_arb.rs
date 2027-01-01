@@ -986,7 +986,7 @@ impl FundingArbStrategy {
                     && bl.side_depth_usd(Side::Buy) >= self.cfg.min_bottleneck_top5_usd
                     && bs.side_depth_usd(Side::Sell) >= self.cfg.min_bottleneck_top5_usd
                     && !ctx.risk.is_halted()
-                    && !ctx.oms.has_reconcile_locks()
+                    && !ctx.oms.blocks_entry(&pos.symbol)
                     && gross_apr_x100 >= self.cfg.min_net_apr_pct_x100
                     && ctx.oms.active_orders_for_pair(&pos.pair_id).is_empty()
                 {
@@ -1147,7 +1147,7 @@ impl FundingArbStrategy {
         ctx: &StrategyContext<'_>,
         out_intents: &mut Vec<StrategyIntent>,
     ) {
-        if ctx.risk.is_halted() || ctx.oms.has_reconcile_locks() {
+        if ctx.risk.is_halted() {
             for counts in &mut self.persistence_counts {
                 counts.clear();
             }
@@ -1168,6 +1168,7 @@ impl FundingArbStrategy {
 
         for (sym_idx, sym) in symbols.iter().enumerate() {
             let sym_str = sym.as_str();
+            if ctx.oms.blocks_entry(sym_str) { continue; }
             if has_positions
                 && ctx.oms.positions().values().any(|p| {
                     p.symbol == sym_str && (p.state != PairState::Flat || p.close_intent_active)

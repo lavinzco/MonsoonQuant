@@ -714,7 +714,10 @@ impl RiskManager {
             ));
         }
 
-        if oms.has_reconcile_locks() {
+        if match intent {
+            StrategyIntent::OpenPair { symbol, .. } | StrategyIntent::ScaleIn { symbol, .. } => oms.blocks_entry(symbol),
+            _ => oms.has_reconcile_locks(),
+        } {
             return RiskDecision::Veto("unreconciled_locks_active".into());
         }
 

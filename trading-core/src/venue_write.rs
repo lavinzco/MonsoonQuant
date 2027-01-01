@@ -995,14 +995,19 @@ impl RealProtocolWriteGateway {
         let val = self.handle_write_http_json(Venue::Bulk, resp)?;
         let result = decode_bulk_place_receipt(req, q_qty, &val, self.now_ms());
         if self.is_mainnet && req.order_type == OrderType::Ioc
-            && matches!(&result, Err(GatewayError::Malformed(s)) if
-                s.contains("RECEIPT_FILLED_QTY_CONTRADICTION") || s.contains("RECEIPT_OVERFILL")) {
+            && (matches!(&result, Ok(r) if bulk_ioc_needs_history(r.status))
+                || matches!(&result, Err(GatewayError::Malformed(s)) if
+                    s.contains("RECEIPT_FILLED_QTY_CONTRADICTION") || s.contains("RECEIPT_OVERFILL"))) {
             for delay in [40, 220, 600] {
                 std::thread::sleep(Duration::from_millis(delay));
                 if let Some(r) = self.readonly.verified_bulk_ioc(req, q_qty, q_px, sent) {
                     validate_place_receipt_consistency(req, q_qty, &r)?;
                     return Ok(r);
                 }
+            }
+            if matches!(&result, Ok(r) if bulk_ioc_needs_history(r.status)) {
+                // Never bind the acknowledgement ID of an unresolved IOC as a resting order.
+                return Err(GatewayError::TimeoutUnknown("Bulk IOC awaiting terminal evidence".into()));
             }
         }
         result
@@ -2486,4 +2491,16 @@ mod unit_tests {
         assert_eq!(format_fixed_1e8(px_alo_buy.raw()), "185.12");
         assert_eq!(format_fixed_1e8(qty_floor.raw()), "1.2");
     }
+}
+
+fn bulk_ioc_needs_history(status: OrderStatus) -> bool {
+    !status.is_terminal() && status != OrderStatus::PartiallyFilled
+}
+
+#[test]
+fn mon_ioc_resting_ack_is_not_a_live_quote() {
+    assert!(bulk_ioc_needs_history(OrderStatus::Resting));
+    assert!(bulk_ioc_needs_history(OrderStatus::Submitted));
+    assert!(!bulk_ioc_needs_history(OrderStatus::Filled));
+    assert!(!bulk_ioc_needs_history(OrderStatus::PartiallyFilled));
 }

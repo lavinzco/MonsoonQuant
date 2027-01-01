@@ -920,7 +920,7 @@ impl Ems {
             return Ok(());
         };
 
-        if risk_halted || oms.has_reconcile_locks() {
+        if risk_halted || oms.blocks_entry(&symbol) {
             return Ok(());
         }
         if let Some(&until) = self.venue_place_backoff_until_ms.get(&maker_venue) {
@@ -980,7 +980,7 @@ impl Ems {
         risk_halted: bool,
         now_ms: i64,
     ) -> Result<(), CoreError> {
-        if risk_halted || oms.has_reconcile_locks() {
+        if risk_halted || oms.blocks_entry(&symbol) {
             return Ok(());
         }
         let intent = StrategyIntent::ScaleIn {
