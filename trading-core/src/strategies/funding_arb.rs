@@ -879,7 +879,7 @@ impl FundingArbStrategy {
                         if (cur_basis - pos.entry_basis_bps).abs() >= self.cfg.max_basis_jump_bps {
                             out_intents.push(StrategyIntent::ClosePair {
                                 pair_id: pos.pair_id.clone(),
-                                urgent_ioc: true,
+                                urgent_ioc: !self.cfg.maker_exit_enabled,
                                 reason: format!("basis_jump_exit:cur_bps={:.2}", cur_basis.to_f64()),
                             });
                             continue;
@@ -936,7 +936,7 @@ impl FundingArbStrategy {
                 if fc >= self.cfg.fast_exit_confirm_ticks {
                     out_intents.push(StrategyIntent::ClosePair {
                         pair_id: pos.pair_id.clone(),
-                        urgent_ioc: true,
+                        urgent_ioc: !self.cfg.maker_exit_enabled,
                         reason: format!("fast_adverse_carry_apr_x100={gross_apr_x100}"),
                     });
                     self.fast_exit_counts.remove(&pos.pair_id);

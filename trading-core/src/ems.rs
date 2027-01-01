@@ -35,6 +35,7 @@ pub struct EmsConfig {
     /// Periodic summary interval (ms) for deduplicated `UNHEDGED_TIMEOUT_WHILE_RECONCILING` alerts.
     pub unhedged_reconcile_summary_interval_ms: i64,
     pub maker_exit_enabled: bool,
+    pub hourly_settlement: [bool; 6],
     pub max_unhedged_usd: Usd,
     /// Config-driven per-venue account execution capabilities (e.g. Lighter 300ms passive maker restriction).
     pub venue_capabilities: VenueCapabilityTable,
@@ -51,6 +52,7 @@ impl Default for EmsConfig {
             unhedged_timeout_ms: 5_000,
             unhedged_reconcile_summary_interval_ms: 60_000,
             maker_exit_enabled: true,
+            hourly_settlement: [false; 6],
             max_unhedged_usd: Usd::from_dollars(500),
             venue_capabilities: VenueCapabilityTable::default(),
         }
@@ -2321,16 +2323,13 @@ impl Ems {
                 continue;
             }
 
-            if ord_after.role == OrderRole::CloseMaker
-                && now_ms.saturating_sub(ord_after.created_ms) >= self.cfg.maker_quote_timeout_ms
-            {
-                oms.persist_close_intent(
-                    &ord_after.pair_id,
-                    true,
-                    "maker_exit_timeout".into(),
-                    now_ms,
-                )?;
-                self.request_cancel(oms, market, &cid, "maker_exit_timeout", true, now_ms)?;
+            if ord_after.role == OrderRole::CloseMaker && !ord_after.cancel_requested {
+                let age = now_ms.saturating_sub(ord_after.created_ms);
+                let touch = market.check_book_usable(ord_after.venue, &ord_after.symbol, now_ms)
+                    .ok().and_then(|b| if ord_after.side == Side::Buy { b.best_bid() } else { b.best_ask() });
+                if touch.is_some_and(|px| reprice_close(age, px, ord_after.price)) {
+                    self.request_cancel(oms, market, &cid, "maker_exit_reprice", true, now_ms)?;
+                }
                 continue;
             }
             // Preserve queue priority at the touch, with a finite stale quote bound.
@@ -2764,6 +2763,24 @@ impl Ems {
     }
 
     /// Drive `reduce_only` closing orders for all pairs with `close_intent_active == true`.
+    // Only change the current decision. Persisting an escalation would make it
+    // survive a funding recovery or the end of the settlement window.
+    fn exit_decision(&self, mut p: PairPosition, m: &MarketState, now: i64) -> PairPosition {
+        if self.cfg.maker_exit_enabled && !p.close_urgent_ioc
+            && self.cfg.hourly_settlement[p.long_venue.idx()]
+            && self.cfg.hourly_settlement[p.short_venue.idx()]
+            && in_settlement_window(now)
+        {
+            if let (Some(long), Some(short)) = (
+                m.funding_fresh(p.long_venue, &p.symbol, now),
+                m.funding_fresh(p.short_venue, &p.symbol, now),
+            ) {
+                p.close_urgent_ioc = short.rate_1h.raw() < long.rate_1h.raw();
+            }
+        }
+        p
+    }
+
     /// Supports both urgent concurrent IOC `CloseTaker` and passive `CloseMaker` (when `maker_exit_enabled` and non-urgent).
     pub fn drive_closing_pairs(
         &mut self,
@@ -2780,7 +2797,7 @@ impl Ems {
 
         let mut first_err: Option<CoreError> = None;
         for pid in closing_ids {
-            let Some(pos) = oms.position(&pid).cloned() else {
+            let Some(pos) = oms.position(&pid).cloned().map(|p| self.exit_decision(p, market, now_ms)) else {
                 continue;
             };
 
@@ -2826,7 +2843,7 @@ impl Ems {
                     }
                 }
             }
-            let Some(pos) = oms.position(&pid).cloned() else {
+            let Some(pos) = oms.position(&pid).cloned().map(|p| self.exit_decision(p, market, now_ms)) else {
                 continue;
             };
             if !pos.close_intent_active {
@@ -2911,7 +2928,7 @@ impl Ems {
             }
             // 2. Passive Maker-Taker exit path when non-urgent & `maker_exit_enabled` & paired!
             // Strictly driven by `venue_capabilities.allows_passive_reduce_maker(v)` (e.g. avoids
-            // passive ALO Maker quotes on Lighter 300ms accounts and falls through to IOC if neither allows).
+            // passive ALO Maker quotes on Lighter 300ms accounts and waits if neither allows).
             if !pos.close_urgent_ioc
                 && self.cfg.maker_exit_enabled
                 && pos.long_qty.is_positive()
@@ -3007,6 +3024,13 @@ impl Ems {
                 } else {
                     continue;
                 }
+            }
+
+            // Never cross both legs just because no venue accepts passive quotes.
+            if !pos.close_urgent_ioc && self.cfg.maker_exit_enabled
+                && pos.long_qty.is_positive() && pos.short_qty.is_positive()
+            {
+                continue;
             }
 
             // 3. Urgent IOC or imbalanced residual close: reduce each non-zero leg via reduce_only IOC!
@@ -3408,6 +3432,31 @@ mod tests {
             seq: 1,
         });
     }
+    #[test]
+    fn paired_exit_rechecks_reversal_freshness_and_hard_stop() {
+        let now = 3_420_000;
+        let mut m = setup_market(now - 1);
+        let mut e = Ems::new(EmsConfig::default());
+        let mut p = PairPosition::new("pair".into(), "SOL".into(), AssetCategory::Crypto,
+            Venue::Bulk, Venue::Lighter, Usd::from_dollars(100), Bps::ZERO, now - 1);
+        let mut f = m.funding_fresh(Venue::Lighter, "SOL", now).unwrap().clone();
+        f.rate_1h = crate::fixed::Rate::from_raw(-10);
+        f.seq += 1;
+        m.on_funding(f.clone());
+        assert!(!e.exit_decision(p.clone(), &m, now).close_urgent_ioc);
+        e.cfg.hourly_settlement = [true; 6];
+        assert!(!e.exit_decision(p.clone(), &m, now - 1).close_urgent_ioc);
+        assert!(e.exit_decision(p.clone(), &m, now).close_urgent_ioc);
+        assert!(!e.exit_decision(p.clone(), &m, now + 100_000).close_urgent_ioc);
+        f.seq += 1;
+        f.recv_ms = now;
+        f.rate_1h = crate::fixed::Rate::ZERO;
+        m.on_funding(f);
+        assert!(!e.exit_decision(p.clone(), &m, now).close_urgent_ioc);
+        p.close_urgent_ioc = true;
+        assert!(e.exit_decision(p, &m, now + 180_000).close_urgent_ioc);
+    }
+
     fn setup_market(now_ms: i64) -> MarketState {
         let mut mkt = MarketState::new(MarketConfig::default());
         for v in [Venue::Bulk, Venue::Lighter] {
@@ -3803,4 +3852,29 @@ fn bulk_quote_replay_does_not_hide_progress_or_cancel_evidence() {
     o.cancel_requested = false;
     r.exchange_order_id = Some("other".into());
     assert!(!Ems::duplicate_bulk_quote(&o, &r, 1100));
+}
+
+
+fn in_settlement_window(now: i64) -> bool {
+    now > 0 && now.rem_euclid(3_600_000) >= 3_420_000
+}
+
+fn reprice_close(age: i64, touch: Price, quote: Price) -> bool {
+    touch != quote && (age >= 120_000 || (age >= 30_000
+        && touch.bps_diff_from(quote).is_some_and(|d| d.abs() >= Bps::from_int(3))))
+}
+
+#[test]
+fn maker_exit_waits_and_reprices_only_on_drift() {
+    let p = Price::from_int(100).unwrap();
+    let moved = Price::from_int(101).unwrap();
+    assert!(!reprice_close(8_000, moved, p));
+    assert!(!reprice_close(29_999, moved, p));
+    assert!(reprice_close(30_000, moved, p));
+    assert!(!reprice_close(600_000, p, p));
+    assert!(reprice_close(120_000, Price::from_raw(p.raw()+1).unwrap(), p));
+    assert!(!in_settlement_window(3_419_999));
+    assert!(in_settlement_window(3_420_000));
+    assert!(in_settlement_window(3_599_999));
+    assert!(!in_settlement_window(3_600_000));
 }

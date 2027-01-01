@@ -4188,3 +4188,30 @@ mod round5_review_fixes {
         assert!(bulk_close.reduce_only);
     }
 }
+
+#[test]
+fn maker_close_survives_timeout_and_hedges_only_executions() {
+    let (mut e, a, b) = setup(Storage::open_in_memory().unwrap());
+    e.ems.cfg.maker_exit_enabled = true;
+    a.set_auto_fill_maker(true);
+    e.on_tick(T).unwrap();
+    a.set_auto_fill_maker(false);
+    e.ems.execute_close_pair(&mut e.oms, &e.market, "p", false, "carry_decay".into(), T+10).unwrap();
+    let mk = a.placed_requests().last().unwrap().clone();
+    assert_eq!(mk.role, OrderRole::CloseMaker);
+    let count = b.placed_requests().len();
+    seed_books_and_funding(&mut e, &a, &b, "SOL", 185.0, T+10_000, 2);
+    e.ems.poll_active_orders(&mut e.oms, &e.market, false, T+10_000).unwrap();
+    assert_eq!(b.placed_requests().len(), count);
+    assert!(!e.oms.position("p").unwrap().close_urgent_ioc);
+    assert_eq!(e.oms.order(&mk.client_order_id).unwrap().status, OrderStatus::Resting);
+    a.trigger_fill(&mk.client_order_id, q(0.4), mk.price, true);
+    e.ems.poll_active_orders(&mut e.oms, &e.market, false, T+10_100).unwrap();
+    let orders = b.placed_requests();
+    assert_eq!(orders.len(), count+1);
+    let taker = orders.last().unwrap();
+    assert!(taker.reduce_only);
+    assert_eq!(taker.order_type, OrderType::Ioc);
+    assert_eq!(taker.qty, q(0.4));
+    assert_eq!(taker.side, Side::Buy);
+}

@@ -258,6 +258,7 @@ impl EngineConfig {
                     }
                     "funding_interval_h" => {
                         let f = parse_finite_f64(&section, key, val)?;
+                        cfg.ems.hourly_settlement[venue.idx()] = f == 1.0;
                         if f <= 0.0 {
                             return Err(CoreError::InvariantViolation(format!(
                                 "[{section}].{key} must be > 0, got {f}"
