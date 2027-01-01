@@ -151,6 +151,22 @@ impl Ems {
         self.protective_reduce_contexts.clear();
     }
 
+    // Bulk open orders can retain their creation time, slightly before the POST
+    // acknowledgement. A duplicate is never new evidence for fills or cancels.
+    fn duplicate_bulk_quote(o: &TrackedOrder, r: &OrderReport, now: i64) -> bool {
+        o.venue == Venue::Bulk && r.venue == o.venue && o.order_type == OrderType::Alo
+            && o.status == OrderStatus::Resting && r.status == o.status
+            && o.client_order_id == r.client_order_id && is_canonical_id(&r.client_order_id)
+            && o.exchange_order_id == r.exchange_order_id
+            && r.exchange_order_id.as_deref().is_some_and(|id| is_canonical_id(id) && !id.starts_with("cid:"))
+            && !o.cancel_requested && o.last_cancel_attempt_ms == 0 && o.cancel_attempts == 0
+            && o.cum_filled_qty.is_zero() && r.cum_filled_qty.is_zero()
+            && r.avg_fill_px == Price::ZERO && r.fee_status == o.fee_status && r.reason.is_none()
+            && r.ts_ms > 0 && r.ts_ms >= o.created_ms && o.last_report_ts_ms <= now
+            && (1..=25).contains(&o.last_report_ts_ms.saturating_sub(r.ts_ms))
+            && now.saturating_sub(r.ts_ms) <= MAX_ORDER_EVIDENCE_AGE_MS
+    }
+
     /// Validate identity, freshness, and temporal monotonicity of a `query_order` report.
     fn validate_query_report(
         ord: &TrackedOrder,
@@ -2245,7 +2261,9 @@ impl Ems {
                             }
                         }
                     }
-                    if let Err(err_reason) = Self::validate_query_report(&ord, &report, now_ms) {
+                    if Self::duplicate_bulk_quote(&ord, &report, now_ms) {
+                        // Leave timers and the rest of the polling cycle untouched.
+                    } else if let Err(err_reason) = Self::validate_query_report(&ord, &report, now_ms) {
                         let _ = oms.storage_mut().record_risk_event(
                             "QUERY_REPORT_REJECTED",
                             &format!(
@@ -3739,4 +3757,34 @@ fn short_quote_cooldown_is_bounded() {
     assert!(short_quote_cooling(1000, 3000, 62999));
     assert!(!short_quote_cooling(1000, 3000, 63000));
     assert!(!short_quote_cooling(1000, 31000, 31001));
+}
+
+#[test]
+fn bulk_quote_replay_does_not_hide_progress_or_cancel_evidence() {
+    let mut o = TrackedOrder::new_pending("cid1".into(), "pair".into(), Venue::Bulk,
+        "MU".into(), Side::Buy, OrderType::Alo, OrderRole::EntryMaker, false,
+        Price::from_int(100).unwrap(), Qty::from_int(2).unwrap(), 900).unwrap();
+    o.status = OrderStatus::Resting;
+    o.exchange_order_id = Some("oid".into());
+    o.last_report_ts_ms = 1012;
+    let mut r = OrderReport { venue: o.venue, client_order_id: o.client_order_id.clone(),
+        exchange_order_id: o.exchange_order_id.clone(), status: o.status,
+        cum_filled_qty: Qty::ZERO, avg_fill_px: Price::ZERO, fee_status: o.fee_status,
+        ts_ms: 1000, ts_precision: Default::default(), reason: None };
+    assert!(Ems::duplicate_bulk_quote(&o, &r, 1100));
+    assert!(Ems::validate_query_report(&o, &r, 1100).is_err());
+    r.ts_ms = 980;
+    assert!(!Ems::duplicate_bulk_quote(&o, &r, 1100));
+    r.ts_ms = 1000;
+    r.status = OrderStatus::Cancelled;
+    assert!(!Ems::duplicate_bulk_quote(&o, &r, 1100));
+    r.status = o.status;
+    r.cum_filled_qty = Qty::from_int(1).unwrap();
+    assert!(!Ems::duplicate_bulk_quote(&o, &r, 1100));
+    r.cum_filled_qty = Qty::ZERO;
+    o.cancel_requested = true;
+    assert!(!Ems::duplicate_bulk_quote(&o, &r, 1100));
+    o.cancel_requested = false;
+    r.exchange_order_id = Some("other".into());
+    assert!(!Ems::duplicate_bulk_quote(&o, &r, 1100));
 }

@@ -2404,24 +2404,38 @@ pub fn decode_ondo_live_snapshot(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| GatewayError::Malformed("Ondo position missing market".into()))?;
         let sym = normalize_symbol(mkt);
+        let net = p.get("netQuantity").filter(|v| !v.is_null());
         let mut sz_raw = parse_signed_fixed_1e8(
-            first_present_val(Some(p), None, &["size", "baseSize", "quantity"])
+            net.or_else(|| first_present_val(Some(p), None, &["size", "baseSize", "quantity"]))
                 .ok_or_else(|| GatewayError::Malformed("Ondo position missing size".into()))?,
         )?;
         if sz_raw == 0 {
             continue;
         }
-        if let Some(side_s) = p.get("side").and_then(Value::as_str) {
-            match side_s.trim().to_ascii_lowercase().as_str() {
-                "short" | "sell" => sz_raw = -sz_raw.abs(),
-                "long" | "buy" => sz_raw = sz_raw.abs(),
-                _ => {}
+        let mut short = None;
+        for key in ["direction", "side"] {
+            if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                let sign = match v.as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                    "short" | "sell" => true,
+                    "long" | "buy" => false,
+                    _ => return Err(GatewayError::Malformed("Ondo unknown position direction".into())),
+                };
+                if short.replace(sign).is_some_and(|prev| prev != sign) {
+                    return Err(GatewayError::Malformed("Ondo conflicting position directions".into()));
+                }
             }
+        }
+        if net.is_some() && (short.is_none() || (sz_raw < 0 && short == Some(false))) {
+            return Err(GatewayError::Malformed("Ondo missing or inconsistent net direction".into()));
+        }
+        if let Some(is_short) = short {
+            let qty = sz_raw.checked_abs().ok_or_else(|| GatewayError::Malformed("Ondo size overflow".into()))?;
+            sz_raw = if is_short { -qty } else { qty };
         }
         let cur = pos_map.get(&sym).copied().unwrap_or(SignedQty::ZERO);
         pos_map.insert(sym.clone(), cur + SignedQty::from_raw(sz_raw));
 
-        let ep = match first_present_val(Some(p), None, &["entryPrice", "avgEntryPrice"]) {
+        let ep = match first_present_val(Some(p), None, &["averageEntryPrice", "entryPrice", "avgEntryPrice"]) {
             Some(v) if !v.is_null() => Some(
                 Price::from_raw(parse_unsigned_fixed_1e8(v)?)
                     .filter(|px| px.is_positive())
@@ -5001,4 +5015,21 @@ fn historic_bulk_cancel_needs_exact_id_and_terminal_status() {
     observe_bulk_cancel(&q, &mut r, 60000);
     assert_eq!(r.ts_ms, 60000);
     assert_eq!(r.cum_filled_qty.raw(), 271640000);
+}
+
+#[test]
+fn ondo_net_positions_require_unambiguous_direction() {
+    let decode = |p: Value| decode_ondo_live_snapshot(&json!({"result":{"equity":"500"}}),
+        &json!({"result":[p]}), &json!({"result":[]}), "test", 1000);
+    let mut p = json!({"market":"MU-USD.P","netQuantity":"0.36","direction":"short","averageEntryPrice":"123.45"});
+    let a = decode(p.clone()).unwrap();
+    assert_eq!(a.snapshot.positions, vec![("MU".into(), SignedQty::from_raw(-36000000))]);
+    assert_eq!(a.position_entry_prices[0].1.unwrap().raw(), 12345000000);
+    p["direction"] = json!("long");
+    assert_eq!(decode(p.clone()).unwrap().snapshot.positions[0].1.raw(), 36000000);
+    p["side"] = json!("sell");
+    assert!(decode(p).is_err());
+    assert!(decode(json!({"market":"MU","netQuantity":"1"})).is_err());
+    assert!(decode(json!({"market":"MU","netQuantity":"0"})).unwrap().snapshot.positions.is_empty());
+    assert_eq!(decode(json!({"market":"MU","size":"1","side":"short"})).unwrap().snapshot.positions[0].1.raw(), -100000000);
 }
