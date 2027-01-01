@@ -834,6 +834,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("recover TradingEngine: {e}"))?
         .with_wall_clock(Arc::new(now_epoch_ms));
     engine.ems.live_execution = cli.mode == RunMode::MainnetLive;
+    engine.ems.inventory_recovered_ms = Some(start_ms);
     if let Ok(symbols) = std::env::var("ARB5_HOLD_SYMBOLS") {
         engine.ems.held_symbols = symbols.split(',').map(str::trim)
             .filter(|s| !s.is_empty()).map(str::to_ascii_uppercase).collect();

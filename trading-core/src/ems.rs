@@ -87,6 +87,7 @@ struct UnhedgedReconcileAlertState {
 pub struct Ems {
     pub held_symbols: std::collections::HashSet<String>,
     pub live_execution: bool,
+    pub inventory_recovered_ms: Option<i64>,
     pub(crate) defer_hedges: bool,
     pub(crate) entry_risk: crate::risk::RiskManager,
     pub cfg: EmsConfig,
@@ -112,6 +113,7 @@ impl Ems {
         Self {
             held_symbols: Default::default(),
             live_execution: false,
+            inventory_recovered_ms: None,
             entry_risk: crate::risk::RiskManager::new(
                 crate::risk::RiskConfig {
                     max_unhedged_usd: cfg.max_unhedged_usd,
@@ -1324,6 +1326,9 @@ impl Ems {
         if !gw.ready() {
             return Ok(());
         }
+        if self.live_execution && !order.reduce_only && gw.ordinary_write_blocked() {
+            return Ok(());
+        }
         let pair_id_for_backoff = order.pair_id.clone();
         let mut req = PlaceOrderRequest {
             client_order_id: order.client_order_id.clone(),
@@ -1490,7 +1495,9 @@ impl Ems {
                 {
                     oms.mark_order_unknown(&req.client_order_id, &msg, now_ms)?;
                 } else {
-                    let wait = if self.live_execution && req.reduce_only && is_local_fence_reject {
+                    let wait = if self.live_execution && msg == "ondo:post_only_has_match" {
+                        5_000
+                    } else if self.live_execution && req.reduce_only && is_local_fence_reject {
                         15_000
                     } else {
                         self.compute_backoff_ms(0, None)
@@ -2464,7 +2471,7 @@ impl Ems {
             let Some(hedge_gw) = self.gateway(hedge_venue).cloned() else {
                 continue;
             };
-            if !hedge_gw.ready() {
+            if !hedge_gw.ready() || (self.live_execution && hedge_gw.ordinary_write_blocked()) {
                 continue;
             }
             if [pos.long_venue, pos.short_venue]
@@ -2741,15 +2748,18 @@ impl Ems {
             trim_qty,
             now_ms,
         )?;
+        let id = trim_ord.client_order_id.clone();
+        self.submit_tracked_order(oms, market, None, trim_ord, true, now_ms)?;
+        let Some(order) = oms.order(&id) else { return Ok(false); };
+        let filled = order.cum_filled_qty;
+        if filled.is_zero() {
+            return Ok(order.status.is_active());
+        }
         let _ = oms.storage_mut().record_risk_event(
             "HEDGE_UNHEDGEABLE_RESIDUAL_TRIMMED",
-            &format!(
-                "pair={} venue={} side={:?} trim_qty={}",
-                pos.pair_id, exposed_venue, reduce_side, trim_qty
-            ),
+            &format!("pair={} venue={} side={:?} trim_qty={}", pos.pair_id, exposed_venue, reduce_side, filled),
             now_ms,
         );
-        self.submit_tracked_order(oms, market, None, trim_ord, true, now_ms)?;
         Ok(true)
     }
 
@@ -3281,7 +3291,7 @@ impl Ems {
             } else {
                 // Preserve matched inventory after a failed scale-in. Stop adding
                 // exposure, then reduce only the excess once the maker is terminal.
-                if self.live_execution && pos.long_qty.is_positive() && pos.short_qty.is_positive()
+                if (self.live_execution || self.inventory_recovered_ms.is_some()) && pos.long_qty.is_positive() && pos.short_qty.is_positive()
                     && !pos.close_intent_active && !pos.reduction_only
                     && pos.pending_hedge_qty == pos.imbalance_qty()
                 {
@@ -3293,6 +3303,12 @@ impl Ems {
                         for id in makers {
                             self.request_cancel(oms, market, &id, "stop_unhedged_scale", false, now_ms)?;
                         }
+                        continue;
+                    }
+                    // An old imbalance may already be past timeout before the
+                    // first snapshot. Allow the normal hedge path to run first.
+                    if self.inventory_recovered_ms.is_some_and(|start|
+                        since < start && now_ms.saturating_sub(start) < 15_000) {
                         continue;
                     }
                     if !oms.has_hard_reconcile_lock_for_pair(&pos) {

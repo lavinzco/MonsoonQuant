@@ -3098,6 +3098,10 @@ impl<G: VenueGateway> FencedGateway<G> {
 }
 
 impl<G: VenueGateway> VenueGateway for FencedGateway<G> {
+    fn ordinary_write_blocked(&self) -> bool {
+        self.fence.uncertain_write_count().map_or(true, |n| n != 0)
+            || self.fence.current_lease().map_or(true, |l| l.cancel_only)
+    }
     fn is_simulated(&self) -> bool {
         self.inner.is_simulated()
     }
