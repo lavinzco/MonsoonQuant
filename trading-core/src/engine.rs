@@ -258,6 +258,7 @@ impl EngineConfig {
                     }
                     "funding_interval_h" => {
                         let f = parse_finite_f64(&section, key, val)?;
+                        cfg.ems.hourly_settlement[venue.idx()] = f == 1.0;
                         if f <= 0.0 {
                             return Err(CoreError::InvariantViolation(format!(
                                 "[{section}].{key} must be > 0, got {f}"
@@ -987,10 +988,11 @@ impl TradingEngine {
     /// Safe to invoke repeatedly (e.g. on startup recovery or replay): produces zero orders/cancels
     /// and never double-counts economic fills or fees.
     pub fn reconcile_unowned_ledger_fills(&mut self, now_ms: i64) -> Result<usize, CoreError> {
-        let candidates: Vec<FillRecord> = self
+        let mut candidates: Vec<FillRecord> = self
             .ledger
             .fills()
             .into_iter()
+            .chain(self.ledger.pending_fills())
             .filter(|f| {
                 !f.fill_id.starts_with("exec:")
                     && f.pair_id.is_none()
@@ -1000,6 +1002,11 @@ impl TradingEngine {
             .cloned()
             .collect();
 
+        // Replay partial fills before later reductions so exposure windows end at the final fill.
+        candidates.sort_by(|a, b| {
+            a.settle_ts_ms.cmp(&b.settle_ts_ms)
+                .then_with(|| a.fill_id.cmp(&b.fill_id))
+        });
         let prev_defer = self.ems.defer_hedges;
         self.ems.defer_hedges = true;
         let mut repaired = 0usize;
@@ -1758,7 +1765,14 @@ impl TradingEngine {
                 || self.last_fills_backfill_ms[vi].is_none_or(|last| {
                     now_ms.saturating_sub(last) >= self.fills_backfill_interval_ms
                 });
-            if venue_due && now_ms >= self.venue_fills_backoff_until_ms[vi] {
+            // Avoid repeated idle Lighter history scans. Active orders and
+            // incomplete fills retain the normal fast path.
+            let idle_lighter = self.ems.live_execution && venue == Venue::Lighter
+                && !self.incomplete_history[vi] && !self.ledger.venue_pending(venue)
+                && !self.oms.has_incomplete_terminal_order_fees()
+                && !self.oms.active_orders().iter().any(|o| o.venue == venue)
+                && self.last_fills_backfill_ms[vi].is_some_and(|t| now_ms.saturating_sub(t) < 10_000);
+            if venue_due && !idle_lighter && now_ms >= self.venue_fills_backoff_until_ms[vi] {
                 self.last_fills_backfill_ms[vi] = Some(now_ms);
                 if !self
                     .backfill_fills_page(venue, 256, now_ms)?

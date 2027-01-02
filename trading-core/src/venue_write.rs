@@ -995,14 +995,19 @@ impl RealProtocolWriteGateway {
         let val = self.handle_write_http_json(Venue::Bulk, resp)?;
         let result = decode_bulk_place_receipt(req, q_qty, &val, self.now_ms());
         if self.is_mainnet && req.order_type == OrderType::Ioc
-            && matches!(&result, Err(GatewayError::Malformed(s)) if
-                s.contains("RECEIPT_FILLED_QTY_CONTRADICTION") || s.contains("RECEIPT_OVERFILL")) {
+            && (matches!(&result, Ok(r) if bulk_ioc_needs_history(r.status))
+                || matches!(&result, Err(GatewayError::Malformed(s)) if
+                    s.contains("RECEIPT_FILLED_QTY_CONTRADICTION") || s.contains("RECEIPT_OVERFILL"))) {
             for delay in [40, 220, 600] {
                 std::thread::sleep(Duration::from_millis(delay));
                 if let Some(r) = self.readonly.verified_bulk_ioc(req, q_qty, q_px, sent) {
                     validate_place_receipt_consistency(req, q_qty, &r)?;
                     return Ok(r);
                 }
+            }
+            if matches!(&result, Ok(r) if bulk_ioc_needs_history(r.status)) {
+                // Never bind the acknowledgement ID of an unresolved IOC as a resting order.
+                return Err(GatewayError::TimeoutUnknown("Bulk IOC awaiting terminal evidence".into()));
             }
         }
         result
@@ -1548,6 +1553,9 @@ impl RealProtocolWriteGateway {
             Some(body_str.as_bytes()),
             self.timeout,
         )?;
+        if ondo_post_only_rejected(req.order_type, resp.status, &resp.body) {
+            return Err(GatewayError::BusinessError("ondo:post_only_has_match".into()));
+        }
         let val = self.handle_write_http_json(Venue::Ondo, resp)?;
         check_ondo_envelope(&val, account_id_label).map_err(|e| {
             GatewayError::Malformed(format!("ONDO_PLACE_2XX_AMBIGUOUS_ENVELOPE: {e}"))
@@ -2485,5 +2493,38 @@ mod unit_tests {
         .unwrap();
         assert_eq!(format_fixed_1e8(px_alo_buy.raw()), "185.12");
         assert_eq!(format_fixed_1e8(qty_floor.raw()), "1.2");
+    }
+}
+
+fn bulk_ioc_needs_history(status: OrderStatus) -> bool {
+    !status.is_terminal()
+}
+
+#[test]
+fn mon_ioc_resting_ack_is_not_a_live_quote() {
+    assert!(bulk_ioc_needs_history(OrderStatus::Resting));
+    assert!(bulk_ioc_needs_history(OrderStatus::Submitted));
+    assert!(!bulk_ioc_needs_history(OrderStatus::Filled));
+    assert!(bulk_ioc_needs_history(OrderStatus::PartiallyFilled));
+}
+
+fn ondo_post_only_rejected(kind: OrderType, status: u16, body: &[u8]) -> bool {
+    if kind != OrderType::Alo || status != 400 { return false; }
+    let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(body) else { return false };
+    o.get("success") == Some(&Value::Bool(false))
+        && o.get("error_code").and_then(Value::as_str) == Some("post_only_has_match")
+        && o.keys().all(|k| matches!(k.as_str(), "success" | "error" | "error_code"))
+}
+
+#[test]
+fn ondo_post_only_reject_is_definitive_only_for_known_alo_error() {
+    let body = br#"{"success":false,"error":"post only order would generate fill","error_code":"post_only_has_match"}"#;
+    assert!(ondo_post_only_rejected(OrderType::Alo,400,body));
+    for code in [200,429,500] { assert!(!ondo_post_only_rejected(OrderType::Alo,code,body)); }
+    assert!(!ondo_post_only_rejected(OrderType::Ioc,400,body));
+    for b in [r#"{"success":false,"error_code":"post_only_has_match","orderId":"x"}"#,
+              r#"{"success":true,"error_code":"post_only_has_match"}"#,
+              r#"{"success":false,"error_code":"other"}"#, "invalid"] {
+        assert!(!ondo_post_only_rejected(OrderType::Alo,400,b.as_bytes()));
     }
 }

@@ -1833,6 +1833,8 @@ pub enum GatewayError {
 /// Synchronous by design for deterministic single-writer execution, replay, and simulation.
 /// Live deployments bridge async HTTP/WS I/O behind this trait or via an actor boundary.
 pub trait VenueGateway: Send + Sync {
+    /// Preflight only. The atomic write fence remains authoritative.
+    fn ordinary_write_blocked(&self) -> bool { false }
     /// Unknown gateway types are never authorized for offline execution.
     fn is_simulated(&self) -> bool {
         false
