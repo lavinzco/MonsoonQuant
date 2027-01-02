@@ -2,6 +2,7 @@
 
 pub mod bootstrap;
 pub mod cutover;
+pub mod cutover_migration;
 pub mod ems;
 pub mod engine;
 pub mod fixed;
