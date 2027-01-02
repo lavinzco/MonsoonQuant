@@ -3,7 +3,9 @@
 
 use crate::fixed::{Price, Usd};
 use crate::market::MarketState;
-use crate::model::{CoreError, PairExecutionMode, Side, StrategyIntent, Venue, VenueCapabilityTable};
+use crate::model::{
+    AccountKey, CoreError, PairExecutionMode, Side, StrategyIntent, Venue, VenueCapabilityTable,
+};
 use crate::oms::{PairPosition, PairState, SingleWriterOms};
 use crate::storage::{PersistedStopLoss, PersistedValuedSnapshot};
 use rustc_hash::FxHashMap;
@@ -91,6 +93,31 @@ impl RollingMaxDeque {
     }
 }
 
+/// Per-account risk limits scoped strictly to `AccountKey = (environment, venue, account_id)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountRiskLimit {
+    pub max_account_notional: Usd,
+    pub max_concurrent_pairs: Option<usize>,
+    /// Optional cap on aggregate absolute net exposure (`sum_symbol |net_signed_notional|`) on this account.
+    pub max_account_net_notional: Option<Usd>,
+    /// Optional cap on aggregate in-flight risk-increasing order notional on this account.
+    pub max_inflight_order_notional: Option<Usd>,
+    /// Optional minimum free margin that must remain on this account after reserving incoming order notional.
+    pub min_free_margin_after_order: Option<Usd>,
+}
+
+impl AccountRiskLimit {
+    pub fn new(max_account_notional: Usd, max_concurrent_pairs: Option<usize>) -> Self {
+        Self {
+            max_account_notional,
+            max_concurrent_pairs,
+            max_account_net_notional: None,
+            max_inflight_order_notional: None,
+            min_free_margin_after_order: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RiskConfig {
     pub max_pair_notional: Usd,
@@ -112,6 +139,8 @@ pub struct RiskConfig {
     pub max_margin_age_ms: i64,
     /// Config-driven per-venue account execution capabilities (e.g. Lighter 300ms passive maker restriction).
     pub venue_capabilities: VenueCapabilityTable,
+    /// Optional explicit per-account risk limits keyed by `(environment, venue, account_id)`.
+    pub account_limits: FxHashMap<AccountKey, AccountRiskLimit>,
 }
 
 impl Default for RiskConfig {
@@ -131,6 +160,7 @@ impl Default for RiskConfig {
             l3_equity_ratio_bps: 4_000,
             max_margin_age_ms: 60_000,
             venue_capabilities: VenueCapabilityTable::default(),
+            account_limits: FxHashMap::default(),
         }
     }
 }
@@ -203,6 +233,7 @@ pub struct RiskManager {
     partial_set_1h: RollingMaxDeque,
     partial_set_24h: RollingMaxDeque,
     venue_margins: [Option<VenueMarginState>; 6],
+    account_margins: FxHashMap<AccountKey, VenueMarginState>,
     margin_baseline_dirty: bool,
     missing_valuation_since_ms: FxHashMap<String, i64>,
     last_valued_leg_prices: FxHashMap<(Venue, String), (i64, Price)>,
@@ -252,6 +283,7 @@ impl RiskManager {
             partial_set_1h,
             partial_set_24h,
             venue_margins: std::array::from_fn(|_| None),
+            account_margins: FxHashMap::default(),
             margin_baseline_dirty: false,
             missing_valuation_since_ms: FxHashMap::default(),
             last_valued_leg_prices,
@@ -436,6 +468,70 @@ impl RiskManager {
         Ok(())
     }
 
+    pub fn account_margin(&self, account: &AccountKey) -> Option<&VenueMarginState> {
+        self.account_margins.get(account)
+    }
+
+    pub fn update_account_margin(
+        &mut self,
+        account: &AccountKey,
+        equity: Usd,
+        available_margin: Usd,
+        now_ms: i64,
+    ) -> MarginGuardLevel {
+        let eq = equity.raw();
+        let persisted_base = self
+            .stop_loss
+            .account_baseline_equities
+            .iter()
+            .find(|(k, _)| k == account)
+            .map(|(_, v)| *v);
+        let prev_base = self
+            .account_margins
+            .get(account)
+            .map(|m| m.baseline_equity.raw())
+            .or(persisted_base)
+            .unwrap_or(eq);
+        let base = prev_base.max(eq);
+        if persisted_base != Some(base) {
+            if let Some((_, v)) = self
+                .stop_loss
+                .account_baseline_equities
+                .iter_mut()
+                .find(|(k, _)| k == account)
+            {
+                *v = base;
+            } else {
+                self.stop_loss
+                    .account_baseline_equities
+                    .push((account.clone(), base));
+            }
+            self.margin_baseline_dirty = true;
+        }
+        let baseline = Usd::from_raw(base);
+        let level = self.classify_margin_level(baseline, equity, available_margin);
+        self.account_margins.insert(
+            account.clone(),
+            VenueMarginState {
+                baseline_equity: baseline,
+                equity,
+                available_margin,
+                level,
+                updated_ms: now_ms,
+            },
+        );
+        // Keep single-account venue margin synchronized when only one account is tracked on `venue`.
+        let distinct_for_venue = self
+            .account_margins
+            .keys()
+            .filter(|k| k.venue == account.venue)
+            .count();
+        if distinct_for_venue <= 1 {
+            let _ = self.update_venue_margin(account.venue, equity, available_margin, now_ms);
+        }
+        level
+    }
+
     pub fn update_venue_margin(
         &mut self,
         venue: Venue,
@@ -596,12 +692,22 @@ impl RiskManager {
         positions: &FxHashMap<String, PairPosition>,
         market: &MarketState,
         now_ms: i64,
+        scoped_accounts: Option<&[&AccountKey]>,
     ) -> bool {
         for pos in positions.values() {
             if pos.is_confirmed_flat() {
                 continue;
             }
-            if pos.long_qty.is_positive()
+            let check_long = scoped_accounts.is_none_or(|accts| {
+                let la = pos.long_account_key();
+                accts.iter().any(|a| **a == la)
+            });
+            let check_short = scoped_accounts.is_none_or(|accts| {
+                let sa = pos.short_account_key();
+                accts.iter().any(|a| **a == sa)
+            });
+            if check_long
+                && pos.long_qty.is_positive()
                 && (!pos.long_notional.is_positive()
                     || market
                         .valuation_price(pos.long_venue, &pos.symbol, now_ms)
@@ -609,7 +715,8 @@ impl RiskManager {
             {
                 return true;
             }
-            if pos.short_qty.is_positive()
+            if check_short
+                && pos.short_qty.is_positive()
                 && (!pos.short_notional.is_positive()
                     || market
                         .valuation_price(pos.short_venue, &pos.symbol, now_ms)
@@ -695,6 +802,394 @@ impl RiskManager {
         (active_pairs, gross, by_venue)
     }
 
+    /// Compute current committed gross notional, active pair count, inflight risk-increasing order
+    /// notional, and per-(AccountKey, symbol) signed net notional across ALL strategies sharing an account.
+    #[allow(clippy::type_complexity)]
+    fn compute_committed_account_exposures(
+        oms: &SingleWriterOms,
+    ) -> (
+        FxHashMap<AccountKey, Usd>,
+        FxHashMap<AccountKey, usize>,
+        FxHashMap<AccountKey, Usd>,
+        FxHashMap<(AccountKey, String), Usd>,
+    ) {
+        let mut by_account: FxHashMap<AccountKey, Usd> = FxHashMap::default();
+        let mut pairs_by_account: FxHashMap<AccountKey, usize> = FxHashMap::default();
+        let mut inflight_by_account: FxHashMap<AccountKey, Usd> = FxHashMap::default();
+        let mut net_by_acct_sym: FxHashMap<(AccountKey, String), Usd> = FxHashMap::default();
+
+        for p in oms.positions().values() {
+            if p.state == PairState::Flat {
+                continue;
+            }
+            let long_acct = p.long_account_key();
+            let short_acct = p.short_account_key();
+            *by_account.entry(long_acct.clone()).or_insert(Usd::ZERO) += p.long_notional;
+            *by_account.entry(short_acct.clone()).or_insert(Usd::ZERO) += p.short_notional;
+            *net_by_acct_sym
+                .entry((long_acct.clone(), p.symbol.clone()))
+                .or_insert(Usd::ZERO) += p.long_notional;
+            *net_by_acct_sym
+                .entry((short_acct.clone(), p.symbol.clone()))
+                .or_insert(Usd::ZERO) -= p.short_notional;
+            *pairs_by_account.entry(long_acct.clone()).or_insert(0) += 1;
+            if short_acct != long_acct {
+                *pairs_by_account.entry(short_acct.clone()).or_insert(0) += 1;
+            }
+            if p.pending_hedge_qty.is_positive() {
+                if let Some(hv) = p.pending_hedge_venue {
+                    let hedge_acct = if hv == p.long_venue {
+                        long_acct.clone()
+                    } else {
+                        short_acct.clone()
+                    };
+                    let pending_notional = if let Some(px) =
+                        p.pending_hedge_limit_px.filter(|px| px.is_positive())
+                    {
+                        px.mul_qty(p.pending_hedge_qty)
+                    } else if p.long_qty > p.short_qty && p.long_qty.is_positive() {
+                        Usd::from_raw(
+                            p.long_notional
+                                .raw()
+                                .saturating_mul(p.pending_hedge_qty.raw() as i128)
+                                / (p.long_qty.raw() as i128),
+                        )
+                    } else if p.short_qty > p.long_qty && p.short_qty.is_positive() {
+                        Usd::from_raw(
+                            p.short_notional
+                                .raw()
+                                .saturating_mul(p.pending_hedge_qty.raw() as i128)
+                                / (p.short_qty.raw() as i128),
+                        )
+                    } else {
+                        Usd::ZERO
+                    };
+                    *by_account.entry(hedge_acct.clone()).or_insert(Usd::ZERO) += pending_notional;
+                    if let Some(hs) = p.pending_hedge_side {
+                        let signed = match hs {
+                            Side::Buy => pending_notional,
+                            Side::Sell => -pending_notional,
+                        };
+                        *net_by_acct_sym
+                            .entry((hedge_acct, p.symbol.clone()))
+                            .or_insert(Usd::ZERO) += signed;
+                    }
+                }
+            }
+        }
+        for cid in oms.active_order_ids() {
+            let Some(ord) = oms.order(cid) else {
+                continue;
+            };
+            if ord.status.is_active() && ord.role.is_risk_increasing() && !ord.reduce_only {
+                let ord_acct = ord.account_key();
+                let rem_notional = ord.price.mul_qty(ord.remaining_qty());
+                *by_account.entry(ord_acct.clone()).or_insert(Usd::ZERO) += rem_notional;
+                *inflight_by_account
+                    .entry(ord_acct.clone())
+                    .or_insert(Usd::ZERO) += rem_notional;
+                let signed = match ord.side {
+                    Side::Buy => rem_notional,
+                    Side::Sell => -rem_notional,
+                };
+                *net_by_acct_sym
+                    .entry((ord_acct, ord.symbol.clone()))
+                    .or_insert(Usd::ZERO) += signed;
+                if let Some(p) = oms.position(&ord.pair_id) {
+                    let other_acct = if p.long_venue == ord.venue {
+                        p.short_account_key()
+                    } else {
+                        p.long_account_key()
+                    };
+                    let reserved = ord
+                        .price
+                        .max(p.pending_hedge_limit_px.unwrap_or(ord.price))
+                        .mul_qty(ord.remaining_qty());
+                    *by_account.entry(other_acct.clone()).or_insert(Usd::ZERO) += reserved;
+                    let opp_signed = match ord.side {
+                        Side::Buy => -reserved,
+                        Side::Sell => reserved,
+                    };
+                    *net_by_acct_sym
+                        .entry((other_acct, p.symbol.clone()))
+                        .or_insert(Usd::ZERO) += opp_signed;
+                }
+            }
+        }
+        (
+            by_account,
+            pairs_by_account,
+            inflight_by_account,
+            net_by_acct_sym,
+        )
+    }
+
+    fn aggregate_account_abs_net_notional(
+        acct: &AccountKey,
+        net_by_acct_sym: &FxHashMap<(AccountKey, String), Usd>,
+        extra_sym: &str,
+        extra_signed: Usd,
+    ) -> Usd {
+        let mut total = Usd::ZERO;
+        let mut saw_extra = false;
+        for ((a, sym), &signed) in net_by_acct_sym {
+            if a != acct {
+                continue;
+            }
+            if sym == extra_sym {
+                total += (signed + extra_signed).abs();
+                saw_extra = true;
+            } else {
+                total += signed.abs();
+            }
+        }
+        if !saw_extra {
+            total += extra_signed.abs();
+        }
+        total
+    }
+
+    /// Evaluate a strategy intent against independent hard risk limits, with optional explicit
+    /// `(long_account, short_account)` scoping for multi-account isolation.
+    pub fn check_intent_for_accounts(
+        &self,
+        intent: &StrategyIntent,
+        long_account: Option<&AccountKey>,
+        short_account: Option<&AccountKey>,
+        oms: &SingleWriterOms,
+        market: &MarketState,
+        now_ms: i64,
+    ) -> RiskDecision {
+        if intent.is_risk_reducing() {
+            return RiskDecision::Allow;
+        }
+        let accounts_to_check: Vec<&AccountKey> = [long_account, short_account]
+            .into_iter()
+            .flatten()
+            .collect();
+        for acct in &accounts_to_check {
+            if oms.has_reconcile_locks_for_account(acct) {
+                return RiskDecision::Veto(format!("account_reconcile_restricted:{acct}"));
+            }
+            if let Some(m) = self.account_margins.get(*acct) {
+                if self.cfg.max_margin_age_ms > 0
+                    && (now_ms < m.updated_ms
+                        || now_ms.saturating_sub(m.updated_ms) > self.cfg.max_margin_age_ms)
+                {
+                    return RiskDecision::Veto(format!("account_margin_stale:{acct}"));
+                }
+                if m.level != MarginGuardLevel::Normal {
+                    return RiskDecision::Veto(format!(
+                        "account_margin_guard:{:?}:{acct}",
+                        m.level
+                    ));
+                }
+            } else if !self.account_margins.is_empty()
+                && self
+                    .account_margins
+                    .keys()
+                    .any(|k| k.venue == acct.venue)
+            {
+                return RiskDecision::Veto(format!("account_margin_missing:{acct}"));
+            }
+        }
+
+        if let StrategyIntent::OpenPair {
+            symbol,
+            target_notional,
+            qty,
+            maker_limit_px,
+            taker_limit_px,
+            ..
+        } = intent
+        {
+            if !accounts_to_check.is_empty() && !self.cfg.account_limits.is_empty() {
+                let (by_account, pairs_by_account, inflight_by_account, net_by_acct_sym) =
+                    Self::compute_committed_account_exposures(oms);
+                let add_notional = (*target_notional)
+                    .max(maker_limit_px.mul_qty(*qty))
+                    .max(taker_limit_px.mul_qty(*qty));
+                let leg_slots: [(Option<&AccountKey>, Usd); 2] =
+                    [(long_account, add_notional), (short_account, -add_notional)];
+                for (acct_opt, signed_leg) in leg_slots {
+                    let Some(acct) = acct_opt else {
+                        continue;
+                    };
+                    if let Some(lim) = self.cfg.account_limits.get(acct) {
+                        let cur = by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                        if lim.max_account_notional.is_positive()
+                            && cur + add_notional > lim.max_account_notional
+                        {
+                            return RiskDecision::Veto(format!(
+                                "exceeds_max_account_notional:{acct}"
+                            ));
+                        }
+                        if let Some(max_pairs) = lim.max_concurrent_pairs {
+                            let cur_pairs = pairs_by_account.get(acct).copied().unwrap_or(0);
+                            if cur_pairs >= max_pairs {
+                                return RiskDecision::Veto(format!(
+                                    "exceeds_max_account_concurrent_pairs:{acct}"
+                                ));
+                            }
+                        }
+                        if let Some(max_inflight) = lim.max_inflight_order_notional {
+                            let cur_inflight =
+                                inflight_by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                            if cur_inflight + add_notional > max_inflight {
+                                return RiskDecision::Veto(format!(
+                                    "exceeds_max_account_inflight_notional:{acct}"
+                                ));
+                            }
+                        }
+                        if let Some(max_net) = lim.max_account_net_notional {
+                            let projected_net = Self::aggregate_account_abs_net_notional(
+                                acct,
+                                &net_by_acct_sym,
+                                symbol,
+                                signed_leg,
+                            );
+                            if projected_net > max_net {
+                                return RiskDecision::Veto(format!(
+                                    "exceeds_max_account_net_notional:{acct}"
+                                ));
+                            }
+                        }
+                        if let Some(min_free) = lim.min_free_margin_after_order {
+                            if let Some(m) = self.account_margins.get(acct) {
+                                let cur_inflight =
+                                    inflight_by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                                let projected_free =
+                                    m.available_margin - cur_inflight - add_notional;
+                                if projected_free < min_free {
+                                    return RiskDecision::Veto(format!(
+                                        "insufficient_account_free_margin:{acct}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let StrategyIntent::ScaleIn {
+            symbol,
+            venue,
+            side,
+            qty,
+            limit_px,
+            ..
+        } = intent
+        {
+            if !accounts_to_check.is_empty() && !self.cfg.account_limits.is_empty() {
+                let (by_account, _, inflight_by_account, net_by_acct_sym) =
+                    Self::compute_committed_account_exposures(oms);
+                let add_notional = limit_px.mul_qty(*qty);
+                let maker_signed_add = match side {
+                    Side::Buy => add_notional,
+                    Side::Sell => -add_notional,
+                };
+                // R06: Apply `+add_notional` to the long leg account and `-add_notional` to the
+                // short leg account (matching `OpenPair` leg_slots!) so the opposite hedge leg
+                // net exposure is never inverted/underestimated!
+                let mut leg_slots: Vec<(&AccountKey, Usd, bool)> = Vec::new();
+                if let Some(la) = long_account {
+                    leg_slots.push((la, add_notional, la.venue == *venue));
+                }
+                if let Some(sa) = short_account {
+                    if long_account.is_none_or(|la| la != sa) {
+                        leg_slots.push((sa, -add_notional, sa.venue == *venue));
+                    }
+                }
+                if leg_slots.is_empty() {
+                    for acct in &accounts_to_check {
+                        leg_slots.push((*acct, maker_signed_add, acct.venue == *venue));
+                    }
+                }
+                for (acct, leg_signed_add, is_maker_leg) in leg_slots {
+                    if let Some(lim) = self.cfg.account_limits.get(acct) {
+                        let cur = by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                        if lim.max_account_notional.is_positive()
+                            && cur + add_notional > lim.max_account_notional
+                        {
+                            return RiskDecision::Veto(format!(
+                                "exceeds_max_account_notional:{acct}"
+                            ));
+                        }
+                        if is_maker_leg {
+                            if let Some(max_inflight) = lim.max_inflight_order_notional {
+                                let cur_inflight =
+                                    inflight_by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                                if cur_inflight + add_notional > max_inflight {
+                                    return RiskDecision::Veto(format!(
+                                        "exceeds_max_account_inflight_notional:{acct}"
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(max_net) = lim.max_account_net_notional {
+                            let projected_net = Self::aggregate_account_abs_net_notional(
+                                acct,
+                                &net_by_acct_sym,
+                                symbol,
+                                leg_signed_add,
+                            );
+                            if projected_net > max_net {
+                                return RiskDecision::Veto(format!(
+                                    "exceeds_max_account_net_notional:{acct}"
+                                ));
+                            }
+                        }
+                        if let Some(min_free) = lim.min_free_margin_after_order {
+                            if let Some(m) = self.account_margins.get(acct) {
+                                let cur_inflight =
+                                    inflight_by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                                let projected_free =
+                                    m.available_margin - cur_inflight - add_notional;
+                                if projected_free < min_free {
+                                    return RiskDecision::Veto(format!(
+                                        "insufficient_account_free_margin:{acct}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // For multi-account venues where the target account itself already passed its explicit
+        // `account_margins` and account-scoped reconcile checks above, run the base checks without
+        // letting a DIFFERENT account's venue margin or account-scoped reconcile lock block it.
+        if !accounts_to_check.is_empty()
+            && accounts_to_check
+                .iter()
+                .all(|a| self.account_margins.contains_key(*a))
+        {
+            let mut scoped = self.clone();
+            for acct in &accounts_to_check {
+                if let Some(m) = self.account_margins.get(*acct) {
+                    scoped.venue_margins[acct.venue.idx()] = Some(m.clone());
+                }
+            }
+            return scoped.check_intent_inner(
+                intent,
+                oms,
+                market,
+                now_ms,
+                false,
+                Some(&accounts_to_check),
+            );
+        }
+
+        let scoped = if accounts_to_check.is_empty() {
+            None
+        } else {
+            Some(accounts_to_check.as_slice())
+        };
+        self.check_intent_inner(intent, oms, market, now_ms, accounts_to_check.is_empty(), scoped)
+    }
+
     /// Evaluate a strategy intent against independent hard risk limits.
     pub fn check_intent(
         &self,
@@ -702,6 +1197,18 @@ impl RiskManager {
         oms: &SingleWriterOms,
         market: &MarketState,
         now_ms: i64,
+    ) -> RiskDecision {
+        self.check_intent_inner(intent, oms, market, now_ms, true, None)
+    }
+
+    fn check_intent_inner(
+        &self,
+        intent: &StrategyIntent,
+        oms: &SingleWriterOms,
+        market: &MarketState,
+        now_ms: i64,
+        check_all_reconcile_locks: bool,
+        scoped_accounts: Option<&[&AccountKey]>,
     ) -> RiskDecision {
         if intent.is_risk_reducing() {
             return RiskDecision::Allow;
@@ -714,14 +1221,24 @@ impl RiskManager {
             ));
         }
 
-        if match intent {
-            StrategyIntent::OpenPair { symbol, .. } | StrategyIntent::ScaleIn { symbol, .. } => oms.blocks_entry(symbol),
-            _ => oms.has_reconcile_locks(),
-        } {
+        let lock_blocks = if check_all_reconcile_locks {
+            match intent {
+                StrategyIntent::OpenPair { symbol, .. }
+                | StrategyIntent::ScaleIn { symbol, .. } => oms.blocks_entry(symbol),
+                _ => oms.has_reconcile_locks(),
+            }
+        } else {
+            match intent {
+                StrategyIntent::OpenPair { symbol, .. }
+                | StrategyIntent::ScaleIn { symbol, .. } => oms.blocks_global_entry(symbol),
+                _ => oms.has_global_reconcile_locks(),
+            }
+        };
+        if lock_blocks {
             return RiskDecision::Veto("unreconciled_locks_active".into());
         }
 
-        if Self::has_missing_valuation(oms.positions(), market, now_ms) {
+        if Self::has_missing_valuation(oms.positions(), market, now_ms, scoped_accounts) {
             return RiskDecision::Veto("missing_valuation_on_open_positions".into());
         }
 

@@ -35,8 +35,9 @@
         },
         "mid": { "type": "number" },
         "spread_bps": { "type": "number" },
-        "recv_ms": { "type": "integer" },
-        "seq": { "type": "integer" }
+        "exchange_ts_ms": { "type": "integer", "minimum": 0, "description": "Exchange event timestamp normalized to Unix milliseconds (0 when omitted by venue)" },
+        "recv_ms": { "type": "integer", "minimum": 1, "description": "Local gateway receive timestamp in Unix milliseconds" },
+        "seq": { "type": "integer", "minimum": 0 }
       }
     },
     {
@@ -49,18 +50,23 @@
         "raw_symbol": { "type": "string" },
         "market_id": { "type": "string" },
         "category": { "type": "string", "enum": ["crypto", "rwa", "unknown"] },
+        "contract_multiplier": { "type": "number", "exclusiveMinimum": 0, "default": 1.0, "description": "Underlying units per 1 contract (1.0 for standard linear perps)" },
         "rate_1h_dec": { "type": "number", "description": "Normalized 1-hour funding rate as decimal (e.g. 0.0001 = 1 bp/h)" },
         "mark_px": { "type": "number" },
         "index_px": { "type": "number" },
-        "funding_interval_h": { "type": "number" },
-        "next_funding_ms": { "type": "integer" },
-        "tick_size": { "type": "number" },
-        "step_size": { "type": "number" },
-        "min_qty": { "type": "number" },
-        "min_notional": { "type": "number" },
+        "funding_interval_h": { "type": "number", "exclusiveMinimum": 0, "description": "Funding settlement cadence in hours (e.g. 1.0 or 8.0)" },
+        "funding_interval_sec": { "type": "integer", "minimum": 1, "description": "Exact funding settlement cadence in seconds (e.g. 3600 or 28800)" },
+        "next_funding_ms": { "type": "integer", "minimum": 0, "description": "Unix ms timestamp of the next funding settlement boundary" },
+        "tick_size": { "type": "number", "minimum": 0 },
+        "step_size": { "type": "number", "minimum": 0 },
+        "price_decimals": { "type": "integer", "minimum": 0, "description": "Price decimal precision matching tick_size" },
+        "qty_decimals": { "type": "integer", "minimum": 0, "description": "Quantity decimal precision matching step_size" },
+        "min_qty": { "type": "number", "minimum": 0 },
+        "min_notional": { "type": "number", "minimum": 0 },
         "growth_mode": { "type": "boolean", "description": "Entropy HIP-3 growth mode fee discount flag" },
-        "recv_ms": { "type": "integer" },
-        "seq": { "type": "integer" }
+        "exchange_ts_ms": { "type": "integer", "minimum": 0, "description": "Exchange event timestamp normalized to Unix milliseconds (0 when omitted by venue)" },
+        "recv_ms": { "type": "integer", "minimum": 1, "description": "Local gateway receive timestamp in Unix milliseconds" },
+        "seq": { "type": "integer", "minimum": 0 }
       }
     },
     {
@@ -70,8 +76,10 @@
         "type": { "const": "feed_status" },
         "venue": { "type": "string", "enum": ["bulk", "arcus", "lighter", "entropy_hl", "risex", "ondo"] },
         "connected": { "type": "boolean" },
+        "symbol": { "type": "string", "description": "Optional canonical symbol for symbol-scoped invalidation/resubscribe events" },
         "reason": { "type": "string" },
         "ws_recv_ms": { "type": "integer" },
+        "seq": { "type": "integer", "minimum": 0 },
         "active_symbols": { "type": "integer" }
       }
     }

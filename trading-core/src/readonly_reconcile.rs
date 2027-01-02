@@ -21,12 +21,13 @@ use crate::cutover::{
     ExternalHardIsolationProof, ProtectiveReduceProof, ReconciledOrderOutcome,
     UncertainWriteReconcileProof, UncertainWriteRecord, MAX_INFLIGHT_RECONCILE_EVIDENCE_AGE_MS,
 };
-use crate::fixed::{Price, Qty, SignedQty, Usd, SCALE_I128};
+use crate::fixed::{Price, Qty, Rate, SignedQty, Usd, SCALE_I128};
 use crate::model::{
-    AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, CoreError, FeeStatus, FillPage,
-    FillRecord, FundingSettlement, FundingSettlementPage, GatewayError, OrderQueryReceipt,
-    OrderQueryRequest, OrderReport, OrderStatus, PlaceOrderReceipt, PlaceOrderRequest, Side,
-    SnapshotObservation, SnapshotOpenOrder, TimestampPrecision, Venue, VenueGateway,
+    normalize_currency, AccountSnapshot, BalanceBasis, BalanceReconcileScope, CancelOrderReceipt,
+    CancelOrderRequest, CoreError, FeeStatus, FillPage, FillRecord, FundingSettlement,
+    FundingSettlementPage, FundingVoucher, GatewayError, OrderQueryReceipt, OrderQueryRequest,
+    OrderReport, OrderStatus, PlaceOrderReceipt, PlaceOrderRequest, Side, SnapshotObservation,
+    SnapshotOpenOrder, TimestampPrecision, Venue, VenueGateway, DEFAULT_CURRENCY,
 };
 use crate::protocol_adapters::{
     normalize_symbol, normalize_ts_to_ms, parse_rate_limit_retry_after_ms,
@@ -1413,7 +1414,9 @@ pub fn decode_bulk_fills_page(
             None => parse_fee_status(item, &["fee", "takerFee", "makerFee"])?,
         };
         fills.push(FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Bulk,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id,
             client_order_id: cid,
             exchange_order_id: oid,
@@ -1917,7 +1920,9 @@ pub fn decode_lighter_fills_page(
         )?;
         let fee_status = parse_fee_status(item, &["fee", "taker_fee", "maker_fee"])?;
         fills.push(FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Lighter,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id,
             client_order_id: cid,
             exchange_order_id: oid,
@@ -2290,7 +2295,9 @@ pub fn decode_entropy_fills_page(
         )?;
         let fee_status = parse_fee_status(item, &["fee", "builderFee"])?;
         fills.push(FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::EntropyHl,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id,
             client_order_id: cid,
             exchange_order_id: oid,
@@ -2693,7 +2700,9 @@ pub fn decode_ondo_fills_page(
         )?;
         let fee_status = parse_fee_status(item, &["fee", "totalFee"])?;
         fills.push(FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Ondo,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id,
             client_order_id: cid,
             exchange_order_id: oid,
@@ -3269,22 +3278,30 @@ impl ReadOnlyVenueGateway {
     where
         F: FnOnce() -> Result<RawHttpResponse, GatewayError>,
     {
+        let (_permit, max_seen) = self.concurrency.acquire();
         let now = self.now_ms();
         {
             let mut guard = self
                 .endpoint_health
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // Lighter WAF can affect all authenticated reads. Recheck after acquiring
+            // the permit so a queued request also observes the previous response.
+            let until = if self.venue() == Venue::Lighter {
+                guard.iter().map(|s| s.backoff_until_ms).max().unwrap_or(0)
+            } else {
+                guard[endpoint.idx()].backoff_until_ms
+            };
             let st = &mut guard[endpoint.idx()];
-            if now < st.backoff_until_ms {
+            if now < until {
                 st.requests_skipped_backoff = st.requests_skipped_backoff.saturating_add(1);
-                let rem = st.backoff_until_ms.saturating_sub(now);
+                let rem = until.saturating_sub(now);
                 return Err(GatewayError::RateLimited {
                     retry_after_ms: Some(rem),
                     message: format!(
                         "{} endpoint={endpoint:?} backed_off_until={} remaining_ms={rem} consecutive_405={} consecutive_429={}",
                         self.venue(),
-                        st.backoff_until_ms,
+                        until,
                         st.consecutive_405,
                         st.consecutive_429
                     ),
@@ -3292,7 +3309,6 @@ impl ReadOnlyVenueGateway {
             }
         }
 
-        let (_permit, max_seen) = self.concurrency.acquire();
         {
             let mut guard = self
                 .endpoint_health
@@ -3363,7 +3379,8 @@ impl ReadOnlyVenueGateway {
                 let jitter =
                     deterministic_backoff_jitter_ms(self.venue(), endpoint, attempt, now, honored);
                 let wait = honored.saturating_add(jitter).min(self.backoff_max_ms);
-                st.backoff_until_ms = now.saturating_add(wait);
+                let wait = wait.max(retry_after_ms.unwrap_or(0));
+                st.backoff_until_ms = self.now_ms().max(now).saturating_add(wait);
             }
             Err(_) => {
                 st.other_errors = st.other_errors.saturating_add(1);
@@ -3913,6 +3930,18 @@ impl VenueGateway for ReadOnlyVenueGateway {
         Ok(self.query_live_account_snapshot()?.snapshot)
     }
 
+    /// Read-only live exchange snapshots report account equity including unrealized PnL
+    /// (Bulk `fullAccount`, Lighter `account`, EntropyHl `clearinghouseState`, Ondo `/v1/perps/account`).
+    fn balance_basis(&self) -> BalanceBasis {
+        BalanceBasis::EquityWithUnrealized
+    }
+
+    /// Read-only exchange snapshots currently expose aggregate account equity (`equity_usd`)
+    /// rather than a separate per-currency breakdown.
+    fn balance_reconcile_scope(&self) -> BalanceReconcileScope {
+        BalanceReconcileScope::TotalEquityOnly
+    }
+
     fn query_account_snapshot_observed(
         &self,
         request_ts_ms: i64,
@@ -4081,6 +4110,7 @@ pub fn decode_bulk_funding_page(
         ));
     }
     let mut settlements = Vec::with_capacity(arr.len());
+    let mut vouchers = Vec::with_capacity(arr.len());
     let mut oldest_ts: Option<i64> = None;
     let mut newest_ts: Option<i64> = None;
     for item in arr {
@@ -4111,8 +4141,34 @@ pub fn decode_bulk_funding_page(
         let key = scalar_id(item.get("id").or_else(|| item.get("fundingId")))
             .unwrap_or_else(|| raw_ts.to_string());
         let settlement_id = format!("account:bulk:{sym}:{key}");
+        let currency = scalar_id(
+            item.get("currency")
+                .or_else(|| item.get("asset"))
+                .or_else(|| item.get("quoteAsset")),
+        )
+        .map(|c| normalize_currency(&c))
+        .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+        let funding_rate = first_present_val(Some(item), None, &["fundingRate", "rate"])
+            .and_then(|v| parse_signed_fixed_1e8(v).ok())
+            .map(Rate::from_raw);
+        let exchange_position_qty = first_present_val(
+            Some(item),
+            None,
+            &["positionSize", "position_size", "size", "szi"],
+        )
+        .and_then(|v| parse_signed_fixed_1e8(v).ok())
+        .map(SignedQty::from_raw);
+        vouchers.push(FundingVoucher {
+            settlement_id: settlement_id.clone(),
+            currency,
+            funding_rate,
+            exchange_position_qty,
+            raw_voucher_json: item.to_string(),
+        });
         settlements.push(FundingSettlement {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Bulk,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             settlement_id,
             pair_id: None,
             symbol: sym,
@@ -4130,6 +4186,7 @@ pub fn decode_bulk_funding_page(
         settlements,
         next_cursor,
         has_missing_fields: false,
+        vouchers,
     })
 }
 
@@ -4165,6 +4222,7 @@ pub fn decode_lighter_funding_page(
         ));
     }
     let mut settlements = Vec::with_capacity(arr.len());
+    let mut vouchers = Vec::with_capacity(arr.len());
     let mut oldest_ts: Option<i64> = None;
     let mut newest_ts: Option<i64> = None;
     for item in arr {
@@ -4200,8 +4258,35 @@ pub fn decode_lighter_funding_page(
             "lighter.funding_id",
         )?;
         let settlement_id = format!("account:lighter:{market_id}:{fid}");
+        let currency = scalar_id(item.get("currency").or_else(|| item.get("asset")))
+            .map(|c| normalize_currency(&c))
+            .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+        let funding_rate = first_present_val(Some(item), None, &["rate", "funding_rate"])
+            .and_then(|v| parse_signed_fixed_1e8(v).ok())
+            .map(Rate::from_raw);
+        let exchange_position_qty = first_present_val(Some(item), None, &["position_size", "size"])
+            .and_then(|v| parse_signed_fixed_1e8(v).ok())
+            .map(|mut sz| {
+                if let Some(side_s) = item.get("position_side").and_then(Value::as_str) {
+                    match side_s.trim().to_ascii_lowercase().as_str() {
+                        "short" | "sell" => sz = -sz.abs(),
+                        "long" | "buy" => sz = sz.abs(),
+                        _ => {}
+                    }
+                }
+                SignedQty::from_raw(sz)
+            });
+        vouchers.push(FundingVoucher {
+            settlement_id: settlement_id.clone(),
+            currency,
+            funding_rate,
+            exchange_position_qty,
+            raw_voucher_json: item.to_string(),
+        });
         settlements.push(FundingSettlement {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Lighter,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             settlement_id,
             pair_id: None,
             symbol: sym,
@@ -4220,6 +4305,7 @@ pub fn decode_lighter_funding_page(
         settlements,
         next_cursor,
         has_missing_fields: false,
+        vouchers,
     })
 }
 
@@ -4247,6 +4333,7 @@ pub fn decode_entropy_funding_page(
         .or_else(|| raw.as_array())
         .ok_or_else(|| GatewayError::Malformed("Entropy userFunding missing array".into()))?;
     let mut settlements = Vec::with_capacity(arr.len());
+    let mut vouchers = Vec::with_capacity(arr.len());
     let mut max_ts = 0i64;
     for item in arr {
         let raw_ts = parse_i64_val(item.get("time").or_else(|| item.get("timestamp")))
@@ -4276,8 +4363,30 @@ pub fn decode_entropy_funding_page(
         let key = scalar_id(item.get("hash").or_else(|| item.get("id")))
             .unwrap_or_else(|| raw_ts.to_string());
         let settlement_id = format!("account:entropy_hl:{sym}:{key}");
+        let currency = if delta.get("usdc").is_some() {
+            "USDC".to_string()
+        } else {
+            scalar_id(delta.get("currency").or_else(|| delta.get("asset")))
+                .map(|c| normalize_currency(&c))
+                .unwrap_or_else(|| DEFAULT_CURRENCY.to_string())
+        };
+        let funding_rate = first_present_val(Some(delta), Some(item), &["fundingRate", "rate"])
+            .and_then(|v| parse_signed_fixed_1e8(v).ok())
+            .map(Rate::from_raw);
+        let exchange_position_qty = first_present_val(Some(delta), Some(item), &["szi", "size"])
+            .and_then(|v| parse_signed_fixed_1e8(v).ok())
+            .map(SignedQty::from_raw);
+        vouchers.push(FundingVoucher {
+            settlement_id: settlement_id.clone(),
+            currency,
+            funding_rate,
+            exchange_position_qty,
+            raw_voucher_json: item.to_string(),
+        });
         settlements.push(FundingSettlement {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::EntropyHl,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             settlement_id,
             pair_id: None,
             symbol: sym,
@@ -4295,6 +4404,7 @@ pub fn decode_entropy_funding_page(
         settlements,
         next_cursor,
         has_missing_fields: false,
+        vouchers,
     })
 }
 
@@ -5078,6 +5188,7 @@ fn decode_ondo_funding_page(raw: &Value, account: &str, since: i64)
     };
     if rows.is_empty() && next.is_some() {return Err(bad());}
     let mut settlements = Vec::new();
+    let mut vouchers = Vec::new();
     let mut last = i64::MAX;
     for row in rows {
         let market = row["market"].as_str().filter(|m| is_canonical_id(m)).ok_or_else(bad)?;
@@ -5091,14 +5202,51 @@ fn decode_ondo_funding_page(raw: &Value, account: &str, since: i64)
         let amount = parse_signed_fixed_1e8(&row["amount"])?;
         let symbol = normalize_symbol(market);
         if symbol.is_empty() {return Err(bad());}
+        let settlement_id = format!(
+            "account:ondo:{market}:{}:{}",
+            dt.timestamp(),
+            dt.timestamp_subsec_nanos()
+        );
+        let currency = scalar_id(row.get("currency").or_else(|| row.get("asset")))
+            .map(|c| normalize_currency(&c))
+            .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+        let funding_rate = first_present_val(Some(row), None, &["rate", "fundingRate", "funding_rate"])
+            .and_then(|v| parse_signed_fixed_1e8(v).ok())
+            .map(Rate::from_raw);
+        let exchange_position_qty = first_present_val(Some(row), None, &["netQuantity", "size", "positionSize"])
+            .and_then(|v| parse_signed_fixed_1e8(v).ok())
+            .map(SignedQty::from_raw);
+        vouchers.push(FundingVoucher {
+            settlement_id: settlement_id.clone(),
+            currency,
+            funding_rate,
+            exchange_position_qty,
+            raw_voucher_json: row.to_string(),
+        });
+        let acct_id = if account.trim().is_empty() {
+            crate::model::DEFAULT_ACCOUNT_ID.to_string()
+        } else {
+            account.trim().to_string()
+        };
         settlements.push(FundingSettlement {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Ondo,
-            settlement_id: format!("account:ondo:{market}:{}:{}",dt.timestamp(),dt.timestamp_subsec_nanos()),
-            pair_id: None, symbol, amount_usd: Usd::from_raw(amount as i128), settle_ts_ms: ts,
+            account_id: acct_id,
+            settlement_id,
+            pair_id: None,
+            symbol,
+            amount_usd: Usd::from_raw(amount as i128),
+            settle_ts_ms: ts,
         });
     }
     if last < since {next = None;}
-    Ok(FundingSettlementPage {has_more:next.is_some(), next_cursor:next, settlements, has_missing_fields:false})
+    Ok(FundingSettlementPage {
+        has_more: next.is_some(),
+        next_cursor: next,
+        settlements,
+        has_missing_fields: false,
+        vouchers,
+    })
 }
 
 #[test]

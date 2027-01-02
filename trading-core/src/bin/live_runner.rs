@@ -20,8 +20,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
-use std::io::{BufReader, Cursor};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -32,7 +32,10 @@ use trading_core::fixed::{Price, Qty};
 use trading_core::live_signers::{
     RealBulkKeychainSigner, RealEntropyEip712Signer, RealLighterFfiSigner, RealOndoHmacSigner,
 };
-use trading_core::model::{CoreEvent, Venue};
+use trading_core::model::{
+    CoreEvent, OperatorControlPolicy, OperatorControlReceipt, OperatorControlRequest,
+    OperatorControlScope, Venue,
+};
 use trading_core::readonly_reconcile::{
     ReadOnlyCredentials, ReadOnlyEndpointPolicy, ReadOnlyVenueGateway,
 };
@@ -78,6 +81,7 @@ struct CliArgs {
     tick_ms: u64,
     max_ticks: Option<u64>,
     http_timeout_ms: u64,
+    control_bind: Option<String>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -102,7 +106,8 @@ fn usage() -> &'static str {
        --markets-json <path>              Per-venue VenueMarketSpec JSON (required in mainnet-live)\n\
        --allow-mainnet-write              First mainnet write switch (required in mainnet-live)\n\
        --confirm-mainnet-token <token>    Second switch: must equal CONFIRM_MAINNET_WRITE_EXPLICIT\n\
-       --native-reduce-only-venues <csv>  Venues empirically verified for native reduce_only (default: none)\n"
+       --native-reduce-only-venues <csv>  Venues empirically verified for native reduce_only (default: none)\n\
+       --control-bind <127.0.0.1:PORT>    Optional loopback HTTP control endpoint (requires CONTROL_API_TOKEN)\n"
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -120,6 +125,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut tick_ms = 1_000u64;
     let mut max_ticks: Option<u64> = None;
     let mut http_timeout_ms = 5_000u64;
+    let mut control_bind: Option<String> = None;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -202,6 +208,12 @@ fn parse_args() -> Result<CliArgs, String> {
                         .map_err(|_| "invalid --max-ticks")?,
                 );
             }
+            "--control-bind" => {
+                let addr = args.next().ok_or("--control-bind requires 127.0.0.1:PORT")?;
+                validate_local_tcp_addr(&addr)
+                    .map_err(|e| format!("invalid --control-bind: {e}"))?;
+                control_bind = Some(addr);
+            }
             other => return Err(format!("unknown argument '{other}'\n{}", usage())),
         }
     }
@@ -230,6 +242,7 @@ fn parse_args() -> Result<CliArgs, String> {
         tick_ms: tick_ms.max(50),
         max_ticks,
         http_timeout_ms: http_timeout_ms.max(500),
+        control_bind,
     })
 }
 
@@ -406,6 +419,7 @@ fn build_venue_gateways(
                 now_ms,
             )
             .map_err(|e| format!("init Lighter readonly gateway: {e}"))?;
+            ro_inner = ro_inner.with_max_concurrency(1).with_endpoint_backoff(30_000, 300_000);
             if let Some(ref ffi_signer) = ffi_signer_opt {
                 ro_inner = ro_inner.with_lighter_auth_token_provider(ffi_signer.clone());
             }
@@ -569,6 +583,177 @@ fn build_venue_gateways(
 enum FeedMsg {
     Event(CoreEvent),
     Disconnected(String),
+    Control {
+        request: OperatorControlRequest,
+        reply: mpsc::SyncSender<Result<OperatorControlReceipt, String>>,
+    },
+}
+
+fn write_http_json(stream: &mut TcpStream, status_line: &str, body_json: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+        body_json.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_control_connection(
+    mut stream: TcpStream,
+    expected_token: &str,
+    tx: &mpsc::SyncSender<FeedMsg>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 || parts[0] != "POST" {
+        write_http_json(
+            &mut stream,
+            "405 Method Not Allowed",
+            r#"{"status":"failed","detail":"method_not_allowed"}"#,
+        );
+        return;
+    }
+
+    let mut content_len: usize = 0;
+    let mut auth_header = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap_or(0);
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vv = v.trim();
+            if kl == "content-length" {
+                content_len = vv.parse::<usize>().unwrap_or(0);
+            } else if kl == "authorization" {
+                auth_header = vv.to_string();
+            }
+        }
+    }
+
+    let expected_hdr = format!("Bearer {expected_token}");
+    let auth_ok = auth_header.len() == expected_hdr.len()
+        && auth_header
+            .bytes()
+            .zip(expected_hdr.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+    if !auth_ok {
+        write_http_json(
+            &mut stream,
+            "401 Unauthorized",
+            r#"{"status":"failed","detail":"unauthenticated_control_bridge_token"}"#,
+        );
+        return;
+    }
+
+    if content_len == 0 || content_len > 65_536 {
+        write_http_json(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"status":"failed","detail":"invalid_content_length"}"#,
+        );
+        return;
+    }
+
+    let mut body = vec![0u8; content_len];
+    if reader.read_exact(&mut body).is_err() {
+        write_http_json(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"status":"failed","detail":"incomplete_request_body"}"#,
+        );
+        return;
+    }
+
+    let request: OperatorControlRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = serde_json::json!({
+                "status": "failed",
+                "detail": format!("invalid_control_json: {e}")
+            });
+            write_http_json(&mut stream, "400 Bad Request", &msg.to_string());
+            return;
+        }
+    };
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if tx
+        .send(FeedMsg::Control {
+            request,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        write_http_json(
+            &mut stream,
+            "503 Service Unavailable",
+            r#"{"status":"unknown","detail":"engine_channel_closed"}"#,
+        );
+        return;
+    }
+
+    match reply_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(receipt)) => {
+            let body_json = serde_json::to_string(&receipt)
+                .unwrap_or_else(|_| r#"{"status":"unknown","detail":"encode_error"}"#.to_string());
+            write_http_json(&mut stream, "200 OK", &body_json);
+        }
+        Ok(Err(e)) => {
+            let msg = serde_json::json!({
+                "status": "failed",
+                "detail": e
+            });
+            write_http_json(&mut stream, "500 Internal Server Error", &msg.to_string());
+        }
+        Err(_) => {
+            write_http_json(
+                &mut stream,
+                "202 Accepted",
+                r#"{"status":"unknown","detail":"engine_control_reply_timeout"}"#,
+            );
+        }
+    }
+}
+
+fn spawn_local_control_server(
+    bind_addr: String,
+    token: String,
+    tx: mpsc::SyncSender<FeedMsg>,
+    stop: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    let listener = TcpListener::bind(&bind_addr)
+        .map_err(|e| format!("bind --control-bind {bind_addr}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking on {bind_addr}: {e}"))?;
+    Ok(std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _peer)) => handle_control_connection(stream, &token, &tx),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }))
 }
 
 fn spawn_feed_reader(
@@ -618,7 +803,9 @@ fn spawn_feed_reader(
                     r
                 }
                 Err(err) => {
-                    let _ = tx.send(FeedMsg::Disconnected(err));
+                    if tx.send(FeedMsg::Disconnected(err)).is_err() {
+                        return;
+                    }
                     std::thread::sleep(Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(5_000);
                     continue;
@@ -670,69 +857,28 @@ fn spawn_feed_reader(
     })
 }
 
-// For a new observation DB, collect history before the first rolling PnL
-// sample. Never rebase a recovered session or modify its stop-loss state.
+// For a new observation DB, collect history, per-account watermarks, and initial R03 balance
+// baselines using the exact same verified `AccountKey` scheme as subsequent backfill.
+// Never rebases a recovered session or modifies existing persisted state.
 fn bootstrap_readonly_history<G: trading_core::model::VenueGateway>(
     storage: &mut Storage,
-    readers: &FxHashMap<Venue, Arc<G>>,
+    env: ExecutionEnvironment,
+    readers: &std::collections::BTreeMap<trading_core::model::AccountKey, Arc<G>>,
+    now_ms: i64,
 ) -> Result<(), String> {
-    use trading_core::{ledger::Ledger, storage::AtomicWriteBatch};
-    let old = storage.load_all().map_err(|e| e.to_string())?;
-    if old.stop_loss.is_some()
-        || !old.fills.is_empty()
-        || !old.orders.is_empty()
-        || !old.intents.is_empty()
-        || !old.watermarks.is_empty()
-        || !old.funding_settlements.is_empty()
-        || !old.reconcile_locks.is_empty()
-    {
-        return Ok(());
+    let summary = trading_core::bootstrap::bootstrap_readonly_history_for_accounts(
+        storage, env, readers, now_ms,
+    )
+    .map_err(|e| e.to_string())?;
+    if !summary.skipped_non_empty_db {
+        eprintln!(
+            "[live_runner] initialized readonly history accounts={} fills={} watermarks={} balance_baselines={}",
+            summary.accounts_bootstrapped.len(),
+            summary.fills_persisted,
+            summary.watermarks_persisted,
+            summary.balance_baselines_persisted
+        );
     }
-    let mut scratch = Storage::open_in_memory().map_err(|e| e.to_string())?;
-    let mut ledger = Ledger::new();
-    let mut venues: Vec<_> = readers.keys().copied().collect();
-    venues.sort();
-    for venue in venues {
-        let gw = &readers[&venue];
-        let mut cursor = None;
-        let mut complete = false;
-        for _ in 0..64 {
-            gw.advance_sim_clock(now_epoch_ms());
-            let page = gw
-                .fetch_fills_page(cursor.as_deref(), 256)
-                .map_err(|_| format!("readonly initial history query failed on {venue}"))?;
-            let more = page.has_more;
-            cursor = page.next_cursor.clone();
-            let outcome = ledger
-                .ingest_fills_page(&mut scratch, venue, page, now_epoch_ms())
-                .map_err(|e| e.to_string())?;
-            if outcome.invalid_records != 0
-                || outcome.fee_conflicts != 0
-                || (more && !outcome.watermark_advanced)
-            {
-                return Err(format!("ambiguous readonly initial history on {venue}"));
-            }
-            if !more {
-                complete = outcome.complete;
-                break;
-            }
-        }
-        if !complete {
-            return Err(format!("incomplete readonly initial history on {venue}"));
-        }
-    }
-    let mut batch = AtomicWriteBatch::default();
-    batch.fills = ledger.fills();
-    batch.risk_events.push((
-        "READONLY_OPENING_HISTORY",
-        "historical fills before initial observation",
-        now_epoch_ms(),
-    ));
-    storage.commit_batch(&batch).map_err(|e| e.to_string())?;
-    eprintln!(
-        "[live_runner] initialized readonly history fills={}",
-        batch.fills.len()
-    );
     Ok(())
 }
 
@@ -742,6 +888,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("read config {}: {e}", cli.config_path.display()))?;
     let mut engine_cfg = EngineConfig::try_from_arb5_toml_str(&toml_text)
         .map_err(|e| format!("parse EngineConfig: {e}"))?;
+    engine_cfg.enforce_balance_reconciliation = true;
     let strat_cfg = FundingArbConfig::try_from_arb5_toml_str(&toml_text)
         .map_err(|e| format!("parse FundingArbConfig: {e}"))?;
 
@@ -749,7 +896,7 @@ fn run() -> Result<(), String> {
         allow_mainnet_write: cli.allow_mainnet_write,
         confirmation_token: cli.confirm_mainnet_token.clone(),
     };
-    let (write_policy, readonly_policy, live_coord_opt) = match cli.mode {
+    let (write_policy, readonly_policy) = match cli.mode {
         RunMode::ReadOnly => {
             engine_cfg.execution_env = ExecutionEnvironment::Paper;
             (
@@ -757,7 +904,6 @@ fn run() -> Result<(), String> {
                 ReadOnlyEndpointPolicy {
                     allow_mainnet: true,
                 },
-                None,
             )
         }
         RunMode::MainnetLive => {
@@ -770,14 +916,10 @@ fn run() -> Result<(), String> {
                 .lease_db
                 .as_deref()
                 .ok_or("mainnet-live requires --lease-db <sqlite_lease.db>")?;
-            let coord =
-                CutoverCoordinator::open_file(lease_path, WriterOwner::TradingCore, now_epoch_ms())
-                    .map_err(|e| format!("open CutoverCoordinator lease DB: {e}"))?;
-            let lease = coord.current_lease();
-            if lease.owner != WriterOwner::TradingCore || lease.epoch == 0 {
+            if !lease_path.exists() || !lease_path.is_file() {
                 return Err(format!(
-                    "mainnet-live refused: lease DB owner={:?} epoch={} is not actively owned by TradingCore",
-                    lease.owner, lease.epoch
+                    "mainnet-live refused: --lease-db '{}' does not exist",
+                    lease_path.display()
                 ));
             }
             engine_cfg.execution_env = ExecutionEnvironment::MainnetLive {
@@ -790,7 +932,6 @@ fn run() -> Result<(), String> {
                 ReadOnlyEndpointPolicy {
                     allow_mainnet: true,
                 },
-                Some(coord),
             )
         }
     };
@@ -803,10 +944,20 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
-    let mut storage = Storage::open_file(&cli.state_db)
-        .map_err(|e| format!("open state DB {}: {e}", cli.state_db.display()))?;
+    let mut storage = match cli.mode {
+        RunMode::MainnetLive => Storage::open_existing_file(&cli.state_db)
+            .map_err(|e| format!("mainnet-live open existing state DB {}: {e}", cli.state_db.display()))?,
+        RunMode::ReadOnly => Storage::open_file(&cli.state_db)
+            .map_err(|e| format!("open state DB {}: {e}", cli.state_db.display()))?,
+    };
+    let state_db_internal_id = storage
+        .state_db_identity()
+        .map_err(|e| format!("read state DB internal identity: {e}"))?;
     let strategy = Box::new(FundingArbStrategy::new(strat_cfg));
-    let mut readers = FxHashMap::default();
+    let mut readers: std::collections::BTreeMap<
+        trading_core::model::AccountKey,
+        Arc<ReadOnlyVenueGateway>,
+    > = std::collections::BTreeMap::new();
     let http_timeout = Duration::from_millis(cli.http_timeout_ms);
     if cli.mode == RunMode::ReadOnly {
         use trading_core::strategies::Strategy;
@@ -814,6 +965,7 @@ fn run() -> Result<(), String> {
         venues.extend(strategy.configured_venues());
         venues.sort();
         venues.dedup();
+        let mut raw_readers = Vec::with_capacity(venues.len());
         for venue in venues {
             let (ro, _) = build_venue_gateways(
                 venue,
@@ -825,9 +977,34 @@ fn run() -> Result<(), String> {
                 http_timeout,
                 now_epoch_ms(),
             )?;
-            readers.insert(venue, ro);
+            raw_readers.push(ro);
         }
-        bootstrap_readonly_history(&mut storage, &readers)?;
+        readers = trading_core::bootstrap::build_readonly_readers_map(
+            engine_cfg.execution_env,
+            raw_readers,
+        )
+        .map_err(|e| format!("build readonly readers map: {e}"))?;
+        bootstrap_readonly_history(
+            &mut storage,
+            engine_cfg.execution_env,
+            &readers,
+            now_epoch_ms(),
+        )?;
+    }
+    if let Ok(policy_json) = std::env::var("OPERATOR_POLICY_JSON") {
+        let trimmed = policy_json.trim();
+        if !trimmed.is_empty() {
+            let parsed: FxHashMap<String, OperatorControlScope> =
+                serde_json::from_str(trimmed)
+                    .map_err(|e| format!("parse OPERATOR_POLICY_JSON: {e}"))?;
+            let count = parsed.len();
+            let mut policy = OperatorControlPolicy::default();
+            for (op, scope) in parsed {
+                policy.grant(op, scope);
+            }
+            engine_cfg.operator_control_policy = policy;
+            eprintln!("[live_runner] loaded operator control policy for {count} operator(s)");
+        }
     }
     let start_ms = now_epoch_ms();
     let mut engine = TradingEngine::recover(engine_cfg, storage, strategy, start_ms)
@@ -845,36 +1022,58 @@ fn run() -> Result<(), String> {
     if enabled_venues.is_empty() {
         return Err("no enabled venues configured in TOML".into());
     }
-    for &venue in &enabled_venues {
-        let m_opt = markets_by_venue.as_ref().and_then(|m| m.get(&venue));
-        let native_ro = cli.native_reduce_only_venues.contains(&venue);
-        let (ro, wr_opt) = if cli.mode == RunMode::ReadOnly {
-            (
-                readers.remove(&venue).ok_or("readonly gateway absent")?,
-                None,
-            )
-        } else {
-            build_venue_gateways(
-                venue,
-                cli.mode,
-                &write_policy,
-                readonly_policy,
-                m_opt,
-                native_ro,
-                http_timeout,
-                start_ms,
-            )?
-        };
-        match cli.mode {
-            RunMode::ReadOnly => {
-                engine
-                    .register_readonly_gateway(ro)
-                    .map_err(|e| format!("register readonly {venue}: {e}"))?;
+    match cli.mode {
+        RunMode::ReadOnly => {
+            if readers.is_empty() {
+                return Err("no readonly account gateways constructed".into());
             }
-            RunMode::MainnetLive => {
+            for (acct, ro) in readers {
+                engine
+                    .register_readonly_gateway_for_account(acct.clone(), ro)
+                    .map_err(|e| format!("register readonly {acct}: {e}"))?;
+                eprintln!("[live_runner] registered account={acct} mode={:?}", cli.mode);
+            }
+        }
+        RunMode::MainnetLive => {
+            let lease_path = cli
+                .lease_db
+                .as_deref()
+                .ok_or("mainnet-live requires --lease-db <sqlite_lease.db>")?;
+            let mut staged_gateways = Vec::with_capacity(enabled_venues.len());
+            let mut expected_accounts = Vec::with_capacity(enabled_venues.len());
+            for &venue in &enabled_venues {
+                let m_opt = markets_by_venue.as_ref().and_then(|m| m.get(&venue));
+                let native_ro = cli.native_reduce_only_venues.contains(&venue);
+                let (_ro, wr_opt) = build_venue_gateways(
+                    venue,
+                    cli.mode,
+                    &write_policy,
+                    readonly_policy,
+                    m_opt,
+                    native_ro,
+                    http_timeout,
+                    start_ms,
+                )?;
                 let wr = wr_opt.expect("write gateway constructed in MainnetLive");
-                let coord = live_coord_opt.as_ref().expect("lease coordinator open");
-                let epoch = coord.current_lease().epoch;
+                let acct = trading_core::bootstrap::resolve_gateway_account_key(
+                    ExecutionEnvironment::MainnetLive {
+                        confirm_mainnet: true,
+                    },
+                    &wr,
+                )
+                .map_err(|e| format!("resolve live gateway account for {venue}: {e}"))?;
+                expected_accounts.push(acct.clone());
+                staged_gateways.push((venue, acct, wr));
+            }
+            let coord = CutoverCoordinator::open_existing_promoted_core(
+                lease_path,
+                "mainnet_live",
+                &expected_accounts,
+                Some(&state_db_internal_id),
+            )
+            .map_err(|e| format!("mainnet-live refused lease DB: {e}"))?;
+            let epoch = coord.current_lease().epoch;
+            for (venue, acct, wr) in staged_gateways {
                 let fenced = Arc::new(FencedGateway::new(
                     wr,
                     WriterOwner::TradingCore,
@@ -884,14 +1083,25 @@ fn run() -> Result<(), String> {
                 engine
                     .register_live_fenced_gateway(fenced, &write_auth)
                     .map_err(|e| format!("register live fenced {venue}: {e}"))?;
+                engine
+                    .bootstrap_account_balance_baselines_from_gateway(&acct, start_ms)
+                    .map_err(|e| format!("bootstrap live balance baseline {acct}: {e}"))?;
+                eprintln!("[live_runner] registered account={acct} mode={:?}", cli.mode);
             }
         }
-        eprintln!("[live_runner] registered venue={venue} mode={:?}", cli.mode);
     }
 
     let (tx, rx) = mpsc::sync_channel::<FeedMsg>(2048);
     let stop = Arc::new(AtomicBool::new(false));
-    let reader_handle = spawn_feed_reader(cli.feed_source.clone(), tx, stop.clone());
+    let reader_handle = spawn_feed_reader(cli.feed_source.clone(), tx.clone(), stop.clone());
+    let control_handle = if let Some(bind_addr) = cli.control_bind.clone() {
+        let token = require_env("CONTROL_API_TOKEN")?;
+        let h = spawn_local_control_server(bind_addr.clone(), token, tx.clone(), stop.clone())?;
+        eprintln!("[live_runner] local control bridge listening on http://{bind_addr}");
+        Some(h)
+    } else {
+        None
+    };
 
     let tick_dur = Duration::from_millis(cli.tick_ms);
     let mut next_tick = Instant::now() + tick_dur;
@@ -924,6 +1134,13 @@ fn run() -> Result<(), String> {
                     });
                 }
             }
+            Ok(FeedMsg::Control { request, reply }) => {
+                let ts = now_epoch_ms();
+                let res = engine
+                    .submit_operator_control(request, ts)
+                    .map_err(|e| format!("{e}"));
+                let _ = reply.send(res);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -944,7 +1161,13 @@ fn run() -> Result<(), String> {
     }
 
     stop.store(true, Ordering::SeqCst);
+    // Drop the receiver BEFORE joining background threads so any producer blocked on a full
+    // bounded `sync_channel` immediately unblocks with `SendError` instead of deadlocking (P2).
+    drop(rx);
     let _ = reader_handle.join();
+    if let Some(h) = control_handle {
+        let _ = h.join();
+    }
     eprintln!("[live_runner] stopped cleanly after {ticks_done} ticks");
     Ok(())
 }
@@ -953,5 +1176,59 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("[live_runner] fatal: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_bounded_channel_full_shutdown_does_not_deadlock() {
+        // Bind a local TCP feed server that floods > 2048 valid NDJSON lines so sync_channel fills up.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_c = server_stop.clone();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let line = r#"{"type":"arb5_funding","venue":"bulk","symbol":"SOL","raw_symbol":"SOL-USD","contract_multiplier":1.0,"rate_1h_dec":0.0001,"mark_px":100.0,"index_px":100.0,"funding_interval_sec":3600,"recv_ms":1730000000000,"seq":1}"#;
+                let payload = format!("{line}\n");
+                for _ in 0..4096 {
+                    if server_stop_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if stream.write_all(payload.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (tx, rx) = mpsc::sync_channel::<FeedMsg>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_handle = spawn_feed_reader(
+            FeedSource::LocalTcp { addr },
+            tx,
+            stop.clone(),
+        );
+
+        // Wait briefly for the 4-slot channel to become completely full while reader blocks on send().
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::SeqCst);
+        drop(rx);
+
+        // Join MUST complete promptly without deadlocking!
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = reader_handle.join();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "feed reader deadlocked on full sync_channel during shutdown"
+        );
+        server_stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
     }
 }

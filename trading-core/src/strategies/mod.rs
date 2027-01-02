@@ -37,6 +37,17 @@ impl ExecutionEnvironment {
     pub const fn is_mainnet_live(self) -> bool {
         matches!(self, ExecutionEnvironment::MainnetLive { .. })
     }
+
+    /// Canonical non-empty environment identifier used in `AccountKey`.
+    #[inline]
+    pub const fn account_env_slug(self) -> &'static str {
+        match self {
+            ExecutionEnvironment::OfflineSim => "offline_sim",
+            ExecutionEnvironment::Paper => "paper",
+            ExecutionEnvironment::Shadow => "shadow",
+            ExecutionEnvironment::MainnetLive { .. } => "mainnet_live",
+        }
+    }
 }
 
 /// Verified statistical & live trading evidence required to graduate a strategy into `MainnetLive`.
@@ -96,12 +107,68 @@ pub struct StrategyContext<'a> {
     pub risk: &'a RiskManager,
 }
 
+/// Stage at which a strategy intent or order was rejected by the trading core or exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategyRejectionStage {
+    LegBindingInvalid,
+    AccountUnauthorized,
+    MarketOrGatewayNotReady,
+    ReconcileOrFeeBarrier,
+    EnvironmentGate,
+    OperatorHeld,
+    RiskVeto,
+    ExecutionRejected,
+    ExecutionInvalid,
+}
+
+/// Structured rejection feedback routed strictly back to the originating strategy instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyRejection {
+    pub strategy_instance_id: String,
+    pub pair_id: Option<String>,
+    pub symbol: Option<String>,
+    pub client_order_id: Option<String>,
+    pub intent_kind: String,
+    pub stage: StrategyRejectionStage,
+    pub reason: String,
+    pub ts_ms: i64,
+}
+
 /// Core Strategy Adapter Contract.
 pub trait Strategy: Send {
     fn metadata(&self) -> StrategyMetadata;
 
+    /// Stable logical strategy instance identifier preserved across restarts.
+    /// Defaults to `self.metadata().id` for single-instance strategies.
+    fn strategy_instance_id(&self) -> String {
+        self.metadata().id.to_string()
+    }
+
     /// Evaluate current read-only state and emit zero or more declarative intents.
     fn on_tick(&mut self, ctx: &StrategyContext<'_>, out_intents: &mut Vec<StrategyIntent>);
+
+    /// Evaluate current read-only state and emit strategy requests carrying stable
+    /// `strategy_instance_id` and optional per-leg account/leg bindings validated by core.
+    fn on_tick_requests(
+        &mut self,
+        ctx: &StrategyContext<'_>,
+        out_requests: &mut Vec<crate::model::StrategyRequest>,
+    ) {
+        let mut raw = Vec::new();
+        self.on_tick(ctx, &mut raw);
+        let inst_id = self.strategy_instance_id();
+        for intent in raw {
+            out_requests.push(crate::model::StrategyRequest::from_intent(
+                inst_id.clone(),
+                intent,
+            ));
+        }
+    }
+
+    /// Callback invoked by `TradingEngine` ONLY on the originating strategy instance whenever
+    /// one of its intents or submitted orders is rejected by authorization, risk, barrier, or venue.
+    fn on_intent_rejected(&mut self, _rejection: &StrategyRejection) {}
 
     /// Optional reset hook for deterministic replay harnesses.
     fn reset(&mut self) {}

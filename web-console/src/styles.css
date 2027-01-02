@@ -32,8 +32,10 @@ body {
   background: #1f2937; color: var(--text);
 }
 .badge.ok { background: rgba(16, 185, 129, 0.15); color: var(--green); }
+.badge.info { background: rgba(59, 130, 246, 0.18); color: #93c5fd; }
 .badge.warn { background: rgba(245, 158, 11, 0.15); color: var(--amber); }
 .badge.err { background: rgba(239, 68, 68, 0.15); color: var(--red); }
+.trace-panel { border-color: var(--blue); }
 
 .banner {
   background: rgba(239, 68, 68, 0.16); border: 1px solid var(--red);

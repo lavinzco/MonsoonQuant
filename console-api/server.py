@@ -7,17 +7,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query
+from fastapi import Body, FastAPI, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import ConsoleConfig
+from control_bridge import OperatorControlBridge
 from discord_notifier import COLOR_BLUE, DiscordNotifier
 from store import ConsoleStore, SseHub
 
@@ -36,6 +39,57 @@ def create_app(cfg: ConsoleConfig | None = None) -> FastAPI:
     )
     sse = SseHub()
     store = ConsoleStore(config, notifier, sse)
+    policy: dict = {}
+    if config.operator_policy_json:
+        try:
+            policy = json.loads(config.operator_policy_json)
+        except Exception as exc:
+            log.warning("Failed to parse OPERATOR_POLICY_JSON: %s", exc)
+    token_to_operator: dict[str, str] = {}
+    if config.operator_tokens_json:
+        try:
+            raw_toks = json.loads(config.operator_tokens_json)
+            if isinstance(raw_toks, dict):
+                token_to_operator = {str(k): str(v) for k, v in raw_toks.items()}
+        except Exception as exc:
+            log.warning("Failed to parse OPERATOR_TOKENS_JSON: %s", exc)
+
+    executor = None
+    if config.control_bridge_url:
+        bridge_url = config.control_bridge_url
+        bridge_token = config.control_bridge_token
+        timeout_s = config.control_timeout_s
+
+        def _post_to_rust(req_payload: dict) -> dict:
+            data = json.dumps(req_payload).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if bridge_token:
+                headers["Authorization"] = f"Bearer {bridge_token}"
+            http_req = urllib.request.Request(bridge_url, data=data, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(http_req, timeout=timeout_s) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                try:
+                    return json.loads(body)
+                except Exception:
+                    return {"status": "failed", "detail": f"rust_http_{exc.code}:{body}"}
+
+        async def _rust_http_executor(req_payload: dict) -> dict:
+            return await asyncio.to_thread(_post_to_rust, req_payload)
+
+        executor = _rust_http_executor
+
+    controls = OperatorControlBridge(
+        trading_core_db_path=config.trading_core_db_path,
+        sse=sse,
+        policy=policy,
+        token_to_operator=token_to_operator,
+        require_auth=True,
+        executor=executor,
+        timeout_s=config.control_timeout_s,
+    )
 
     async def _tail_loop() -> None:
         # Initial silent catch-up if cursor file does not exist yet so we don't spam history on first boot
@@ -80,10 +134,68 @@ def create_app(cfg: ConsoleConfig | None = None) -> FastAPI:
     app.state.store = store
     app.state.notifier = notifier
     app.state.sse = sse
+    app.state.controls = controls
 
     @app.get("/api/overview")
     def api_overview():
         return store.get_overview()
+
+    @app.get("/api/arb/overview")
+    def api_arb_overview():
+        return store.get_arb_overview()
+
+    @app.get("/api/arb/strategies/{strategy_id}/trace")
+    def api_arb_strategy_trace(
+        strategy_id: str,
+        pair_id: str = Query(""),
+        environment: str = Query(""),
+        currency: str = Query(""),
+        limit: int = Query(200, ge=1, le=500),
+    ):
+        return store.get_strategy_trace(
+            strategy_id,
+            pair_id=pair_id,
+            environment=environment,
+            currency=currency,
+            limit=limit,
+        )
+
+    @app.get("/api/arb/vouchers")
+    def api_arb_vouchers(
+        strategy_instance_id: str = Query(""),
+        pair_id: str = Query(""),
+        venue: str = Query(""),
+        limit: int = Query(200, ge=1, le=500),
+    ):
+        return store.get_fills_and_vouchers(
+            strategy_instance_id=strategy_instance_id,
+            pair_id=pair_id,
+            venue=venue,
+            limit=limit,
+        )
+
+    @app.get("/api/arb/controls")
+    def api_arb_controls(limit: int = Query(100, ge=1, le=300)):
+        ov = store.get_arb_overview()
+        return {
+            "control_state": ov["control_state"],
+            "receipts": controls.list_receipts(limit=limit),
+        }
+
+    @app.get("/api/arb/controls/{request_id}")
+    def api_arb_control_status(request_id: str):
+        rec = controls.get_receipt(request_id)
+        if rec is None:
+            return JSONResponse({"error": "not_found", "request_id": request_id}, status_code=404)
+        return rec
+
+    @app.post("/api/arb/controls")
+    async def api_arb_control_submit(
+        payload: dict = Body(...),
+        authorization: str | None = Header(default=None),
+    ):
+        rec = await controls.submit(payload, auth_header=authorization)
+        return JSONResponse(rec.to_dict(), status_code=rec.http_status)
 
     @app.get("/api/trades")
     def api_trades(
@@ -119,13 +231,18 @@ def create_app(cfg: ConsoleConfig | None = None) -> FastAPI:
 
         async def _gen() -> AsyncIterator[str]:
             try:
-                yield f"event: hello\ndata: {json.dumps(store.get_overview())}\n\n"
+                hello_payload = {
+                    "overview": store.get_overview(),
+                    "arb_overview": store.get_arb_overview(),
+                    "controls": controls.list_receipts(limit=50),
+                }
+                yield f"event: hello\ndata: {json.dumps(hello_payload)}\n\n"
                 while True:
                     try:
                         msg = await asyncio.wait_for(q.get(), timeout=15.0)
                         yield f"event: {msg['type']}\ndata: {json.dumps(msg)}\n\n"
                     except asyncio.TimeoutError:
-                        yield f"event: heartbeat\ndata: {json.dumps({'ts_ms': store.get_overview()['ts_ms']})}\n\n"
+                        yield f"event: heartbeat\ndata: {json.dumps({'ts_ms': store.get_arb_overview()['ts_ms']})}\n\n"
             finally:
                 sse.unsubscribe(q)
 

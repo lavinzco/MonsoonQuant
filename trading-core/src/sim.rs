@@ -6,9 +6,11 @@
 
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
-    AccountSnapshot, CancelOrderReceipt, CancelOrderRequest, FeeStatus, FillPage, FillRecord,
-    GatewayError, OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderStatus, OrderType,
-    PlaceOrderReceipt, PlaceOrderRequest, Side, SnapshotOpenOrder, Venue, VenueGateway,
+    normalize_currency, AccountSnapshot, BalanceBasis, BalanceReconcileScope, CancelOrderReceipt,
+    CancelOrderRequest, FeeStatus, FillPage, FillRecord, FundingSettlement, FundingSettlementPage,
+    FundingVoucher, GatewayError, OrderQueryReceipt, OrderQueryRequest, OrderReport, OrderStatus,
+    OrderType, PlaceOrderReceipt, PlaceOrderRequest, Side, SnapshotOpenOrder, Venue, VenueGateway,
+    DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
 };
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
@@ -169,6 +171,12 @@ struct SimState {
     oid_to_cid: FxHashMap<String, String>,
     positions: FxHashMap<String, SignedQty>,
     fills: Vec<FillRecord>,
+    funding_settlements: Vec<FundingSettlement>,
+    funding_vouchers: FxHashMap<String, FundingVoucher>,
+    currency_balances: FxHashMap<String, Usd>,
+    balance_basis: BalanceBasis,
+    balance_scope: BalanceReconcileScope,
+    balance_query_faults: VecDeque<GatewayError>,
     equity_usd: Usd,
     available_margin_usd: Usd,
     placed_requests: Vec<PlaceOrderRequest>,
@@ -279,7 +287,12 @@ impl SimState {
             *pos = *pos + signed_delta;
 
             self.fills.push(FillRecord {
+                environment: DEFAULT_ACCOUNT_ENV.to_string(),
                 venue,
+                account_id: self
+                    .account_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string()),
                 fill_id,
                 client_order_id: Some(ord.client_order_id.clone()),
                 exchange_order_id: Some(ord.exchange_order_id.clone()),
@@ -321,6 +334,12 @@ impl SimExchange {
                 oid_to_cid: FxHashMap::default(),
                 positions: FxHashMap::default(),
                 fills: Vec::new(),
+                funding_settlements: Vec::new(),
+                funding_vouchers: FxHashMap::default(),
+                currency_balances: FxHashMap::default(),
+                balance_basis: BalanceBasis::EquityWithUnrealized,
+                balance_scope: BalanceReconcileScope::TotalEquityOnly,
+                balance_query_faults: VecDeque::new(),
                 equity_usd: Usd::from_dollars(10_000),
                 available_margin_usd: Usd::from_dollars(8_000),
                 placed_requests: Vec::new(),
@@ -344,6 +363,45 @@ impl SimExchange {
 
     pub fn set_account_id(&self, account_id: Option<impl Into<String>>) {
         self.inner.lock().unwrap().account_id = account_id.map(Into::into);
+    }
+
+    pub fn push_funding_settlement(&self, fs: FundingSettlement) {
+        self.inner.lock().unwrap().funding_settlements.push(fs);
+    }
+
+    pub fn push_funding_settlement_with_voucher(
+        &self,
+        fs: FundingSettlement,
+        voucher: FundingVoucher,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        st.funding_vouchers
+            .insert(fs.settlement_id.clone(), voucher);
+        st.funding_settlements.push(fs);
+    }
+
+    pub fn set_currency_balance(&self, currency: &str, amount: Usd) {
+        let mut st = self.inner.lock().unwrap();
+        st.currency_balances
+            .insert(normalize_currency(currency), amount);
+        st.balance_scope = BalanceReconcileScope::PerCurrencyBalances;
+    }
+
+    pub fn remove_currency_balance(&self, currency: &str) {
+        let mut st = self.inner.lock().unwrap();
+        st.currency_balances.remove(&normalize_currency(currency));
+    }
+
+    pub fn set_balance_basis(&self, basis: BalanceBasis) {
+        self.inner.lock().unwrap().balance_basis = basis;
+    }
+
+    pub fn set_balance_scope(&self, scope: BalanceReconcileScope) {
+        self.inner.lock().unwrap().balance_scope = scope;
+    }
+
+    pub fn push_balance_query_fault(&self, err: GatewayError) {
+        self.inner.lock().unwrap().balance_query_faults.push_back(err);
     }
     pub fn set_auto_fill_maker(&self, auto: bool) {
         self.inner.lock().unwrap().auto_fill_maker = auto;
@@ -887,6 +945,69 @@ impl VenueGateway for SimExchange {
             next_cursor,
             has_missing_fields: matches!(fault, Some(FillPageFault::MissingFields)),
         })
+    }
+
+    fn fetch_funding_settlements_page(
+        &self,
+        since_ms: i64,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<FundingSettlementPage, GatewayError> {
+        let st = self.inner.lock().unwrap();
+        let filtered: Vec<FundingSettlement> = st
+            .funding_settlements
+            .iter()
+            .filter(|f| f.settle_ts_ms >= since_ms)
+            .cloned()
+            .collect();
+        let start: usize = cursor
+            .unwrap_or("0")
+            .parse()
+            .map_err(|_| GatewayError::Malformed("invalid funding cursor".into()))?;
+        let limit = limit.max(1);
+        let total = filtered.len();
+        if start > total {
+            return Err(GatewayError::Malformed("funding cursor beyond history".into()));
+        }
+        let end = start.saturating_add(limit).min(total);
+        let settlements = if start < total {
+            filtered[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let vouchers: Vec<FundingVoucher> = settlements
+            .iter()
+            .filter_map(|s| st.funding_vouchers.get(&s.settlement_id).cloned())
+            .collect();
+        Ok(FundingSettlementPage {
+            has_more: end < total,
+            settlements,
+            next_cursor: Some(end.to_string()),
+            has_missing_fields: false,
+            vouchers,
+        })
+    }
+
+    fn query_account_balances(&self) -> Result<Vec<(String, Usd)>, GatewayError> {
+        let mut st = self.inner.lock().unwrap();
+        if let Some(err) = st.balance_query_faults.pop_front() {
+            return Err(err);
+        }
+        let mut out: Vec<(String, Usd)> = st
+            .currency_balances
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    fn balance_basis(&self) -> BalanceBasis {
+        self.inner.lock().unwrap().balance_basis
+    }
+
+    fn balance_reconcile_scope(&self) -> BalanceReconcileScope {
+        self.inner.lock().unwrap().balance_scope
     }
 }
 

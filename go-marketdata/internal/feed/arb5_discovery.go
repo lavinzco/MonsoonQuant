@@ -251,17 +251,31 @@ func discoverBulk(ctx context.Context, client *http.Client, baseURL string) ([]p
 			continue
 		}
 		sym := NormBase(rawSym)
+		tick := arb5FirstFloat(m, "tickSize", "tick_size", "priceIncrement")
+		step := arb5FirstFloat(m, "lotSize", "stepSize", "step_size", "sizeIncrement")
+		mult := arb5FirstFloat(m, "contractMultiplier", "contract_multiplier", "contractSize", "contract_size", "multiplier")
+		if mult <= 0 {
+			mult = 1.0
+		}
+		intervalH := arb5FirstFloat(m, "fundingIntervalHours", "funding_interval_hours", "funding_interval_h")
+		if intervalH <= 0 {
+			intervalH = 1.0
+		}
 		out = append(out, protocol.Arb5MarketSpec{
-			Venue:            protocol.VenueBulk,
-			Symbol:           sym,
-			RawSymbol:        rawSym,
-			MarketID:         rawSym,
-			Category:         ClassifyCategory(sym),
-			TickSize:         arb5FirstFloat(m, "tickSize", "tick_size", "priceIncrement"),
-			StepSize:         arb5FirstFloat(m, "lotSize", "stepSize", "step_size", "sizeIncrement"),
-			MinQty:           arb5FirstFloat(m, "minQty", "min_qty", "minOrderSize"),
-			MinNotional:      arb5FirstFloat(m, "minNotional", "min_notional"),
-			FundingIntervalH: 1.0,
+			Venue:              protocol.VenueBulk,
+			Symbol:             sym,
+			RawSymbol:          rawSym,
+			MarketID:           rawSym,
+			Category:           ClassifyCategory(sym),
+			ContractMultiplier: mult,
+			TickSize:           tick,
+			StepSize:           step,
+			PriceDecimals:      protocol.DecimalsFromIncrement(tick),
+			QtyDecimals:        protocol.DecimalsFromIncrement(step),
+			MinQty:             arb5FirstFloat(m, "minQty", "min_qty", "minOrderSize"),
+			MinNotional:        arb5FirstFloat(m, "minNotional", "min_notional"),
+			FundingIntervalH:   intervalH,
+			FundingIntervalSec: int64(math.Round(intervalH * 3600.0)),
 		})
 	}
 	return out, nil
@@ -289,17 +303,27 @@ func ParseArcusMarketsPayload(body []byte) ([]protocol.Arb5MarketSpec, []map[str
 		if c := strings.ToLower(arb5FirstString(m, "category", "assetClass", "asset_class")); strings.Contains(c, "rwa") || strings.Contains(c, "equit") || strings.Contains(c, "stock") || strings.Contains(c, "commod") || strings.Contains(c, "fx") {
 			cat = protocol.CategoryRWA
 		}
+		tick := arb5FirstFloat(m, "tickSize", "tick_size")
+		step := arb5FirstFloat(m, "stepSize", "step_size", "lotSize")
+		mult := arb5FirstFloat(m, "contractMultiplier", "contract_multiplier", "contractSize", "contract_size", "multiplier")
+		if mult <= 0 {
+			mult = 1.0
+		}
 		out = append(out, protocol.Arb5MarketSpec{
-			Venue:            protocol.VenueArcus,
-			Symbol:           sym,
-			RawSymbol:        rawSym,
-			MarketID:         arb5FirstString(m, "marketId", "market_id", "id", "marketDisplayName", "symbol"),
-			Category:         cat,
-			TickSize:         arb5FirstFloat(m, "tickSize", "tick_size"),
-			StepSize:         arb5FirstFloat(m, "stepSize", "step_size", "lotSize"),
-			MinQty:           arb5FirstFloat(m, "minOrderSize", "min_order_size", "min_qty"),
-			MinNotional:      arb5FirstFloat(m, "minOrderNotional", "minNotional", "min_notional"),
-			FundingIntervalH: 1.0,
+			Venue:              protocol.VenueArcus,
+			Symbol:             sym,
+			RawSymbol:          rawSym,
+			MarketID:           arb5FirstString(m, "marketId", "market_id", "id", "marketDisplayName", "symbol"),
+			Category:           cat,
+			ContractMultiplier: mult,
+			TickSize:           tick,
+			StepSize:           step,
+			PriceDecimals:      protocol.DecimalsFromIncrement(tick),
+			QtyDecimals:        protocol.DecimalsFromIncrement(step),
+			MinQty:             arb5FirstFloat(m, "minOrderSize", "min_order_size", "min_qty"),
+			MinNotional:        arb5FirstFloat(m, "minOrderNotional", "minNotional", "min_notional"),
+			FundingIntervalH:   1.0,
+			FundingIntervalSec: 3600,
 		})
 	}
 	return out, raw, nil
@@ -364,27 +388,31 @@ func discoverLighter(ctx context.Context, client *http.Client, baseURL string) (
 			continue
 		}
 		sym := NormBase(rawSym)
-		priceDec := int(arb5FirstFloat(m, "price_decimals", "supported_price_decimals"))
-		sizeDec := int(arb5FirstFloat(m, "size_decimals", "supported_size_decimals"))
+		priceDec, hasPriceDec := arb5FirstInt(m, "price_decimals", "supported_price_decimals")
+		sizeDec, hasSizeDec := arb5FirstInt(m, "size_decimals", "supported_size_decimals")
 		tick := 0.0
-		if priceDec > 0 {
+		if hasPriceDec && priceDec >= 0 {
 			tick = math.Pow10(-priceDec)
 		}
 		step := 0.0
-		if sizeDec > 0 {
+		if hasSizeDec && sizeDec >= 0 {
 			step = math.Pow10(-sizeDec)
 		}
 		out = append(out, protocol.Arb5MarketSpec{
-			Venue:            protocol.VenueLighter,
-			Symbol:           sym,
-			RawSymbol:        rawSym,
-			MarketID:         arb5FirstString(m, "market_id"),
-			Category:         ClassifyCategory(sym),
-			TickSize:         tick,
-			StepSize:         step,
-			MinQty:           arb5FirstFloat(m, "min_base_amount"),
-			MinNotional:      arb5FirstFloat(m, "min_quote_amount"),
-			FundingIntervalH: 1.0,
+			Venue:              protocol.VenueLighter,
+			Symbol:             sym,
+			RawSymbol:          rawSym,
+			MarketID:           arb5FirstString(m, "market_id"),
+			Category:           ClassifyCategory(sym),
+			ContractMultiplier: 1.0,
+			TickSize:           tick,
+			StepSize:           step,
+			PriceDecimals:      priceDec,
+			QtyDecimals:        sizeDec,
+			MinQty:             arb5FirstFloat(m, "min_base_amount"),
+			MinNotional:        arb5FirstFloat(m, "min_quote_amount"),
+			FundingIntervalH:   1.0,
+			FundingIntervalSec: 3600,
 		})
 	}
 	return out, nil
@@ -444,16 +472,19 @@ func discoverEntropyHL(ctx context.Context, client *http.Client, baseURL, dex st
 		step := math.Pow10(-u.SzDecimals)
 		growthOn := strings.EqualFold(u.GrowthMode, "enabled") || strings.EqualFold(u.GrowthMode, "on") || strings.EqualFold(u.GrowthMode, "true")
 		out = append(out, protocol.Arb5MarketSpec{
-			Venue:            protocol.VenueEntropyHL,
-			Symbol:           sym,
-			RawSymbol:        rawSym,
-			MarketID:         strconv.Itoa(assetID),
-			Category:         ClassifyCategory(sym),
-			StepSize:         step,
-			MinQty:           step,
-			MinNotional:      10.0,
-			FundingIntervalH: 1.0,
-			GrowthMode:       growthOn,
+			Venue:              protocol.VenueEntropyHL,
+			Symbol:             sym,
+			RawSymbol:          rawSym,
+			MarketID:           strconv.Itoa(assetID),
+			Category:           ClassifyCategory(sym),
+			ContractMultiplier: 1.0,
+			StepSize:           step,
+			QtyDecimals:        u.SzDecimals,
+			MinQty:             step,
+			MinNotional:        10.0,
+			FundingIntervalH:   1.0,
+			FundingIntervalSec: 3600,
+			GrowthMode:         growthOn,
 		})
 	}
 	return out, nil
@@ -501,16 +532,20 @@ func ParseRisexMarketsPayload(body []byte) ([]protocol.Arb5MarketSpec, []map[str
 			minNotional = arb5FirstFloat(m, "min_notional", "minNotional")
 		}
 		out = append(out, protocol.Arb5MarketSpec{
-			Venue:            protocol.VenueRisex,
-			Symbol:           sym,
-			RawSymbol:        rawSym,
-			MarketID:         mid,
-			Category:         ClassifyCategory(sym),
-			TickSize:         tick,
-			StepSize:         step,
-			MinQty:           minQty,
-			MinNotional:      minNotional,
-			FundingIntervalH: 1.0,
+			Venue:              protocol.VenueRisex,
+			Symbol:             sym,
+			RawSymbol:          rawSym,
+			MarketID:           mid,
+			Category:           ClassifyCategory(sym),
+			ContractMultiplier: 1.0,
+			TickSize:           tick,
+			StepSize:           step,
+			PriceDecimals:      protocol.DecimalsFromIncrement(tick),
+			QtyDecimals:        protocol.DecimalsFromIncrement(step),
+			MinQty:             minQty,
+			MinNotional:        minNotional,
+			FundingIntervalH:   1.0,
+			FundingIntervalSec: 3600,
 		})
 	}
 	return out, raw, nil
@@ -634,6 +669,42 @@ func arb5FirstString(m map[string]any, keys ...string) string {
 	return ""
 }
 
+func arb5FirstInt(m map[string]any, keys ...string) (int, bool) {
+	if m == nil {
+		return 0, false
+	}
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch t := v.(type) {
+		case float64:
+			return int(math.Round(t)), true
+		case int:
+			return t, true
+		case int64:
+			return int(t), true
+		case json.Number:
+			if i, err := t.Int64(); err == nil {
+				return int(i), true
+			}
+			if f, err := t.Float64(); err == nil {
+				return int(math.Round(f)), true
+			}
+		case string:
+			s := strings.TrimSpace(t)
+			if i, err := strconv.Atoi(s); err == nil {
+				return i, true
+			}
+			if f, err := strconv.ParseFloat(s, 64); err == nil {
+				return int(math.Round(f)), true
+			}
+		}
+	}
+	return 0, false
+}
+
 func arb5FirstFloat(m map[string]any, keys ...string) float64 {
 	if m == nil {
 		return 0
@@ -666,10 +737,18 @@ func Arb5SpecsEqual(a, b []protocol.Arb5MarketSpec) bool {
 		return false
 	}
 	keyOf := func(s protocol.Arb5MarketSpec) string {
-		return fmt.Sprintf("%s|%s|%s|%s|%.12g|%.12g|%.12g|%.12g|%.6g|%t",
+		mult := s.ContractMultiplier
+		if mult == 0 {
+			mult = 1.0
+		}
+		intervalSec := s.FundingIntervalSec
+		if intervalSec == 0 && s.FundingIntervalH > 0 {
+			intervalSec = int64(math.Round(s.FundingIntervalH * 3600.0))
+		}
+		return fmt.Sprintf("%s|%s|%s|%s|%.12g|%.12g|%.12g|%.12g|%.12g|%.6g|%d|%t",
 			s.Venue, s.Symbol, s.RawSymbol, s.MarketID,
-			s.TickSize, s.StepSize, s.MinQty, s.MinNotional,
-			s.FundingIntervalH, s.GrowthMode)
+			mult, s.TickSize, s.StepSize, s.MinQty, s.MinNotional,
+			s.FundingIntervalH, intervalSec, s.GrowthMode)
 	}
 	counts := make(map[string]int, len(a))
 	for _, s := range a {
@@ -724,17 +803,27 @@ func ParseOndoMarketsPayload(body []byte) ([]protocol.Arb5MarketSpec, error) {
 				}
 			}
 		}
+		tick := arb5FirstFloat(m, "quoteIncrement")
+		step := arb5FirstFloat(m, "baseIncrement")
+		mult := arb5FirstFloat(m, "contractMultiplier", "contractSize", "multiplier")
+		if mult <= 0 {
+			mult = 1.0
+		}
 		out = append(out, protocol.Arb5MarketSpec{
-			Venue:            protocol.VenueOndo,
-			Symbol:           sym,
-			RawSymbol:        rawSym,
-			MarketID:         rawSym,
-			Category:         cat,
-			TickSize:         arb5FirstFloat(m, "quoteIncrement"),
-			StepSize:         arb5FirstFloat(m, "baseIncrement"),
-			MinQty:           arb5FirstFloat(m, "baseIncrement"),
-			MinNotional:      10.0,
-			FundingIntervalH: 1.0,
+			Venue:              protocol.VenueOndo,
+			Symbol:             sym,
+			RawSymbol:          rawSym,
+			MarketID:           rawSym,
+			Category:           cat,
+			ContractMultiplier: mult,
+			TickSize:           tick,
+			StepSize:           step,
+			PriceDecimals:      protocol.DecimalsFromIncrement(tick),
+			QtyDecimals:        protocol.DecimalsFromIncrement(step),
+			MinQty:             step,
+			MinNotional:        10.0,
+			FundingIntervalH:   1.0,
+			FundingIntervalSec: 3600,
 		})
 	}
 	return out, nil

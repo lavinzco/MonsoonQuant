@@ -1223,6 +1223,8 @@ fn w29b6i_storage_pair_roundtrip_smoke() {
     );
     pair.state = PairState::PairedActive;
     let wm = VenueWatermark {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         cursor: Some("c1".into()),
         last_settle_ts_ms: T,

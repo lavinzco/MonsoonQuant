@@ -187,6 +187,8 @@ fn price_repair_late_fee_never_double_counts_and_persists() {
 fn structured_exact_fill_replacement_defeats_sql_like_wildcards_and_prefix_overlap() {
     let mut s = Storage::open_in_memory().unwrap();
     let mk = |cid: &str, fid: &str| FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         fill_id: fid.into(),
         client_order_id: Some(cid.into()),
@@ -213,8 +215,10 @@ fn structured_exact_fill_replacement_defeats_sql_like_wildcards_and_prefix_overl
 
     // Delete ONLY exact `ab_1` and `ord-1` OMS exec fills:
     let mut del = AtomicWriteBatch::default();
-    del.replace_order_exec_fills.push((Venue::Bulk, "ab_1"));
-    del.replace_order_exec_fills.push((Venue::Bulk, "ord-1"));
+    del.replace_order_exec_fills
+        .push((trading_core::model::AccountKey::legacy_default(Venue::Bulk), "ab_1"));
+    del.replace_order_exec_fills
+        .push((trading_core::model::AccountKey::legacy_default(Venue::Bulk), "ord-1"));
     s.commit_batch(&del).unwrap();
 
     let remaining = s.load_all().unwrap().fills;

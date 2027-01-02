@@ -673,6 +673,14 @@ impl ShadowRunner {
                     .ledger
                     .ingest_funding_settlement(self.engine.oms.storage_mut(), fs.clone())?;
             }
+            CoreEvent::AccountCashflow(cf) => {
+                self.last_ts_ms = self.last_ts_ms.max(cf.ts_ms);
+                let _ = self.engine.ledger.ingest_account_cashflow(
+                    self.engine.oms.storage_mut(),
+                    cf.clone(),
+                    self.last_ts_ms,
+                )?;
+            }
             CoreEvent::OrderUpdate(report) => {
                 self.last_ts_ms = self.last_ts_ms.max(report.ts_ms);
                 self.observed_orders.insert(
@@ -1100,6 +1108,7 @@ impl ShadowStreamItem {
                 | CoreEvent::TimerTick { now_ms: ts_ms } => *ts_ms,
                 CoreEvent::TradeFill(f) => f.settle_ts_ms,
                 CoreEvent::FundingSettlement(fs) => fs.settle_ts_ms,
+                CoreEvent::AccountCashflow(cf) => cf.ts_ms,
                 CoreEvent::OrderUpdate(r) => r.ts_ms,
             },
             ShadowStreamItem::AccountSnapshot(s, _) => s.ts_ms,
@@ -1258,7 +1267,17 @@ pub fn load_shadow_ndjson_strict_ordered<R: BufRead>(
                     }
                 };
                 items.push(ShadowStreamItem::Event(CoreEvent::TradeFill(FillRecord {
+                    environment: val
+                        .get("environment")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(crate::model::DEFAULT_ACCOUNT_ENV)
+                        .to_string(),
                     venue,
+                    account_id: val
+                        .get("account_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(crate::model::DEFAULT_ACCOUNT_ID)
+                        .to_string(),
                     fill_id,
                     client_order_id: val
                         .get("client_order_id")
@@ -1345,7 +1364,17 @@ pub fn load_shadow_ndjson_strict_ordered<R: BufRead>(
                     })?;
                 items.push(ShadowStreamItem::Event(CoreEvent::FundingSettlement(
                     FundingSettlement {
+                        environment: val
+                            .get("environment")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(crate::model::DEFAULT_ACCOUNT_ENV)
+                            .to_string(),
                         venue,
+                        account_id: val
+                            .get("account_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(crate::model::DEFAULT_ACCOUNT_ID)
+                            .to_string(),
                         settlement_id,
                         pair_id: val
                             .get("pair_id")
@@ -2346,7 +2375,9 @@ pub fn inspect_legacy_arb5_sqlite_readonly(
             bump_ts(ts_ms);
             if let Some(v) = Venue::from_str_opt(&v_s) {
                 initial_funding_settlements.push(FundingSettlement {
+                    environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
                     venue: v,
+                    account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
                     settlement_id: sid,
                     pair_id: pid.filter(|s| !s.trim().is_empty()),
                     symbol: normalize_symbol(&sym),
@@ -2449,7 +2480,9 @@ pub fn inspect_legacy_arb5_sqlite_readonly(
                     _ => Side::Sell,
                 };
                 initial_fills.push(FillRecord {
+                    environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
                     venue,
+                    account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
                     fill_id: fid,
                     client_order_id: None,
                     exchange_order_id: oid_opt.filter(|s| !s.trim().is_empty()),
@@ -3141,7 +3174,9 @@ pub fn run_builtin_offline_shadow_drill_with_storage(
 
     let drill_fills = vec![
         FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Bulk,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id: "shadow-f1".into(),
             client_order_id: Some("leg-1".into()),
             exchange_order_id: Some("oid-1".into()),
@@ -3155,7 +3190,9 @@ pub fn run_builtin_offline_shadow_drill_with_storage(
             backfill_ts_ms: t0 + 500,
         },
         FillRecord {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Lighter,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id: "shadow-f2".into(),
             client_order_id: Some("leg-2".into()),
             exchange_order_id: Some("oid-2".into()),
@@ -3173,7 +3210,9 @@ pub fn run_builtin_offline_shadow_drill_with_storage(
         runner.ingest_event(CoreEvent::TradeFill(f.clone()))?;
     }
     let drill_funding = vec![FundingSettlement {
+        environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
         venue: Venue::Lighter,
+        account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
         settlement_id: "fs-1".into(),
         pair_id: Some("SOL:bulk:lighter".into()),
         symbol: "SOL".into(),

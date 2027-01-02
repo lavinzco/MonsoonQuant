@@ -141,7 +141,9 @@ impl Frozen {
         // Simulated empty fill histories only. No inferred production cursor.
         for venue in [Venue::Bulk, Venue::Lighter] {
             let wm = VenueWatermark {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
                 venue,
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 cursor: Some("synthetic-empty".into()),
                 last_settle_ts_ms: T,
                 updated_ms: T,

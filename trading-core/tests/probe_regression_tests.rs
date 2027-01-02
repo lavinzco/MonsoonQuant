@@ -144,6 +144,8 @@ fn mk_fill(
     backfill_ts: i64,
 ) -> FillRecord {
     FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue,
         fill_id: fill_id.into(),
         client_order_id: Some("cid-1".into()),
@@ -174,6 +176,8 @@ fn fill() -> FillRecord {
 
 fn fs() -> FundingSettlement {
     FundingSettlement {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         settlement_id: "X".into(),
         pair_id: Some("p".into()),
@@ -1316,6 +1320,8 @@ mod round2 {
         a.trigger_fill(&cid, q(0.4), p(184.98), true);
         let trade = a.fetch_fills_page(None, 1).unwrap().fills.remove(0);
         e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             amount_usd: Usd::ZERO,
             settle_ts_ms: T + 60000,
             ..fs()
@@ -1378,6 +1384,8 @@ mod round2 {
             .unwrap();
         a.set_position("SOL", q(1.3).to_signed());
         let f = FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             client_order_id: Some(old),
             pair_id: Some("p".into()),
             symbol: "SOL".into(),
@@ -1436,6 +1444,8 @@ mod round2 {
         a.set_auto_fill_maker(true);
         e.on_tick(T).unwrap();
         e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             amount_usd: Usd::from_dollars(5),
             ..fs()
         }))
@@ -1867,11 +1877,15 @@ mod round2 {
         let id = e.oms.position("p").unwrap().economic_id.clone();
         for _ in 0..2 {
             e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 amount_usd: Usd::from_dollars(5),
                 ..fs()
             }))
             .unwrap();
             e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 amount_usd: Usd::from_dollars(2),
                 settle_ts_ms: T + 4,
                 settlement_id: "new".into(),
@@ -2023,6 +2037,8 @@ mod round3 {
         e.on_event(CoreEvent::TradeFill(f)).unwrap();
         assert_eq!(e.ledger.total_fees(), fee);
         e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             amount_usd: Usd::from_cents(-14997),
             ..fs()
         }))
@@ -2057,6 +2073,8 @@ mod round3 {
         a.set_auto_fill_maker(true);
         e.on_tick(T).unwrap();
         e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             symbol: "ETH".into(),
             amount_usd: Usd::from_dollars(3),
             ..fs()
@@ -2090,6 +2108,8 @@ mod round3 {
         a.set_auto_fill_maker(true);
         e.on_tick(T).unwrap();
         e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             amount_usd: Usd::from_cents(-14997),
             ..fs()
         }))
@@ -2152,6 +2172,8 @@ mod round3 {
         }
         for i in [2, 0, 1, 0, 2, 1] {
             e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 settlement_id: format!("s{i}"),
                 settle_ts_ms: T + 10 * i + 1,
                 amount_usd: Usd::from_dollars(i + 1),
@@ -2249,6 +2271,8 @@ mod round3 {
         f.exchange_order_id = None;
         e.on_event(CoreEvent::TradeFill(f)).unwrap();
         e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             amount_usd: Usd::from_cents(-14997),
             ..fs()
         }))
@@ -2434,6 +2458,8 @@ mod round3 {
             assert_eq!(e.ledger.total_fees(), fee);
             e.on_event(CoreEvent::TradeFill(f)).unwrap();
             e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 amount_usd: Usd::from_cents(-cents),
                 ..fs()
             }))
@@ -2471,6 +2497,8 @@ mod round3 {
             .unwrap();
         for (i, t) in [T - 1, T + 4, T + 5, T + 1, T + 1].into_iter().enumerate() {
             let f = FundingSettlement {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 settlement_id: format!("s{i}"),
                 settle_ts_ms: t,
                 venue: if i == 3 {
@@ -2792,6 +2820,8 @@ mod round4 {
         e.on_event(CoreEvent::TradeFill(f)).unwrap();
         assert_eq!(e.ledger.total_fees(), fee);
         e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             amount_usd: Usd::from_cents(-14997),
             ..fs()
         }))
@@ -2829,6 +2859,8 @@ mod round4 {
             ("bad", "ETH", 10, -3),
         ] {
             let fs = FundingSettlement {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 settlement_id: id.into(),
                 symbol: sym.into(),
                 settle_ts_ms: T + ts,
@@ -2990,6 +3022,8 @@ mod round4 {
                 attach(&mut e, &a, &b);
                 a.push_external_fill(f.clone());
                 e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+                    environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                    account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                     amount_usd: Usd::from_cents(-14997),
                     ..fs()
                 }))
@@ -3807,6 +3841,8 @@ mod round5_review_fixes {
 
         // 3. Repeated `oms.persist_watermark` with identical cursor token MUST NOT fail UNIQUE constraint!
         let wm = VenueWatermark {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Bulk,
             cursor: Some("wm-1".into()),
             last_settle_ts_ms: T + 10,
@@ -4052,7 +4088,7 @@ mod round5_review_fixes {
 
     /// R5-07 (P2 #8, #9 & P3 #11): When Long=Lighter and Short=Bulk, Entry, `ScaleIn`, AND passive
     /// `CloseMaker` ALL avoid passive ALO Maker quotes on Lighter (placing ALO Maker on Bulk and IOC
-    /// Taker on Lighter); untagged exchange `FundingSettlement { pair_id: None }` attributes cleanly;
+    /// Taker on Lighter); untagged exchange `FundingSettlement { environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(), account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(), pair_id: None }` attributes cleanly;
     /// and `EngineConfig::from_arb5_toml_str` aligns `[transport]`/`[strategy]`/`[risk]` settings!
     #[test]
     fn lighter_never_used_as_passive_maker_across_entry_scale_in_and_close_and_untagged_funding_attributes(
@@ -4153,6 +4189,8 @@ mod round5_review_fixes {
 
         // 3. Untagged live exchange FundingSettlement (`pair_id: None`) attributes atomically to `SOL:lighter:bulk`!
         e.on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             venue: Venue::Lighter,
             settlement_id: "lighter-raw-fs-1".into(),
             pair_id: None,

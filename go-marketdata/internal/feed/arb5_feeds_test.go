@@ -493,3 +493,70 @@ func TestArb5LighterWSRepeatedMissingNonceSnapshotCapsResubAndForcesReconnect(t 
 		t.Fatalf("expected missing-nonce resubscribe loop to cap at 2 retries, got %d unsubscribes", gotUnsubs)
 	}
 }
+
+func TestArb5Phase4ContractFieldsAndValidation(t *testing.T) {
+	pub := &capturePublisher{}
+	runner := &Arb5VenueRunner{
+		Venue:      protocol.VenueBulk,
+		BookLevels: 5,
+		Pub:        pub,
+	}
+	spec := protocol.Arb5MarketSpec{
+		Venue:              protocol.VenueBulk,
+		Symbol:             "SOL",
+		RawSymbol:          "SOL-USD",
+		MarketID:           "SOL-USD",
+		Category:           protocol.CategoryCrypto,
+		ContractMultiplier: 1.0,
+		TickSize:           0.01,
+		StepSize:           0.1,
+		PriceDecimals:      2,
+		QtyDecimals:        1,
+		MinQty:             0.1,
+		MinNotional:        10.0,
+		FundingIntervalH:   1.0,
+		FundingIntervalSec: 3600,
+	}
+
+	// Valid book & funding with nanosecond exchange timestamp normalized to ms
+	runner.publishBookWithTs(spec, [][2]float64{{100.00, 50}}, [][2]float64{{100.05, 50}}, 1_730_000_000_123_000_000)
+	runner.publishFundingWithTs(spec, 0.00015, 100.02, 100.01, 0, 1_730_000_000_456_000_000)
+
+	// Invalid negative contract multiplier must NOT emit a funding event (emits symbol invalidation)
+	badSpec := spec
+	badSpec.ContractMultiplier = -1.0
+	runner.publishFundingWithTs(badSpec, 0.00015, 100.02, 100.01, 0, 1_730_000_000_789_000_000)
+
+	events := pub.snapshot()
+	if len(events) != 3 {
+		t.Fatalf("expected 3 events (book, funding, invalid_contract_multiplier status), got %d", len(events))
+	}
+	bk, ok := events[0].(protocol.Arb5BookEvent)
+	if !ok || bk.ExchangeTsMs != 1_730_000_000_123 || bk.RecvMs <= 0 {
+		t.Fatalf("unexpected book contract event: %+v", events[0])
+	}
+	fn, ok := events[1].(protocol.Arb5FundingEvent)
+	if !ok {
+		t.Fatalf("expected Arb5FundingEvent, got %T", events[1])
+	}
+	if fn.ContractMultiplier != 1.0 || fn.FundingIntervalSec != 3600 || fn.PriceDecimals != 2 || fn.QtyDecimals != 1 || fn.NextFundingMs <= fn.RecvMs || fn.ExchangeTsMs != 1_730_000_000_456 {
+		t.Fatalf("unexpected funding contract fields: %+v", fn)
+	}
+	st, ok := events[2].(protocol.FeedStatusEvent)
+	if !ok || st.Reason != "invalid_contract_multiplier" || st.Symbol != "SOL" {
+		t.Fatalf("expected invalid_contract_multiplier status, got %+v", events[2])
+	}
+
+	// R10: Zero-decimal integer precision markets must explicitly serialize price_decimals=0, qty_decimals=0
+	zeroSpec := spec
+	zeroSpec.TickSize = 1.0
+	zeroSpec.StepSize = 1.0
+	zeroSpec.PriceDecimals = 0
+	zeroSpec.QtyDecimals = 0
+	runner.publishFundingWithTs(zeroSpec, 0.0001, 100.0, 100.0, 0, 1_730_000_001_000)
+	evZero := pub.snapshot()[3].(protocol.Arb5FundingEvent)
+	rawZero, _ := json.Marshal(evZero)
+	if !strings.Contains(string(rawZero), `"price_decimals":0`) || !strings.Contains(string(rawZero), `"qty_decimals":0`) {
+		t.Fatalf("expected explicit zero decimals in JSON, got %s", string(rawZero))
+	}
+}

@@ -1,10 +1,13 @@
 //! `trading-core` — MonsoonQuant deterministic single-writer Rust modular monolith.
 
+pub mod bootstrap;
 pub mod cutover;
+pub mod cutover_migration;
 pub mod ems;
 pub mod engine;
 pub mod fixed;
 pub mod ledger;
+pub mod legacy_parity;
 #[cfg(feature = "live-gateway")]
 pub mod live_signers;
 pub mod market;

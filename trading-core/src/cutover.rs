@@ -30,12 +30,13 @@
 use crate::engine::TradingEngine;
 use crate::fixed::{Qty, SignedQty};
 use crate::model::{
-    is_canonical_id, validate_order_status_qty, AccountSnapshot, CancelOrderReceipt,
+    is_canonical_id, validate_order_status_qty, AccountKey, AccountSnapshot, CancelOrderReceipt,
     CancelOrderRequest, CoreError, CoreEvent, FillPage, GatewayError, OrderQueryReceipt,
     OrderQueryRequest, OrderStatus, PlaceOrderReceipt, PlaceOrderRequest, Side, Venue,
-    VenueGateway,
+    VenueGateway, DEFAULT_ACCOUNT_ID,
 };
 pub use crate::model::ProtectiveReduceProof;
+use crate::path_guard::sha256_hex;
 use crate::storage::StorageFaultHook;
 use rusqlite::{params, Connection, OptionalExtension};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -3497,6 +3498,154 @@ pub enum CutoverDecision {
     },
 }
 
+/// Deterministic cryptographic digest of the FULL persisted ledger state (all fills, funding
+/// settlements, account ledger entries, strategy sub-ledger entries, and watermarks) regardless of
+/// business `settle_ts_ms`. Captures late-arriving historical backfills whose `settle_ts_ms <= cutover_ts_ms`
+/// so ANY new record written after cutover or after an earlier rollback verification immediately
+/// invalidates stale rollback authorizations (P1-02 & P1-03).
+pub fn compute_post_cutover_ledger_digest(
+    loaded: &crate::storage::RecoveredStorageState,
+    cutover_ts_ms: i64,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut fills: Vec<String> = loaded
+        .fills
+        .iter()
+        .map(|f| {
+            format!(
+                "fill|{}|{}|{}|{}|{:?}|{}|{}|{}|{}",
+                f.environment,
+                f.venue.as_str(),
+                f.account_id,
+                f.fill_id,
+                f.side,
+                f.qty.raw(),
+                f.price.raw(),
+                f.settle_ts_ms,
+                f.backfill_ts_ms
+            )
+        })
+        .collect();
+    fills.sort();
+    lines.extend(fills);
+
+    let mut fundings: Vec<String> = loaded
+        .funding_settlements
+        .iter()
+        .map(|f| {
+            format!(
+                "funding|{}|{}|{}|{}|{}|{}|{}",
+                f.environment,
+                f.venue.as_str(),
+                f.account_id,
+                f.settlement_id,
+                f.symbol,
+                f.amount_usd.raw(),
+                f.settle_ts_ms
+            )
+        })
+        .collect();
+    fundings.sort();
+    lines.extend(fundings);
+
+    let mut ledger_entries: Vec<String> = loaded
+        .account_ledger_entries
+        .iter()
+        .map(|e| {
+            format!(
+                "acct_le|{}|{}|{}|{}|{}|{}|{}|{}",
+                e.environment,
+                e.venue.as_str(),
+                e.account_id,
+                e.entry_id,
+                e.source_event_id,
+                e.currency,
+                e.amount.raw(),
+                e.event_ts_ms
+            )
+        })
+        .collect();
+    ledger_entries.sort();
+    lines.extend(ledger_entries);
+
+    let mut sub_entries: Vec<String> = loaded
+        .strategy_subledger_entries
+        .iter()
+        .map(|e| {
+            format!(
+                "sub_le|{}|{}|{}|{}|{}|{}|{}|{}",
+                e.environment,
+                e.venue.as_str(),
+                e.account_id,
+                e.entry_id,
+                e.source_event_id,
+                e.strategy_instance_id,
+                e.amount.raw(),
+                e.event_ts_ms
+            )
+        })
+        .collect();
+    sub_entries.sort();
+    lines.extend(sub_entries);
+
+    let mut wms: Vec<String> = loaded
+        .watermarks
+        .iter()
+        .map(|w| {
+            format!(
+                "wm|{}|{}|{}|{:?}|{}",
+                w.environment,
+                w.venue.as_str(),
+                w.account_id,
+                w.cursor,
+                w.last_settle_ts_ms
+            )
+        })
+        .chain(loaded.funding_watermarks.iter().map(|w| {
+            format!(
+                "fwm|{}|{}|{}|{:?}|{}",
+                w.environment,
+                w.venue.as_str(),
+                w.account_id,
+                w.cursor,
+                w.last_settle_ts_ms
+            )
+        }))
+        .collect();
+    wms.sort();
+    lines.extend(wms);
+
+    let joined = format!("cutover_ts={cutover_ts_ms}\n{}", lines.join("\n"));
+    sha256_hex(joined.as_bytes())
+}
+
+/// Durable mainnet promotion binding persisted in `lease.db` (`promotion_bindings`) tying a
+/// promoted `TradingCore` epoch to its exact runtime environment, mainnet account set, migration
+/// run ID, state DB identity, and verified readiness digest (P0).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainnetPromotionBinding {
+    pub environment: String,
+    pub accounts: Vec<AccountKey>,
+    pub migration_run_id: String,
+    pub state_db_identity: String,
+    pub readiness_verified: bool,
+    pub readiness_digest: String,
+}
+
+/// Durable pre-cutover backup binding persisted in `lease.db` (`cutover_backup_bindings`) so
+/// `attempt_rollback_to_legacy` directly enforces backup SHA-256 integrity and post-cutover delta
+/// verification before allowing any rollback (P1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutoverBackupBinding {
+    pub cutover_ts_ms: i64,
+    pub backup_legacy_db_path: PathBuf,
+    pub legacy_db_sha256: String,
+    pub backup_stop_loss_path: PathBuf,
+    pub legacy_stop_loss_sha256: String,
+    #[serde(default)]
+    pub baseline_ledger_digest: String,
+}
+
 /// Persistent SQLite WAL Single-Writer Cutover & Rollback Coordinator.
 pub struct CutoverCoordinator {
     backend: LeaseBackend,
@@ -3537,6 +3686,301 @@ impl CutoverCoordinator {
             backend,
             fault_hook,
             fence,
+        })
+    }
+
+    /// Strict fail-closed opener for `mainnet-live` `TradingCore` startup (P0):
+    /// - NEVER creates a missing lease DB file (refuses if path does not exist or is not a file).
+    /// - Refuses any unpromoted `initial_lease`, `owner != TradingCore`, `epoch < 2`, or
+    ///   `external_fence_token == 0`.
+    /// - Verifies a formal `PROMOTED` cutover audit record with external isolation receipt AND
+    ///   at least one revoked prior instance at the matching fencing token.
+    /// - Verifies `promotion_bindings` at the current epoch matches `expected_environment`
+    ///   (`"mainnet_live"`), the exact `expected_accounts` set (no sim/default accounts),
+    ///   `readiness_verified == true`, and (when provided) `expected_state_db_identity`.
+    /// - Refuses if any orphaned `inflight_write_leases` or `pending_uncertain_writes` exist.
+    pub fn open_existing_promoted_core(
+        path: &Path,
+        expected_environment: &str,
+        expected_accounts: &[AccountKey],
+        expected_state_db_identity: Option<&str>,
+    ) -> Result<Self, CoreError> {
+        if expected_environment.trim() != "mainnet_live" {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_wrong_expected_environment: expected 'mainnet_live', got '{expected_environment}'"
+            )));
+        }
+        if expected_accounts.is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "mainnet_lease_empty_expected_accounts".into(),
+            ));
+        }
+        let mut expected_sorted: Vec<AccountKey> = expected_accounts.to_vec();
+        expected_sorted.sort();
+        for w in expected_sorted.windows(2) {
+            if w[0] == w[1] {
+                return Err(CoreError::InvariantViolation(format!(
+                    "mainnet_lease_duplicate_expected_account:{}",
+                    w[0]
+                )));
+            }
+        }
+        for ak in &expected_sorted {
+            if ak.environment != "mainnet_live"
+                || ak.account_id.trim().is_empty()
+                || ak.account_id == DEFAULT_ACCOUNT_ID
+            {
+                return Err(CoreError::InvariantViolation(format!(
+                    "mainnet_lease_invalid_expected_account:{ak}"
+                )));
+            }
+        }
+        if !path.exists() || !path.is_file() {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_db_missing: '{}' does not exist; mainnet-live refuses to auto-create a fresh lease DB",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| {
+            CoreError::Storage(format!(
+                "open existing mainnet lease db {}: {e}",
+                path.display()
+            ))
+        })?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))
+            .map_err(|e| CoreError::Storage(format!("busy_timeout: {e}")))?;
+
+        let lease_row: Option<(String, i64, i64, String)> = conn
+            .query_row(
+                "SELECT owner, epoch, external_fence_token, reason FROM writer_lease WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(format!("read existing writer_lease: {e}")))?;
+        let (owner_s, epoch_i, ext_tok_i, reason) = lease_row.ok_or_else(|| {
+            CoreError::InvariantViolation(
+                "mainnet_lease_invalid: writer_lease row id=1 missing".into(),
+            )
+        })?;
+        let owner = WriterOwner::from_str_opt(&owner_s).ok_or_else(|| {
+            CoreError::InvariantViolation(format!(
+                "mainnet_lease_invalid: unknown owner '{owner_s}'"
+            ))
+        })?;
+        if owner != WriterOwner::TradingCore {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_not_core: owner={owner:?} (expected TradingCore)"
+            )));
+        }
+        if epoch_i < 2 || reason.trim() == "initial_lease" || reason.trim().is_empty() {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_not_formally_promoted: epoch={epoch_i} reason='{reason}'"
+            )));
+        }
+        if ext_tok_i <= 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_missing_external_fence_token: external_fence_token={ext_tok_i}"
+            )));
+        }
+
+        let promoted_audit_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cutover_audit
+                 WHERE to_owner = 'trading_core'
+                   AND epoch = ?1
+                   AND outcome = 'PROMOTED'
+                   AND detail LIKE '%receipt=%'",
+                params![epoch_i],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(format!("verify cutover_audit promotion: {e}")))?;
+        if promoted_audit_count == 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_missing_promotion_audit: no PROMOTED cutover_audit record with external isolation receipt for epoch={epoch_i}"
+            )));
+        }
+
+        let revoked_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM revoked_instances WHERE external_fence_token = ?1",
+                params![ext_tok_i],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(format!("verify revoked_instances: {e}")))?;
+        if revoked_count == 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_missing_revoked_instance: no revoked prior instance recorded for external_fence_token={ext_tok_i}"
+            )));
+        }
+
+        // Verify persisted mainnet promotion binding (rejects sim/drill leases or account/DB mismatch!)
+        let has_binding_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='promotion_bindings'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(format!("check promotion_bindings table: {e}")))?;
+        if has_binding_table == 0 {
+            return Err(CoreError::InvariantViolation(
+                "mainnet_lease_missing_promotion_binding: promotion_bindings table absent".into(),
+            ));
+        }
+        let binding_row: Option<(String, String, String, String, i64, String)> = conn
+            .query_row(
+                "SELECT environment, accounts_json, migration_run_id, state_db_identity,
+                        readiness_verified, readiness_digest
+                 FROM promotion_bindings WHERE epoch = ?1",
+                params![epoch_i],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(format!("read promotion_bindings: {e}")))?;
+        let (b_env, b_accts_json, b_run_id, b_db_id, b_ready, b_digest) =
+            binding_row.ok_or_else(|| {
+                CoreError::InvariantViolation(format!(
+                    "mainnet_lease_missing_promotion_binding: no mainnet promotion binding recorded for epoch={epoch_i} (sim/drill lease cannot boot mainnet-live)"
+                ))
+            })?;
+        if b_env != "mainnet_live" {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_environment_mismatch: bound='{b_env}' expected='mainnet_live'"
+            )));
+        }
+        if b_ready != 1 || b_digest.trim().is_empty() || b_run_id.trim().is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "mainnet_lease_readiness_not_verified".into(),
+            ));
+        }
+        let mut bound_accounts: Vec<AccountKey> =
+            serde_json::from_str(&b_accts_json).map_err(|e| {
+                CoreError::Storage(format!("parse promotion_bindings accounts_json: {e}"))
+            })?;
+        bound_accounts.sort();
+        if bound_accounts != expected_sorted {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_accounts_mismatch: bound={bound_accounts:?} expected={expected_sorted:?}"
+            )));
+        }
+        if let Some(exp_db) = expected_state_db_identity {
+            if b_db_id != exp_db {
+                return Err(CoreError::InvariantViolation(format!(
+                    "mainnet_lease_state_db_mismatch: bound='{b_db_id}' expected='{exp_db}'"
+                )));
+            }
+        }
+
+        let inflight_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM inflight_write_leases", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| CoreError::Storage(format!("check inflight_write_leases: {e}")))?;
+        if inflight_count > 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_has_inflight_writes: count={inflight_count}"
+            )));
+        }
+        let uncertain_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pending_uncertain_writes", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| CoreError::Storage(format!("check pending_uncertain_writes: {e}")))?;
+        if uncertain_count > 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_has_uncertain_writes: count={uncertain_count}"
+            )));
+        }
+        drop(conn);
+
+        let backend = LeaseBackend::File(path.to_path_buf());
+        let fence = Arc::new(WriterFence::new(
+            backend.clone(),
+            generate_non_reusable_instance_id(),
+        ));
+        Ok(Self {
+            backend,
+            fault_hook: Arc::new(StorageFaultHook::new()),
+            fence,
+        })
+    }
+
+    /// Persist the pre-cutover backup checksum binding for `epoch` so `attempt_rollback_to_legacy`
+    /// refuses rollback if the backup is corrupted or post-cutover delta is unverified (P1).
+    pub fn record_cutover_backup_binding(
+        &mut self,
+        epoch: u64,
+        backup: &CutoverBackupBinding,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.backend.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| CoreError::Storage(format!("begin backup_binding tx: {e}")))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO cutover_backup_bindings
+                 (epoch, cutover_ts_ms, backup_legacy_db_path, legacy_db_sha256,
+                  backup_stop_loss_path, legacy_stop_loss_sha256,
+                  baseline_ledger_digest, delta_verified, delta_digest, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, '', ?8)",
+                params![
+                    epoch as i64,
+                    backup.cutover_ts_ms,
+                    backup.backup_legacy_db_path.to_string_lossy().as_ref(),
+                    &backup.legacy_db_sha256,
+                    backup.backup_stop_loss_path.to_string_lossy().as_ref(),
+                    &backup.legacy_stop_loss_sha256,
+                    &backup.baseline_ledger_digest,
+                    now_ms
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("insert cutover_backup_bindings: {e}")))?;
+            tx.commit()
+                .map_err(|e| CoreError::Storage(format!("commit cutover_backup_bindings: {e}")))
+        })
+    }
+
+    /// Mark the post-cutover rollback delta bundle as verified for `epoch` after
+    /// `verify_post_cutover_rollback_safety` succeeds (P1).
+    pub fn record_verified_rollback_delta(
+        &mut self,
+        epoch: u64,
+        delta_digest: &str,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        if delta_digest.trim().is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "rollback_delta_digest_empty".into(),
+            ));
+        }
+        self.backend.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE cutover_backup_bindings
+                     SET delta_verified = 1, delta_digest = ?1, updated_ms = ?2
+                     WHERE epoch = ?3",
+                    params![delta_digest, now_ms, epoch as i64],
+                )
+                .map_err(|e| CoreError::Storage(format!("update rollback delta: {e}")))?;
+            if changed == 0 {
+                return Err(CoreError::InvariantViolation(format!(
+                    "no cutover_backup_bindings row for epoch={epoch}"
+                )));
+            }
+            Ok(())
         })
     }
 
@@ -3646,6 +4090,28 @@ impl CutoverCoordinator {
                 detail TEXT NOT NULL,
                 ts_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS promotion_bindings (
+                epoch INTEGER PRIMARY KEY,
+                environment TEXT NOT NULL,
+                accounts_json TEXT NOT NULL,
+                migration_run_id TEXT NOT NULL,
+                state_db_identity TEXT NOT NULL,
+                readiness_verified INTEGER NOT NULL DEFAULT 0,
+                readiness_digest TEXT NOT NULL,
+                recorded_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cutover_backup_bindings (
+                epoch INTEGER PRIMARY KEY,
+                cutover_ts_ms INTEGER NOT NULL,
+                backup_legacy_db_path TEXT NOT NULL,
+                legacy_db_sha256 TEXT NOT NULL,
+                backup_stop_loss_path TEXT NOT NULL,
+                legacy_stop_loss_sha256 TEXT NOT NULL,
+                baseline_ledger_digest TEXT NOT NULL DEFAULT '',
+                delta_verified INTEGER NOT NULL DEFAULT 0,
+                delta_digest TEXT NOT NULL DEFAULT '',
+                updated_ms INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| CoreError::Storage(format!("init cutover schema: {e}")))?;
@@ -3745,6 +4211,12 @@ impl CutoverCoordinator {
             "inflight_write_leases",
             "lease_external_fence_token",
             "lease_external_fence_token INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_col(
+            conn,
+            "cutover_backup_bindings",
+            "baseline_ledger_digest",
+            "baseline_ledger_digest TEXT NOT NULL DEFAULT ''",
         )?;
 
         let tx = conn
@@ -5352,6 +5824,57 @@ impl CutoverCoordinator {
         }
     }
 
+    /// Crate-internal atomic mainnet promotion (`None/cur_epoch -> TradingCore/(cur_epoch + 1)`)
+    /// callable ONLY by `cutover_migration::promote_mainnet_core_with_readiness` (P0-01 & P0-02).
+    /// Commits `writer_lease`, `revoked_instances`, `cutover_audit`, `promotion_bindings`, AND
+    /// `cutover_backup_bindings` in ONE single SQLite IMMEDIATE transaction.
+    pub(crate) fn attempt_mainnet_cutover_to_core_atomic(
+        &mut self,
+        engine: &TradingEngine,
+        input: &CutoverPreflightInput,
+        binding: &MainnetPromotionBinding,
+        backup: &CutoverBackupBinding,
+        now_ms: i64,
+    ) -> Result<CutoverDecision, CoreError> {
+        let reasons = self.evaluate_preflight(engine, input, now_ms);
+        let cur = self.current_lease();
+        if !reasons.is_empty() {
+            let _ = self.record_audit(
+                cur.owner,
+                WriterOwner::TradingCore,
+                cur.epoch,
+                "REFUSED",
+                &reasons.join("; "),
+                now_ms,
+            );
+            return Ok(CutoverDecision::Refused { reasons });
+        }
+
+        match self.commit_transition_with_bindings(
+            WriterOwner::None,
+            cur.epoch,
+            WriterOwner::TradingCore,
+            input.external_isolation.external_fencing_token,
+            &input.live_snapshots,
+            &input.external_isolation.stopped_instance_ids,
+            "PROMOTED",
+            &format!(
+                "cutover_preflight_passed receipt={}",
+                input.external_isolation.revocation_receipt_id
+            ),
+            now_ms,
+            Some((binding, backup)),
+        ) {
+            Ok(lease) => Ok(CutoverDecision::Promoted {
+                new_owner: lease.owner,
+                new_epoch: lease.epoch,
+            }),
+            Err(e) => Ok(CutoverDecision::Refused {
+                reasons: vec![format!("db_commit_failed:{e}")],
+            }),
+        }
+    }
+
     /// Evaluate symmetric reverse rollback pre-flight checks (`TradingCore` or `None` -> `Legacy`),
     /// enforcing external hard isolation of `TradingCore`, complete venue & account identity union,
     /// recovered OMS/snapshot/watermark parity, and zero in-flight writes.
@@ -5434,6 +5957,174 @@ impl CutoverCoordinator {
             now_ms,
             &mut reasons,
         );
+
+        // Enforce persisted promotion binding (DB UUID + accounts), pre-cutover backup integrity,
+        // and live full-ledger delta verification (P1-01, P1-02, P1-03).
+        let binding_check_res: Result<
+            (
+                Option<(String, String)>, // (state_db_identity, accounts_json) if mainnet promoted
+                Option<(i64, String, String, String, String, String, i64, String)>,
+            ),
+            CoreError,
+        > = self.backend.with_conn(|conn| {
+            let has_promo_tbl: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='promotion_bindings'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| CoreError::Storage(format!("check promotion_bindings: {e}")))?;
+            let promo_row = if has_promo_tbl > 0 {
+                conn.query_row(
+                    "SELECT state_db_identity, accounts_json FROM promotion_bindings WHERE epoch = ?1",
+                    params![cur.epoch as i64],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|e| CoreError::Storage(format!("read promotion_bindings: {e}")))?
+            } else {
+                None
+            };
+
+            let has_tbl: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='cutover_backup_bindings'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| CoreError::Storage(format!("check cutover_backup_bindings: {e}")))?;
+            if has_tbl == 0 {
+                return Ok((promo_row, None));
+            }
+            let backup_row = conn
+                .query_row(
+                    "SELECT cutover_ts_ms, backup_legacy_db_path, legacy_db_sha256,
+                            backup_stop_loss_path, legacy_stop_loss_sha256,
+                            baseline_ledger_digest, delta_verified, delta_digest
+                     FROM cutover_backup_bindings WHERE epoch = ?1",
+                    params![cur.epoch as i64],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| CoreError::Storage(format!("read cutover_backup_bindings: {e}")))?;
+            Ok((promo_row, backup_row))
+        });
+        match binding_check_res {
+            Ok((promo_opt, backup_opt)) => {
+                // P1-01: If this epoch has a mainnet promotion binding, verify engine DB UUID & accounts!
+                if let Some((bound_db_id, bound_accts_json)) = &promo_opt {
+                    match engine.oms.storage().state_db_identity() {
+                        Ok(eng_db_id) if eng_db_id == *bound_db_id => {}
+                        Ok(eng_db_id) => {
+                            reasons.push(format!(
+                                "rollback_state_db_identity_mismatch:engine='{eng_db_id}':bound='{bound_db_id}'"
+                            ));
+                        }
+                        Err(e) => {
+                            reasons.push(format!("rollback_state_db_identity_read_failed:{e}"));
+                        }
+                    }
+                    if let Ok(mut bound_accts) = serde_json::from_str::<Vec<AccountKey>>(bound_accts_json) {
+                        bound_accts.sort();
+                        let mut rb_accts: Vec<AccountKey> = input
+                            .expected_venue_accounts
+                            .iter()
+                            .map(|(v, aid)| AccountKey::normalized("mainnet_live", *v, aid))
+                            .collect();
+                        rb_accts.sort();
+                        if rb_accts != bound_accts {
+                            reasons.push(format!(
+                                "rollback_accounts_mismatch_with_promotion_binding:rollback={rb_accts:?}:bound={bound_accts:?}"
+                            ));
+                        }
+                    }
+                }
+
+                match (promo_opt.is_some(), backup_opt) {
+                    (
+                        _,
+                        Some((
+                            cutover_ts,
+                            db_path_s,
+                            db_sha,
+                            stop_path_s,
+                            stop_sha,
+                            baseline_digest,
+                            delta_ok,
+                            delta_digest,
+                        )),
+                    ) => {
+                        let db_intact = std::fs::read(&db_path_s)
+                            .map(|b| sha256_hex(&b) == db_sha)
+                            .unwrap_or(false);
+                        let stop_intact = std::fs::read(&stop_path_s)
+                            .map(|b| sha256_hex(&b) == stop_sha)
+                            .unwrap_or(false);
+                        if !db_intact || !stop_intact {
+                            reasons.push("pre_cutover_backup_missing_or_corrupted".into());
+                        }
+                        match engine.oms.storage().load_all() {
+                            Ok(loaded) => {
+                                let live_digest =
+                                    compute_post_cutover_ledger_digest(&loaded, cutover_ts);
+                                let ledger_changed = if !baseline_digest.trim().is_empty() {
+                                    live_digest != baseline_digest
+                                } else {
+                                    loaded.fills.iter().any(|f| f.settle_ts_ms > cutover_ts)
+                                        || loaded
+                                            .funding_settlements
+                                            .iter()
+                                            .any(|f| f.settle_ts_ms > cutover_ts)
+                                        || loaded
+                                            .account_ledger_entries
+                                            .iter()
+                                            .any(|e| e.event_ts_ms > cutover_ts)
+                                };
+                                if ledger_changed {
+                                    if delta_ok != 1 || delta_digest.trim().is_empty() {
+                                        reasons.push(
+                                            "post_cutover_delta_not_verified_for_rollback".into(),
+                                        );
+                                    } else if delta_digest != live_digest {
+                                        reasons.push(format!(
+                                            "post_cutover_delta_stale_ledger_changed:verified={delta_digest}:current={live_digest}"
+                                        ));
+                                    }
+                                } else if delta_ok == 1
+                                    && !delta_digest.trim().is_empty()
+                                    && delta_digest != live_digest
+                                {
+                                    reasons.push(format!(
+                                        "post_cutover_delta_stale_ledger_changed:verified={delta_digest}:current={live_digest}"
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                reasons.push(format!("rollback_storage_check_failed:{e}"));
+                            }
+                        }
+                    }
+                    (true, None) => {
+                        reasons.push("missing_cutover_backup_binding_for_promoted_core".into());
+                    }
+                    (false, None) => {}
+                }
+            }
+            Err(e) => {
+                reasons.push(format!("rollback_backup_binding_check_failed:{e}"));
+            }
+        }
         reasons
     }
 
@@ -5501,6 +6192,83 @@ impl CutoverCoordinator {
         reason: &str,
         now_ms: i64,
     ) -> Result<WriterLease, CoreError> {
+        self.commit_transition_with_bindings(
+            expected_from,
+            expected_epoch,
+            to,
+            new_external_fence_token,
+            snapshots,
+            revoked_instance_ids,
+            outcome,
+            reason,
+            now_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_transition_with_bindings(
+        &mut self,
+        expected_from: WriterOwner,
+        expected_epoch: u64,
+        to: WriterOwner,
+        new_external_fence_token: u64,
+        snapshots: &[AccountSnapshot],
+        revoked_instance_ids: &[String],
+        outcome: &str,
+        reason: &str,
+        now_ms: i64,
+        promotion_artifacts: Option<(&MainnetPromotionBinding, &CutoverBackupBinding)>,
+    ) -> Result<WriterLease, CoreError> {
+        // Validate mainnet promotion binding BEFORE opening the DB transaction!
+        let prepared_binding = if let Some((binding, backup)) = promotion_artifacts {
+            if binding.environment.trim() != "mainnet_live" {
+                return Err(CoreError::InvariantViolation(format!(
+                    "promotion_binding_non_mainnet: '{}'",
+                    binding.environment
+                )));
+            }
+            if !binding.readiness_verified
+                || binding.readiness_digest.trim().is_empty()
+                || binding.migration_run_id.trim().is_empty()
+                || binding.state_db_identity.trim().is_empty()
+            {
+                return Err(CoreError::InvariantViolation(
+                    "promotion_binding_incomplete_readiness_or_identity".into(),
+                ));
+            }
+            if binding.accounts.is_empty() {
+                return Err(CoreError::InvariantViolation(
+                    "promotion_binding_empty_accounts".into(),
+                ));
+            }
+            let mut sorted = binding.accounts.clone();
+            sorted.sort();
+            for w in sorted.windows(2) {
+                if w[0] == w[1] {
+                    return Err(CoreError::InvariantViolation(format!(
+                        "promotion_binding_duplicate_account:{}",
+                        w[0]
+                    )));
+                }
+            }
+            for ak in &sorted {
+                if ak.environment != "mainnet_live"
+                    || ak.account_id.trim().is_empty()
+                    || ak.account_id == DEFAULT_ACCOUNT_ID
+                {
+                    return Err(CoreError::InvariantViolation(format!(
+                        "promotion_binding_invalid_account:{ak}"
+                    )));
+                }
+            }
+            let accts_json = serde_json::to_string(&sorted)
+                .map_err(|e| CoreError::Storage(format!("serialize promotion accounts: {e}")))?;
+            Some((binding, accts_json, backup))
+        } else {
+            None
+        };
+
         if self.fault_hook.should_fail_commit() {
             return Err(CoreError::Storage("injected_cutover_db_failure".into()));
         }
@@ -5620,6 +6388,57 @@ impl CutoverCoordinator {
                 ],
             )
             .map_err(|e| CoreError::Storage(format!("insert cutover_audit: {e}")))?;
+
+            if let Some((binding, accts_json, backup)) = prepared_binding {
+                // P1-03: Re-verify pre-cutover backup files on disk immediately before committing promotion!
+                let db_intact = std::fs::read(&backup.backup_legacy_db_path)
+                    .map(|b| sha256_hex(&b) == backup.legacy_db_sha256)
+                    .unwrap_or(false);
+                let stop_intact = std::fs::read(&backup.backup_stop_loss_path)
+                    .map(|b| sha256_hex(&b) == backup.legacy_stop_loss_sha256)
+                    .unwrap_or(false);
+                if !db_intact || !stop_intact {
+                    return Err(CoreError::InvariantViolation(
+                        "pre_cutover_backup_missing_or_corrupted".into(),
+                    ));
+                }
+                // P0-01: INSERT (never INSERT OR REPLACE) so an existing epoch's binding cannot be overwritten!
+                tx.execute(
+                    "INSERT INTO promotion_bindings
+                     (epoch, environment, accounts_json, migration_run_id, state_db_identity,
+                      readiness_verified, readiness_digest, recorded_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
+                    params![
+                        next_epoch as i64,
+                        &binding.environment,
+                        &accts_json,
+                        &binding.migration_run_id,
+                        &binding.state_db_identity,
+                        &binding.readiness_digest,
+                        now_ms
+                    ],
+                )
+                .map_err(|e| CoreError::Storage(format!("insert promotion_bindings: {e}")))?;
+                tx.execute(
+                    "INSERT INTO cutover_backup_bindings
+                     (epoch, cutover_ts_ms, backup_legacy_db_path, legacy_db_sha256,
+                      backup_stop_loss_path, legacy_stop_loss_sha256,
+                      baseline_ledger_digest, delta_verified, delta_digest, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, '', ?8)",
+                    params![
+                        next_epoch as i64,
+                        backup.cutover_ts_ms,
+                        backup.backup_legacy_db_path.to_string_lossy().as_ref(),
+                        &backup.legacy_db_sha256,
+                        backup.backup_stop_loss_path.to_string_lossy().as_ref(),
+                        &backup.legacy_stop_loss_sha256,
+                        &backup.baseline_ledger_digest,
+                        now_ms
+                    ],
+                )
+                .map_err(|e| CoreError::Storage(format!("insert cutover_backup_bindings: {e}")))?;
+            }
+
             tx.commit()
                 .map_err(|e| CoreError::Storage(format!("commit cutover tx: {e}")))?;
 

@@ -10,26 +10,45 @@
 //! - Executes protective `CancelRiskOrders`/`ClosePair` even if stop-loss persistence fails.
 
 use crate::ems::{Ems, EmsConfig, ProtectiveReduceContext};
-use crate::fixed::{Price, Qty, Usd};
-use crate::ledger::{FillPageIngestOutcome, Ledger};
+use crate::fixed::{Price, Qty, SignedQty, Usd};
+use crate::ledger::{
+    AccountGeneralLedgerView, FillPageIngestOutcome, Ledger, StrategyInstanceSubLedger,
+    StrategyLegSubLedger, StrategyPairSubLedger,
+};
 use crate::market::{MarketConfig, MarketState};
 use crate::model::{
-    validate_snapshot_observation, CoreError, CoreEvent, FeeStatus, FillRecord, GatewayError,
-    OrderReport, OrderRole, OrderStatus, OrderType, Side, SnapshotTiming, StrategyIntent,
-    TimestampPrecision, Venue, VenueGateway,
+    normalize_currency, validate_snapshot_observation, AccountAuthorizationPolicy,
+    AccountBalanceBaseline, AccountDiscrepancy, AccountKey, AccountReconcileReport, BalanceBasis,
+    BalanceReconcileScope, BalanceReconcileStatus, CoreError, CoreEvent, FeeStatus,
+    FillAttribution, FillRecord, FundingAllocationRecord, FundingAllocationRevision,
+    FundingRepairReport, FundingSettlement, FundingVoucher, GatewayError, OperatorControlAction,
+    OperatorControlPolicy, OperatorControlReceipt, OperatorControlRequest, OperatorControlState,
+    OperatorControlStatus, OrderReport, OrderRole, OrderStatus, OrderType, Side, SnapshotTiming,
+    StrategyIntent, StrategyRequest, TimestampPrecision, Venue, VenueGateway, DEFAULT_ACCOUNT_ENV,
+    DEFAULT_ACCOUNT_ID, DEFAULT_CURRENCY,
 };
-use crate::oms::SingleWriterOms;
+use crate::oms::{ReconcileLockKey, SingleWriterOms};
 use crate::risk::{RiskAction, RiskConfig, RiskDecision, RiskManager};
-use crate::storage::Storage;
+use crate::storage::{AtomicWriteBatch, Storage};
 use crate::strategies::{
-    check_execution_env_gate, ExecutionEnvironment, Strategy, StrategyContext,
+    check_execution_env_gate, ExecutionEnvironment, Strategy, StrategyContext, StrategyMetadata,
+    StrategyRejection, StrategyRejectionStage,
 };
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 /// Configuration bundle for `TradingEngine`.
 #[derive(Debug, Clone, Default)]
 pub struct EngineConfig {
     pub execution_env: ExecutionEnvironment,
+    /// Optional override for the stable strategy instance ID (defaults to `strategy.strategy_instance_id()`).
+    pub strategy_instance_id: Option<String>,
+    /// Optional explicit run ID for this launch (if `None`, a unique run ID is minted and persisted in `engine_runs`).
+    pub run_id: Option<String>,
+    /// Core-enforced strategy-to-account authorization policy.
+    pub account_authorizations: AccountAuthorizationPolicy,
+    /// Core-enforced operator control authorization policy (fail-closed if empty).
+    pub operator_control_policy: OperatorControlPolicy,
     pub market: MarketConfig,
     pub ems: EmsConfig,
     pub risk: RiskConfig,
@@ -45,6 +64,10 @@ pub struct EngineConfig {
     pub snapshot_reconcile_interval_ms: i64,
     /// Minimum interval between account funding settlement polls (`0` = every tick).
     pub funding_backfill_interval_ms: i64,
+    /// When true (default in `production_aligned` / `try_from_arb5_toml_str`), missing balance
+    /// baselines fail closed as `MissingBalanceBaseline` / `BalanceReconcileStatus::Incomplete`
+    /// instead of silently skipping balance reconciliation.
+    pub enforce_balance_reconciliation: bool,
 }
 
 impl EngineConfig {
@@ -52,6 +75,10 @@ impl EngineConfig {
     pub fn production_aligned() -> Self {
         Self {
             execution_env: ExecutionEnvironment::OfflineSim,
+            strategy_instance_id: None,
+            run_id: None,
+            account_authorizations: AccountAuthorizationPolicy::default(),
+            operator_control_policy: OperatorControlPolicy::default(),
             market: MarketConfig::default(),
             ems: EmsConfig::default(),
             risk: RiskConfig::default(),
@@ -61,6 +88,7 @@ impl EngineConfig {
             fills_backfill_interval_ms: 2_000,
             snapshot_reconcile_interval_ms: 15_000,
             funding_backfill_interval_ms: 60_000,
+            enforce_balance_reconciliation: false,
         }
     }
 
@@ -487,6 +515,12 @@ impl EngineConfig {
 /// Deterministic single-writer core engine.
 pub struct TradingEngine {
     execution_env: ExecutionEnvironment,
+    strategy_instance_id: String,
+    run_id: String,
+    account_authorizations: AccountAuthorizationPolicy,
+    operator_control_policy: OperatorControlPolicy,
+    operator_control_state: OperatorControlState,
+    operator_control_receipts: FxHashMap<String, OperatorControlReceipt>,
     order_poll_interval_ms: i64,
     fills_backfill_interval_ms: i64,
     snapshot_reconcile_interval_ms: i64,
@@ -495,6 +529,9 @@ pub struct TradingEngine {
     last_fills_backfill_ms: [Option<i64>; 6],
     last_snapshot_reconcile_ms: [Option<i64>; 6],
     last_funding_backfill_ms: [Option<i64>; 6],
+    last_account_fills_backfill_ms: FxHashMap<AccountKey, i64>,
+    last_account_snapshot_reconcile_ms: FxHashMap<AccountKey, i64>,
+    last_account_funding_backfill_ms: FxHashMap<AccountKey, i64>,
     venue_fills_backoff_until_ms: [i64; 6],
     venue_snapshot_backoff_until_ms: [i64; 6],
     venue_funding_backoff_until_ms: [i64; 6],
@@ -505,8 +542,18 @@ pub struct TradingEngine {
     wall_clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     clock_ms: i64,
     incomplete_history: [bool; 6],
+    incomplete_account_history: FxHashMap<AccountKey, bool>,
     /// Per-venue clean account-snapshot reconciliation status since startup or last disconnect/reconnect.
     venue_reconciled: [bool; 6],
+    account_reconciled: FxHashMap<AccountKey, bool>,
+    /// Enforce fail-closed balance reconciliation (including `MissingBalanceBaseline` detection).
+    enforce_balance_reconciliation: bool,
+    /// Persisted trusted opening balance baselines `(AccountKey, currency) -> AccountBalanceBaseline`.
+    account_balance_baselines: FxHashMap<(AccountKey, String), AccountBalanceBaseline>,
+    /// Tolerance for expected-vs-actual account balance reconciliation (default `$0.01`).
+    balance_reconcile_tolerance: Usd,
+    /// Latest persisted account reconciliation report per `AccountKey`.
+    account_reconcile_reports: FxHashMap<AccountKey, AccountReconcileReport>,
     /// True after restart with persisted state until a full clean `reconcile_snapshots` completes.
     startup_reconcile_barrier: bool,
     /// Per-venue barrier raised on disconnect/reconnect until clean account snapshot reconciliation completes.
@@ -518,12 +565,16 @@ pub struct TradingEngine {
     pub risk: RiskManager,
     pub ledger: Ledger,
     pub ems: Ems,
-    strategy: Box<dyn Strategy>,
-    intent_buf: Vec<StrategyIntent>,
+    /// Registered strategy instances indexed in deterministic dispatch order.
+    strategies: Vec<(String, Box<dyn Strategy>)>,
+    /// Bounded audit trail of recent strategy intent/order rejections.
+    recent_strategy_rejections: Vec<StrategyRejection>,
+    request_buf: Vec<StrategyRequest>,
 }
 
 impl TradingEngine {
-    /// Open or deterministically recover a `TradingEngine` from SQLite WAL storage.
+    /// Open or deterministically recover a `TradingEngine` from SQLite WAL storage with a single
+    /// strategy instance (convenience wrapper over `recover_multi`).
     ///
     /// Enforces `check_execution_env_gate` immediately on startup (refuses `MainnetLive`
     /// without `confirm_mainnet == true` or for `ReferenceExample` strategies).
@@ -533,24 +584,72 @@ impl TradingEngine {
         strategy: Box<dyn Strategy>,
         now_ms: i64,
     ) -> Result<Self, CoreError> {
+        Self::recover_multi(cfg, storage, vec![strategy], now_ms)
+    }
+
+    /// Open or deterministically recover a `TradingEngine` with one or more strategy instances
+    /// sharing the same single-writer core, risk manager, ledger, and accounts.
+    pub fn recover_multi(
+        cfg: EngineConfig,
+        storage: Storage,
+        strategies_in: Vec<Box<dyn Strategy>>,
+        now_ms: i64,
+    ) -> Result<Self, CoreError> {
         cfg.validate()?;
-        if let Some(err) = strategy.config_validation_error() {
-            return Err(CoreError::InvariantViolation(format!(
-                "invalid Strategy config: {err}"
-            )));
+        if strategies_in.is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "TradingEngine requires at least one registered strategy instance".into(),
+            ));
         }
-        if let Some(strat_caps) = strategy.venue_capabilities() {
-            if strat_caps != cfg.risk.venue_capabilities {
+
+        let mut configured_venues = cfg.configured_venues.clone();
+        let mut strategies: Vec<(String, Box<dyn Strategy>)> =
+            Vec::with_capacity(strategies_in.len());
+        let mut seen_ids = rustc_hash::FxHashSet::default();
+        let single_override = if strategies_in.len() == 1 {
+            cfg.strategy_instance_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+
+        for strategy in strategies_in {
+            if let Some(err) = strategy.config_validation_error() {
+                return Err(CoreError::InvariantViolation(format!(
+                    "invalid Strategy config: {err}"
+                )));
+            }
+            if let Some(strat_caps) = strategy.venue_capabilities() {
+                if strat_caps != cfg.risk.venue_capabilities {
+                    return Err(CoreError::InvariantViolation(
+                        "capability table mismatch between Strategy and EngineConfig (Risk/EMS)"
+                            .into(),
+                    ));
+                }
+            }
+            for v in strategy.configured_venues() {
+                if !configured_venues.contains(&v) {
+                    configured_venues.push(v);
+                }
+            }
+            let meta = strategy.metadata();
+            check_execution_env_gate(&meta, cfg.execution_env)
+                .map_err(CoreError::InvariantViolation)?;
+            let inst_id = single_override
+                .clone()
+                .unwrap_or_else(|| strategy.strategy_instance_id());
+            if inst_id.trim().is_empty() {
                 return Err(CoreError::InvariantViolation(
-                    "capability table mismatch between Strategy and EngineConfig (Risk/EMS)".into(),
+                    "strategy_instance_id must be non-empty".into(),
                 ));
             }
-        }
-        let mut configured_venues = cfg.configured_venues.clone();
-        for v in strategy.configured_venues() {
-            if !configured_venues.contains(&v) {
-                configured_venues.push(v);
+            if !seen_ids.insert(inst_id.clone()) {
+                return Err(CoreError::InvariantViolation(format!(
+                    "duplicate strategy_instance_id '{inst_id}'"
+                )));
             }
+            strategies.push((inst_id, strategy));
         }
         configured_venues.sort();
         configured_venues.dedup();
@@ -558,9 +657,12 @@ impl TradingEngine {
             .venue_capabilities
             .validate_for_venues(&configured_venues)?;
 
-        let meta = strategy.metadata();
-        check_execution_env_gate(&meta, cfg.execution_env)
-            .map_err(CoreError::InvariantViolation)?;
+        let strategy_instance_id = cfg
+            .strategy_instance_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| strategies[0].0.clone());
+        let env_slug = cfg.execution_env.account_env_slug();
 
         let loaded = storage.load_all()?;
         let mut incomplete_history = [false; 6];
@@ -572,9 +674,32 @@ impl TradingEngine {
             || !loaded.reconcile_locks.is_empty();
         let has_recovered_stop_loss = loaded.stop_loss.is_some();
         let has_persisted_positions = !loaded.positions.is_empty();
+        let mut account_reconcile_reports = FxHashMap::default();
+        for rep in &loaded.account_reconcile_reports {
+            account_reconcile_reports.insert(rep.account.clone(), rep.clone());
+        }
+        let mut account_balance_baselines = FxHashMap::default();
+        for bl in &loaded.account_balance_baselines {
+            account_balance_baselines.insert(
+                (bl.account.clone(), normalize_currency(&bl.currency)),
+                bl.clone(),
+            );
+        }
+        let mut operator_control_receipts = FxHashMap::default();
+        for rec in &loaded.operator_control_receipts {
+            operator_control_receipts.insert(rec.request_id.clone(), rec.clone());
+        }
+        let operator_control_state = loaded.operator_control_state.clone().unwrap_or_default();
         let ledger = Ledger::rebuild_from_storage(&loaded);
         let mut risk = RiskManager::new(cfg.risk.clone(), loaded.stop_loss);
         let mut oms = SingleWriterOms::recover(storage, now_ms)?;
+        let run_rec = oms.storage_mut().register_engine_run(
+            &strategy_instance_id,
+            env_slug,
+            cfg.run_id.as_deref(),
+            now_ms,
+        )?;
+        let run_id = run_rec.run_id;
         if !has_recovered_stop_loss && !has_persisted_positions {
             risk.seed_initial_session_baseline(ledger.realized_net_pnl(), now_ms);
             oms.persist_stop_loss(risk.stop_loss_state())?;
@@ -586,10 +711,18 @@ impl TradingEngine {
         ems_cfg.max_unhedged_usd = cfg.risk.max_unhedged_usd;
         ems_cfg.venue_capabilities = cfg.risk.venue_capabilities;
         let mut ems = Ems::new(ems_cfg);
+        ems.default_environment = env_slug.to_string();
+        ems.current_run_id = run_id.clone();
         ems.entry_risk = risk.clone();
 
         let mut engine = Self {
             execution_env: cfg.execution_env,
+            strategy_instance_id,
+            run_id,
+            account_authorizations: cfg.account_authorizations,
+            operator_control_policy: cfg.operator_control_policy,
+            operator_control_state,
+            operator_control_receipts,
             order_poll_interval_ms: cfg.order_poll_interval_ms,
             fills_backfill_interval_ms: cfg.fills_backfill_interval_ms,
             snapshot_reconcile_interval_ms: cfg.snapshot_reconcile_interval_ms,
@@ -598,6 +731,9 @@ impl TradingEngine {
             last_fills_backfill_ms: [None; 6],
             last_snapshot_reconcile_ms: [None; 6],
             last_funding_backfill_ms: [None; 6],
+            last_account_fills_backfill_ms: FxHashMap::default(),
+            last_account_snapshot_reconcile_ms: FxHashMap::default(),
+            last_account_funding_backfill_ms: FxHashMap::default(),
             venue_fills_backoff_until_ms: [0; 6],
             venue_snapshot_backoff_until_ms: [0; 6],
             venue_funding_backoff_until_ms: [0; 6],
@@ -608,7 +744,17 @@ impl TradingEngine {
             wall_clock: None,
             clock_ms: now_ms,
             incomplete_history,
+            incomplete_account_history: FxHashMap::default(),
             venue_reconciled: [false; 6],
+            account_reconciled: FxHashMap::default(),
+            enforce_balance_reconciliation: cfg.enforce_balance_reconciliation
+                || matches!(
+                    cfg.execution_env,
+                    ExecutionEnvironment::Paper | ExecutionEnvironment::MainnetLive { .. }
+                ),
+            account_balance_baselines,
+            balance_reconcile_tolerance: Usd::from_cents(1),
+            account_reconcile_reports,
             startup_reconcile_barrier,
             venue_reconnect_barrier: [false; 6],
             configured_venues,
@@ -617,19 +763,23 @@ impl TradingEngine {
             risk,
             ledger,
             ems,
-            strategy,
-            intent_buf: Vec::with_capacity(16),
+            strategies,
+            recent_strategy_rejections: Vec::new(),
+            request_buf: Vec::with_capacity(16),
         };
         // Idempotently repair any already-ingested unowned raw fills that verifiably belong to
         // tracked OMS orders (e.g., Lighter numeric `client_order_index` fills persisted before
         // order-ID mapping existed), without issuing any orders/cancels or double-counting fills.
         engine.reconcile_unowned_ledger_fills(now_ms)?;
+        // R02: Resume and complete any persisted pending funding reallocation tasks on startup!
+        let _ = engine.process_pending_funding_reallocations(now_ms)?;
         Ok(engine)
     }
 
     /// Attach a live wall-clock provider (used by `live_runner` so snapshot requests issued after
     /// slow earlier steps in a tick measure request/response time accurately instead of tick start).
     pub fn with_wall_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.ems.wall_clock = Some(clock.clone());
         self.wall_clock = Some(clock);
         self
     }
@@ -702,10 +852,68 @@ impl TradingEngine {
         }
     }
 
+    #[inline]
+    pub fn strategy_instance_id(&self) -> &str {
+        &self.strategy_instance_id
+    }
+
+    #[inline]
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    #[inline]
+    pub const fn account_env_slug(&self) -> &'static str {
+        self.execution_env.account_env_slug()
+    }
+
+    pub fn authorize_strategy_account(
+        &mut self,
+        strategy_instance_id: impl Into<String>,
+        account: AccountKey,
+    ) {
+        self.account_authorizations
+            .authorize(strategy_instance_id, account);
+    }
+
+    fn check_all_strategies_env_gate(&self) -> Result<(), String> {
+        for (_, strat) in &self.strategies {
+            check_execution_env_gate(&strat.metadata(), self.execution_env)?;
+        }
+        Ok(())
+    }
+
+    pub fn register_gateway_for_account(
+        &mut self,
+        account: AccountKey,
+        gw: Arc<dyn VenueGateway>,
+    ) -> Result<(), CoreError> {
+        if let Err(reason) = self.check_all_strategies_env_gate() {
+            let _ = self.oms.storage_mut().record_risk_event(
+                "GATEWAY_REGISTRATION_REJECTED",
+                &format!("account={account} env_gate_failed: {reason}"),
+                self.clock_ms,
+            );
+            return Err(CoreError::InvariantViolation(reason));
+        }
+        if !gw.is_simulated() {
+            let msg = format!("refusing non-simulated gateway registration for account {account}");
+            let _ = self.oms.storage_mut().record_risk_event(
+                "GATEWAY_REGISTRATION_REJECTED",
+                &msg,
+                self.clock_ms,
+            );
+            return Err(CoreError::InvariantViolation(msg));
+        }
+        self.venue_reconciled[account.venue.idx()] = false;
+        self.account_reconciled.insert(account.clone(), false);
+        let inc = self.oms.storage().history_incomplete_for_account(&account)?;
+        self.incomplete_account_history.insert(account.clone(), inc);
+        self.ems.register_gateway_for_account(account, gw)
+    }
+
     pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) -> Result<(), CoreError> {
-        if let Err(reason) =
-            check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
-        {
+        if let Err(reason) = self.check_all_strategies_env_gate() {
             let _ = self.oms.storage_mut().record_risk_event(
                 "GATEWAY_REGISTRATION_REJECTED",
                 &format!("venue={} env_gate_failed: {reason}", gw.venue()),
@@ -726,7 +934,15 @@ impl TradingEngine {
             return Err(CoreError::InvariantViolation(msg));
         }
         let v = gw.venue();
+        let acct_id = gw
+            .account_id()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+        let account = AccountKey::normalized(self.account_env_slug(), v, &acct_id);
         self.venue_reconciled[v.idx()] = false;
+        self.account_reconciled.insert(account.clone(), false);
+        let inc = self.oms.storage().history_incomplete_for_account(&account)?;
+        self.incomplete_account_history.insert(account, inc);
         self.ems.register_gateway(gw)
     }
 
@@ -769,9 +985,7 @@ impl TradingEngine {
             );
             return Err(CoreError::InvariantViolation(msg));
         }
-        if let Err(reason) =
-            check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
-        {
+        if let Err(reason) = self.check_all_strategies_env_gate() {
             let _ = self.oms.storage_mut().record_risk_event(
                 "LIVE_GATEWAY_REGISTRATION_REJECTED",
                 &format!("venue={v} env_gate_failed: {reason}"),
@@ -781,8 +995,10 @@ impl TradingEngine {
         }
         let acct = gw.account_id().unwrap_or_default();
         let epoch = gw.claimed_epoch();
+        let account_key = AccountKey::normalized(self.account_env_slug(), v, &acct);
         self.ems.register_live_fenced_gateway(gw, auth)?;
         self.venue_reconciled[v.idx()] = false;
+        self.account_reconciled.insert(account_key, false);
         let _ = self.oms.storage_mut().record_risk_event(
             "LIVE_GATEWAY_REGISTERED",
             &format!("venue={v} account={acct} epoch={epoch}"),
@@ -797,18 +1013,36 @@ impl TradingEngine {
         &mut self,
         gw: Arc<crate::readonly_reconcile::ReadOnlyVenueGateway>,
     ) -> Result<(), CoreError> {
+        let account_key =
+            crate::bootstrap::resolve_gateway_account_key(self.execution_env, gw.as_ref())?;
+        self.register_readonly_gateway_for_account(account_key, gw)
+    }
+
+    /// Register a strictly read-only real-protocol gateway under an explicit verified `AccountKey`,
+    /// supporting multiple accounts on the same venue.
+    pub fn register_readonly_gateway_for_account(
+        &mut self,
+        account_key: AccountKey,
+        gw: Arc<crate::readonly_reconcile::ReadOnlyVenueGateway>,
+    ) -> Result<(), CoreError> {
         let v = gw.venue();
         if self.execution_env.is_mainnet_live() {
             return Err(CoreError::InvariantViolation(format!(
-                "refusing readonly gateway registration for venue {v} in MainnetLive mode; use register_live_fenced_gateway"
+                "refusing readonly gateway registration for {account_key} in MainnetLive mode; use register_live_fenced_gateway"
             )));
         }
-        let acct = gw.account_id().unwrap_or_default();
-        self.ems.register_readonly_gateway(gw)?;
+        crate::bootstrap::validate_gateway_account_identity(
+            &account_key,
+            self.execution_env,
+            gw.as_ref(),
+        )?;
+        self.ems
+            .register_readonly_gateway_for_account(account_key.clone(), gw)?;
         self.venue_reconciled[v.idx()] = false;
+        self.account_reconciled.insert(account_key.clone(), false);
         let _ = self.oms.storage_mut().record_risk_event(
             "READONLY_GATEWAY_REGISTERED",
-            &format!("venue={v} account={acct}"),
+            &format!("account={account_key}"),
             self.clock_ms,
         );
         Ok(())
@@ -858,8 +1092,80 @@ impl TradingEngine {
             })
     }
 
-    pub fn strategy_metadata(&self) -> crate::strategies::StrategyMetadata {
-        self.strategy.metadata()
+    /// Dynamically register an additional strategy instance on a running engine (enforces
+    /// unique `strategy_instance_id`, capability parity, and environment graduation gate).
+    pub fn register_strategy(&mut self, strategy: Box<dyn Strategy>) -> Result<String, CoreError> {
+        if let Some(err) = strategy.config_validation_error() {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid Strategy config: {err}"
+            )));
+        }
+        if let Some(strat_caps) = strategy.venue_capabilities() {
+            if strat_caps != self.risk.cfg.venue_capabilities {
+                return Err(CoreError::InvariantViolation(
+                    "capability table mismatch between Strategy and EngineConfig (Risk/EMS)".into(),
+                ));
+            }
+        }
+        check_execution_env_gate(&strategy.metadata(), self.execution_env)
+            .map_err(CoreError::InvariantViolation)?;
+        let inst_id = strategy.strategy_instance_id();
+        if inst_id.trim().is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "strategy_instance_id must be non-empty".into(),
+            ));
+        }
+        if self.strategies.iter().any(|(id, _)| id == &inst_id) {
+            return Err(CoreError::InvariantViolation(format!(
+                "duplicate strategy_instance_id '{inst_id}'"
+            )));
+        }
+        for v in strategy.configured_venues() {
+            if !self.configured_venues.contains(&v) {
+                self.configured_venues.push(v);
+            }
+        }
+        self.configured_venues.sort();
+        self.configured_venues.dedup();
+        self.risk
+            .cfg
+            .venue_capabilities
+            .validate_for_venues(&self.configured_venues)?;
+        self.strategies.push((inst_id.clone(), strategy));
+        Ok(inst_id)
+    }
+
+    pub fn strategy_instance_ids(&self) -> Vec<&str> {
+        self.strategies.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    pub fn recent_strategy_rejections(&self) -> &[StrategyRejection] {
+        &self.recent_strategy_rejections
+    }
+
+    pub fn drain_strategy_rejections(&mut self) -> Vec<StrategyRejection> {
+        std::mem::take(&mut self.recent_strategy_rejections)
+    }
+
+    fn deliver_strategy_rejection(&mut self, rejection: StrategyRejection) {
+        if let Some((_, strat)) = self
+            .strategies
+            .iter_mut()
+            .find(|(id, _)| id == &rejection.strategy_instance_id)
+        {
+            strat.on_intent_rejected(&rejection);
+        } else if self.strategies.len() == 1 && rejection.strategy_instance_id.trim().is_empty() {
+            self.strategies[0].1.on_intent_rejected(&rejection);
+        }
+        self.recent_strategy_rejections.push(rejection);
+        if self.recent_strategy_rejections.len() > 256 {
+            let excess = self.recent_strategy_rejections.len() - 256;
+            self.recent_strategy_rejections.drain(0..excess);
+        }
+    }
+
+    pub fn strategy_metadata(&self) -> StrategyMetadata {
+        self.strategies[0].1.metadata()
     }
 
     /// Inject an externally verified independent read-only snapshot & coupling declaration so
@@ -954,18 +1260,802 @@ impl TradingEngine {
         res
     }
 
+    /// Cancel an active order and submit a replacement preserving original `strategy_instance_id`,
+    /// `pair_id`, `leg_id`, and `AccountKey`, flushing any confirmed execution fills to `Ledger`.
+    pub fn replace_order(
+        &mut self,
+        old_client_order_id: &str,
+        new_price: Price,
+        new_qty: Option<Qty>,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Option<String>, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let res = self.ems.replace_order(
+            &mut self.oms,
+            &self.market,
+            old_client_order_id,
+            new_price,
+            new_qty,
+            reason,
+            self.risk.is_halted(),
+            now_ms,
+        );
+        self.flush_execution_fills()?;
+        res
+    }
+
     /// Flush any newly confirmed execution fills & trade-reconciled cost replacements from EMS into `Ledger`.
     pub fn flush_execution_fills(&mut self) -> Result<(), CoreError> {
+        let mut affected: Vec<(AccountKey, String, i64)> = Vec::new();
         let replacements = self.ems.drain_execution_replacements();
-        for (venue, cid, exact_fills) in replacements {
+        for (acct, cid, exact_fills) in replacements {
+            let attr = self.derive_fill_attribution_for_order(&cid);
+            for f in &exact_fills {
+                if let Some(ref a) = attr {
+                    self.ledger
+                        .set_fill_attribution_in_memory(&acct, &f.fill_id, a.clone());
+                }
+                if self
+                    .ledger
+                    .has_funding_settlement_after(&acct, &f.symbol, f.settle_ts_ms)
+                {
+                    affected.push((acct.clone(), f.symbol.clone(), f.settle_ts_ms));
+                }
+            }
             self.ledger
-                .replace_order_execution_fills(venue, &cid, exact_fills);
+                .replace_order_execution_fills(&acct, &cid, exact_fills);
         }
         let fills = self.ems.drain_execution_fills();
         for fill in fills {
+            let acct = fill.account_key();
+            if self
+                .ledger
+                .has_funding_settlement_after(&acct, &fill.symbol, fill.settle_ts_ms)
+            {
+                affected.push((acct.clone(), fill.symbol.clone(), fill.settle_ts_ms));
+            }
+            if let Some(ref cid) = fill.client_order_id {
+                if let Some(attr) = self.derive_fill_attribution_for_order(cid) {
+                    self.ledger
+                        .set_fill_attribution_in_memory(&acct, &fill.fill_id, attr);
+                }
+            }
             self.ledger.publish_execution(fill);
         }
+        let order_rejections = self.ems.drain_order_rejections();
+        for mut rej in order_rejections {
+            if rej.strategy_instance_id.trim().is_empty() {
+                rej.strategy_instance_id = self.strategy_instance_id.clone();
+            }
+            self.deliver_strategy_rejection(rej);
+        }
+        if !affected.is_empty() {
+            let now = self.clock_ms;
+            for (acct, sym, min_ts) in affected {
+                let _ = self.reallocate_funding_for_account_symbol(
+                    &acct,
+                    &sym,
+                    min_ts,
+                    "late_execution_fill_reallocation",
+                    now,
+                )?;
+            }
+        }
         Ok(())
+    }
+
+    /// Recompute affected historical funding allocations on `(acct, symbol)` for settlements
+    /// occurring after `min_affected_ts_ms` (or `>=` when venue rule includes same-ms fills),
+    /// using historical leg positions reconstructed strictly at each settlement's `settle_ts_ms`.
+    pub fn reallocate_funding_for_account_symbol(
+        &mut self,
+        acct: &AccountKey,
+        symbol: &str,
+        min_affected_ts_ms: i64,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Vec<FundingAllocationRevision>, CoreError> {
+        let rule = self.ledger.venue_funding_rule(acct.venue);
+        let candidate_settlements: Vec<FundingSettlement> = self
+            .ledger
+            .funding_settlements_for_account(acct)
+            .into_iter()
+            .filter(|fs| {
+                fs.symbol == symbol
+                    && if rule.include_same_ms_fills {
+                        fs.settle_ts_ms >= min_affected_ts_ms
+                    } else {
+                        fs.settle_ts_ms > min_affected_ts_ms
+                    }
+            })
+            .cloned()
+            .collect();
+
+        let mut to_commit = Vec::new();
+        for fs in candidate_settlements {
+            let prev_alloc = match self
+                .ledger
+                .funding_allocation_for_account(acct, &fs.settlement_id)
+                .cloned()
+            {
+                Some(a) => a,
+                None => FundingAllocationRecord {
+                    environment: acct.environment.clone(),
+                    venue: acct.venue,
+                    account_id: acct.account_id.clone(),
+                    settlement_id: fs.settlement_id.clone(),
+                    symbol: fs.symbol.clone(),
+                    currency: DEFAULT_CURRENCY.to_string(),
+                    settle_ts_ms: fs.settle_ts_ms,
+                    raw_amount_usd: fs.amount_usd,
+                    unattributed_amount_usd: if fs.pair_id.is_none() {
+                        fs.amount_usd
+                    } else {
+                        Usd::ZERO
+                    },
+                    rule_version: crate::model::FUNDING_ALLOCATION_RULE_VERSION.to_string(),
+                    settlement_mode: rule.mode,
+                    include_same_ms_fills: rule.include_same_ms_fills,
+                    net_attributed_qty: SignedQty::ZERO,
+                    exchange_position_qty: None,
+                    funding_rate: None,
+                    rounding_residual_raw: 0,
+                    raw_voucher_json: serde_json::to_string(&fs).unwrap_or_default(),
+                    allocations: Vec::new(),
+                    allocated_ms: fs.settle_ts_ms,
+                    revision: 1,
+                    revision_reason: "legacy_synthesized".to_string(),
+                },
+            };
+            let voucher = FundingVoucher {
+                settlement_id: fs.settlement_id.clone(),
+                currency: prev_alloc.currency.clone(),
+                funding_rate: prev_alloc.funding_rate,
+                exchange_position_qty: prev_alloc.exchange_position_qty,
+                raw_voucher_json: prev_alloc.raw_voucher_json.clone(),
+            };
+            let legs = self.ledger.reconstruct_leg_positions_at_settle(
+                acct,
+                &fs.symbol,
+                fs.settle_ts_ms,
+                rule,
+                self.oms.positions(),
+                self.oms.orders(),
+            );
+            // Re-evaluate against historical positions at `settle_ts_ms` (never relying on current qty)
+            let mut fs_eval = fs.clone();
+            if fs_eval.pair_id.is_some()
+                && !legs
+                    .iter()
+                    .any(|l| fs_eval.pair_id.as_deref() == Some(l.pair_id.as_str()))
+            {
+                fs_eval.pair_id = None;
+            }
+            let (mut new_alloc, _le, new_subs) = Ledger::compute_funding_allocation(
+                &fs_eval,
+                Some(&voucher),
+                rule,
+                &legs,
+                now_ms,
+            )?;
+            if let Some(rev) = Ledger::compute_funding_reallocation_diff(
+                &prev_alloc,
+                &mut new_alloc,
+                reason,
+                now_ms,
+            ) {
+                to_commit.push((new_alloc, rev, new_subs));
+            }
+        }
+
+        if to_commit.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.oms
+            .commit_funding_reallocations_atomic(&to_commit, &[], now_ms)?;
+        let mut out = Vec::with_capacity(to_commit.len());
+        for (alloc, rev, subs) in to_commit {
+            out.push(rev.clone());
+            self.ledger.publish_funding_reallocation(alloc, subs, rev);
+        }
+        Ok(out)
+    }
+
+    /// Execute and clear all durable `pending_funding_reallocations` tasks persisted in SQLite.
+    /// Idempotent across crashes and restarts; never alters general-ledger settled revenue.
+    pub fn process_pending_funding_reallocations(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<Vec<FundingAllocationRevision>, CoreError> {
+        let tasks = self.oms.storage().pending_funding_reallocations()?;
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all_revisions = Vec::new();
+        for task in tasks {
+            let acct = task.account_key();
+            let rule = self.ledger.venue_funding_rule(acct.venue);
+            let candidate_settlements: Vec<FundingSettlement> = self
+                .ledger
+                .funding_settlements_for_account(&acct)
+                .into_iter()
+                .filter(|fs| {
+                    fs.symbol == task.symbol
+                        && if rule.include_same_ms_fills {
+                            fs.settle_ts_ms >= task.min_affected_ts_ms
+                        } else {
+                            fs.settle_ts_ms > task.min_affected_ts_ms
+                        }
+                })
+                .cloned()
+                .collect();
+
+            let mut to_commit = Vec::new();
+            for fs in candidate_settlements {
+                let Some(prev_alloc) = self
+                    .ledger
+                    .funding_allocation_for_account(&acct, &fs.settlement_id)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let voucher = FundingVoucher {
+                    settlement_id: fs.settlement_id.clone(),
+                    currency: prev_alloc.currency.clone(),
+                    funding_rate: prev_alloc.funding_rate,
+                    exchange_position_qty: prev_alloc.exchange_position_qty,
+                    raw_voucher_json: prev_alloc.raw_voucher_json.clone(),
+                };
+                let legs = self.ledger.reconstruct_leg_positions_at_settle(
+                    &acct,
+                    &fs.symbol,
+                    fs.settle_ts_ms,
+                    rule,
+                    self.oms.positions(),
+                    self.oms.orders(),
+                );
+                let mut fs_eval = fs.clone();
+                if fs_eval.pair_id.is_some()
+                    && !legs
+                        .iter()
+                        .any(|l| fs_eval.pair_id.as_deref() == Some(l.pair_id.as_str()))
+                {
+                    fs_eval.pair_id = None;
+                }
+                let (mut new_alloc, _le, new_subs) = Ledger::compute_funding_allocation(
+                    &fs_eval,
+                    Some(&voucher),
+                    rule,
+                    &legs,
+                    now_ms,
+                )?;
+                if let Some(rev) = Ledger::compute_funding_reallocation_diff(
+                    &prev_alloc,
+                    &mut new_alloc,
+                    &task.reason,
+                    now_ms,
+                ) {
+                    to_commit.push((new_alloc, rev, new_subs));
+                }
+            }
+            let clear = [(acct.clone(), task.symbol.clone())];
+            self.oms
+                .commit_funding_reallocations_atomic(&to_commit, &clear, now_ms)?;
+            for (alloc, rev, subs) in to_commit {
+                all_revisions.push(rev.clone());
+                self.ledger.publish_funding_reallocation(alloc, subs, rev);
+            }
+        }
+        Ok(all_revisions)
+    }
+
+    /// Offline copy-safe audit and repair entrypoint for historical funding allocations.
+    /// Copies `source_db` via `IsolatedSqliteSnapshot` (leaving `source_db` byte-for-byte
+    /// untouched), recomputes every historical funding allocation against exact settlement-time
+    /// positions, commits revisions atomically to `target_copy_db`, and returns before/after diffs.
+    pub fn repair_funding_allocations_on_copy(
+        source_db: &std::path::Path,
+        target_copy_db: &std::path::Path,
+        now_ms: i64,
+    ) -> Result<FundingRepairReport, CoreError> {
+        let mut guard = crate::path_guard::OutputPathGuard::new();
+        guard.protect_readonly_sqlite(source_db)?;
+        guard.prepare_exclusive_sqlite_path(target_copy_db, "funding_repair_copy")?;
+        let snap = crate::path_guard::IsolatedSqliteSnapshot::from_readonly_source(source_db)?;
+        std::fs::copy(snap.path(), target_copy_db).map_err(|e| {
+            CoreError::Storage(format!(
+                "copy isolated snapshot to {}: {e}",
+                target_copy_db.display()
+            ))
+        })?;
+
+        let storage = Storage::open_file(target_copy_db)?;
+        let loaded = storage.load_all()?;
+        let mut ledger = Ledger::rebuild_from_storage(&loaded);
+        let mut oms = SingleWriterOms::recover(storage, now_ms)?;
+
+        let all_settlements: Vec<FundingSettlement> =
+            ledger.funding_settlements().into_iter().cloned().collect();
+        let mut total_raw = Usd::ZERO;
+        let mut total_unattr_before = Usd::ZERO;
+        let mut total_unattr_after = Usd::ZERO;
+        let mut to_commit = Vec::new();
+
+        for fs in &all_settlements {
+            let acct = fs.account_key();
+            let rule = ledger.venue_funding_rule(acct.venue);
+            total_raw += fs.amount_usd;
+
+            let prev_alloc = ledger
+                .funding_allocation_for_account(&acct, &fs.settlement_id)
+                .cloned()
+                .unwrap_or_else(|| FundingAllocationRecord {
+                    environment: acct.environment.clone(),
+                    venue: acct.venue,
+                    account_id: acct.account_id.clone(),
+                    settlement_id: fs.settlement_id.clone(),
+                    symbol: fs.symbol.clone(),
+                    currency: DEFAULT_CURRENCY.to_string(),
+                    settle_ts_ms: fs.settle_ts_ms,
+                    raw_amount_usd: fs.amount_usd,
+                    unattributed_amount_usd: if fs.pair_id.is_none() {
+                        fs.amount_usd
+                    } else {
+                        Usd::ZERO
+                    },
+                    rule_version: crate::model::FUNDING_ALLOCATION_RULE_VERSION.to_string(),
+                    settlement_mode: rule.mode,
+                    include_same_ms_fills: rule.include_same_ms_fills,
+                    net_attributed_qty: SignedQty::ZERO,
+                    exchange_position_qty: None,
+                    funding_rate: None,
+                    rounding_residual_raw: 0,
+                    raw_voucher_json: serde_json::to_string(fs).unwrap_or_default(),
+                    allocations: Vec::new(),
+                    allocated_ms: fs.settle_ts_ms,
+                    revision: 1,
+                    revision_reason: "legacy_pre_repair".to_string(),
+                });
+            total_unattr_before += prev_alloc.unattributed_amount_usd;
+
+            let voucher = FundingVoucher {
+                settlement_id: fs.settlement_id.clone(),
+                currency: prev_alloc.currency.clone(),
+                funding_rate: prev_alloc.funding_rate,
+                exchange_position_qty: prev_alloc.exchange_position_qty,
+                raw_voucher_json: prev_alloc.raw_voucher_json.clone(),
+            };
+            let legs = ledger.reconstruct_leg_positions_at_settle(
+                &acct,
+                &fs.symbol,
+                fs.settle_ts_ms,
+                rule,
+                oms.positions(),
+                oms.orders(),
+            );
+            let mut fs_eval = fs.clone();
+            if fs_eval.pair_id.is_some()
+                && !legs
+                    .iter()
+                    .any(|l| fs_eval.pair_id.as_deref() == Some(l.pair_id.as_str()))
+            {
+                fs_eval.pair_id = None;
+            }
+            let (mut new_alloc, _le, new_subs) = Ledger::compute_funding_allocation(
+                &fs_eval,
+                Some(&voucher),
+                rule,
+                &legs,
+                now_ms,
+            )?;
+            total_unattr_after += new_alloc.unattributed_amount_usd;
+
+            if let Some(rev) = Ledger::compute_funding_reallocation_diff(
+                &prev_alloc,
+                &mut new_alloc,
+                "offline_repair_reallocation",
+                now_ms,
+            ) {
+                to_commit.push((new_alloc, rev, new_subs));
+            }
+        }
+
+        let pending_tasks: Vec<(AccountKey, String)> = oms
+            .storage()
+            .pending_funding_reallocations()?
+            .into_iter()
+            .map(|t| (t.account_key(), t.symbol))
+            .collect();
+        oms.commit_funding_reallocations_atomic(&to_commit, &pending_tasks, now_ms)?;
+        let mut revisions = Vec::with_capacity(to_commit.len());
+        for (alloc, rev, subs) in to_commit {
+            revisions.push(rev.clone());
+            ledger.publish_funding_reallocation(alloc, subs, rev);
+        }
+
+        Ok(FundingRepairReport {
+            total_settlements_checked: all_settlements.len(),
+            settlements_revised: revisions.len(),
+            total_raw_funding_usd: total_raw,
+            total_unattributed_before_usd: total_unattr_before,
+            total_unattributed_after_usd: total_unattr_after,
+            revisions,
+        })
+    }
+
+    fn derive_fill_attribution_for_order(&self, cid: &str) -> Option<FillAttribution> {
+        let ord = self.oms.order(cid)?;
+        let pos = self.oms.position(&ord.pair_id);
+        let strategy_instance_id = if !ord.strategy_instance_id.trim().is_empty() {
+            ord.strategy_instance_id.clone()
+        } else {
+            pos.map(|p| p.strategy_instance_id.clone())
+                .unwrap_or_default()
+        };
+        let pair_id = pos
+            .map(|p| p.economic_id.clone())
+            .unwrap_or_else(|| ord.pair_id.clone());
+        let leg_id = if !ord.leg_id.trim().is_empty() {
+            ord.leg_id.clone()
+        } else {
+            pos.map(|p| p.leg_id_for_venue(ord.venue))
+                .unwrap_or_else(|| format!("{pair_id}:{}", ord.venue.as_str()))
+        };
+        Some(FillAttribution {
+            strategy_instance_id,
+            pair_id,
+            leg_id,
+            currency: DEFAULT_CURRENCY.to_string(),
+        })
+    }
+
+    /// Persist and configure an explicit trusted opening balance baseline for `(acct, currency)`.
+    pub fn set_account_balance_baseline(
+        &mut self,
+        mut baseline: AccountBalanceBaseline,
+    ) -> Result<(), CoreError> {
+        baseline.currency = normalize_currency(&baseline.currency);
+        let mut batch = AtomicWriteBatch::default();
+        batch.account_balance_baselines.push(&baseline);
+        self.oms.storage_mut().commit_batch(&batch)?;
+        self.account_balance_baselines.insert(
+            (baseline.account.clone(), baseline.currency.clone()),
+            baseline,
+        );
+        Ok(())
+    }
+
+    /// Configure and persist an expected opening balance for `(acct, currency)` to enable
+    /// balance reconciliation across restarts (`cutoff_ts_ms = 0` so all ledger events count).
+    pub fn set_account_initial_balance(&mut self, acct: AccountKey, currency: &str, amount: Usd) {
+        let cur = normalize_currency(currency);
+        let (basis, scope) = self
+            .ems
+            .resolve_gateway_for_account(&acct)
+            .map(|gw| (gw.balance_basis(), gw.balance_reconcile_scope()))
+            .unwrap_or((
+                BalanceBasis::EquityWithUnrealized,
+                BalanceReconcileScope::TotalEquityOnly,
+            ));
+        let bl = AccountBalanceBaseline {
+            account: acct.clone(),
+            currency: cur.clone(),
+            baseline_balance: amount,
+            basis,
+            scope,
+            baseline_ts_ms: self.clock_ms,
+            cutoff_ts_ms: 0,
+            baseline_unrealized_pnl: Usd::ZERO,
+            source: "manual_initial_balance".to_string(),
+        };
+        let _ = self.set_account_balance_baseline(bl);
+    }
+
+    /// Capture and persist initial opening balance baselines for `acct` from its registered
+    /// gateway ONLY if no baseline has been persisted yet for `acct`.
+    /// Never overwrites an existing persisted baseline across restarts!
+    pub fn bootstrap_account_balance_baselines_from_gateway(
+        &mut self,
+        acct: &AccountKey,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        if self
+            .account_balance_baselines
+            .keys()
+            .any(|(a, _)| a == acct)
+        {
+            return Ok(false);
+        }
+        let Some(gw) = self.ems.resolve_gateway_for_account(acct).cloned() else {
+            return Err(CoreError::NotFound(format!(
+                "no gateway registered for account {acct}"
+            )));
+        };
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let req_ts = self.current_local_ms(self.clock_ms);
+        gw.advance_sim_clock(req_ts);
+        let snap = gw.query_account_snapshot()?;
+        let eq = snap.equity_usd.ok_or_else(|| {
+            CoreError::InvariantViolation(format!(
+                "cannot bootstrap balance baseline for {acct}: snapshot missing equity_usd"
+            ))
+        })?;
+        let basis = gw.balance_basis();
+        let scope = gw.balance_reconcile_scope();
+        let gw_balances = gw.query_account_balances()?;
+        let mut to_persist: Vec<(String, Usd)> = Vec::new();
+        match scope {
+            BalanceReconcileScope::PerCurrencyBalances => {
+                if gw_balances.is_empty() {
+                    return Err(CoreError::InvariantViolation(format!(
+                        "cannot bootstrap PerCurrencyBalances baseline for {acct}: gateway returned empty balance list"
+                    )));
+                }
+                for (cur, bal) in gw_balances {
+                    to_persist.push((normalize_currency(&cur), bal));
+                }
+            }
+            BalanceReconcileScope::TotalEquityOnly => {
+                if gw_balances.is_empty() {
+                    to_persist.push((DEFAULT_CURRENCY.to_string(), eq));
+                } else {
+                    for (cur, bal) in gw_balances {
+                        to_persist.push((normalize_currency(&cur), bal));
+                    }
+                }
+            }
+        }
+        let cutoff_ts_ms = snap.ts_ms.max(self.clock_ms);
+        let marks = self.collect_mark_prices_at(cutoff_ts_ms);
+        let sub_legs = self.ledger.strategy_leg_subledgers(
+            self.oms.positions(),
+            self.oms.orders(),
+            cutoff_ts_ms,
+            &marks,
+        );
+        let mut unreal_by_cur: FxHashMap<String, Usd> = FxHashMap::default();
+        if basis == BalanceBasis::EquityWithUnrealized {
+            for leg in &sub_legs {
+                if leg.account != *acct || leg.open_qty.is_zero() {
+                    continue;
+                }
+                if let Some(u) = leg.unrealized_pnl {
+                    *unreal_by_cur.entry(leg.currency.clone()).or_insert(Usd::ZERO) += u;
+                }
+            }
+        }
+        let baselines: Vec<AccountBalanceBaseline> = to_persist
+            .into_iter()
+            .map(|(cur, bal)| AccountBalanceBaseline {
+                account: acct.clone(),
+                currency: cur.clone(),
+                baseline_balance: bal,
+                basis,
+                scope,
+                baseline_ts_ms: snap.ts_ms.max(self.clock_ms),
+                cutoff_ts_ms,
+                baseline_unrealized_pnl: unreal_by_cur.get(&cur).copied().unwrap_or(Usd::ZERO),
+                source: "gateway_bootstrap".to_string(),
+            })
+            .collect();
+        let mut batch = AtomicWriteBatch::default();
+        for bl in &baselines {
+            batch.account_balance_baselines.push(bl);
+        }
+        self.oms.storage_mut().commit_batch(&batch)?;
+        for bl in baselines {
+            self.account_balance_baselines
+                .insert((bl.account.clone(), bl.currency.clone()), bl);
+        }
+        Ok(true)
+    }
+
+    pub fn account_balance_baseline(
+        &self,
+        acct: &AccountKey,
+        currency: &str,
+    ) -> Option<&AccountBalanceBaseline> {
+        self.account_balance_baselines
+            .get(&(acct.clone(), normalize_currency(currency)))
+    }
+
+    pub fn set_balance_reconcile_tolerance(&mut self, tolerance: Usd) {
+        self.balance_reconcile_tolerance = tolerance;
+    }
+
+    pub fn account_reconcile_report(&self, acct: &AccountKey) -> Option<&AccountReconcileReport> {
+        self.account_reconcile_reports.get(acct)
+    }
+
+    /// Return multi-currency settled account general ledger + separate predicted funding estimates.
+    pub fn account_general_ledger_view(
+        &self,
+        acct: &AccountKey,
+        valuation_ts_ms: i64,
+        default_currency: &str,
+    ) -> AccountGeneralLedgerView {
+        self.ledger.account_general_ledger_view(
+            acct,
+            self.oms.positions(),
+            &self.market,
+            valuation_ts_ms,
+            default_currency,
+        )
+    }
+
+    fn collect_mark_prices_at(&self, valuation_ts_ms: i64) -> FxHashMap<(Venue, String), Price> {
+        let mut marks = FxHashMap::default();
+        for p in self.oms.positions().values() {
+            for v in [p.long_venue, p.short_venue] {
+                if let Some(px) = self.market.valuation_price(v, &p.symbol, valuation_ts_ms) {
+                    marks.insert((v, p.symbol.clone()), px);
+                }
+            }
+        }
+        for f in self.ledger.fills() {
+            let key = (f.venue, f.symbol.clone());
+            marks.entry(key).or_insert_with(|| {
+                self.market
+                    .valuation_price(f.venue, &f.symbol, valuation_ts_ms)
+                    .unwrap_or(Price::ZERO)
+            });
+        }
+        marks.retain(|_, px| px.is_positive());
+        marks
+    }
+
+    pub fn strategy_leg_subledgers(&self, valuation_ts_ms: i64) -> Vec<StrategyLegSubLedger> {
+        let marks = self.collect_mark_prices_at(valuation_ts_ms);
+        self.ledger.strategy_leg_subledgers(
+            self.oms.positions(),
+            self.oms.orders(),
+            valuation_ts_ms,
+            &marks,
+        )
+    }
+
+    pub fn strategy_pair_subledger(
+        &self,
+        strategy_instance_id: &str,
+        pair_id: &str,
+        valuation_ts_ms: i64,
+    ) -> Option<StrategyPairSubLedger> {
+        let marks = self.collect_mark_prices_at(valuation_ts_ms);
+        self.ledger.strategy_pair_subledger(
+            strategy_instance_id,
+            pair_id,
+            self.oms.positions(),
+            self.oms.orders(),
+            valuation_ts_ms,
+            &marks,
+        )
+    }
+
+    pub fn strategy_instance_subledger(
+        &self,
+        strategy_instance_id: &str,
+        valuation_ts_ms: i64,
+    ) -> StrategyInstanceSubLedger {
+        let marks = self.collect_mark_prices_at(valuation_ts_ms);
+        self.ledger.strategy_instance_subledger(
+            strategy_instance_id,
+            self.oms.positions(),
+            self.oms.orders(),
+            valuation_ts_ms,
+            &marks,
+        )
+    }
+
+    /// Ingest a single funding settlement with an optional raw exchange voucher, allocating
+    /// deterministically across all active strategy legs at `fs.settle_ts_ms` and committing
+    /// raw event, allocation, general-ledger entry, sub-ledger entries, and positions atomically.
+    pub fn ingest_funding_settlement_with_voucher(
+        &mut self,
+        mut fs: FundingSettlement,
+        voucher: Option<FundingVoucher>,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.flush_execution_fills()?;
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+        let was_legacy_default = (fs.environment.trim().is_empty()
+            || fs.environment == DEFAULT_ACCOUNT_ENV)
+            && (fs.account_id.trim().is_empty() || fs.account_id == DEFAULT_ACCOUNT_ID);
+        if !(was_legacy_default
+            && self.ledger.has_funding_settlement_for_account(
+                &AccountKey::legacy_default(fs.venue),
+                &fs.settlement_id,
+            ))
+        {
+            self.normalize_incoming_account(&mut fs.environment, fs.venue, &mut fs.account_id);
+        }
+        fs.normalize_ids();
+        if !Ledger::is_valid_funding_settlement(&fs) {
+            let detail = format!(
+                "venue={} id='{}' sym='{}' amount={} settle_ts={}",
+                fs.venue, fs.settlement_id, fs.symbol, fs.amount_usd, fs.settle_ts_ms
+            );
+            let _ = self.oms.storage_mut().record_risk_event(
+                "INVALID_FUNDING_SETTLEMENT_REJECTED",
+                &detail,
+                now_ms,
+            );
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid funding settlement: {detail}"
+            )));
+        }
+        let fs_acct = fs.account_key();
+        if self
+            .ledger
+            .has_funding_settlement_for_account(&fs_acct, &fs.settlement_id)
+        {
+            return Ok(false);
+        }
+        let rule = self.ledger.venue_funding_rule(fs.venue);
+        // Resolve strategy-level `fs.pair_id` to exact active economic generation when explicitly tagged.
+        if fs.pair_id.is_some() {
+            let resolved_owner =
+                SingleWriterOms::funding_owner(self.oms.positions().values(), &fs);
+            if let Some(econ_id) = resolved_owner {
+                fs.pair_id = Some(econ_id);
+            } else {
+                // Explicit pair tag did not match any eligible generation with confirmed leg exposure
+                // at `settle_ts_ms`: leave unattributed (fail-closed) and clear persisted `pair_id`.
+                let empty_legs: Vec<crate::ledger::LegPositionAtSettle> = Vec::new();
+                fs.pair_id = None;
+                let (alloc, ledger_entry, sub_entries) = Ledger::compute_funding_allocation(
+                    &fs,
+                    voucher.as_ref(),
+                    rule,
+                    &empty_legs,
+                    now_ms,
+                )?;
+                let item = [(fs.clone(), alloc.clone(), ledger_entry.clone(), sub_entries.clone())];
+                let committed = self
+                    .oms
+                    .commit_funding_page_allocated_atomic(&item, None, None, now_ms)?;
+                if committed > 0 {
+                    self.ledger
+                        .publish_committed_funding_allocation(&fs, alloc, ledger_entry, sub_entries);
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+        let legs = self.ledger.reconstruct_leg_positions_at_settle(
+            &fs_acct,
+            &fs.symbol,
+            fs.settle_ts_ms,
+            rule,
+            self.oms.positions(),
+            self.oms.orders(),
+        );
+        let (alloc, ledger_entry, sub_entries) = Ledger::compute_funding_allocation(
+            &fs,
+            voucher.as_ref(),
+            rule,
+            &legs,
+            now_ms,
+        )?;
+        if alloc.allocations.len() == 1 && alloc.unattributed_amount_usd.is_zero() {
+            fs.pair_id = Some(alloc.allocations[0].pair_id.clone());
+        } else {
+            fs.pair_id = None;
+        }
+        let item = [(fs.clone(), alloc.clone(), ledger_entry.clone(), sub_entries.clone())];
+        let committed = self
+            .oms
+            .commit_funding_page_allocated_atomic(&item, None, None, now_ms)?;
+        if committed > 0 {
+            self.ledger
+                .publish_committed_funding_allocation(&fs, alloc, ledger_entry, sub_entries);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Aggregate unique venue trades into a cumulative order observation. Persist trade IDs
@@ -994,9 +2084,15 @@ impl TradingEngine {
             .into_iter()
             .chain(self.ledger.pending_fills())
             .filter(|f| {
+                let acct = f.account_key();
+                let owned = if !acct.is_legacy_default() {
+                    self.oms.trade_owner_for_account(&acct, &f.fill_id).is_some()
+                } else {
+                    self.oms.trade_owner(f.venue, &f.fill_id).is_some()
+                };
                 !f.fill_id.starts_with("exec:")
                     && f.pair_id.is_none()
-                    && self.oms.trade_owner(f.venue, &f.fill_id).is_none()
+                    && !owned
                     && Ledger::is_valid_fill_record(f)
             })
             .cloned()
@@ -1011,8 +2107,15 @@ impl TradingEngine {
         self.ems.defer_hedges = true;
         let mut repaired = 0usize;
         for fill in candidates {
-            match self.oms.resolve_order_identity(
+            let fill_acct = fill.account_key();
+            let acct_scope = if fill_acct.is_legacy_default() {
+                None
+            } else {
+                Some(&fill_acct)
+            };
+            match self.oms.resolve_order_identity_scoped(
                 fill.venue,
+                acct_scope,
                 Some(&fill.symbol),
                 Some(fill.side),
                 fill.client_order_id.as_deref(),
@@ -1060,9 +2163,24 @@ impl TradingEngine {
         if !Ledger::is_valid_fill_record(fill) || fill.fill_id.starts_with("exec:") {
             return Err(CoreError::InvariantViolation("invalid trade".into()));
         }
-        let known = self.oms.trade_owner(fill.venue, &fill.fill_id);
-        let resolved = match self.oms.resolve_order_identity(
+        let fill_acct = fill.account_key();
+        let is_explicit_acct = !fill_acct.is_legacy_default();
+        // R01: When the account is known, NEVER fall back to venue-wide `trade_owner` lookup!
+        let known = if is_explicit_acct {
+            self.oms.trade_owner_for_account(&fill_acct, &fill.fill_id)
+        } else {
+            self.oms
+                .trade_owner_for_account(&fill_acct, &fill.fill_id)
+                .or_else(|| self.oms.trade_owner(fill.venue, &fill.fill_id))
+        };
+        let explicit_acct_opt = if is_explicit_acct {
+            Some(&fill_acct)
+        } else {
+            None
+        };
+        let resolved = match self.oms.resolve_order_identity_scoped(
             fill.venue,
+            explicit_acct_opt,
             Some(&fill.symbol),
             Some(fill.side),
             fill.client_order_id.as_deref(),
@@ -1081,16 +2199,20 @@ impl TradingEngine {
             ));
         }
         let Some(cid) = resolved.or_else(|| known.cloned()) else {
-            // Do not guess identity by price or quantity. An anonymous trade
-            // can precede or follow the cumulative execution observation.
-            // CRITICAL: Exclude 0-fill `Rejected` orders (e.g. local Post-Only ALO rejects or 429
-            // pre-submit rejects that never received an exchange_order_id) so they NEVER falsely
-            // trap external/historical trades carrying real foreign exchange_order_ids into `pending`!
-            if self.ledger.is_pending(fill.venue, &fill.fill_id)
-                || (self.ledger.get_fill(fill.venue, &fill.fill_id).is_none()
+            if self.ledger.is_pending_for_account(&fill_acct, &fill.fill_id)
+                || (self
+                    .ledger
+                    .get_fill_for_account(&fill_acct, &fill.fill_id)
+                    .is_none()
                     && self.oms.orders().values().any(|o| {
                         !(o.status == OrderStatus::Rejected && o.cum_filled_qty.is_zero())
                             && o.venue == fill.venue
+                            && explicit_acct_opt.is_none_or(|a| {
+                                o.account_key() == *a
+                                    || (o.account_key().is_legacy_default()
+                                        && fill.client_order_id.is_none()
+                                        && fill.exchange_order_id.is_none())
+                            })
                             && o.symbol == fill.symbol
                             && o.side == fill.side
                             && fill.client_order_id.as_ref().is_none_or(|id| {
@@ -1103,7 +2225,7 @@ impl TradingEngine {
                     }))
             {
                 let mut pending = fill.clone();
-                if let Some(prev) = self.ledger.get_fill(fill.venue, &fill.fill_id) {
+                if let Some(prev) = self.ledger.get_fill_for_account(&fill_acct, &fill.fill_id) {
                     let (fee, _, conflict) =
                         Ledger::merge_fill_fee(prev.fee_status, fill.fee_status);
                     if conflict || !Ledger::compatible(prev, fill) {
@@ -1125,15 +2247,26 @@ impl TradingEngine {
                 }
                 self.oms.hold_trade(&pending, now)?;
                 self.ledger.publish_pending(pending);
-                // The persisted lock vetoes opens immediately. Poll and cancel
-                // outstanding quotes at the next tick if history remains incomplete.
                 return Ok(true);
             }
             return Ok(false);
         };
         let o = self.oms.order(&cid).unwrap();
-        let ord_venue = o.venue;
-        let raw = self.ledger.get_fill(fill.venue, &fill.fill_id);
+        let ord_acct = o.account_key();
+        // R01: Final write verification before binding trade to order!
+        if is_explicit_acct && ord_acct != fill_acct {
+            return Err(CoreError::InvariantViolation(format!(
+                "cross_account_trade_binding_forbidden:fill_acct={fill_acct}:order_acct={ord_acct}:cid={cid}:fill_id={}",
+                fill.fill_id
+            )));
+        }
+        let raw = if is_explicit_acct {
+            self.ledger.get_fill_for_account(&fill_acct, &fill.fill_id)
+        } else {
+            self.ledger
+                .get_fill_for_account(&fill_acct, &fill.fill_id)
+                .or_else(|| self.ledger.get_fill_for_account(&ord_acct, &fill.fill_id))
+        };
         let merge_raw = raw.is_some();
         let mut normalized = fill.clone();
         if let Some(prev) = raw {
@@ -1252,7 +2385,10 @@ impl TradingEngine {
         )?;
         self.flush_execution_fills()?;
         if merge_raw {
-            self.ledger.discard_raw_or_pending(ord_venue, &fill.fill_id);
+            self.ledger.discard_raw_or_pending(&fill_acct, &fill.fill_id);
+            if ord_acct != fill_acct {
+                self.ledger.discard_raw_or_pending(&ord_acct, &fill.fill_id);
+            }
         }
         if result.is_some_and(|r| !r.outcome.anomalies.is_empty()) {
             return Err(CoreError::InvariantViolation(
@@ -1273,17 +2409,23 @@ impl TradingEngine {
     ) -> Result<bool, CoreError> {
         self.clock_ms = self.clock_ms.max(now_ms);
         let now_ms = self.clock_ms;
-        let Some(pending_fill) = self.ledger.take_pending(venue, fill_id) else {
+        let def_acct = self.ems.default_account_for_venue(venue);
+        let Some(pending_fill) = self
+            .ledger
+            .take_pending_for_account(&def_acct, fill_id)
+            .or_else(|| self.ledger.take_pending(venue, fill_id))
+        else {
             return Ok(false);
         };
+        let pending_acct = pending_fill.account_key();
         let keep_ref = if book_into_ledger {
             Some(&pending_fill)
         } else {
             None
         };
-        if let Err(e) = self
-            .oms
-            .release_pending_trade(venue, fill_id, keep_ref, now_ms)
+        if let Err(e) =
+            self.oms
+                .release_pending_trade_for_account(&pending_acct, fill_id, keep_ref, now_ms)
         {
             self.ledger.publish_pending(pending_fill);
             return Err(e);
@@ -1407,6 +2549,499 @@ impl TradingEngine {
         Ok(())
     }
 
+    /// Active persisted operator control flags (`pause_open`, `reduce_only`).
+    #[inline]
+    pub fn operator_control_state(&self) -> &OperatorControlState {
+        &self.operator_control_state
+    }
+
+    /// Look up a persisted operator control receipt by `request_id`.
+    #[inline]
+    pub fn operator_control_receipt(&self, request_id: &str) -> Option<&OperatorControlReceipt> {
+        self.operator_control_receipts.get(request_id)
+    }
+
+    /// Return all persisted operator control receipts ordered by `accepted_ms` ascending.
+    pub fn list_operator_control_receipts(&self) -> Vec<OperatorControlReceipt> {
+        let mut list: Vec<OperatorControlReceipt> =
+            self.operator_control_receipts.values().cloned().collect();
+        list.sort_by(|a, b| {
+            a.accepted_ms
+                .cmp(&b.accepted_ms)
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
+        list
+    }
+
+    /// Validate, persist, and execute a controlled operator action (`pause_open`, `reduce_only`,
+    /// `exit_pair`).
+    pub fn submit_operator_control(
+        &mut self,
+        req: OperatorControlRequest,
+        now_ms: i64,
+    ) -> Result<OperatorControlReceipt, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+
+        let req_id = req.request_id.trim().to_string();
+        if req_id.is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "operator control request_id must be non-empty".into(),
+            ));
+        }
+        // 1. Strict idempotency: duplicate clicks / retries NEVER re-execute!
+        if let Some(existing) = self.operator_control_receipts.get(&req_id) {
+            let mut dup = existing.clone();
+            dup.duplicate_of_existing = true;
+            return Ok(dup);
+        }
+
+        let operator = req.operator.trim().to_string();
+        let reason = req.reason.trim().to_string();
+        if operator.is_empty() || reason.is_empty() {
+            let failed = OperatorControlReceipt {
+                request_id: req_id.clone(),
+                operator,
+                action: req.action.clone(),
+                status: OperatorControlStatus::Failed,
+                reason,
+                detail: "invalid_request: operator and reason must be non-empty".into(),
+                duplicate_of_existing: false,
+                accepted_ms: now_ms,
+                updated_ms: now_ms,
+            };
+            self.persist_operator_control_update(&failed, false, now_ms)?;
+            return Ok(failed);
+        }
+
+        // 2. Resolve target strategy & accounts for authorization check
+        let env_slug = self.execution_env.account_env_slug();
+        let (target_strat, target_accts): (Option<String>, Vec<AccountKey>) = match &req.action {
+            OperatorControlAction::PauseOpen {
+                strategy_instance_id,
+                account,
+            }
+            | OperatorControlAction::ResumeOpen {
+                strategy_instance_id,
+                account,
+            }
+            | OperatorControlAction::SetReduceOnly {
+                strategy_instance_id,
+                account,
+            }
+            | OperatorControlAction::ClearReduceOnly {
+                strategy_instance_id,
+                account,
+            } => (
+                strategy_instance_id.clone(),
+                account.iter().cloned().collect(),
+            ),
+            OperatorControlAction::ExitPair { pair_id, .. } => {
+                if let Some(pos) = self.oms.position(pair_id) {
+                    let mut accts = Vec::new();
+                    if let Some(la) = pos.account_for_venue(pos.long_venue) {
+                        accts.push(la);
+                    }
+                    if let Some(sa) = pos.account_for_venue(pos.short_venue) {
+                        if !accts.contains(&sa) {
+                            accts.push(sa);
+                        }
+                    }
+                    let strat = if pos.strategy_instance_id.trim().is_empty() {
+                        None
+                    } else {
+                        Some(pos.strategy_instance_id.clone())
+                    };
+                    (strat, accts)
+                } else {
+                    (None, Vec::new())
+                }
+            }
+        };
+
+        if let Err(auth_err) = self.operator_control_policy.check_request(
+            &req,
+            env_slug,
+            target_strat.as_deref(),
+            &target_accts,
+        ) {
+            let failed = OperatorControlReceipt {
+                request_id: req_id.clone(),
+                operator,
+                action: req.action.clone(),
+                status: OperatorControlStatus::Failed,
+                reason,
+                detail: format!("unauthorized_operator_control:{auth_err}"),
+                duplicate_of_existing: false,
+                accepted_ms: now_ms,
+                updated_ms: now_ms,
+            };
+            self.persist_operator_control_update(&failed, false, now_ms)?;
+            return Ok(failed);
+        }
+
+        // 3. Persist initial `Accepted` receipt BEFORE side effects
+        let mut receipt = OperatorControlReceipt {
+            request_id: req_id.clone(),
+            operator: operator.clone(),
+            action: req.action.clone(),
+            status: OperatorControlStatus::Accepted,
+            reason: reason.clone(),
+            detail: "accepted_by_core".into(),
+            duplicate_of_existing: false,
+            accepted_ms: now_ms,
+            updated_ms: now_ms,
+        };
+        self.persist_operator_control_update(&receipt, false, now_ms)?;
+
+        // 4. Execute controlled action
+        match &req.action {
+            OperatorControlAction::PauseOpen {
+                strategy_instance_id,
+                account,
+            } => {
+                match (strategy_instance_id, account) {
+                    (None, None) => self.operator_control_state.open_paused_global = true,
+                    (Some(sid), None) => {
+                        if !self
+                            .operator_control_state
+                            .paused_strategies
+                            .iter()
+                            .any(|s| s == sid)
+                        {
+                            self.operator_control_state
+                                .paused_strategies
+                                .push(sid.clone());
+                        }
+                    }
+                    (None, Some(acct)) => {
+                        if !self
+                            .operator_control_state
+                            .paused_accounts
+                            .iter()
+                            .any(|a| a == acct)
+                        {
+                            self.operator_control_state
+                                .paused_accounts
+                                .push(acct.clone());
+                        }
+                    }
+                    (Some(sid), Some(acct)) => {
+                        if !self
+                            .operator_control_state
+                            .paused_strategy_accounts
+                            .iter()
+                            .any(|(s, a)| s == sid && a == acct)
+                        {
+                            self.operator_control_state
+                                .paused_strategy_accounts
+                                .push((sid.clone(), acct.clone()));
+                        }
+                    }
+                }
+                self.operator_control_state.updated_ms = now_ms;
+                receipt.status = OperatorControlStatus::Succeeded;
+                receipt.detail = "open_paused".into();
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, true, now_ms)?;
+            }
+            OperatorControlAction::ResumeOpen {
+                strategy_instance_id,
+                account,
+            } => {
+                match (strategy_instance_id, account) {
+                    (None, None) => {
+                        self.operator_control_state.open_paused_global = false;
+                        self.operator_control_state.paused_strategies.clear();
+                        self.operator_control_state.paused_accounts.clear();
+                        self.operator_control_state.paused_strategy_accounts.clear();
+                    }
+                    (Some(sid), None) => {
+                        self.operator_control_state
+                            .paused_strategies
+                            .retain(|s| s != sid);
+                        self.operator_control_state
+                            .paused_strategy_accounts
+                            .retain(|(s, _)| s != sid);
+                    }
+                    (None, Some(acct)) => {
+                        self.operator_control_state
+                            .paused_accounts
+                            .retain(|a| a != acct);
+                        self.operator_control_state
+                            .paused_strategy_accounts
+                            .retain(|(_, a)| a != acct);
+                    }
+                    (Some(sid), Some(acct)) => {
+                        self.operator_control_state
+                            .paused_strategy_accounts
+                            .retain(|(s, a)| !(s == sid && a == acct));
+                    }
+                }
+                self.operator_control_state.updated_ms = now_ms;
+                receipt.status = OperatorControlStatus::Succeeded;
+                receipt.detail = "open_resumed".into();
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, true, now_ms)?;
+            }
+            OperatorControlAction::SetReduceOnly {
+                strategy_instance_id,
+                account,
+            } => {
+                match (strategy_instance_id, account) {
+                    (None, None) => self.operator_control_state.reduce_only_global = true,
+                    (Some(sid), None) => {
+                        if !self
+                            .operator_control_state
+                            .reduce_only_strategies
+                            .iter()
+                            .any(|s| s == sid)
+                        {
+                            self.operator_control_state
+                                .reduce_only_strategies
+                                .push(sid.clone());
+                        }
+                    }
+                    (None, Some(acct)) => {
+                        if !self
+                            .operator_control_state
+                            .reduce_only_accounts
+                            .iter()
+                            .any(|a| a == acct)
+                        {
+                            self.operator_control_state
+                                .reduce_only_accounts
+                                .push(acct.clone());
+                        }
+                    }
+                    (Some(sid), Some(acct)) => {
+                        if !self
+                            .operator_control_state
+                            .reduce_only_strategy_accounts
+                            .iter()
+                            .any(|(s, a)| s == sid && a == acct)
+                        {
+                            self.operator_control_state
+                                .reduce_only_strategy_accounts
+                                .push((sid.clone(), acct.clone()));
+                        }
+                    }
+                }
+                self.operator_control_state.updated_ms = now_ms;
+                // R05: Cancel ONLY resting risk-increasing orders strictly matching scope!
+                match self.ems.cancel_risk_orders_scoped(
+                    &mut self.oms,
+                    &self.market,
+                    strategy_instance_id.as_deref(),
+                    account.as_ref(),
+                    &format!("operator_reduce_only:{req_id}:{reason}"),
+                    self.risk.is_halted(),
+                    now_ms,
+                ) {
+                    Ok(cancelled) => {
+                        let _ = self.flush_execution_fills();
+                        receipt.status = OperatorControlStatus::Succeeded;
+                        receipt.detail = format!(
+                            "reduce_only_enabled_and_risk_orders_cancelled:count={cancelled}"
+                        );
+                    }
+                    Err(e) => {
+                        receipt.status = OperatorControlStatus::Unknown;
+                        receipt.detail = format!("reduce_only_enabled_cancel_uncertain:{e}");
+                    }
+                }
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, true, now_ms)?;
+            }
+            OperatorControlAction::ClearReduceOnly {
+                strategy_instance_id,
+                account,
+            } => {
+                match (strategy_instance_id, account) {
+                    (None, None) => {
+                        self.operator_control_state.reduce_only_global = false;
+                        self.operator_control_state.reduce_only_strategies.clear();
+                        self.operator_control_state.reduce_only_accounts.clear();
+                        self.operator_control_state
+                            .reduce_only_strategy_accounts
+                            .clear();
+                    }
+                    (Some(sid), None) => {
+                        self.operator_control_state
+                            .reduce_only_strategies
+                            .retain(|s| s != sid);
+                        self.operator_control_state
+                            .reduce_only_strategy_accounts
+                            .retain(|(s, _)| s != sid);
+                    }
+                    (None, Some(acct)) => {
+                        self.operator_control_state
+                            .reduce_only_accounts
+                            .retain(|a| a != acct);
+                        self.operator_control_state
+                            .reduce_only_strategy_accounts
+                            .retain(|(_, a)| a != acct);
+                    }
+                    (Some(sid), Some(acct)) => {
+                        self.operator_control_state
+                            .reduce_only_strategy_accounts
+                            .retain(|(s, a)| !(s == sid && a == acct));
+                    }
+                }
+                self.operator_control_state.updated_ms = now_ms;
+                receipt.status = OperatorControlStatus::Succeeded;
+                receipt.detail = "reduce_only_cleared".into();
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, true, now_ms)?;
+            }
+            OperatorControlAction::ExitPair {
+                pair_id,
+                urgent_ioc,
+            } => {
+                let Some(pos_before) = self.oms.position(pair_id).cloned() else {
+                    receipt.status = OperatorControlStatus::Failed;
+                    receipt.detail = format!("pair_not_found:{pair_id}");
+                    receipt.updated_ms = now_ms;
+                    self.persist_operator_control_update(&receipt, false, now_ms)?;
+                    return Ok(receipt);
+                };
+                if pos_before.is_confirmed_flat() {
+                    receipt.status = OperatorControlStatus::Succeeded;
+                    receipt.detail = format!("pair_already_flat:{pair_id}");
+                    receipt.updated_ms = now_ms;
+                    self.persist_operator_control_update(&receipt, false, now_ms)?;
+                    return Ok(receipt);
+                }
+                receipt.status = OperatorControlStatus::Executing;
+                receipt.detail = format!("closing_pair:{pair_id}");
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, false, now_ms)?;
+
+                match self.ems.execute_close_pair(
+                    &mut self.oms,
+                    &self.market,
+                    pair_id,
+                    *urgent_ioc,
+                    format!("operator_exit:{req_id}:{reason}"),
+                    now_ms,
+                ) {
+                    Ok(()) => {
+                        let _ = self.flush_execution_fills();
+                        self.evaluate_exit_pair_receipt_status(&mut receipt, pair_id, now_ms);
+                    }
+                    Err(CoreError::Gateway(
+                        GatewayError::TimeoutUnknown(m) | GatewayError::Transport(m),
+                    )) => {
+                        receipt.status = OperatorControlStatus::Unknown;
+                        receipt.detail = format!("exit_pair_status_unknown:{m}");
+                        receipt.updated_ms = now_ms;
+                    }
+                    Err(e) => {
+                        receipt.status = OperatorControlStatus::Failed;
+                        receipt.detail = format!("exit_pair_failed:{e}");
+                        receipt.updated_ms = now_ms;
+                    }
+                }
+                self.persist_operator_control_update(&receipt, false, now_ms)?;
+            }
+        }
+        Ok(receipt)
+    }
+
+    fn evaluate_exit_pair_receipt_status(
+        &self,
+        receipt: &mut OperatorControlReceipt,
+        pair_id: &str,
+        now_ms: i64,
+    ) {
+        let Some(pos) = self.oms.position(pair_id) else {
+            receipt.status = OperatorControlStatus::Succeeded;
+            receipt.detail = format!("pair_closed:{pair_id}");
+            receipt.updated_ms = now_ms;
+            return;
+        };
+        if pos.is_confirmed_flat() {
+            receipt.status = OperatorControlStatus::Succeeded;
+            receipt.detail = format!("pair_confirmed_flat:{pair_id}");
+            receipt.updated_ms = now_ms;
+            return;
+        }
+        let has_unknown = self
+            .oms
+            .active_orders_for_pair(pair_id)
+            .iter()
+            .any(|o| matches!(o.status, OrderStatus::Unknown | OrderStatus::PendingSubmit));
+        if has_unknown {
+            receipt.status = OperatorControlStatus::Unknown;
+            receipt.detail = format!("pair_exit_order_status_unknown:{pair_id}");
+            receipt.updated_ms = now_ms;
+        } else {
+            receipt.status = OperatorControlStatus::Executing;
+            receipt.detail = format!(
+                "pair_exit_in_progress:long={}:short={}",
+                pos.long_qty, pos.short_qty
+            );
+            receipt.updated_ms = now_ms;
+        }
+    }
+
+    fn persist_operator_control_update(
+        &mut self,
+        receipt: &OperatorControlReceipt,
+        include_state: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let detail = format!(
+            "req={} op={} action={} status={} detail={}",
+            receipt.request_id,
+            receipt.operator,
+            receipt.action.action_name(),
+            receipt.status.as_str(),
+            receipt.detail
+        );
+        let mut batch = AtomicWriteBatch::default();
+        batch.operator_control_receipts.push(receipt);
+        if include_state {
+            batch.operator_control_state = Some(&self.operator_control_state);
+        }
+        batch
+            .risk_events
+            .push(("OPERATOR_CONTROL", &detail, now_ms));
+        self.oms.storage_mut().commit_batch(&batch)?;
+        self.operator_control_receipts
+            .insert(receipt.request_id.clone(), receipt.clone());
+        Ok(())
+    }
+
+    /// Refresh any `Executing` or `Unknown` `ExitPair` control receipts after fills/polling.
+    pub fn refresh_operator_controls(&mut self, now_ms: i64) -> Result<(), CoreError> {
+        let pending_ids: Vec<(String, String)> = self
+            .operator_control_receipts
+            .values()
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    OperatorControlStatus::Executing | OperatorControlStatus::Unknown
+                )
+            })
+            .filter_map(|r| match &r.action {
+                OperatorControlAction::ExitPair { pair_id, .. } => {
+                    Some((r.request_id.clone(), pair_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (req_id, pair_id) in pending_ids {
+            let mut rec = self.operator_control_receipts[&req_id].clone();
+            let prev_status = rec.status;
+            self.evaluate_exit_pair_receipt_status(&mut rec, &pair_id, now_ms);
+            if rec.status != prev_status {
+                self.persist_operator_control_update(&rec, false, now_ms)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Supply the local receive time for asynchronous private events. Exchange
     /// timestamps describe evidence and must never age unrelated market data.
     pub fn on_event_at(&mut self, event: CoreEvent, recv_ms: i64) -> Result<(), CoreError> {
@@ -1427,6 +3062,16 @@ impl TradingEngine {
             .resolve_reconcile_lock(lock_key, operator_reason, now_ms)
     }
 
+    fn normalize_incoming_account(&self, env: &mut String, venue: Venue, acct: &mut String) {
+        let def = self.ems.default_account_for_venue(venue);
+        if env.trim().is_empty() || env == DEFAULT_ACCOUNT_ENV {
+            *env = def.environment;
+        }
+        if acct.trim().is_empty() || acct == DEFAULT_ACCOUNT_ID {
+            *acct = def.account_id;
+        }
+    }
+
     /// Operator resolution for an external fill fee conflict in `Ledger`.
     pub fn resolve_ledger_fee_conflict(
         &mut self,
@@ -1435,10 +3080,30 @@ impl TradingEngine {
         accepted_fee: FeeStatus,
         now_ms: i64,
     ) -> Result<bool, CoreError> {
+        let acct = self.ems.default_account_for_venue(venue);
+        self.resolve_ledger_fee_conflict_for_account(&acct, fill_id, accepted_fee, now_ms)
+    }
+
+    pub fn resolve_ledger_fee_conflict_for_account(
+        &mut self,
+        acct: &AccountKey,
+        fill_id: &str,
+        accepted_fee: FeeStatus,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
         self.clock_ms = self.clock_ms.max(now_ms);
         let now_ms = self.clock_ms;
+        if self.ledger.resolve_fee_conflict_for_account(
+            self.oms.storage_mut(),
+            acct,
+            fill_id,
+            accepted_fee,
+            now_ms,
+        )? {
+            return Ok(true);
+        }
         self.ledger
-            .resolve_fee_conflict(self.oms.storage_mut(), venue, fill_id, accepted_fee, now_ms)
+            .resolve_fee_conflict(self.oms.storage_mut(), acct.venue, fill_id, accepted_fee, now_ms)
     }
 
     /// Operator resolution for a permanently invalid venue fill row quarantined during backfill,
@@ -1450,18 +3115,26 @@ impl TradingEngine {
         operator_reason: &str,
         now_ms: i64,
     ) -> Result<bool, CoreError> {
+        let acct = self.ems.default_account_for_venue(venue);
+        self.resolve_quarantined_invalid_fill_for_account(&acct, fill_id, operator_reason, now_ms)
+    }
+
+    pub fn resolve_quarantined_invalid_fill_for_account(
+        &mut self,
+        acct: &AccountKey,
+        fill_id: &str,
+        operator_reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
         self.clock_ms = self.clock_ms.max(now_ms);
         let now_ms = self.clock_ms;
-        let lock_key = format!("invalid_fill:{venue}:{}", fill_id.trim());
+        let lock_key = format!("invalid_fill:{}:{}", acct.venue, fill_id.trim());
         let _ = self
             .oms
             .resolve_reconcile_lock(&lock_key, operator_reason, now_ms)?;
-        self.oms.storage_mut().resolve_quarantined_invalid_fill(
-            venue,
-            fill_id,
-            operator_reason,
-            now_ms,
-        )
+        self.oms
+            .storage_mut()
+            .resolve_quarantined_invalid_fill_for_account(acct, fill_id, operator_reason, now_ms)
     }
 
     /// Single-writer deterministic event ingestion at the current logical time.
@@ -1494,7 +3167,8 @@ impl TradingEngine {
             }
             CoreEvent::OrderUpdate(_)
             | CoreEvent::FundingSettlement(_)
-            | CoreEvent::TradeFill(_) => {}
+            | CoreEvent::TradeFill(_)
+            | CoreEvent::AccountCashflow(_) => {}
         }
         let result = self.handle_event(event);
         self.ems.defer_hedges = false;
@@ -1636,39 +3310,72 @@ impl TradingEngine {
                 }
             }
             CoreEvent::TradeFill(mut fill) => {
+                let was_legacy_default = (fill.environment.trim().is_empty()
+                    || fill.environment == DEFAULT_ACCOUNT_ENV)
+                    && (fill.account_id.trim().is_empty() || fill.account_id == DEFAULT_ACCOUNT_ID);
+                let existing_legacy = was_legacy_default
+                    && (self
+                        .ledger
+                        .get_fill_for_account(
+                            &AccountKey::legacy_default(fill.venue),
+                            &fill.fill_id,
+                        )
+                        .is_some()
+                        || self
+                            .oms
+                            .trade_owner_for_account(
+                                &AccountKey::legacy_default(fill.venue),
+                                &fill.fill_id,
+                            )
+                            .is_some());
+                if !existing_legacy {
+                    self.normalize_incoming_account(
+                        &mut fill.environment,
+                        fill.venue,
+                        &mut fill.account_id,
+                    );
+                }
                 fill.normalize_ids();
                 let now = self.clock_ms;
                 if self.observe_trade(&fill, now)? {
                     self.guarded_hedges(now)?;
                 } else {
+                    let unprovable = fill.pair_id.is_none()
+                        && fill.client_order_id.is_none()
+                        && fill.exchange_order_id.is_none();
+                    let raw_json = if unprovable {
+                        Some(serde_json::to_string(&fill).unwrap_or_default())
+                    } else {
+                        None
+                    };
+                    let fill_acct = fill.account_key();
+                    let fid = fill.fill_id.clone();
                     self.ledger.ingest_fill(self.oms.storage_mut(), fill)?;
+                    if let Some(raw_j) = raw_json {
+                        let mut batch = crate::storage::AtomicWriteBatch::default();
+                        batch.upsert_unattributed.push((
+                            "trade_fill",
+                            fill_acct,
+                            fid.as_str(),
+                            "unprovable_trade_fill_missing_order_ids",
+                            raw_j.as_str(),
+                            now,
+                        ));
+                        self.oms.storage_mut().commit_batch(&batch)?;
+                    }
                 }
+                let _ = self.process_pending_funding_reallocations(now)?;
             }
-            CoreEvent::FundingSettlement(mut fs) => {
-                if !Ledger::is_valid_funding_settlement(&fs) {
-                    let detail = format!(
-                        "venue={} id='{}' sym='{}' amount={} settle_ts={}",
-                        fs.venue, fs.settlement_id, fs.symbol, fs.amount_usd, fs.settle_ts_ms
-                    );
-                    let _ = self.oms.storage_mut().record_risk_event(
-                        "INVALID_FUNDING_SETTLEMENT_REJECTED",
-                        &detail,
-                        self.clock_ms,
-                    );
-                    return Err(CoreError::InvariantViolation(format!(
-                        "invalid funding settlement: {detail}"
-                    )));
-                }
-                // CRITICAL P0-5: Commit funding settlement + position accrued_funding in ONE SQLite transaction!
-                if !self
+            CoreEvent::FundingSettlement(fs) => {
+                let now = self.clock_ms;
+                let _ = self.ingest_funding_settlement_with_voucher(fs, None, now)?;
+            }
+            CoreEvent::AccountCashflow(mut cf) => {
+                self.normalize_incoming_account(&mut cf.environment, cf.venue, &mut cf.account_id);
+                let now = self.clock_ms;
+                let _ = self
                     .ledger
-                    .has_funding_settlement(fs.venue, &fs.settlement_id)
-                {
-                    fs.pair_id = self
-                        .oms
-                        .commit_funding_settlement_atomic(&fs, self.clock_ms)?;
-                    self.ledger.publish_committed_funding_settlement(&fs);
-                }
+                    .ingest_account_cashflow(self.oms.storage_mut(), cf, now)?;
             }
             CoreEvent::TimerTick { now_ms } => {
                 self.on_tick(now_ms)?;
@@ -1731,6 +3438,7 @@ impl TradingEngine {
         self.flush_execution_fills()?;
         // 0. CRITICAL P0-1: Evaluate Risk FIRST so pre-existing realized losses (e.g. funding settlement)
         // latch StopLoss BEFORE polling discovers fills and attempts non-reduce hedging!
+        let _ = self.process_pending_funding_reallocations(now_ms)?;
         self.evaluate_and_apply_risk(now_ms)?;
 
         self.cancel_unavailable_pairs(now_ms)?;
@@ -1753,16 +3461,25 @@ impl TradingEngine {
         }
 
         let mut history_ready = true;
-        for venue in Venue::ALL {
-            if self.ems.gateway(venue).is_none() {
-                continue;
-            }
+        let registered_accounts: Vec<AccountKey> = {
+            let mut list: Vec<AccountKey> = self.ems.account_gateways().keys().cloned().collect();
+            list.sort();
+            list
+        };
+        for acct in &registered_accounts {
+            let venue = acct.venue;
             let vi = venue.idx();
+            let acct_incomplete = self
+                .incomplete_account_history
+                .get(acct)
+                .copied()
+                .unwrap_or(self.incomplete_history[vi]);
+            let last_bf = self.last_account_fills_backfill_ms.get(acct).copied();
             let venue_due = self.fills_backfill_interval_ms <= 0
-                || self.incomplete_history[vi]
-                || self.ledger.venue_pending(venue)
+                || acct_incomplete
+                || self.ledger.account_pending(acct)
                 || self.oms.has_incomplete_terminal_order_fees()
-                || self.last_fills_backfill_ms[vi].is_none_or(|last| {
+                || last_bf.is_none_or(|last| {
                     now_ms.saturating_sub(last) >= self.fills_backfill_interval_ms
                 });
             // Avoid repeated idle Lighter history scans. Active orders and
@@ -1774,34 +3491,48 @@ impl TradingEngine {
                 && self.last_fills_backfill_ms[vi].is_some_and(|t| now_ms.saturating_sub(t) < 10_000);
             if venue_due && !idle_lighter && now_ms >= self.venue_fills_backoff_until_ms[vi] {
                 self.last_fills_backfill_ms[vi] = Some(now_ms);
+                self.last_account_fills_backfill_ms
+                    .insert(acct.clone(), now_ms);
                 if !self
-                    .backfill_fills_page(venue, 256, now_ms)?
+                    .backfill_fills_page_for_account(acct, 256, now_ms)?
                     .is_some_and(|page| page.complete)
                 {
                     history_ready = false;
                 }
             }
-            if self.incomplete_history[vi] {
+            if self
+                .incomplete_account_history
+                .get(acct)
+                .copied()
+                .unwrap_or(false)
+            {
                 history_ready = false;
             }
         }
 
-        // Per-venue snapshot reconciliation: one venue's lock or 405/429 backoff NEVER forces
-        // unrelated healthy venues into 1s polling storms or blocks their reconciliation!
+        // Per-account snapshot reconciliation.
         let mut any_snapshot_attempted = false;
-        let registered_venues: Vec<Venue> = self.ems.gateways().keys().copied().collect();
-        for venue in registered_venues {
+        for acct in &registered_accounts {
+            let venue = acct.venue;
             let vi = venue.idx();
+            let is_rec = self
+                .account_reconciled
+                .get(acct)
+                .copied()
+                .unwrap_or(false);
+            let last_rec = self.last_account_snapshot_reconcile_ms.get(acct).copied();
             let venue_needs_reconcile = self.snapshot_reconcile_interval_ms <= 0
-                || (self.startup_reconcile_barrier && !self.venue_reconciled[vi])
+                || (self.startup_reconcile_barrier && !is_rec)
                 || self.venue_reconnect_barrier[vi]
                 || self.oms.has_reconcile_lock_for_venue(venue)
-                || self.last_snapshot_reconcile_ms[vi].is_none_or(|last| {
+                || last_rec.is_none_or(|last| {
                     now_ms.saturating_sub(last) >= self.snapshot_reconcile_interval_ms
                 });
             if venue_needs_reconcile && now_ms >= self.venue_snapshot_backoff_until_ms[vi] {
                 self.last_snapshot_reconcile_ms[vi] = Some(now_ms);
-                self.reconcile_single_venue_snapshot(venue, now_ms)?;
+                self.last_account_snapshot_reconcile_ms
+                    .insert(acct.clone(), now_ms);
+                self.reconcile_account_snapshot(acct, now_ms)?;
                 any_snapshot_attempted = true;
             }
         }
@@ -1809,21 +3540,26 @@ impl TradingEngine {
             self.refresh_startup_reconcile_barrier(now_ms);
         }
 
-        // Per-venue funding settlement backfill (idempotent by `(venue, settlement_id)`).
-        for venue in Venue::ALL {
-            if self.ems.gateway(venue).is_none() {
-                continue;
-            }
+        // Per-account funding settlement backfill (idempotent by `(environment, venue, account_id, settlement_id)`).
+        for acct in &registered_accounts {
+            let venue = acct.venue;
             let vi = venue.idx();
-            let has_resume = self.oms.storage().funding_scan_progress(venue)?.is_some();
+            let has_resume = self
+                .oms
+                .storage()
+                .funding_scan_progress_for_account(acct)?
+                .is_some();
+            let last_f = self.last_account_funding_backfill_ms.get(acct).copied();
             let funding_due = self.funding_backfill_interval_ms <= 0
                 || has_resume
-                || self.last_funding_backfill_ms[vi].is_none_or(|last| {
+                || last_f.is_none_or(|last| {
                     now_ms.saturating_sub(last) >= self.funding_backfill_interval_ms
                 });
             if funding_due && now_ms >= self.venue_funding_backoff_until_ms[vi] {
                 self.last_funding_backfill_ms[vi] = Some(now_ms);
-                let _ = self.backfill_funding_settlements(venue, 100, now_ms)?;
+                self.last_account_funding_backfill_ms
+                    .insert(acct.clone(), now_ms);
+                let _ = self.backfill_funding_settlements_for_account(acct, 100, now_ms)?;
             }
         }
         if !history_ready || self.ledger.pending_count() != 0 {
@@ -1877,9 +3613,12 @@ impl TradingEngine {
         self.ems
             .drive_closing_pairs(&mut self.oms, &self.market, now_ms)?;
         self.flush_execution_fills()?;
+        self.refresh_operator_controls(now_ms)?;
 
-        // 6. Invoke strategy via read-only StrategyContext -> graduation gate -> Risk veto -> EMS!
-        self.intent_buf.clear();
+        // 6. Invoke each registered strategy instance via read-only StrategyContext -> graduation
+        //    gate -> Account Authorization -> shared-account Risk veto -> EMS, routing every
+        //    rejection reason strictly back to the originating strategy instance!
+        let mut dispatched: Vec<(String, bool, StrategyRequest)> = Vec::new();
         {
             let ctx = StrategyContext {
                 now_ms,
@@ -1888,79 +3627,445 @@ impl TradingEngine {
                 ledger: &self.ledger,
                 risk: &self.risk,
             };
-            self.strategy.on_tick(&ctx, &mut self.intent_buf);
-        }
-
-        let intents: Vec<StrategyIntent> = self.intent_buf.drain(..).collect();
-        let strategy_gate_ok =
-            check_execution_env_gate(&self.strategy.metadata(), self.execution_env).is_ok();
-
-        for intent in intents {
-            // Operator-managed inventory: block ordinary strategy decisions only.
-            // Account stop-loss and mandatory risk actions run separately.
-            if self.ems.live_execution && match &intent {
-                StrategyIntent::ScaleIn {..} => false,
-                StrategyIntent::OpenPair {symbol,..}
-                | StrategyIntent::ReduceLeg {symbol,..} => self.ems.held_symbols.contains(symbol),
-                StrategyIntent::ClosePair {pair_id,..} => self.oms.position(pair_id)
-                    .is_some_and(|p| self.ems.held_symbols.contains(&p.symbol)),
-                StrategyIntent::CancelOrder {..} => false,
-            } {continue;}
-            if let StrategyIntent::OpenPair {
-                long_venue,
-                short_venue,
-                symbol,
-                ..
-            } = &intent
-            {
-                if [*long_venue, *short_venue].iter().any(|&v| {
-                    !self.ems.gateway(v).is_some_and(|gw| gw.ready())
-                        || !self.is_venue_reconciled(v)
-                        || self.market.funding_fresh(v, symbol, now_ms).is_none()
-                }) {
-                    continue;
+            for (inst_id, strat) in &mut self.strategies {
+                self.request_buf.clear();
+                strat.on_tick_requests(&ctx, &mut self.request_buf);
+                let gate_ok = check_execution_env_gate(&strat.metadata(), self.execution_env).is_ok();
+                for req in self.request_buf.drain(..) {
+                    dispatched.push((inst_id.clone(), gate_ok, req));
                 }
             }
-            if let StrategyIntent::ScaleIn { pair_id, .. } = &intent {
+        }
+
+        fn intent_meta(intent: &StrategyIntent) -> (Option<String>, Option<String>, &'static str) {
+            match intent {
+                StrategyIntent::OpenPair {
+                    pair_id, symbol, ..
+                } => (Some(pair_id.clone()), Some(symbol.clone()), "open_pair"),
+                StrategyIntent::ScaleIn {
+                    pair_id, symbol, ..
+                } => (Some(pair_id.clone()), Some(symbol.clone()), "scale_in"),
+                StrategyIntent::ClosePair { pair_id, .. } => {
+                    (Some(pair_id.clone()), None, "close_pair")
+                }
+                StrategyIntent::ReduceLeg {
+                    pair_id, symbol, ..
+                } => (Some(pair_id.clone()), Some(symbol.clone()), "reduce_leg"),
+                StrategyIntent::CancelOrder { .. } => (None, None, "cancel_order"),
+            }
+        }
+
+        for (origin_inst_id, strategy_gate_ok, req) in dispatched {
+            let strat_id = if req.strategy_instance_id.trim().is_empty() {
+                origin_inst_id.clone()
+            } else {
+                req.strategy_instance_id.clone()
+            };
+            let (rej_pair_id, rej_symbol, rej_kind) = intent_meta(&req.intent);
+            if self.strategies.len() > 1 && strat_id != origin_inst_id {
+                let reason = format!(
+                    "strategy_instance_id_spoofed:origin={origin_inst_id}:claimed={strat_id}"
+                );
+                let _ = self.oms.storage_mut().record_risk_event(
+                    "STRATEGY_INTENT_REJECTED",
+                    &reason,
+                    now_ms,
+                );
+                self.deliver_strategy_rejection(StrategyRejection {
+                    strategy_instance_id: origin_inst_id,
+                    pair_id: rej_pair_id,
+                    symbol: rej_symbol,
+                    client_order_id: None,
+                    intent_kind: rej_kind.to_string(),
+                    stage: StrategyRejectionStage::AccountUnauthorized,
+                    reason,
+                    ts_ms: now_ms,
+                });
+                continue;
+            }
+            let intent = req.intent;
+
+            // Operator-managed inventory: block ordinary strategy decisions only.
+            // Account stop-loss and mandatory risk actions run separately.
+            if self.ems.live_execution
+                && match &intent {
+                    StrategyIntent::ScaleIn { .. } => false,
+                    StrategyIntent::OpenPair { symbol, .. }
+                    | StrategyIntent::ReduceLeg { symbol, .. } => {
+                        self.ems.held_symbols.contains(symbol)
+                    }
+                    StrategyIntent::ClosePair { pair_id, .. } => self
+                        .oms
+                        .position(pair_id)
+                        .is_some_and(|p| self.ems.held_symbols.contains(&p.symbol)),
+                    StrategyIntent::CancelOrder { .. } => false,
+                }
+            {
+                self.deliver_strategy_rejection(StrategyRejection {
+                    strategy_instance_id: origin_inst_id,
+                    pair_id: rej_pair_id,
+                    symbol: rej_symbol,
+                    client_order_id: None,
+                    intent_kind: rej_kind.to_string(),
+                    stage: StrategyRejectionStage::OperatorHeld,
+                    reason: "operator_held_symbol".into(),
+                    ts_ms: now_ms,
+                });
+                continue;
+            }
+
+            // Resolve per-leg accounts & verify strategy account authorization BEFORE risk/EMS!
+            let mut resolved_open_legs: Option<(String, AccountKey, String, AccountKey)> = None;
+            let mut risk_long_acct: Option<AccountKey> = None;
+            let mut risk_short_acct: Option<AccountKey> = None;
+            if let StrategyIntent::OpenPair {
+                ref pair_id,
+                long_venue,
+                short_venue,
+                ref symbol,
+                ..
+            } = intent
+            {
+                let (long_leg_id, long_acct, short_leg_id, short_acct) =
+                    if let Some(ref bindings) = req.leg_bindings {
+                        if let Err(err) = bindings.validate(long_venue, short_venue) {
+                            let reason = format!("OpenPair pair_id={pair_id}: {err}");
+                            let _ = self.oms.storage_mut().record_risk_event(
+                                "STRATEGY_INTENT_REJECTED",
+                                &reason,
+                                now_ms,
+                            );
+                            self.deliver_strategy_rejection(StrategyRejection {
+                                strategy_instance_id: origin_inst_id,
+                                pair_id: rej_pair_id,
+                                symbol: rej_symbol,
+                                client_order_id: None,
+                                intent_kind: rej_kind.to_string(),
+                                stage: StrategyRejectionStage::LegBindingInvalid,
+                                reason,
+                                ts_ms: now_ms,
+                            });
+                            continue;
+                        }
+                        (
+                            bindings.long_leg_id.clone(),
+                            bindings.long_account.clone(),
+                            bindings.short_leg_id.clone(),
+                            bindings.short_account.clone(),
+                        )
+                    } else {
+                        (
+                            format!("{pair_id}:long:{}", long_venue.as_str()),
+                            self.ems.default_account_for_venue(long_venue),
+                            format!("{pair_id}:short:{}", short_venue.as_str()),
+                            self.ems.default_account_for_venue(short_venue),
+                        )
+                    };
+
+                let mut unauthorized_reason: Option<String> = None;
+                for acct in [&long_acct, &short_acct] {
+                    if !self.account_authorizations.is_authorized(&strat_id, acct) {
+                        let reason = format!(
+                            "strategy_instance_id={strat_id} pair_id={pair_id} unauthorized_account={acct}"
+                        );
+                        let _ = self.oms.storage_mut().record_risk_event(
+                            "STRATEGY_ACCOUNT_UNAUTHORIZED",
+                            &reason,
+                            now_ms,
+                        );
+                        unauthorized_reason = Some(reason);
+                        break;
+                    }
+                }
+                if let Some(reason) = unauthorized_reason {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::AccountUnauthorized,
+                        reason,
+                        ts_ms: now_ms,
+                    });
+                    continue;
+                }
+                if let Some(ctrl_reason) = self
+                    .operator_control_state
+                    .is_open_blocked(&strat_id, &[long_acct.clone(), short_acct.clone()])
+                {
+                    let _ = self.oms.storage_mut().record_risk_event(
+                        "OPERATOR_CONTROL_OPEN_BLOCKED",
+                        &format!("strat={strat_id} pair={pair_id} reason={ctrl_reason}"),
+                        now_ms,
+                    );
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::OperatorHeld,
+                        reason: ctrl_reason,
+                        ts_ms: now_ms,
+                    });
+                    continue;
+                }
+
+                let mut not_ready_reason: Option<String> = None;
+                for acct in [&long_acct, &short_acct] {
+                    if !self
+                        .ems
+                        .resolve_gateway_for_account(acct)
+                        .is_some_and(|gw| gw.ready())
+                    {
+                        not_ready_reason = Some(format!("gateway_not_ready:{acct}"));
+                        break;
+                    }
+                    if !self
+                        .account_reconciled
+                        .get(acct)
+                        .copied()
+                        .unwrap_or_else(|| self.is_venue_reconciled(acct.venue))
+                    {
+                        not_ready_reason = Some(format!("account_not_reconciled:{acct}"));
+                        break;
+                    }
+                    if self.market.funding_fresh(acct.venue, symbol, now_ms).is_none() {
+                        not_ready_reason = Some(format!("stale_or_missing_funding:{}:{symbol}", acct.venue));
+                        break;
+                    }
+                }
+                if let Some(reason) = not_ready_reason {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::MarketOrGatewayNotReady,
+                        reason,
+                        ts_ms: now_ms,
+                    });
+                    continue;
+                }
+                risk_long_acct = Some(long_acct.clone());
+                risk_short_acct = Some(short_acct.clone());
+                resolved_open_legs = Some((long_leg_id, long_acct, short_leg_id, short_acct));
+            }
+            if let StrategyIntent::ScaleIn {
+                ref pair_id, venue, ..
+            } = intent
+            {
+                let target_acct = req.target_account.clone().or_else(|| {
+                    self.oms
+                        .position(pair_id)
+                        .and_then(|p| p.account_for_venue(venue))
+                });
+                if let Some(ref acct) = target_acct {
+                    if !self.account_authorizations.is_authorized(&strat_id, acct) {
+                        let reason = format!(
+                            "strategy_instance_id={strat_id} pair_id={pair_id} unauthorized_account={acct}"
+                        );
+                        let _ = self.oms.storage_mut().record_risk_event(
+                            "STRATEGY_ACCOUNT_UNAUTHORIZED",
+                            &reason,
+                            now_ms,
+                        );
+                        self.deliver_strategy_rejection(StrategyRejection {
+                            strategy_instance_id: origin_inst_id,
+                            pair_id: rej_pair_id,
+                            symbol: rej_symbol,
+                            client_order_id: None,
+                            intent_kind: rej_kind.to_string(),
+                            stage: StrategyRejectionStage::AccountUnauthorized,
+                            reason,
+                            ts_ms: now_ms,
+                        });
+                        continue;
+                    }
+                }
                 let pair_reconciled = self.oms.position(pair_id).is_some_and(|p| {
-                    self.is_venue_reconciled(p.long_venue)
-                        && self.is_venue_reconciled(p.short_venue)
+                    let la = p.long_account_key();
+                    let sa = p.short_account_key();
+                    self.account_reconciled
+                        .get(&la)
+                        .copied()
+                        .unwrap_or_else(|| self.is_venue_reconciled(p.long_venue))
+                        && self
+                            .account_reconciled
+                            .get(&sa)
+                            .copied()
+                            .unwrap_or_else(|| self.is_venue_reconciled(p.short_venue))
                 });
                 if !pair_reconciled {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::ReconcileOrFeeBarrier,
+                        reason: format!("pair_not_reconciled:{pair_id}"),
+                        ts_ms: now_ms,
+                    });
                     continue;
+                }
+                if let Some(p) = self.oms.position(pair_id) {
+                    let la = p.long_account_key();
+                    let sa = p.short_account_key();
+                    let mut scale_accts = vec![la.clone(), sa.clone()];
+                    if let Some(ref ta) = target_acct {
+                        if !scale_accts.contains(ta) {
+                            scale_accts.push(ta.clone());
+                        }
+                    }
+                    if let Some(ctrl_reason) = self
+                        .operator_control_state
+                        .is_open_blocked(&strat_id, &scale_accts)
+                    {
+                        let _ = self.oms.storage_mut().record_risk_event(
+                            "OPERATOR_CONTROL_OPEN_BLOCKED",
+                            &format!("strat={strat_id} pair={pair_id} scale_in reason={ctrl_reason}"),
+                            now_ms,
+                        );
+                        self.deliver_strategy_rejection(StrategyRejection {
+                            strategy_instance_id: origin_inst_id,
+                            pair_id: rej_pair_id,
+                            symbol: rej_symbol,
+                            client_order_id: None,
+                            intent_kind: rej_kind.to_string(),
+                            stage: StrategyRejectionStage::OperatorHeld,
+                            reason: ctrl_reason,
+                            ts_ms: now_ms,
+                        });
+                        continue;
+                    }
+                    risk_long_acct = Some(la);
+                    risk_short_acct = Some(sa);
                 }
             }
             if !intent.is_risk_reducing() && self.oms.has_incomplete_terminal_order_fees() {
+                self.deliver_strategy_rejection(StrategyRejection {
+                    strategy_instance_id: origin_inst_id,
+                    pair_id: rej_pair_id,
+                    symbol: rej_symbol,
+                    client_order_id: None,
+                    intent_kind: rej_kind.to_string(),
+                    stage: StrategyRejectionStage::ReconcileOrFeeBarrier,
+                    reason: "incomplete_terminal_order_fees".into(),
+                    ts_ms: now_ms,
+                });
                 continue;
             }
             if !intent.is_risk_reducing()
                 && (!strategy_gate_ok || !history_ready || self.startup_reconcile_barrier)
             {
+                let (stage, reason) = if !strategy_gate_ok {
+                    (
+                        StrategyRejectionStage::EnvironmentGate,
+                        "strategy_execution_env_gate_blocked".to_string(),
+                    )
+                } else if !history_ready {
+                    (
+                        StrategyRejectionStage::ReconcileOrFeeBarrier,
+                        "history_incomplete".to_string(),
+                    )
+                } else {
+                    (
+                        StrategyRejectionStage::ReconcileOrFeeBarrier,
+                        "startup_reconcile_barrier_active".to_string(),
+                    )
+                };
+                self.deliver_strategy_rejection(StrategyRejection {
+                    strategy_instance_id: origin_inst_id,
+                    pair_id: rej_pair_id,
+                    symbol: rej_symbol,
+                    client_order_id: None,
+                    intent_kind: rej_kind.to_string(),
+                    stage,
+                    reason,
+                    ts_ms: now_ms,
+                });
                 continue;
             }
             if let StrategyIntent::OpenPair { ref symbol, .. }
             | StrategyIntent::ScaleIn { ref symbol, .. } = intent
             {
                 if closing_symbols_this_tick.iter().any(|s| s == symbol) {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::RiskVeto,
+                        reason: format!("symbol_closing_this_tick:{symbol}"),
+                        ts_ms: now_ms,
+                    });
                     continue;
                 }
             }
-            match self
-                .risk
-                .check_intent(&intent, &self.oms, &self.market, now_ms)
-            {
-                RiskDecision::Veto(_reason) => {
+            match self.risk.check_intent_for_accounts(
+                &intent,
+                risk_long_acct.as_ref(),
+                risk_short_acct.as_ref(),
+                &self.oms,
+                &self.market,
+                now_ms,
+            ) {
+                RiskDecision::Veto(reason) => {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::RiskVeto,
+                        reason,
+                        ts_ms: now_ms,
+                    });
                     continue;
                 }
                 RiskDecision::Allow => match intent {
                     StrategyIntent::OpenPair { .. } => {
-                        self.ems.execute_open_pair(
+                        let (long_leg_id, long_acct, short_leg_id, short_acct) =
+                            resolved_open_legs.unwrap();
+                        if let Err(err) = self.ems.execute_open_pair_owned(
                             &mut self.oms,
                             &self.market,
                             intent,
+                            strat_id,
+                            self.run_id.clone(),
+                            long_leg_id,
+                            long_acct,
+                            short_leg_id,
+                            short_acct,
                             self.risk.is_halted(),
                             now_ms,
-                        )?;
+                        ) {
+                            match err {
+                                CoreError::NotFound(msg) | CoreError::InvariantViolation(msg) => {
+                                    let _ = self.oms.storage_mut().record_risk_event(
+                                        "STRATEGY_INTENT_REJECTED",
+                                        &format!("OpenPair: {msg}"),
+                                        now_ms,
+                                    );
+                                    self.deliver_strategy_rejection(StrategyRejection {
+                                        strategy_instance_id: origin_inst_id,
+                                        pair_id: rej_pair_id,
+                                        symbol: rej_symbol,
+                                        client_order_id: None,
+                                        intent_kind: rej_kind.to_string(),
+                                        stage: StrategyRejectionStage::ExecutionInvalid,
+                                        reason: msg,
+                                        ts_ms: now_ms,
+                                    });
+                                    continue;
+                                }
+                                other => return Err(other),
+                            }
+                        }
                     }
                     StrategyIntent::ScaleIn {
                         pair_id,
@@ -1971,7 +4076,7 @@ impl TradingEngine {
                         limit_px,
                         ..
                     } => {
-                        self.ems.execute_scale_in(
+                        if let Err(err) = self.ems.execute_scale_in(
                             &mut self.oms,
                             &self.market,
                             pair_id,
@@ -1982,7 +4087,29 @@ impl TradingEngine {
                             limit_px,
                             self.risk.is_halted(),
                             now_ms,
-                        )?;
+                        ) {
+                            match err {
+                                CoreError::NotFound(msg) | CoreError::InvariantViolation(msg) => {
+                                    let _ = self.oms.storage_mut().record_risk_event(
+                                        "STRATEGY_INTENT_REJECTED",
+                                        &format!("ScaleIn: {msg}"),
+                                        now_ms,
+                                    );
+                                    self.deliver_strategy_rejection(StrategyRejection {
+                                        strategy_instance_id: origin_inst_id,
+                                        pair_id: rej_pair_id,
+                                        symbol: rej_symbol,
+                                        client_order_id: None,
+                                        intent_kind: rej_kind.to_string(),
+                                        stage: StrategyRejectionStage::ExecutionInvalid,
+                                        reason: msg,
+                                        ts_ms: now_ms,
+                                    });
+                                    continue;
+                                }
+                                other => return Err(other),
+                            }
+                        }
                     }
                     StrategyIntent::ClosePair {
                         pair_id,
@@ -2006,6 +4133,16 @@ impl TradingEngine {
                                     &format!("ClosePair pair_id={pair_id}: {msg}"),
                                     now_ms,
                                 );
+                                self.deliver_strategy_rejection(StrategyRejection {
+                                    strategy_instance_id: origin_inst_id,
+                                    pair_id: rej_pair_id,
+                                    symbol: rej_symbol,
+                                    client_order_id: None,
+                                    intent_kind: rej_kind.to_string(),
+                                    stage: StrategyRejectionStage::ExecutionInvalid,
+                                    reason: msg,
+                                    ts_ms: now_ms,
+                                });
                                 continue;
                             }
                             Err(other) => return Err(other),
@@ -2040,6 +4177,16 @@ impl TradingEngine {
                                     &format!("ReduceLeg pair_id={pair_id}: {msg}"),
                                     now_ms,
                                 );
+                                self.deliver_strategy_rejection(StrategyRejection {
+                                    strategy_instance_id: origin_inst_id,
+                                    pair_id: rej_pair_id,
+                                    symbol: rej_symbol,
+                                    client_order_id: None,
+                                    intent_kind: rej_kind.to_string(),
+                                    stage: StrategyRejectionStage::ExecutionInvalid,
+                                    reason: msg,
+                                    ts_ms: now_ms,
+                                });
                                 continue;
                             }
                             Err(other) => return Err(other),
@@ -2067,6 +4214,16 @@ impl TradingEngine {
                                     &format!("CancelOrder cid={client_order_id}: {msg}"),
                                     now_ms,
                                 );
+                                self.deliver_strategy_rejection(StrategyRejection {
+                                    strategy_instance_id: origin_inst_id,
+                                    pair_id: rej_pair_id,
+                                    symbol: rej_symbol,
+                                    client_order_id: Some(client_order_id),
+                                    intent_kind: rej_kind.to_string(),
+                                    stage: StrategyRejectionStage::ExecutionInvalid,
+                                    reason: msg,
+                                    ts_ms: now_ms,
+                                });
                                 continue;
                             }
                             Err(other) => return Err(other),
@@ -2077,27 +4234,37 @@ impl TradingEngine {
             if history_ready {
                 self.guarded_hedges(now_ms)?;
             }
+            self.flush_execution_fills()?;
         }
         self.flush_execution_fills()?;
 
         Ok(())
     }
 
-    fn reconcile_single_venue_snapshot(
+    pub fn reconcile_account_snapshot(
         &mut self,
-        venue: Venue,
+        acct: &AccountKey,
         now_ms: i64,
     ) -> Result<bool, CoreError> {
-        let Some(gw) = self.ems.gateway(venue).cloned() else {
+        let Some(gw) = self.ems.resolve_gateway_for_account(acct).cloned() else {
             return Ok(false);
         };
+        let venue = acct.venue;
         let vi = venue.idx();
+        let multi_account_for_venue = self
+            .ems
+            .account_gateways()
+            .keys()
+            .filter(|k| k.venue == venue)
+            .count()
+            > 1;
+        let balance_basis = gw.balance_basis();
+        let balance_scope = gw.balance_reconcile_scope();
         let req_ts = self.current_local_ms(now_ms);
         gw.advance_sim_clock(req_ts);
         match gw.query_account_snapshot_observed(req_ts) {
             Ok(obs) => {
                 self.last_snapshot_timing[vi] = Some(obs.timing());
-                // Advance engine local clock ONLY from local response receipt time, NEVER exchange time!
                 self.clock_ms = self.clock_ms.max(obs.response_ts_ms);
                 let check_now = self.clock_ms;
                 self.venue_snapshot_failures[vi] = 0;
@@ -2105,46 +4272,542 @@ impl TradingEngine {
 
                 if let Err(clock_err) = validate_snapshot_observation(venue, &obs, 5_000) {
                     self.venue_reconciled[vi] = false;
-                    self.oms
-                        .record_snapshot_failure(venue, &clock_err, check_now)?;
+                    self.account_reconciled.insert(acct.clone(), false);
+                    let rep = AccountReconcileReport {
+                        account: acct.clone(),
+                        checked_ms: check_now,
+                        is_clean: false,
+                        new_risk_restricted: true,
+                        cancel_and_reduce_allowed: true,
+                        balance_status: BalanceReconcileStatus::Incomplete {
+                            reason: format!("snapshot_clock_error: {clock_err}"),
+                        },
+                        balance_basis,
+                        balance_scope,
+                        discrepancies: vec![AccountDiscrepancy::SnapshotUnavailable {
+                            reason: clock_err.clone(),
+                        }],
+                    };
+                    if multi_account_for_venue {
+                        let lk = ReconcileLockKey::AccountSnapshotFailedScoped {
+                            account: acct.clone(),
+                        }
+                        .as_storage_key();
+                        self.oms
+                            .apply_account_reconcile_report(&rep, &[(lk, clock_err)], check_now)?;
+                    } else {
+                        self.oms
+                            .record_snapshot_failure(venue, &clock_err, check_now)?;
+                        self.oms
+                            .apply_account_reconcile_report(&rep, &[], check_now)?;
+                    }
+                    self.account_reconcile_reports.insert(acct.clone(), rep);
                     return Ok(false);
                 }
                 let snap = obs.snapshot;
                 if gw.account_id().is_some()
                     && snap.account_id.as_deref() != gw.account_id().as_deref()
                 {
+                    let reason = format!(
+                        "snapshot account_id mismatch: got={:?} expected={:?}",
+                        snap.account_id,
+                        gw.account_id()
+                    );
                     self.venue_reconciled[vi] = false;
-                    self.oms.record_snapshot_failure(
-                        venue,
-                        &format!(
-                            "snapshot account_id mismatch: got={:?} expected={:?}",
-                            snap.account_id,
-                            gw.account_id()
-                        ),
-                        check_now,
-                    )?;
+                    self.account_reconciled.insert(acct.clone(), false);
+                    let rep = AccountReconcileReport {
+                        account: acct.clone(),
+                        checked_ms: check_now,
+                        is_clean: false,
+                        new_risk_restricted: true,
+                        cancel_and_reduce_allowed: true,
+                        balance_status: BalanceReconcileStatus::Incomplete {
+                            reason: reason.clone(),
+                        },
+                        balance_basis,
+                        balance_scope,
+                        discrepancies: vec![AccountDiscrepancy::SnapshotUnavailable {
+                            reason: reason.clone(),
+                        }],
+                    };
+                    if multi_account_for_venue {
+                        let lk = ReconcileLockKey::AccountSnapshotFailedScoped {
+                            account: acct.clone(),
+                        }
+                        .as_storage_key();
+                        self.oms
+                            .apply_account_reconcile_report(&rep, &[(lk, reason)], check_now)?;
+                    } else {
+                        self.oms
+                            .record_snapshot_failure(venue, &reason, check_now)?;
+                        self.oms
+                            .apply_account_reconcile_report(&rep, &[], check_now)?;
+                    }
+                    self.account_reconcile_reports.insert(acct.clone(), rep);
                     return Ok(false);
                 }
                 let (Some(eq), Some(free)) = (snap.equity_usd, snap.available_margin_usd) else {
+                    let reason = "snapshot missing equity_usd or available_margin_usd".to_string();
                     self.venue_reconciled[vi] = false;
-                    self.oms.record_snapshot_failure(
-                        venue,
-                        "snapshot missing equity_usd or available_margin_usd",
-                        check_now,
-                    )?;
+                    self.account_reconciled.insert(acct.clone(), false);
+                    let rep = AccountReconcileReport {
+                        account: acct.clone(),
+                        checked_ms: check_now,
+                        is_clean: false,
+                        new_risk_restricted: true,
+                        cancel_and_reduce_allowed: true,
+                        balance_status: BalanceReconcileStatus::Incomplete {
+                            reason: reason.clone(),
+                        },
+                        balance_basis,
+                        balance_scope,
+                        discrepancies: vec![AccountDiscrepancy::SnapshotUnavailable {
+                            reason: reason.clone(),
+                        }],
+                    };
+                    if multi_account_for_venue {
+                        let lk = ReconcileLockKey::AccountSnapshotFailedScoped {
+                            account: acct.clone(),
+                        }
+                        .as_storage_key();
+                        self.oms
+                            .apply_account_reconcile_report(&rep, &[(lk, reason)], check_now)?;
+                    } else {
+                        self.oms
+                            .record_snapshot_failure(venue, &reason, check_now)?;
+                        self.oms
+                            .apply_account_reconcile_report(&rep, &[], check_now)?;
+                    }
+                    self.account_reconcile_reports.insert(acct.clone(), rep);
                     return Ok(false);
                 };
-                self.risk.update_venue_margin(venue, eq, free, snap.ts_ms);
+                self.risk.update_account_margin(acct, eq, free, snap.ts_ms);
                 self.ems.sync_risk(&self.risk);
-                let clean = self.oms.reconcile_venue_snapshot(&snap, check_now)?;
-                self.venue_reconciled[vi] = clean;
-                if clean {
+
+                // 4-dimension account reconciliation: positions, balances, open orders, cashflows.
+                let mut discrepancies: Vec<AccountDiscrepancy> = Vec::new();
+                let mut scoped_locks: Vec<(String, String)> = Vec::new();
+
+                // (1) Positions & (3) Open orders
+                let pos_and_orders_clean = if multi_account_for_venue {
+                    let mut expected_by_sym: FxHashMap<String, SignedQty> = FxHashMap::default();
+                    for pos in self.oms.positions().values() {
+                        if pos.long_venue == venue
+                            && pos.long_account.as_ref() == Some(acct)
+                            && pos.long_qty.is_positive()
+                        {
+                            *expected_by_sym
+                                .entry(pos.symbol.clone())
+                                .or_insert(SignedQty::ZERO) = expected_by_sym
+                                .get(&pos.symbol)
+                                .copied()
+                                .unwrap_or(SignedQty::ZERO)
+                                + pos.long_qty.to_signed();
+                        }
+                        if pos.short_venue == venue
+                            && pos.short_account.as_ref() == Some(acct)
+                            && pos.short_qty.is_positive()
+                        {
+                            *expected_by_sym
+                                .entry(pos.symbol.clone())
+                                .or_insert(SignedQty::ZERO) = expected_by_sym
+                                .get(&pos.symbol)
+                                .copied()
+                                .unwrap_or(SignedQty::ZERO)
+                                - pos.short_qty.to_signed();
+                        }
+                    }
+                    let mut actual_by_sym: FxHashMap<String, SignedQty> = FxHashMap::default();
+                    for (sym, q) in &snap.positions {
+                        if !q.is_zero() {
+                            actual_by_sym.insert(sym.clone(), *q);
+                        }
+                    }
+                    let mut all_syms: Vec<String> = expected_by_sym
+                        .keys()
+                        .chain(actual_by_sym.keys())
+                        .cloned()
+                        .collect();
+                    all_syms.sort();
+                    all_syms.dedup();
+                    for sym in all_syms {
+                        let exp = expected_by_sym
+                            .get(&sym)
+                            .copied()
+                            .unwrap_or(SignedQty::ZERO);
+                        let act = actual_by_sym.get(&sym).copied().unwrap_or(SignedQty::ZERO);
+                        if exp != act {
+                            discrepancies.push(AccountDiscrepancy::PositionMismatch {
+                                symbol: sym.clone(),
+                                expected_qty: exp,
+                                actual_qty: act,
+                            });
+                            let lk = ReconcileLockKey::AccountPositionMismatchScoped {
+                                account: acct.clone(),
+                                symbol: sym.clone(),
+                            }
+                            .as_storage_key();
+                            scoped_locks.push((
+                                lk,
+                                format!(
+                                    "account position mismatch {acct} {sym}: expected={exp}, actual={act}"
+                                ),
+                            ));
+                        }
+                    }
+                    for open in &snap.open_orders {
+                        let tracked = match self.oms.resolve_order_identity_scoped(
+                            venue,
+                            Some(acct),
+                            None,
+                            None,
+                            open.client_order_id.as_deref(),
+                            Some(&open.exchange_order_id),
+                        ) {
+                            crate::oms::OrderIdentityResolution::Resolved(cid) => self
+                                .oms
+                                .order(&cid)
+                                .is_some_and(|o| o.status.is_active() && o.account_key() == *acct),
+                            _ => false,
+                        };
+                        if !tracked {
+                            discrepancies.push(AccountDiscrepancy::UntrackedOpenOrder {
+                                exchange_order_id: open.exchange_order_id.clone(),
+                                symbol: open.symbol.clone(),
+                            });
+                            let lk = ReconcileLockKey::AccountUntrackedOrderScoped {
+                                account: acct.clone(),
+                                exchange_order_id: open.exchange_order_id.clone(),
+                            }
+                            .as_storage_key();
+                            scoped_locks.push((
+                                lk,
+                                format!(
+                                    "account untracked open order {acct} oid={} sym={}",
+                                    open.exchange_order_id, open.symbol
+                                ),
+                            ));
+                        }
+                    }
+                    discrepancies.is_empty()
+                } else {
+                    let clean_v = self
+                        .oms
+                        .reconcile_venue_snapshot_for_account(acct, &snap, check_now)?;
+                    if !clean_v {
+                        for (lk, reason) in self.oms.reconcile_locks() {
+                            if let Some(sym) =
+                                lk.strip_prefix(&format!("pos_mismatch:{venue}:"))
+                            {
+                                discrepancies.push(AccountDiscrepancy::PositionMismatch {
+                                    symbol: sym.to_string(),
+                                    expected_qty: SignedQty::ZERO,
+                                    actual_qty: SignedQty::ZERO,
+                                });
+                            } else if let Some(oid) =
+                                lk.strip_prefix(&format!("untracked_order:{venue}:"))
+                            {
+                                discrepancies.push(AccountDiscrepancy::UntrackedOpenOrder {
+                                    exchange_order_id: oid.to_string(),
+                                    symbol: reason.clone(),
+                                });
+                            }
+                        }
+                    }
+                    clean_v
+                };
+
+                // (2) Per-currency / total-equity balance reconciliation against persisted baselines.
+                // Never swallows query errors, missing baselines, missing currencies, or missing valuations.
+                let mut acct_baselines: Vec<AccountBalanceBaseline> = self
+                    .account_balance_baselines
+                    .iter()
+                    .filter(|((a, _), _)| a == acct)
+                    .map(|(_, bl)| bl.clone())
+                    .collect();
+                acct_baselines.sort_by(|a, b| a.currency.cmp(&b.currency));
+                let run_balance_reconcile =
+                    self.enforce_balance_reconciliation || !acct_baselines.is_empty();
+                let mut balance_status = BalanceReconcileStatus::NotConfigured;
+                if run_balance_reconcile {
+                    if acct_baselines.is_empty() {
+                        let reason = format!("missing_balance_baseline:{acct}");
+                        balance_status = BalanceReconcileStatus::Incomplete {
+                            reason: reason.clone(),
+                        };
+                        discrepancies.push(AccountDiscrepancy::MissingBalanceBaseline);
+                        let lk = ReconcileLockKey::AccountBalanceMismatch {
+                            account: acct.clone(),
+                            currency: "__MISSING_BASELINE__".to_string(),
+                        }
+                        .as_storage_key();
+                        scoped_locks.push((lk, reason));
+                    } else {
+                        match gw.query_account_balances() {
+                            Err(bal_err) => {
+                                let err_str = bal_err.to_string();
+                                balance_status = BalanceReconcileStatus::Incomplete {
+                                    reason: format!("balance_query_failed: {err_str}"),
+                                };
+                                discrepancies.push(AccountDiscrepancy::BalanceQueryFailed {
+                                    reason: err_str.clone(),
+                                });
+                                let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                    account: acct.clone(),
+                                    currency: "__QUERY_FAILED__".to_string(),
+                                }
+                                .as_storage_key();
+                                scoped_locks.push((
+                                    lk,
+                                    format!("account balance query failed {acct}: {err_str}"),
+                                ));
+                            }
+                            Ok(gw_balances) => {
+                                let mut actual_bal_map: FxHashMap<String, Usd> =
+                                    FxHashMap::default();
+                                match balance_scope {
+                                    BalanceReconcileScope::PerCurrencyBalances => {
+                                        for (cur, bal) in gw_balances {
+                                            actual_bal_map.insert(normalize_currency(&cur), bal);
+                                        }
+                                    }
+                                    BalanceReconcileScope::TotalEquityOnly => {
+                                        if gw_balances.is_empty() {
+                                            actual_bal_map
+                                                .insert(DEFAULT_CURRENCY.to_string(), eq);
+                                        } else {
+                                            for (cur, bal) in gw_balances {
+                                                actual_bal_map
+                                                    .insert(normalize_currency(&cur), bal);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let marks = self.collect_mark_prices_at(check_now);
+                                let sub_legs = self.ledger.strategy_leg_subledgers(
+                                    self.oms.positions(),
+                                    self.oms.orders(),
+                                    check_now,
+                                    &marks,
+                                );
+                                let mut unreal_by_cur: FxHashMap<String, Option<Usd>> =
+                                    FxHashMap::default();
+                                for leg in &sub_legs {
+                                    if leg.account != *acct || leg.open_qty.is_zero() {
+                                        continue;
+                                    }
+                                    let entry = unreal_by_cur
+                                        .entry(leg.currency.clone())
+                                        .or_insert(Some(Usd::ZERO));
+                                    match (*entry, leg.unrealized_pnl) {
+                                        (Some(acc), Some(u)) => *entry = Some(acc + u),
+                                        _ => *entry = None,
+                                    }
+                                }
+                                // Also guard against any open OMS leg on `acct` whose symbol lacks
+                                // a fresh mark price (even before sub-ledger attribution exists).
+                                for pos in self.oms.positions().values() {
+                                    if pos.is_confirmed_flat() {
+                                        continue;
+                                    }
+                                    let has_open_leg = (pos.long_venue == acct.venue
+                                        && pos.long_account_key() == *acct
+                                        && pos.long_qty.is_positive())
+                                        || (pos.short_venue == acct.venue
+                                            && pos.short_account_key() == *acct
+                                            && pos.short_qty.is_positive());
+                                    if has_open_leg
+                                        && !marks.contains_key(&(acct.venue, pos.symbol.clone()))
+                                    {
+                                        unreal_by_cur
+                                            .insert(DEFAULT_CURRENCY.to_string(), None);
+                                    }
+                                }
+
+                                let mut incomplete_reasons: Vec<String> = Vec::new();
+                                let mut has_mismatch = false;
+
+                                for bl in acct_baselines {
+                                    let cur = normalize_currency(&bl.currency);
+                                    let Some(actual_bal) = actual_bal_map.get(&cur).copied() else {
+                                        let r = format!("missing_currency:{cur}");
+                                        incomplete_reasons.push(r.clone());
+                                        discrepancies.push(
+                                            AccountDiscrepancy::MissingCurrencyBalance {
+                                                currency: cur.clone(),
+                                            },
+                                        );
+                                        let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                            account: acct.clone(),
+                                            currency: cur.clone(),
+                                        }
+                                        .as_storage_key();
+                                        scoped_locks.push((
+                                            lk,
+                                            format!(
+                                                "missing currency balance {acct} {cur} (scope={balance_scope:?})"
+                                            ),
+                                        ));
+                                        continue;
+                                    };
+
+                                    if bl.basis != balance_basis
+                                        && bl.source != "manual_initial_balance"
+                                    {
+                                        let r = format!(
+                                            "balance_basis_mismatch:{cur}:baseline={:?}:gateway={:?}",
+                                            bl.basis, balance_basis
+                                        );
+                                        incomplete_reasons.push(r.clone());
+                                        discrepancies.push(
+                                            AccountDiscrepancy::BalanceQueryFailed {
+                                                reason: r.clone(),
+                                            },
+                                        );
+                                        let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                            account: acct.clone(),
+                                            currency: cur.clone(),
+                                        }
+                                        .as_storage_key();
+                                        scoped_locks.push((lk, r));
+                                        continue;
+                                    }
+
+                                    let post_cutoff_delta = self
+                                        .ledger
+                                        .account_currency_delta_since(acct, &cur, bl.cutoff_ts_ms);
+                                    let expected_bal = match balance_basis {
+                                        BalanceBasis::WalletBalanceRealizedOnly => {
+                                            bl.baseline_balance + post_cutoff_delta
+                                        }
+                                        BalanceBasis::EquityWithUnrealized => {
+                                            let Some(unreal) = unreal_by_cur
+                                                .get(&cur)
+                                                .copied()
+                                                .unwrap_or(Some(Usd::ZERO))
+                                            else {
+                                                let r = format!("missing_valuation:{cur}");
+                                                incomplete_reasons.push(r.clone());
+                                                discrepancies.push(
+                                                    AccountDiscrepancy::MissingValuationForBalance {
+                                                        currency: cur.clone(),
+                                                    },
+                                                );
+                                                let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                                    account: acct.clone(),
+                                                    currency: cur.clone(),
+                                                }
+                                                .as_storage_key();
+                                                scoped_locks.push((
+                                                    lk,
+                                                    format!(
+                                                        "missing valuation for balance reconcile {acct} {cur}"
+                                                    ),
+                                                ));
+                                                continue;
+                                            };
+                                            bl.baseline_balance
+                                                + post_cutoff_delta
+                                                + (unreal - bl.baseline_unrealized_pnl)
+                                        }
+                                    };
+                                    let diff = actual_bal - expected_bal;
+                                    if diff.abs() > self.balance_reconcile_tolerance {
+                                        has_mismatch = true;
+                                        discrepancies.push(AccountDiscrepancy::BalanceMismatch {
+                                            currency: cur.clone(),
+                                            expected_balance: expected_bal,
+                                            actual_balance: actual_bal,
+                                            diff,
+                                        });
+                                        let lk = ReconcileLockKey::AccountBalanceMismatch {
+                                            account: acct.clone(),
+                                            currency: cur.clone(),
+                                        }
+                                        .as_storage_key();
+                                        scoped_locks.push((
+                                            lk,
+                                            format!(
+                                                "account balance mismatch {acct} {cur}: expected={expected_bal} actual={actual_bal} diff={diff} basis={balance_basis:?} scope={balance_scope:?}"
+                                            ),
+                                        ));
+                                    }
+                                }
+
+                                balance_status = if !incomplete_reasons.is_empty() {
+                                    BalanceReconcileStatus::Incomplete {
+                                        reason: incomplete_reasons.join("; "),
+                                    }
+                                } else if has_mismatch {
+                                    BalanceReconcileStatus::Mismatch
+                                } else {
+                                    BalanceReconcileStatus::Verified
+                                };
+                            }
+                        }
+                    }
+                }
+
+                // (4) Cashflow & fee conflict stream discrepancies on `acct`
+                for fc in self.ledger.fee_conflicts() {
+                    if fc.account_key() == *acct {
+                        discrepancies.push(AccountDiscrepancy::CashflowDiscrepancy {
+                            detail_id: fc.fill_id.clone(),
+                            reason: format!(
+                                "fee_conflict prev={:?} incoming={:?}",
+                                fc.prev_fee, fc.incoming_fee
+                            ),
+                        });
+                        if multi_account_for_venue {
+                            let lk = ReconcileLockKey::AccountCashflowMismatch {
+                                account: acct.clone(),
+                                detail_id: format!("fee_conflict:{}", fc.fill_id),
+                            }
+                            .as_storage_key();
+                            scoped_locks.push((
+                                lk,
+                                format!("account fee conflict {acct} fill={}", fc.fill_id),
+                            ));
+                        }
+                    }
+                }
+
+                // R07: Any discrepancy (including single-account fee_conflict) MUST mark
+                // `report.is_clean = false` & `report.new_risk_restricted = true`.
+                let snapshot_synced = pos_and_orders_clean && scoped_locks.is_empty();
+                let clean = snapshot_synced && discrepancies.is_empty();
+                let report = AccountReconcileReport {
+                    account: acct.clone(),
+                    checked_ms: check_now,
+                    is_clean: clean,
+                    new_risk_restricted: !clean,
+                    cancel_and_reduce_allowed: true,
+                    balance_status,
+                    balance_basis,
+                    balance_scope,
+                    discrepancies,
+                };
+                self.oms
+                    .apply_account_reconcile_report(&report, &scoped_locks, check_now)?;
+                self.account_reconcile_reports.insert(acct.clone(), report);
+
+                self.account_reconciled.insert(acct.clone(), snapshot_synced);
+                let all_venue_accts_clean = self
+                    .ems
+                    .account_gateways()
+                    .keys()
+                    .filter(|k| k.venue == venue)
+                    .all(|k| self.account_reconciled.get(k).copied().unwrap_or(false));
+                self.venue_reconciled[vi] = all_venue_accts_clean;
+                if all_venue_accts_clean {
                     self.venue_reconnect_barrier[vi] = false;
                 }
                 Ok(clean)
             }
             Err(e) => {
                 self.venue_reconciled[vi] = false;
+                self.account_reconciled.insert(acct.clone(), false);
                 let check_now = self.current_local_ms(now_ms);
                 self.clock_ms = self.clock_ms.max(check_now);
                 let (should_backoff, retry_after_ms) = Self::is_backoff_worthy_error(&e);
@@ -2160,19 +4823,49 @@ impl TradingEngine {
                             retry_after_ms,
                         );
                 }
-                self.oms
-                    .record_snapshot_failure(venue, &e.to_string(), check_now)?;
+                let rep = AccountReconcileReport {
+                    account: acct.clone(),
+                    checked_ms: check_now,
+                    is_clean: false,
+                    new_risk_restricted: true,
+                    cancel_and_reduce_allowed: true,
+                    balance_status: BalanceReconcileStatus::Incomplete {
+                        reason: format!("snapshot_query_failed: {e}"),
+                    },
+                    balance_basis,
+                    balance_scope,
+                    discrepancies: vec![AccountDiscrepancy::SnapshotUnavailable {
+                        reason: e.to_string(),
+                    }],
+                };
+                if multi_account_for_venue {
+                    let lk = ReconcileLockKey::AccountSnapshotFailedScoped {
+                        account: acct.clone(),
+                    }
+                    .as_storage_key();
+                    self.oms.apply_account_reconcile_report(
+                        &rep,
+                        &[(lk, format!("snapshot failed on {acct}: {e}"))],
+                        check_now,
+                    )?;
+                } else {
+                    self.oms
+                        .record_snapshot_failure(venue, &e.to_string(), check_now)?;
+                    self.oms
+                        .apply_account_reconcile_report(&rep, &[], check_now)?;
+                }
+                self.account_reconcile_reports.insert(acct.clone(), rep);
                 Ok(false)
             }
         }
     }
 
     fn refresh_startup_reconcile_barrier(&mut self, now_ms: i64) {
-        let venues: Vec<Venue> = self.ems.gateways().keys().copied().collect();
-        let mut all_clean = !venues.is_empty()
-            && venues
+        let accounts: Vec<AccountKey> = self.ems.account_gateways().keys().cloned().collect();
+        let mut all_clean = !accounts.is_empty()
+            && accounts
                 .iter()
-                .all(|v| self.venue_reconciled[v.idx()]);
+                .all(|a| self.account_reconciled.get(a).copied().unwrap_or(false));
         let ref_venues = self.referenced_exposure_venues();
         for v in Venue::ALL {
             if ref_venues[v.idx()] && self.ems.gateway(v).is_none() {
@@ -2193,33 +4886,53 @@ impl TradingEngine {
     pub fn reconcile_snapshots(&mut self, now_ms: i64) -> Result<(), CoreError> {
         self.clock_ms = self.clock_ms.max(now_ms);
         let now_ms = self.clock_ms;
-        let venues: Vec<Venue> = self.ems.gateways().keys().copied().collect();
-        for venue in venues {
-            self.last_snapshot_reconcile_ms[venue.idx()] = Some(now_ms);
-            let _ = self.reconcile_single_venue_snapshot(venue, now_ms)?;
+        let accounts: Vec<AccountKey> = {
+            let mut list: Vec<AccountKey> = self.ems.account_gateways().keys().cloned().collect();
+            list.sort();
+            list
+        };
+        for acct in accounts {
+            self.last_snapshot_reconcile_ms[acct.venue.idx()] = Some(now_ms);
+            self.last_account_snapshot_reconcile_ms
+                .insert(acct.clone(), now_ms);
+            let _ = self.reconcile_account_snapshot(&acct, now_ms)?;
         }
         self.refresh_startup_reconcile_barrier(self.clock_ms);
         Ok(())
     }
 
-    /// Fetch and atomically ingest paginated funding settlements for `venue`, persisting a
-    /// per-venue funding watermark and overlapping 5 minutes on restart/disconnect so no boundary
-    /// settlement is ever skipped while `(venue, settlement_id)` deduplication guarantees once-only
-    /// booking in OMS and Ledger.
     pub fn backfill_funding_settlements(
         &mut self,
         venue: Venue,
         limit: usize,
         now_ms: i64,
     ) -> Result<usize, CoreError> {
+        let acct = self.ems.default_account_for_venue(venue);
+        self.backfill_funding_settlements_for_account(&acct, limit, now_ms)
+    }
+
+    /// Fetch and atomically ingest paginated funding settlements scoped strictly to `acct`.
+    pub fn backfill_funding_settlements_for_account(
+        &mut self,
+        acct: &AccountKey,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<usize, CoreError> {
         self.clock_ms = self.clock_ms.max(now_ms);
         let now_ms = self.clock_ms;
-        let Some(gw) = self.ems.gateway(venue).cloned() else {
+        // R02: Execute any queued late-fill/attribution funding reallocations first so re-pulling
+        // funding always converges strategy sub-ledgers without duplicating general-ledger revenue!
+        let _ = self.process_pending_funding_reallocations(now_ms)?;
+        let Some(gw) = self.ems.resolve_gateway_for_account(acct).cloned() else {
             return Ok(0);
         };
+        let venue = acct.venue;
         let vi = venue.idx();
-        let prev_wm = self.ledger.funding_watermark(venue).cloned();
-        let prev_scan = self.oms.storage().funding_scan_progress(venue)?;
+        let prev_wm = self.ledger.funding_watermark_for_account(acct).cloned();
+        let prev_scan = self
+            .oms
+            .storage()
+            .funding_scan_progress_for_account(acct)?;
         let since_ms = prev_scan
             .as_ref()
             .map(|s| s.since_ms)
@@ -2288,21 +5001,23 @@ impl TradingEngine {
                     }
                     if let Some(ref resume_c) = cursor {
                         let prog = crate::storage::FundingScanProgress {
+                            environment: acct.environment.clone(),
                             venue,
+                            account_id: acct.account_id.clone(),
                             resume_cursor: resume_c.clone(),
                             since_ms,
                             pending_max_settle_ts_ms: max_settle_ts,
                             updated_ms: now_ms,
                         };
                         let batch = crate::storage::AtomicWriteBatch {
-                            funding_scan_step: Some((venue, Some(&prog))),
+                            funding_scan_step: Some((acct.clone(), Some(&prog))),
                             ..Default::default()
                         };
                         let _ = self.oms.storage_mut().commit_batch(&batch);
                     }
                     let _ = self.oms.storage_mut().record_risk_event(
                         "FUNDING_BACKFILL_ERROR",
-                        &format!("{venue}: {e}"),
+                        &format!("{acct}: {e}"),
                         now_ms,
                     );
                     return Ok(ingested);
@@ -2311,72 +5026,178 @@ impl TradingEngine {
             if page.has_missing_fields {
                 if let Some(ref resume_c) = cursor {
                     let prog = crate::storage::FundingScanProgress {
+                        environment: acct.environment.clone(),
                         venue,
+                        account_id: acct.account_id.clone(),
                         resume_cursor: resume_c.clone(),
                         since_ms,
                         pending_max_settle_ts_ms: max_settle_ts,
                         updated_ms: now_ms,
                     };
                     let batch = crate::storage::AtomicWriteBatch {
-                        funding_scan_step: Some((venue, Some(&prog))),
+                        funding_scan_step: Some((acct.clone(), Some(&prog))),
                         ..Default::default()
                     };
                     let _ = self.oms.storage_mut().commit_batch(&batch);
                 }
                 let _ = self.oms.storage_mut().record_risk_event(
                     "FUNDING_BACKFILL_MISSING_FIELDS",
-                    &format!("{venue}: funding page flagged has_missing_fields"),
+                    &format!("{acct}: funding page flagged has_missing_fields"),
                     now_ms,
                 );
                 return Ok(ingested);
             }
+            let voucher_map: FxHashMap<String, FundingVoucher> = page
+                .vouchers
+                .into_iter()
+                .map(|v| (v.settlement_id.clone(), v))
+                .collect();
+            let rule = self.ledger.venue_funding_rule(venue);
+            let mut page_items = Vec::new();
+            let mut seen_in_page: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
             for mut fs in page.settlements {
                 if fs.venue != venue || !Ledger::is_valid_funding_settlement(&fs) {
                     continue;
                 }
+                fs.environment = acct.environment.clone();
+                fs.account_id = acct.account_id.clone();
+                fs.normalize_ids();
                 max_settle_ts = max_settle_ts.max(fs.settle_ts_ms);
                 if !self
                     .ledger
-                    .has_funding_settlement(fs.venue, &fs.settlement_id)
+                    .has_funding_settlement_for_account(acct, &fs.settlement_id)
+                    && seen_in_page.insert(fs.settlement_id.clone())
                 {
-                    fs.pair_id = self.oms.commit_funding_settlement_atomic(&fs, now_ms)?;
-                    if self.ledger.publish_committed_funding_settlement(&fs) {
-                        ingested += 1;
+                    if fs.pair_id.is_some() {
+                        if let Some(econ_id) =
+                            SingleWriterOms::funding_owner(self.oms.positions().values(), &fs)
+                        {
+                            fs.pair_id = Some(econ_id);
+                        } else {
+                            fs.pair_id = None;
+                            let empty_legs: Vec<crate::ledger::LegPositionAtSettle> = Vec::new();
+                            let voucher = voucher_map.get(&fs.settlement_id);
+                            let (alloc, le, subs) = Ledger::compute_funding_allocation(
+                                &fs,
+                                voucher,
+                                rule,
+                                &empty_legs,
+                                now_ms,
+                            )?;
+                            page_items.push((fs, alloc, le, subs));
+                            continue;
+                        }
                     }
+                    let legs = self.ledger.reconstruct_leg_positions_at_settle(
+                        acct,
+                        &fs.symbol,
+                        fs.settle_ts_ms,
+                        rule,
+                        self.oms.positions(),
+                        self.oms.orders(),
+                    );
+                    let voucher = voucher_map.get(&fs.settlement_id);
+                    let (alloc, le, subs) =
+                        Ledger::compute_funding_allocation(&fs, voucher, rule, &legs, now_ms)?;
+                    if alloc.allocations.len() == 1 && alloc.unattributed_amount_usd.is_zero() {
+                        fs.pair_id = Some(alloc.allocations[0].pair_id.clone());
+                    } else {
+                        fs.pair_id = None;
+                    }
+                    page_items.push((fs, alloc, le, subs));
                 }
             }
             if let Some(ref nc) = page.next_cursor {
                 final_cursor = Some(nc.clone());
             }
             if !page.has_more {
+                // Commit raw settlements, allocations, ledger/sub-ledger entries, positions, AND
+                // final funding watermark + scan-clear in ONE atomic SQLite transaction!
+                let final_wm = if max_settle_ts > 0 {
+                    Some(crate::storage::VenueWatermark::for_account(
+                        acct,
+                        final_cursor.clone(),
+                        max_settle_ts,
+                        now_ms,
+                    ))
+                } else {
+                    None
+                };
+                let clear_scan = if final_wm.is_some() || prev_scan.is_some() {
+                    Some((acct.clone(), None))
+                } else {
+                    None
+                };
+                let committed = self.oms.commit_funding_page_allocated_atomic(
+                    &page_items,
+                    final_wm.as_ref(),
+                    clear_scan,
+                    now_ms,
+                )?;
+                for (fs, alloc, le, subs) in page_items {
+                    if self
+                        .ledger
+                        .publish_committed_funding_allocation(&fs, alloc, le, subs)
+                    {
+                        ingested += 1;
+                    }
+                }
+                let _ = committed;
+                if let Some(wm) = final_wm {
+                    self.ledger.publish_funding_watermark(wm);
+                }
                 pagination_complete = true;
                 break;
             }
             let Some(next) = page.next_cursor.filter(|s| !s.trim().is_empty()) else {
                 let batch = crate::storage::AtomicWriteBatch {
-                    funding_scan_step: Some((venue, None)),
+                    funding_scan_step: Some((acct.clone(), None)),
                     ..Default::default()
                 };
                 let _ = self.oms.storage_mut().commit_batch(&batch);
                 let _ = self.oms.storage_mut().record_risk_event(
                     "FUNDING_BACKFILL_BROKEN_CURSOR",
-                    &format!("{venue}: has_more=true without next_cursor"),
+                    &format!("{acct}: has_more=true without next_cursor"),
                     now_ms,
                 );
                 return Ok(ingested);
             };
             if !seen_cursors.insert(next.clone()) {
                 let batch = crate::storage::AtomicWriteBatch {
-                    funding_scan_step: Some((venue, None)),
+                    funding_scan_step: Some((acct.clone(), None)),
                     ..Default::default()
                 };
                 let _ = self.oms.storage_mut().commit_batch(&batch);
                 let _ = self.oms.storage_mut().record_risk_event(
                     "FUNDING_BACKFILL_CURSOR_LOOP",
-                    &format!("{venue}: cursor loop at '{next}'"),
+                    &format!("{acct}: cursor loop at '{next}'"),
                     now_ms,
                 );
                 return Ok(ingested);
+            }
+            // Commit this intermediate page's settlements + entries + continuation cursor atomically!
+            let prog = crate::storage::FundingScanProgress {
+                environment: acct.environment.clone(),
+                venue,
+                account_id: acct.account_id.clone(),
+                resume_cursor: next.clone(),
+                since_ms,
+                pending_max_settle_ts_ms: max_settle_ts,
+                updated_ms: now_ms,
+            };
+            let _ = self.oms.commit_funding_page_allocated_atomic(
+                &page_items,
+                None,
+                Some((acct.clone(), Some(&prog))),
+                now_ms,
+            )?;
+            for (fs, alloc, le, subs) in page_items {
+                if self
+                    .ledger
+                    .publish_committed_funding_allocation(&fs, alloc, le, subs)
+                {
+                    ingested += 1;
+                }
             }
             cursor = Some(next);
         }
@@ -2384,18 +5205,20 @@ impl TradingEngine {
         if !pagination_complete {
             if let Some(resume_cursor) = cursor {
                 let prog = crate::storage::FundingScanProgress {
+                    environment: acct.environment.clone(),
                     venue,
+                    account_id: acct.account_id.clone(),
                     resume_cursor,
                     since_ms,
                     pending_max_settle_ts_ms: max_settle_ts,
                     updated_ms: now_ms,
                 };
                 let detail = format!(
-                    "{venue}: funding backfill reached max_pages=32 with has_more=true; resume_cursor={} watermark held",
+                    "{acct}: funding backfill reached max_pages=32 with has_more=true; resume_cursor={} watermark held",
                     prog.resume_cursor
                 );
                 let mut batch = crate::storage::AtomicWriteBatch {
-                    funding_scan_step: Some((venue, Some(&prog))),
+                    funding_scan_step: Some((acct.clone(), Some(&prog))),
                     ..Default::default()
                 };
                 batch
@@ -2405,34 +5228,13 @@ impl TradingEngine {
             } else {
                 let _ = self.oms.storage_mut().record_risk_event(
                     "FUNDING_BACKFILL_PAGINATION_INCOMPLETE",
-                    &format!("{venue}: funding backfill reached max_pages=32 with has_more=true; watermark held"),
+                    &format!("{acct}: funding backfill reached max_pages=32 with has_more=true; watermark held"),
                     now_ms,
                 );
             }
             return Ok(ingested);
         }
 
-        if max_settle_ts > 0 {
-            let wm = crate::storage::VenueWatermark {
-                venue,
-                cursor: final_cursor,
-                last_settle_ts_ms: max_settle_ts,
-                updated_ms: now_ms,
-            };
-            let batch = crate::storage::AtomicWriteBatch {
-                funding_watermark: Some(&wm),
-                funding_scan_step: Some((venue, None)),
-                ..Default::default()
-            };
-            self.oms.storage_mut().commit_batch(&batch)?;
-            self.ledger.publish_funding_watermark(wm);
-        } else if prev_scan.is_some() {
-            let batch = crate::storage::AtomicWriteBatch {
-                funding_scan_step: Some((venue, None)),
-                ..Default::default()
-            };
-            self.oms.storage_mut().commit_batch(&batch)?;
-        }
         Ok(ingested)
     }
 
@@ -2442,18 +5244,36 @@ impl TradingEngine {
         limit: usize,
         now_ms: i64,
     ) -> Result<Option<FillPageIngestOutcome>, CoreError> {
+        let acct = self.ems.default_account_for_venue(venue);
+        self.backfill_fills_page_for_account(&acct, limit, now_ms)
+    }
+
+    pub fn backfill_fills_page_for_account(
+        &mut self,
+        acct: &AccountKey,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<Option<FillPageIngestOutcome>, CoreError> {
         self.clock_ms = self.clock_ms.max(now_ms);
         let now_ms = self.clock_ms;
-        if self.ems.gateway(venue).is_none() {
+        if self.ems.resolve_gateway_for_account(acct).is_none() {
             return Ok(None);
         }
+        let venue = acct.venue;
         let nested = self.ems.defer_hedges;
         self.ems.defer_hedges = true;
         self.incomplete_history[venue.idx()] = true;
-        let result = self.ingest_history(venue, limit, now_ms);
+        self.incomplete_account_history.insert(acct.clone(), true);
+        let result = self.ingest_history_for_account(acct, limit, now_ms);
         self.ems.defer_hedges = nested;
-        if matches!(&result,Ok(Some(page)) if page.complete) {
-            self.incomplete_history[venue.idx()] = false;
+        let _ = self.process_pending_funding_reallocations(now_ms)?;
+        if matches!(&result, Ok(Some(page)) if page.complete) {
+            self.incomplete_account_history.insert(acct.clone(), false);
+            let any_venue_incomplete = self
+                .incomplete_account_history
+                .iter()
+                .any(|(k, &inc)| k.venue == venue && inc);
+            self.incomplete_history[venue.idx()] = any_venue_incomplete;
             if !nested {
                 self.guarded_hedges(now_ms)?;
             }
@@ -2464,15 +5284,16 @@ impl TradingEngine {
         result
     }
 
-    fn ingest_history(
+    fn ingest_history_for_account(
         &mut self,
-        venue: Venue,
+        acct: &AccountKey,
         limit: usize,
         now_ms: i64,
     ) -> Result<Option<FillPageIngestOutcome>, CoreError> {
-        let Some(gw) = self.ems.gateway(venue).cloned() else {
+        let Some(gw) = self.ems.resolve_gateway_for_account(acct).cloned() else {
             return Ok(None);
         };
+        let venue = acct.venue;
         let mut total = FillPageIngestOutcome {
             complete: false,
             new_fills: 0,
@@ -2482,10 +5303,12 @@ impl TradingEngine {
             watermark_advanced: false,
         };
         for _ in 0..64 {
-            let scan = self.oms.storage().scan_cursor(venue)?;
-            let cursor = scan
-                .clone()
-                .or_else(|| self.ledger.watermark(venue).and_then(|w| w.cursor.clone()));
+            let scan = self.oms.storage().scan_cursor_for_account(acct)?;
+            let cursor = scan.clone().or_else(|| {
+                self.ledger
+                    .watermark_for_account(acct)
+                    .and_then(|w| w.cursor.clone())
+            });
             let mut page = match gw.fetch_fills_page(cursor.as_deref(), limit) {
                 Ok(p) => {
                     self.venue_fills_failures[venue.idx()] = 0;
@@ -2509,7 +5332,7 @@ impl TradingEngine {
                     }
                     self.oms.storage_mut().record_risk_event(
                         "BACKFILL_PAGE_ERROR_WATERMARK_HELD",
-                        &format!("{venue}: {e}"),
+                        &format!("{acct}: {e}"),
                         now_ms,
                     )?;
                     return Ok(None);
@@ -2519,21 +5342,29 @@ impl TradingEngine {
             if more && page.fills.is_empty() {
                 page.has_missing_fields = true;
             }
-            // Tracked observations commit with OMS first. No cursor can cross a failed order
-            // transaction. Retrying the same page reuses persisted venue trade IDs.
             let mut external = Vec::new();
-            // Within one page, process the best identified version before anonymous duplicates.
             for f in &mut page.fills {
+                f.environment = acct.environment.clone();
+                f.account_id = acct.account_id.clone();
                 f.normalize_ids();
             }
             page.fills.sort_by_key(|f| {
-                self.oms
-                    .resolve_client_order_id(
+                let acct_scope = if acct.is_legacy_default() {
+                    None
+                } else {
+                    Some(acct)
+                };
+                !matches!(
+                    self.oms.resolve_order_identity_scoped(
                         f.venue,
-                        f.client_order_id.as_deref().unwrap_or(""),
+                        acct_scope,
+                        Some(&f.symbol),
+                        Some(f.side),
+                        f.client_order_id.as_deref(),
                         f.exchange_order_id.as_deref(),
-                    )
-                    .is_none()
+                    ),
+                    crate::oms::OrderIdentityResolution::Resolved(_)
+                )
             });
             let mut disputed_tracked = 0usize;
             for f in page.fills {
@@ -2545,9 +5376,6 @@ impl TradingEngine {
                     Ok(true) => {}
                     Ok(false) => external.push(f),
                     Err(CoreError::InvariantViolation(_)) => {
-                        // `observe_trade` has already recorded the `fee_conflict:disputed:*` lock
-                        // and `DISPUTED_TRADE` risk event. Keep history incomplete (blocking new risk)
-                        // WITHOUT aborting `handle_tick` before hedging/flatten/closing/strategy steps!
                         disputed_tracked += 1;
                     }
                     Err(other) => return Err(other),
@@ -2558,9 +5386,12 @@ impl TradingEngine {
             }
             let malformed = page.has_missing_fields;
             page.fills = external;
-            let out = self
-                .ledger
-                .ingest_fills_page(self.oms.storage_mut(), venue, page, now_ms)?;
+            let out = self.ledger.ingest_fills_page_for_account(
+                self.oms.storage_mut(),
+                acct,
+                page,
+                now_ms,
+            )?;
             total.complete = out.complete && disputed_tracked == 0;
             total.new_fills += out.new_fills;
             total.fee_backfills += out.fee_backfills;
@@ -2572,12 +5403,12 @@ impl TradingEngine {
                 && out.invalid_records == 0
                 && out.fee_conflicts == 0
             {
-                if self.ledger.venue_pending(venue)
-                    && self.oms.storage().scan_cursor(venue)?.is_some()
+                if self.ledger.account_pending(acct)
+                    && self.oms.storage().scan_cursor_for_account(acct)?.is_some()
                 {
                     continue;
                 }
-                if scan.is_some() && !self.ledger.venue_pending(venue) {
+                if scan.is_some() && !self.ledger.account_pending(acct) {
                     continue;
                 }
             }

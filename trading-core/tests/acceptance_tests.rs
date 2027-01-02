@@ -728,6 +728,8 @@ fn acc_05_missing_valuation_same_basis_stop_loss_persistence_and_late_fill_reduc
         // Book -$200 realized trade loss in Ledger (Buy 10 ETH @ 3000, Sell 10 ETH @ 2980)
         engine
             .on_event(CoreEvent::TradeFill(FillRecord {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 venue: Venue::Bulk,
                 fill_id: "loss-1".into(),
                 client_order_id: None,
@@ -744,6 +746,8 @@ fn acc_05_missing_valuation_same_basis_stop_loss_persistence_and_late_fill_reduc
             .unwrap();
         engine
             .on_event(CoreEvent::TradeFill(FillRecord {
+                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                 venue: Venue::Bulk,
                 fill_id: "loss-2".into(),
                 client_order_id: None,
@@ -909,6 +913,8 @@ fn acc_06_fee_conflicts_never_swallow_fills_and_watermark_plus_late_attribution_
 
     // 3. Error & missing-field backfill pages NEVER advance watermark; late attribution binds idempotently!
     bulk.push_external_fill(FillRecord {
+        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
+        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
         venue: Venue::Bulk,
         fill_id: "fill-late-attr-1".into(),
         client_order_id: None,

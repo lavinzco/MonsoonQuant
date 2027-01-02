@@ -7,12 +7,15 @@
 
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
-    is_canonical_id, AccountSnapshot, AssetCategory, CoreError, FeeStatus, FillRecord,
-    OrderApplyOutcome, OrderReport, OrderRole, OrderStatus, Side, StrategyIntent,
-    TimestampPrecision, TrackedOrder, Venue,
+    is_canonical_id, AccountKey, AccountLedgerEntry, AccountReconcileReport, AccountSnapshot,
+    AssetCategory, CoreError, FeeStatus, FillAttribution, FillRecord, FundingAllocationRecord,
+    FundingAllocationRevision, FundingSettlement, OrderApplyOutcome, OrderReport, OrderRole,
+    OrderStatus, Side, StrategyIntent, StrategySubLedgerEntry, TimestampPrecision, TrackedOrder,
+    Venue, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID, DEFAULT_CURRENCY,
 };
 use crate::storage::{
-    AtomicWriteBatch, PersistedIntent, PersistedStopLoss, Storage, VenueWatermark,
+    AtomicWriteBatch, FundingScanProgress, PersistedIntent, PersistedStopLoss, Storage,
+    VenueWatermark,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -29,6 +32,19 @@ pub enum PairState {
     ReconcileRequired,
 }
 
+/// Deterministic hedge quantity breakdown separating confirmed fills, confirmed hedges,
+/// and unconfirmed in-flight hedge orders (`Unknown` / `Submitted` / `Resting` / `PartiallyFilled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HedgeShortfallBreakdown {
+    pub hedge_venue: Venue,
+    pub hedge_side: Side,
+    pub confirmed_leading_qty: Qty,
+    pub confirmed_hedged_qty: Qty,
+    pub inflight_unconfirmed_hedge_qty: Qty,
+    pub has_unknown_inflight_hedge: bool,
+    pub net_uncovered_qty: Qty,
+}
+
 /// Canonical pair position managed exclusively by `SingleWriterOms`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairPosition {
@@ -37,6 +53,18 @@ pub struct PairPosition {
     pub economic_id: String,
     #[serde(default)]
     pub strategy_pair: String,
+    #[serde(default)]
+    pub strategy_instance_id: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub long_leg_id: String,
+    #[serde(default)]
+    pub short_leg_id: String,
+    #[serde(default)]
+    pub long_account: Option<AccountKey>,
+    #[serde(default)]
+    pub short_account: Option<AccountKey>,
     #[serde(default)]
     pub reduction_only: bool,
     pub pair_id: String,
@@ -93,9 +121,17 @@ impl PairPosition {
         entry_basis_bps: Bps,
         now_ms: i64,
     ) -> Self {
+        let long_leg_id = format!("{pair_id}:long:{}", long_venue.as_str());
+        let short_leg_id = format!("{pair_id}:short:{}", short_venue.as_str());
         Self {
             economic_id: pair_id.clone(),
             strategy_pair: pair_id.clone(),
+            strategy_instance_id: String::new(),
+            run_id: String::new(),
+            long_leg_id,
+            short_leg_id,
+            long_account: None,
+            short_account: None,
             pair_id,
             symbol,
             category,
@@ -125,6 +161,59 @@ impl PairPosition {
             exposure_windows: Default::default(),
             opened_ms: now_ms,
             updated_ms: now_ms,
+        }
+    }
+
+    #[inline]
+    pub fn long_account_key(&self) -> AccountKey {
+        self.long_account
+            .clone()
+            .unwrap_or_else(|| AccountKey::legacy_default(self.long_venue))
+    }
+
+    #[inline]
+    pub fn short_account_key(&self) -> AccountKey {
+        self.short_account
+            .clone()
+            .unwrap_or_else(|| AccountKey::legacy_default(self.short_venue))
+    }
+
+    #[inline]
+    pub fn account_for_leg(&self, venue: Venue, is_long_leg: bool) -> AccountKey {
+        if is_long_leg {
+            self.long_account
+                .clone()
+                .unwrap_or_else(|| AccountKey::legacy_default(venue))
+        } else {
+            self.short_account
+                .clone()
+                .unwrap_or_else(|| AccountKey::legacy_default(venue))
+        }
+    }
+
+    #[inline]
+    pub fn account_for_venue(&self, venue: Venue) -> Option<AccountKey> {
+        if venue == self.long_venue {
+            Some(self.long_account_key())
+        } else if venue == self.short_venue {
+            Some(self.short_account_key())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn leg_id_for_venue(&self, venue: Venue) -> String {
+        if venue == self.long_venue {
+            if self.long_leg_id.is_empty() {
+                format!("{}:long:{}", self.pair_id, self.long_venue.as_str())
+            } else {
+                self.long_leg_id.clone()
+            }
+        } else if self.short_leg_id.is_empty() {
+            format!("{}:short:{}", self.pair_id, self.short_venue.as_str())
+        } else {
+            self.short_leg_id.clone()
         }
     }
 
@@ -270,6 +359,25 @@ pub enum ReconcileLockKey {
         venue: Venue,
         client_order_id: String,
     },
+    AccountPositionMismatchScoped {
+        account: AccountKey,
+        symbol: String,
+    },
+    AccountBalanceMismatch {
+        account: AccountKey,
+        currency: String,
+    },
+    AccountUntrackedOrderScoped {
+        account: AccountKey,
+        exchange_order_id: String,
+    },
+    AccountCashflowMismatch {
+        account: AccountKey,
+        detail_id: String,
+    },
+    AccountSnapshotFailedScoped {
+        account: AccountKey,
+    },
 }
 
 impl ReconcileLockKey {
@@ -304,7 +412,50 @@ impl ReconcileLockKey {
                 venue,
                 client_order_id,
             } => format!("orphan_order:{venue}:{client_order_id}"),
+            ReconcileLockKey::AccountPositionMismatchScoped { account, symbol } => format!(
+                "acct_pos_mismatch|{}|{}|{}|{symbol}",
+                account.environment, account.venue, account.account_id
+            ),
+            ReconcileLockKey::AccountBalanceMismatch { account, currency } => format!(
+                "acct_balance_mismatch|{}|{}|{}|{currency}",
+                account.environment, account.venue, account.account_id
+            ),
+            ReconcileLockKey::AccountUntrackedOrderScoped {
+                account,
+                exchange_order_id,
+            } => format!(
+                "acct_untracked_order|{}|{}|{}|{exchange_order_id}",
+                account.environment, account.venue, account.account_id
+            ),
+            ReconcileLockKey::AccountCashflowMismatch { account, detail_id } => format!(
+                "acct_cashflow_mismatch|{}|{}|{}|{detail_id}",
+                account.environment, account.venue, account.account_id
+            ),
+            ReconcileLockKey::AccountSnapshotFailedScoped { account } => format!(
+                "acct_snapshot_failed|{}|{}|{}",
+                account.environment, account.venue, account.account_id
+            ),
         }
+    }
+
+    pub fn parse_account_scoped_key(key: &str) -> Option<AccountKey> {
+        let mut parts = key.split('|');
+        let kind = parts.next()?;
+        if !matches!(
+            kind,
+            "acct_pos_mismatch"
+                | "acct_balance_mismatch"
+                | "acct_untracked_order"
+                | "acct_cashflow_mismatch"
+                | "acct_snapshot_failed"
+        ) {
+            return None;
+        }
+        let env = parts.next()?;
+        let v_str = parts.next()?;
+        let acct_id = parts.next()?;
+        let venue = Venue::from_str_opt(v_str)?;
+        Some(AccountKey::normalized(env, venue, acct_id))
     }
 }
 
@@ -313,8 +464,8 @@ impl ReconcileLockKey {
 pub struct OmsReportResult {
     pub execution: Option<FillRecord>,
     /// When exact individual trade observations reconcile a VWAP-estimated order cost basis,
-    /// carries `(venue, client_order_id, replacement_fills)` to atomically update Ledger FIFO!
-    pub replaced_executions: Option<(Venue, String, Vec<FillRecord>)>,
+    /// carries `(account_key, client_order_id, replacement_fills)` to atomically update Ledger FIFO!
+    pub replaced_executions: Option<(AccountKey, String, Vec<FillRecord>)>,
     pub client_order_id: String,
     pub pair_id: String,
     pub venue: Venue,
@@ -352,13 +503,13 @@ pub struct SingleWriterOms {
     active_order_ids: FxHashSet<String>,
     /// O(1) set of terminal filled orders still awaiting complete fee confirmation.
     incomplete_fee_order_ids: FxHashSet<String>,
-    /// Secondary index: `(venue, exchange_order_id) -> Vec<client_order_id>` detecting collisions!
-    oid_index: FxHashMap<(Venue, String), Vec<String>>,
+    /// Secondary index: `(account_key, exchange_order_id) -> Vec<client_order_id>` detecting collisions!
+    oid_index: FxHashMap<(AccountKey, String), Vec<String>>,
     /// Secondary index for Lighter numeric `client_order_index -> Vec<client_order_id>` detecting collisions!
-    lighter_cidx_index: FxHashMap<String, Vec<String>>,
-    trade_index: [FxHashMap<String, String>; 6],
-    /// Deduplication set of committed funding settlement IDs per venue (prevents double-credit on position).
-    funding_ids: [FxHashSet<String>; 6],
+    lighter_cidx_index: FxHashMap<(AccountKey, String), Vec<String>>,
+    trade_index: FxHashMap<AccountKey, FxHashMap<String, String>>,
+    /// Deduplication set of committed funding settlement IDs per account (prevents double-credit on position).
+    funding_ids: FxHashMap<AccountKey, FxHashSet<String>>,
     persistent_intents: FxHashMap<String, PersistedIntent>,
     reconcile_locks: FxHashMap<String, String>,
     seq_counter: u64,
@@ -380,18 +531,30 @@ impl SingleWriterOms {
         let mut orders = FxHashMap::default();
         let mut active_order_ids = FxHashSet::default();
         let mut incomplete_fee_order_ids = FxHashSet::default();
-        let mut oid_index: FxHashMap<(Venue, String), Vec<String>> = FxHashMap::default();
-        let mut lighter_cidx_index: FxHashMap<String, Vec<String>> = FxHashMap::default();
-        let mut trade_index: [FxHashMap<String, String>; 6] =
-            std::array::from_fn(|_| FxHashMap::default());
-        let mut funding_ids: [FxHashSet<String>; 6] =
-            std::array::from_fn(|_| FxHashSet::default());
+        let mut oid_index: FxHashMap<(AccountKey, String), Vec<String>> = FxHashMap::default();
+        let mut lighter_cidx_index: FxHashMap<(AccountKey, String), Vec<String>> =
+            FxHashMap::default();
+        let mut trade_index: FxHashMap<AccountKey, FxHashMap<String, String>> =
+            FxHashMap::default();
+        let mut funding_ids: FxHashMap<AccountKey, FxHashSet<String>> = FxHashMap::default();
         for fs in &loaded.funding_settlements {
-            funding_ids[fs.venue.idx()].insert(fs.settlement_id.clone());
+            funding_ids
+                .entry(fs.account_key())
+                .or_default()
+                .insert(fs.settlement_id.clone());
         }
         for ord in loaded.orders {
+            let ord_acct = ord.account_key();
             for t in &ord.trade_observations {
-                if trade_index[ord.venue.idx()]
+                let t_acct = if t.account_id.trim().is_empty() || t.account_id == DEFAULT_ACCOUNT_ID
+                {
+                    ord_acct.clone()
+                } else {
+                    t.account_key()
+                };
+                if trade_index
+                    .entry(t_acct)
+                    .or_default()
                     .insert(t.fill_id.clone(), ord.client_order_id.clone())
                     .is_some()
                 {
@@ -402,7 +565,7 @@ impl SingleWriterOms {
             }
             if let Some(ref oid) = ord.exchange_order_id {
                 if !oid.trim().is_empty() {
-                    let list = oid_index.entry((ord.venue, oid.clone())).or_default();
+                    let list = oid_index.entry((ord_acct.clone(), oid.clone())).or_default();
                     if !list.contains(&ord.client_order_id) {
                         list.push(ord.client_order_id.clone());
                     }
@@ -410,7 +573,9 @@ impl SingleWriterOms {
             }
             if ord.venue == Venue::Lighter {
                 for cidx in Self::lighter_client_order_indices(&ord) {
-                    let list = lighter_cidx_index.entry(cidx).or_default();
+                    let list = lighter_cidx_index
+                        .entry((ord_acct.clone(), cidx))
+                        .or_default();
                     if !list.contains(&ord.client_order_id) {
                         list.push(ord.client_order_id.clone());
                     }
@@ -463,8 +628,13 @@ impl SingleWriterOms {
         let mut modified_positions: Vec<String> = Vec::new();
         let mut new_locks: Vec<(String, String)> = Vec::new();
 
-        // 1. Re-apply any persisted ClosePair/ReduceLeg intents to positions.
+        // 1. Re-apply any persisted pair-level ClosePair/ReduceLeg intents to positions
+        //    (per-order pre-submit audit intents carry `client_order_id.is_some()` and do not
+        //    escalate pair-level `close_urgent_ioc`).
         for pi in self.persistent_intents.values() {
+            if pi.client_order_id.is_some() {
+                continue;
+            }
             match &pi.intent {
                 StrategyIntent::ClosePair {
                     pair_id,
@@ -688,9 +858,28 @@ impl SingleWriterOms {
     }
 
     #[inline]
-    pub(crate) fn trade_owner(&self, venue: Venue, id: &str) -> Option<&String> {
-        self.trade_index[venue.idx()].get(id)
+    pub(crate) fn trade_owner_for_account(&self, acct: &AccountKey, id: &str) -> Option<&String> {
+        self.trade_index.get(acct).and_then(|m| m.get(id))
     }
+
+    #[inline]
+    pub(crate) fn trade_owner(&self, venue: Venue, id: &str) -> Option<&String> {
+        let def = AccountKey::legacy_default(venue);
+        if let Some(cid) = self.trade_owner_for_account(&def, id) {
+            return Some(cid);
+        }
+        let mut iter = self
+            .trade_index
+            .iter()
+            .filter(|(k, _)| k.venue == venue)
+            .filter_map(|(_, m)| m.get(id));
+        let first = iter.next()?;
+        if iter.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
+
     pub fn order(&self, client_order_id: &str) -> Option<&TrackedOrder> {
         self.orders.get(client_order_id)
     }
@@ -732,11 +921,12 @@ impl SingleWriterOms {
     }
 
     fn index_order_identifiers(&mut self, ord: &TrackedOrder) {
+        let acct = ord.account_key();
         if let Some(ref oid) = ord.exchange_order_id {
             if !oid.trim().is_empty() {
                 let list = self
                     .oid_index
-                    .entry((ord.venue, oid.clone()))
+                    .entry((acct.clone(), oid.clone()))
                     .or_default();
                 if !list.contains(&ord.client_order_id) {
                     list.push(ord.client_order_id.clone());
@@ -745,12 +935,68 @@ impl SingleWriterOms {
         }
         if ord.venue == Venue::Lighter {
             for cidx in Self::lighter_client_order_indices(ord) {
-                let list = self.lighter_cidx_index.entry(cidx).or_default();
+                let list = self
+                    .lighter_cidx_index
+                    .entry((acct.clone(), cidx))
+                    .or_default();
                 if !list.contains(&ord.client_order_id) {
                     list.push(ord.client_order_id.clone());
                 }
             }
         }
+    }
+
+    fn oid_candidates(&self, venue: Venue, account: Option<&AccountKey>, oid: &str) -> Vec<String> {
+        if let Some(acct) = account {
+            if !acct.is_legacy_default() {
+                return self
+                    .oid_index
+                    .get(&(acct.clone(), oid.to_string()))
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            return self
+                .oid_index
+                .get(&(acct.clone(), oid.to_string()))
+                .cloned()
+                .unwrap_or_default();
+        }
+        let mut out = Vec::new();
+        for ((k, k_oid), list) in &self.oid_index {
+            if k.venue == venue && k_oid == oid {
+                for c in list {
+                    if !out.contains(c) {
+                        out.push(c.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn lighter_cidx_candidates(
+        &self,
+        account: Option<&AccountKey>,
+        cidx: &str,
+    ) -> Vec<String> {
+        if let Some(acct) = account {
+            return self
+                .lighter_cidx_index
+                .get(&(acct.clone(), cidx.to_string()))
+                .cloned()
+                .unwrap_or_default();
+        }
+        let mut out = Vec::new();
+        for ((_, k_cidx), list) in &self.lighter_cidx_index {
+            if k_cidx == cidx {
+                for c in list {
+                    if !out.contains(c) {
+                        out.push(c.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Strictly resolve order identity across canonical `client_order_id`, `exchange_order_id`,
@@ -763,31 +1009,61 @@ impl SingleWriterOms {
         client_order_id: Option<&str>,
         exchange_order_id: Option<&str>,
     ) -> OrderIdentityResolution {
+        self.resolve_order_identity_scoped(
+            venue,
+            None,
+            symbol,
+            side,
+            client_order_id,
+            exchange_order_id,
+        )
+    }
+
+    pub fn resolve_order_identity_scoped(
+        &self,
+        venue: Venue,
+        account: Option<&AccountKey>,
+        symbol: Option<&str>,
+        side: Option<Side>,
+        client_order_id: Option<&str>,
+        exchange_order_id: Option<&str>,
+    ) -> OrderIdentityResolution {
         let cid_trim = client_order_id.map(str::trim).filter(|s| !s.is_empty());
         let oid_trim = exchange_order_id.map(str::trim).filter(|s| !s.is_empty());
 
         let direct_cid = cid_trim.and_then(|c| {
             self.orders
                 .get(c)
-                .filter(|o| o.venue == venue)
+                .filter(|o| {
+                    o.venue == venue
+                        && account.is_none_or(|a| {
+                            let oa = o.account_key();
+                            if !a.is_legacy_default() {
+                                oa == *a
+                            } else {
+                                oa == *a || oa.is_legacy_default()
+                            }
+                        })
+                })
                 .map(|_| c.to_string())
         });
 
-        let oid_resolved: Option<String> = match oid_trim
-            .and_then(|oid| self.oid_index.get(&(venue, oid.to_string())))
-        {
-            Some(list) if list.len() > 1 => {
+        let oid_list = oid_trim
+            .map(|oid| self.oid_candidates(venue, account, oid))
+            .unwrap_or_default();
+        let oid_resolved: Option<String> = match oid_list.len() {
+            0 => None,
+            1 => Some(oid_list[0].clone()),
+            _ => {
                 return OrderIdentityResolution::Ambiguous {
                     reason: format!(
                         "exchange_order_id_collision:venue={venue}:oid={}:candidates={:?}",
                         oid_trim.unwrap_or(""),
-                        list
+                        oid_list
                     ),
-                    candidates: list.clone(),
+                    candidates: oid_list,
                 };
             }
-            Some(list) => list.first().cloned(),
-            None => None,
         };
 
         if let (Some(ref d), Some(ref o)) = (&direct_cid, &oid_resolved) {
@@ -805,10 +1081,11 @@ impl SingleWriterOms {
         let lighter_cidx_resolved: Option<String> = if venue == Venue::Lighter && direct_cid.is_none()
         {
             if let Some(cidx) = cid_trim.filter(|s| s.chars().all(|c| c.is_ascii_digit())) {
-                match self.lighter_cidx_index.get(cidx) {
-                    Some(list) if list.len() > 1 => {
-                        // A numeric index collision across multiple tracked orders MUST NOT guess
-                        // unless an already-bound unique exchange_order_id definitively selects one.
+                let list = self.lighter_cidx_candidates(account, cidx);
+                match list.len() {
+                    0 => None,
+                    1 => Some(list[0].clone()),
+                    _ => {
                         if let Some(ref oid_owner) = oid_resolved {
                             if list.contains(oid_owner) {
                                 Some(oid_owner.clone())
@@ -817,7 +1094,7 @@ impl SingleWriterOms {
                                     reason: format!(
                                         "lighter_cidx_oid_conflict:cidx={cidx}:oid_owner={oid_owner}:cidx_candidates={list:?}"
                                     ),
-                                    candidates: list.clone(),
+                                    candidates: list,
                                 };
                             }
                         } else {
@@ -825,12 +1102,10 @@ impl SingleWriterOms {
                                 reason: format!(
                                     "lighter_client_order_index_collision:cidx={cidx}:candidates={list:?}"
                                 ),
-                                candidates: list.clone(),
+                                candidates: list,
                             };
                         }
                     }
-                    Some(list) => list.first().cloned(),
-                    None => None,
                 }
             } else {
                 None
@@ -994,6 +1269,69 @@ impl SingleWriterOms {
         })
     }
 
+    /// True if there is any active hedge order for `pair_id` whose exchange fate is `Unknown`
+    /// (e.g. timed-out place/query requiring query-first or restart reconciliation).
+    pub fn has_unknown_inflight_hedge(&self, pair_id: &str) -> bool {
+        self.active_order_ids.iter().any(|cid| {
+            self.orders.get(cid).is_some_and(|o| {
+                o.pair_id == pair_id
+                    && o.role == OrderRole::HedgeTaker
+                    && matches!(o.status, OrderStatus::Unknown | OrderStatus::PendingSubmit)
+            })
+        })
+    }
+
+    /// Total remaining unconfirmed quantity across ALL active `HedgeTaker` orders on
+    /// `(pair_id, venue, side)`, including `PendingSubmit`, `Submitted`, `Resting`,
+    /// `PartiallyFilled`, `PendingCancel`, and `Unknown`.
+    pub fn inflight_hedge_qty(&self, pair_id: &str, venue: Venue, side: Side) -> Qty {
+        let mut total = Qty::ZERO;
+        for cid in &self.active_order_ids {
+            if let Some(o) = self.orders.get(cid) {
+                if o.pair_id == pair_id
+                    && o.venue == venue
+                    && o.side == side
+                    && o.role == OrderRole::HedgeTaker
+                    && o.status.is_active()
+                {
+                    total = total.saturating_add(o.remaining_qty());
+                }
+            }
+        }
+        total
+    }
+
+    /// Exact dual-leg hedge shortfall decomposition for `pair_id`:
+    /// `net_uncovered_qty = (confirmed_leading_qty - confirmed_hedged_qty) - inflight_unconfirmed_hedge_qty`.
+    ///
+    /// Guarantees an unknown or in-flight hedge order (e.g. first 0.5 hedge in `Unknown` state
+    /// while Maker cumulative fills grow from 0.5 -> 1.0) is NEVER double-covered.
+    pub fn compute_net_hedge_shortfall(&self, pair_id: &str) -> Option<HedgeShortfallBreakdown> {
+        let pos = self.positions.get(pair_id)?;
+        let (hedge_venue, hedge_side, confirmed_leading_qty, confirmed_hedged_qty) =
+            if pos.long_qty > pos.short_qty {
+                (pos.short_venue, Side::Sell, pos.long_qty, pos.short_qty)
+            } else if pos.short_qty > pos.long_qty {
+                (pos.long_venue, Side::Buy, pos.short_qty, pos.long_qty)
+            } else {
+                return None;
+            };
+        let raw_gap = confirmed_leading_qty.saturating_sub(confirmed_hedged_qty);
+        let inflight_unconfirmed_hedge_qty =
+            self.inflight_hedge_qty(pair_id, hedge_venue, hedge_side);
+        let has_unknown_inflight_hedge = self.has_unknown_inflight_hedge(pair_id);
+        let net_uncovered_qty = raw_gap.saturating_sub(inflight_unconfirmed_hedge_qty);
+        Some(HedgeShortfallBreakdown {
+            hedge_venue,
+            hedge_side,
+            confirmed_leading_qty,
+            confirmed_hedged_qty,
+            inflight_unconfirmed_hedge_qty,
+            has_unknown_inflight_hedge,
+            net_uncovered_qty,
+        })
+    }
+
     /// Sum of remaining quantities of active reduce/close orders on `(pair_id, venue, side)`.
     pub fn inflight_reduce_qty(&self, pair_id: &str, venue: Venue, side: Side) -> Qty {
         let mut total = Qty::ZERO;
@@ -1045,22 +1383,63 @@ impl SingleWriterOms {
         !self.reconcile_locks.is_empty()
     }
 
+    /// True if any non-account-scoped (global or legacy venue-wide) reconcile lock is active.
+    pub fn has_global_reconcile_locks(&self) -> bool {
+        self.reconcile_locks
+            .keys()
+            .any(|k| ReconcileLockKey::parse_account_scoped_key(k).is_none())
+    }
+
+    /// True if any global reconcile lock OR any account-scoped lock targeting `acct` is active.
+    /// Account-scoped discrepancies on a different account NEVER restrict `acct`!
+    pub fn has_reconcile_locks_for_account(&self, acct: &AccountKey) -> bool {
+        self.reconcile_locks.keys().any(|k| match ReconcileLockKey::parse_account_scoped_key(k) {
+            Some(lock_acct) => lock_acct == *acct,
+            None => true,
+        })
+    }
+
+    fn is_nonblocking_bulk_flat_exit_lock(&self, key: &str, detail: &str, symbol: &str) -> bool {
+        let Some(affected) = key.strip_prefix("pos_mismatch:bulk:") else {
+            return false;
+        };
+        if affected == symbol || !detail.ends_with(", actual=0") {
+            return false;
+        }
+        self.active_orders().iter().any(|o| {
+            o.venue == Venue::Bulk
+                && o.symbol == affected
+                && o.reduce_only
+                && o.order_type == crate::model::OrderType::Ioc
+                && o.status == OrderStatus::Resting
+                && o.cum_filled_qty.is_zero()
+                && self.positions.get(&o.pair_id).is_some_and(|p| {
+                    p.close_intent_active
+                        && p.symbol == affected
+                        && ((p.long_venue == Venue::Bulk
+                            && p.long_qty == o.qty
+                            && p.short_qty.is_zero())
+                            || (p.short_venue == Venue::Bulk
+                                && p.short_qty == o.qty
+                                && p.long_qty.is_zero()))
+                })
+        })
+    }
+
     // A zero venue balance with an unresolved reduce-only exit still consumes
     // the full ledger budget. Keep that symbol blocked. All other locks stay global.
     pub fn blocks_entry(&self, symbol: &str) -> bool {
+        self.reconcile_locks
+            .iter()
+            .any(|(key, detail)| !self.is_nonblocking_bulk_flat_exit_lock(key, detail, symbol))
+    }
+
+    /// Account-isolated variant of `blocks_entry`: ignores account-scoped (`acct_*|...`) locks
+    /// belonging to unrelated accounts while preserving Bulk flat-exit isolation for global locks.
+    pub fn blocks_global_entry(&self, symbol: &str) -> bool {
         self.reconcile_locks.iter().any(|(key, detail)| {
-            let Some(affected) = key.strip_prefix("pos_mismatch:bulk:") else { return true };
-            if affected == symbol || !detail.ends_with(", actual=0") { return true; }
-            !self.active_orders().iter().any(|o| {
-                o.venue == Venue::Bulk && o.symbol == affected && o.reduce_only
-                    && o.order_type == crate::model::OrderType::Ioc
-                    && o.status == OrderStatus::Resting && o.cum_filled_qty.is_zero()
-                    && self.positions.get(&o.pair_id).is_some_and(|p| {
-                        p.close_intent_active && p.symbol == affected
-                            && ((p.long_venue == Venue::Bulk && p.long_qty == o.qty && p.short_qty.is_zero())
-                            || (p.short_venue == Venue::Bulk && p.short_qty == o.qty && p.long_qty.is_zero()))
-                    })
-            })
+            ReconcileLockKey::parse_account_scoped_key(key).is_none()
+                && !self.is_nonblocking_bulk_flat_exit_lock(key, detail, symbol)
         })
     }
 
@@ -1068,6 +1447,9 @@ impl SingleWriterOms {
     pub fn has_reconcile_lock_for_venue(&self, venue: Venue) -> bool {
         let v_str = venue.as_str();
         self.reconcile_locks.keys().any(|k| {
+            if let Some(lock_acct) = ReconcileLockKey::parse_account_scoped_key(k) {
+                return lock_acct.venue == venue;
+            }
             if k.starts_with("db_write_failure:") {
                 return true;
             }
@@ -1103,9 +1485,10 @@ impl SingleWriterOms {
     #[inline]
     pub fn requires_protective_cancel(&self) -> bool {
         self.reconcile_locks.keys().any(|k| {
-            !["receiptless:", "unknown:", "fee_conflict:"]
-                .iter()
-                .any(|prefix| k.starts_with(prefix))
+            ReconcileLockKey::parse_account_scoped_key(k).is_none()
+                && !["receiptless:", "unknown:", "fee_conflict:"]
+                    .iter()
+                    .any(|prefix| k.starts_with(prefix))
         })
     }
 
@@ -1269,7 +1652,19 @@ impl SingleWriterOms {
     pub fn register_presubmit_order(
         &mut self,
         position: Option<PairPosition>,
+        order: TrackedOrder,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.register_presubmit_order_with_intent(position, order, None, now_ms)
+    }
+
+    /// Atomically create/update a pair position, persist the originating intent & ownership
+    /// metadata, and persist the `PendingSubmit` order (with `client_order_id`) BEFORE gateway submit.
+    pub fn register_presubmit_order_with_intent(
+        &mut self,
+        position: Option<PairPosition>,
         mut order: TrackedOrder,
+        intent: Option<PersistedIntent>,
         now_ms: i64,
     ) -> Result<(), CoreError> {
         order.normalize_ids()?;
@@ -1403,6 +1798,9 @@ impl SingleWriterOms {
         } else if let Some(ref pos) = scale_in_cleared_pos {
             batch.positions.push(pos);
         }
+        if let Some(ref pi) = intent {
+            batch.upsert_intents.push(pi);
+        }
         batch.orders.push(&order);
         batch.orders.extend(retired_orders.iter());
         batch.positions.extend(retired.iter());
@@ -1426,6 +1824,9 @@ impl SingleWriterOms {
             self.positions.insert(pos.pair_id.clone(), pos);
         } else if let Some(pos) = scale_in_cleared_pos {
             self.positions.insert(pos.pair_id.clone(), pos);
+        }
+        if let Some(pi) = intent {
+            self.persistent_intents.insert(pi.intent_id.clone(), pi);
         }
         self.index_order_identifiers(&order);
         self.upsert_order_in_memory(order);
@@ -1503,6 +1904,21 @@ impl SingleWriterOms {
         let pi = PersistedIntent {
             intent_id: format!("close:{pair_id}"),
             pair_id: pair_id.to_string(),
+            strategy_instance_id: pos.strategy_instance_id.clone(),
+            run_id: pos.run_id.clone(),
+            leg_id: None,
+            environment: pos
+                .long_account
+                .as_ref()
+                .map(|a| a.environment.clone())
+                .unwrap_or_else(|| DEFAULT_ACCOUNT_ENV.to_string()),
+            venue: Some(pos.long_venue),
+            account_id: pos
+                .long_account
+                .as_ref()
+                .map(|a| a.account_id.clone())
+                .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string()),
+            client_order_id: None,
             intent: StrategyIntent::ClosePair {
                 pair_id: pair_id.to_string(),
                 urgent_ioc: pos.close_urgent_ioc,
@@ -1612,12 +2028,19 @@ impl SingleWriterOms {
             .exchange_order_id
             .as_deref()
             .is_some_and(|oid| !oid.trim().is_empty() && !is_canonical_id(oid));
+        let direct_acct = self
+            .orders
+            .get(&report.client_order_id)
+            .filter(|o| o.venue == report.venue)
+            .map(TrackedOrder::account_key);
         let by_oid = report
             .exchange_order_id
             .as_ref()
-            .and_then(|oid| self.oid_index.get(&(report.venue, oid.clone())));
-        let oid_collision = by_oid.is_some_and(|list| list.len() > 1);
+            .map(|oid| self.oid_candidates(report.venue, direct_acct.as_ref(), oid))
+            .filter(|list| !list.is_empty());
+        let oid_collision = by_oid.as_ref().is_some_and(|list| list.len() > 1);
         let oid_owner_single = by_oid
+            .as_ref()
             .filter(|list| list.len() == 1)
             .and_then(|list| list.first());
         if cid_non_canonical
@@ -2035,6 +2458,13 @@ impl SingleWriterOms {
                     upsert_intents.push(PersistedIntent {
                         intent_id: format!("close:{}", p.pair_id),
                         pair_id: p.pair_id.clone(),
+                        strategy_instance_id: p.strategy_instance_id.clone(),
+                        run_id: p.run_id.clone(),
+                        leg_id: Some(ord.leg_id.clone()),
+                        environment: ord.environment.clone(),
+                        venue: Some(ord.venue),
+                        account_id: ord.account_id.clone(),
+                        client_order_id: Some(ord.client_order_id.clone()),
                         intent: StrategyIntent::ClosePair {
                             pair_id: p.pair_id.clone(),
                             urgent_ioc: true,
@@ -2134,10 +2564,13 @@ impl SingleWriterOms {
             p.updated_ms = now_ms;
         }
 
+        let ord_acct = ord.account_key();
         // The execution delta, order, position and hedge allocation share one WAL transaction.
         let execution = if outcome.delta_fill_qty.is_positive() {
             Some(FillRecord {
+                environment: ord_acct.environment.clone(),
                 venue: ord.venue,
+                account_id: ord_acct.account_id.clone(),
                 fill_id: format!("exec:{}:{}", cid, ord.cum_filled_qty.raw()),
                 client_order_id: Some(cid.clone()),
                 exchange_order_id: ord.exchange_order_id.clone(),
@@ -2270,7 +2703,9 @@ impl SingleWriterOms {
                     FeeStatus::Missing
                 };
                 out.push(FillRecord {
+                    environment: ord_acct.environment.clone(),
                     venue: ord.venue,
+                    account_id: ord_acct.account_id.clone(),
                     fill_id: format!("exec:{cid}:trade:{}", t.fill_id),
                     client_order_id: Some(cid.clone()),
                     exchange_order_id: ord.exchange_order_id.clone().or(t.exchange_order_id),
@@ -2297,16 +2732,46 @@ impl SingleWriterOms {
         if has_hard_anomaly && observed.is_some() {
             ord.trade_observations = self.orders[&cid].trade_observations.clone();
         } else if let Some((id, true)) = &observed {
-            batch.replace_raw.push((ord.venue, id.as_str()));
+            batch.replace_raw.push((ord_acct.clone(), id.as_str()));
+            del_locks.push(Self::pending_key_for_account(&ord_acct, id));
             del_locks.push(Self::pending_key(ord.venue, id));
         }
+        let exec_attr = FillAttribution {
+            strategy_instance_id: if !ord.strategy_instance_id.trim().is_empty() {
+                ord.strategy_instance_id.clone()
+            } else {
+                pos.as_ref()
+                    .map(|p| p.strategy_instance_id.clone())
+                    .unwrap_or_default()
+            },
+            pair_id: pos
+                .as_ref()
+                .map(|p| p.economic_id.clone())
+                .unwrap_or_else(|| ord.pair_id.clone()),
+            leg_id: if !ord.leg_id.trim().is_empty() {
+                ord.leg_id.clone()
+            } else {
+                pos.as_ref()
+                    .map(|p| p.leg_id_for_venue(ord.venue))
+                    .unwrap_or_else(|| format!("{}:{}", ord.pair_id, ord.venue.as_str()))
+            },
+            currency: DEFAULT_CURRENCY.to_string(),
+        };
         if let Some(ref repl) = replaced_executions_vec {
             batch
                 .replace_order_exec_fills
-                .push((ord.venue, cid.as_str()));
-            batch.fills.extend(repl.iter());
-        } else {
-            batch.fills.extend(execution.iter());
+                .push((ord_acct.clone(), cid.as_str()));
+            for f in repl {
+                batch.fills.push(f);
+                batch
+                    .fill_attributions
+                    .push((ord_acct.clone(), f.fill_id.as_str(), &exec_attr));
+            }
+        } else if let Some(ref f) = execution {
+            batch.fills.push(f);
+            batch
+                .fill_attributions
+                .push((ord_acct.clone(), f.fill_id.as_str(), &exec_attr));
         }
         batch.orders.push(&ord);
         if let Some(ref p) = pos {
@@ -2339,7 +2804,10 @@ impl SingleWriterOms {
 
         if !has_hard_anomaly {
             if let Some((id, _)) = observed {
-                self.trade_index[ord.venue.idx()].insert(id, cid.clone());
+                self.trade_index
+                    .entry(ord_acct.clone())
+                    .or_default()
+                    .insert(id, cid.clone());
             }
         }
         for entry in allocations {
@@ -2372,7 +2840,7 @@ impl SingleWriterOms {
             self.persistent_intents.insert(pi.intent_id.clone(), pi);
         }
 
-        let replaced_executions = replaced_executions_vec.map(|v| (venue, cid.clone(), v));
+        let replaced_executions = replaced_executions_vec.map(|v| (ord_acct, cid.clone(), v));
         let execution_out = if replaced_executions.is_some() {
             None
         } else {
@@ -2561,10 +3029,42 @@ impl SingleWriterOms {
         snapshot: &AccountSnapshot,
         now_ms: i64,
     ) -> Result<bool, CoreError> {
+        self.reconcile_venue_snapshot_scoped(None, snapshot, now_ms)
+    }
+
+    pub fn reconcile_venue_snapshot_for_account(
+        &mut self,
+        account: &AccountKey,
+        snapshot: &AccountSnapshot,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.reconcile_venue_snapshot_scoped(Some(account), snapshot, now_ms)
+    }
+
+    fn reconcile_venue_snapshot_scoped(
+        &mut self,
+        account: Option<&AccountKey>,
+        snapshot: &AccountSnapshot,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
         let venue = snapshot.venue;
+        let matches_account = |opt_acct: &Option<AccountKey>, leg_venue: Venue| -> bool {
+            if leg_venue != venue {
+                return false;
+            }
+            match account {
+                None => true,
+                Some(target) => match opt_acct {
+                    Some(bound) => {
+                        bound == target || *bound == AccountKey::legacy_default(venue)
+                    }
+                    None => true,
+                },
+            }
+        };
         let mut expected_by_sym: FxHashMap<String, SignedQty> = FxHashMap::default();
         for pos in self.positions.values() {
-            if pos.long_venue == venue && pos.long_qty.is_positive() {
+            if matches_account(&pos.long_account, pos.long_venue) && pos.long_qty.is_positive() {
                 *expected_by_sym
                     .entry(pos.symbol.clone())
                     .or_insert(SignedQty::ZERO) = expected_by_sym
@@ -2573,7 +3073,7 @@ impl SingleWriterOms {
                     .unwrap_or(SignedQty::ZERO)
                     + pos.long_qty.to_signed();
             }
-            if pos.short_venue == venue && pos.short_qty.is_positive() {
+            if matches_account(&pos.short_account, pos.short_venue) && pos.short_qty.is_positive() {
                 *expected_by_sym
                     .entry(pos.symbol.clone())
                     .or_insert(SignedQty::ZERO) = expected_by_sym
@@ -2637,18 +3137,24 @@ impl SingleWriterOms {
             }
         }
 
-        // Check untracked open orders on this venue.
+        // Check untracked open orders on this venue/account.
         let mut seen_untracked: Vec<String> = Vec::new();
         for open in &snapshot.open_orders {
-            let tracked = self
-                .resolve_client_order_id(
-                    venue,
-                    open.client_order_id.as_deref().unwrap_or(""),
-                    Some(&open.exchange_order_id),
-                )
-                .and_then(|cid| self.orders.get(&cid))
-                .map(|o| o.status.is_active())
-                .unwrap_or(false);
+            let tracked = match self.resolve_order_identity_scoped(
+                venue,
+                account,
+                None,
+                None,
+                open.client_order_id.as_deref(),
+                Some(&open.exchange_order_id),
+            ) {
+                OrderIdentityResolution::Resolved(cid) => self
+                    .orders
+                    .get(&cid)
+                    .map(|o| o.status.is_active())
+                    .unwrap_or(false),
+                _ => false,
+            };
             if !tracked {
                 let lk = ReconcileLockKey::UntrackedOpenOrder {
                     venue,
@@ -2882,7 +3388,11 @@ impl SingleWriterOms {
         Ok(())
     }
 
-    fn position_has_leg_exposure_at(p: &PairPosition, venue: Venue, settle_ts_ms: i64) -> bool {
+    pub(crate) fn position_has_leg_exposure_at(
+        p: &PairPosition,
+        venue: Venue,
+        settle_ts_ms: i64,
+    ) -> bool {
         let leg = usize::from(venue == p.short_venue);
         let windows = &p.exposure_windows[leg];
         if !windows.is_empty() {
@@ -2904,6 +3414,23 @@ impl SingleWriterOms {
         }
     }
 
+    fn position_matches_funding_account(
+        p: &PairPosition,
+        fs: &crate::model::FundingSettlement,
+    ) -> bool {
+        let fs_acct = fs.account_key();
+        let leg_matches = |leg_v: Venue, bound: &Option<AccountKey>| -> bool {
+            if leg_v != fs.venue {
+                return false;
+            }
+            match bound {
+                Some(b) => b == &fs_acct || fs_acct == AccountKey::legacy_default(fs.venue),
+                None => true,
+            }
+        };
+        leg_matches(p.long_venue, &p.long_account) || leg_matches(p.short_venue, &p.short_account)
+    }
+
     pub(crate) fn funding_owner<'a>(
         positions: impl Iterator<Item = &'a PairPosition>,
         fs: &crate::model::FundingSettlement,
@@ -2912,7 +3439,7 @@ impl SingleWriterOms {
         let mut candidates = positions.filter(|p| {
             (p.strategy_pair == name || p.economic_id == name)
                 && p.symbol == fs.symbol
-                && [p.long_venue, p.short_venue].contains(&fs.venue)
+                && Self::position_matches_funding_account(p, fs)
                 && Self::position_has_leg_exposure_at(p, fs.venue, fs.settle_ts_ms)
                 && p.opened_ms <= fs.settle_ts_ms
                 && p.closed_ms
@@ -2926,14 +3453,14 @@ impl SingleWriterOms {
     }
 
     /// Attribute an exchange-originated untagged (`pair_id == None`) funding settlement when
-    /// uniquely one `PairPosition` held confirmed exposure on `(venue, symbol)` at `settle_ts_ms`.
+    /// uniquely one `PairPosition` held confirmed exposure on `(account, symbol)` at `settle_ts_ms`.
     pub(crate) fn funding_owner_untagged<'a>(
         positions: impl Iterator<Item = &'a PairPosition>,
         fs: &crate::model::FundingSettlement,
     ) -> Option<String> {
         let mut candidates = positions.filter(|p| {
             p.symbol == fs.symbol
-                && [p.long_venue, p.short_venue].contains(&fs.venue)
+                && Self::position_matches_funding_account(p, fs)
                 && Self::position_has_leg_exposure_at(p, fs.venue, fs.settle_ts_ms)
                 && p.opened_ms <= fs.settle_ts_ms
                 && p.closed_ms
@@ -2948,6 +3475,14 @@ impl SingleWriterOms {
 
     pub(crate) fn pending_key(v: Venue, id: &str) -> String {
         format!("fee_conflict:pending:{v}:{id}")
+    }
+
+    pub(crate) fn pending_key_for_account(acct: &AccountKey, id: &str) -> String {
+        if acct.environment == DEFAULT_ACCOUNT_ENV && acct.account_id == DEFAULT_ACCOUNT_ID {
+            Self::pending_key(acct.venue, id)
+        } else {
+            format!("fee_conflict:pending:{}:{id}", acct.storage_scope())
+        }
     }
     pub(crate) fn dispute_trade(
         &mut self,
@@ -2986,7 +3521,8 @@ impl SingleWriterOms {
         f: &crate::model::FillRecord,
         now: i64,
     ) -> Result<(), CoreError> {
-        let key = Self::pending_key(f.venue, &f.fill_id);
+        let acct = f.account_key();
+        let key = Self::pending_key_for_account(&acct, &f.fill_id);
         let reason = "awaiting trade identity or fee verification";
         let mut batch = AtomicWriteBatch::default();
         batch.fills.push(f);
@@ -2996,6 +3532,35 @@ impl SingleWriterOms {
         Ok(())
     }
 
+    pub(crate) fn release_pending_trade_for_account(
+        &mut self,
+        acct: &AccountKey,
+        fill_id: &str,
+        keep_fill: Option<&crate::model::FillRecord>,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let key = Self::pending_key_for_account(acct, fill_id);
+        let legacy_key = Self::pending_key(acct.venue, fill_id);
+        let mut batch = AtomicWriteBatch::default();
+        batch.delete_locks.push(&key);
+        if legacy_key != key {
+            batch.delete_locks.push(&legacy_key);
+        }
+        if let Some(f) = keep_fill {
+            batch.fills.push(f);
+        } else {
+            batch.replace_raw.push((acct.clone(), fill_id));
+        }
+        batch
+            .risk_events
+            .push(("EXTERNAL_PENDING_TRADE_RESOLVED", fill_id, now));
+        self.storage.commit_batch(&batch)?;
+        self.reconcile_locks.remove(&key);
+        self.reconcile_locks.remove(&legacy_key);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn release_pending_trade(
         &mut self,
         venue: Venue,
@@ -3003,41 +3568,335 @@ impl SingleWriterOms {
         keep_fill: Option<&crate::model::FillRecord>,
         now: i64,
     ) -> Result<(), CoreError> {
-        let key = Self::pending_key(venue, fill_id);
-        let mut batch = AtomicWriteBatch::default();
-        batch.delete_locks.push(&key);
-        if let Some(f) = keep_fill {
-            batch.fills.push(f);
-        } else {
-            batch.replace_raw.push((venue, fill_id));
+        let acct = keep_fill
+            .map(FillRecord::account_key)
+            .unwrap_or_else(|| AccountKey::legacy_default(venue));
+        self.release_pending_trade_for_account(&acct, fill_id, keep_fill, now)
+    }
+
+    /// Atomically commit a batch of allocated funding settlements together with their raw vouchers,
+    /// allocation records, account general-ledger entries, strategy sub-ledger entries, updated
+    /// `PairPosition` funding accruals, pending unattributed records, and optional backfill watermark
+    /// / continuation cursor in ONE SQLite IMMEDIATE transaction!
+    #[allow(clippy::type_complexity)]
+    pub fn commit_funding_page_allocated_atomic(
+        &mut self,
+        items: &[(
+            FundingSettlement,
+            FundingAllocationRecord,
+            AccountLedgerEntry,
+            Vec<StrategySubLedgerEntry>,
+        )],
+        funding_watermark: Option<&VenueWatermark>,
+        funding_scan_step: Option<(AccountKey, Option<&FundingScanProgress>)>,
+        now_ms: i64,
+    ) -> Result<usize, CoreError> {
+        let mut to_commit_indices: Vec<usize> = Vec::with_capacity(items.len());
+        let mut seen_in_batch: FxHashSet<(AccountKey, String)> = FxHashSet::default();
+        let mut updated_positions: FxHashMap<String, PairPosition> = FxHashMap::default();
+        let mut unattr_payloads: Vec<(AccountKey, String, String, i64)> = Vec::new();
+        let mut risk_details: Vec<String> = Vec::new();
+
+        for (idx, (fs, alloc, _le, _subs)) in items.iter().enumerate() {
+            if !crate::ledger::Ledger::is_valid_funding_settlement(fs) {
+                return Err(CoreError::InvariantViolation(format!(
+                    "invalid funding settlement: id='{}' sym='{}' settle_ts={}",
+                    fs.settlement_id, fs.symbol, fs.settle_ts_ms
+                )));
+            }
+            if !alloc.conserves_exact_amount() {
+                return Err(CoreError::InvariantViolation(format!(
+                    "non-conserving funding allocation for {}:{}",
+                    fs.account_key(),
+                    fs.settlement_id
+                )));
+            }
+            let acct = fs.account_key();
+            if self
+                .funding_ids
+                .get(&acct)
+                .is_some_and(|set| set.contains(fs.settlement_id.as_str()))
+                || !seen_in_batch.insert((acct.clone(), fs.settlement_id.clone()))
+            {
+                continue;
+            }
+            to_commit_indices.push(idx);
+
+            for leg_alloc in &alloc.allocations {
+                if leg_alloc.pair_id.trim().is_empty() {
+                    continue;
+                }
+                if let Some(pos_key) = self
+                    .positions
+                    .values()
+                    .find(|p| p.economic_id == leg_alloc.pair_id)
+                    .map(|p| p.pair_id.clone())
+                {
+                    let entry = updated_positions
+                        .entry(pos_key.clone())
+                        .or_insert_with(|| self.positions[&pos_key].clone());
+                    entry.accrued_funding_usd += leg_alloc.amount_usd;
+                    entry.updated_ms = now_ms;
+                }
+            }
+
+            if !alloc.unattributed_amount_usd.is_zero() {
+                let raw_json = serde_json::to_string(alloc).unwrap_or_default();
+                unattr_payloads.push((
+                    acct,
+                    fs.settlement_id.clone(),
+                    raw_json,
+                    now_ms.max(fs.settle_ts_ms),
+                ));
+                risk_details.push(format!(
+                    "settlement={} unattributed={} raw={}",
+                    fs.settlement_id, alloc.unattributed_amount_usd, alloc.raw_amount_usd
+                ));
+            }
         }
-        batch
-            .risk_events
-            .push(("EXTERNAL_PENDING_TRADE_RESOLVED", fill_id, now));
+
+        let pos_vec: Vec<PairPosition> = updated_positions.into_values().collect();
+        let mut batch = AtomicWriteBatch {
+            funding_watermark,
+            funding_scan_step,
+            ..Default::default()
+        };
+        for &idx in &to_commit_indices {
+            let (fs, alloc, le, subs) = &items[idx];
+            batch.funding_settlements.push(fs);
+            batch.funding_allocations.push(alloc);
+            batch.account_ledger_entries.push(le);
+            for se in subs {
+                batch.strategy_subledger_entries.push(se);
+            }
+        }
+        for p in &pos_vec {
+            batch.positions.push(p);
+        }
+        for (acct, sid, raw_json, ts) in &unattr_payloads {
+            batch.upsert_unattributed.push((
+                "funding_allocation",
+                acct.clone(),
+                sid.as_str(),
+                "unattributed_funding_remainder",
+                raw_json.as_str(),
+                *ts,
+            ));
+        }
+        for d in &risk_details {
+            batch.risk_events.push(("UNATTRIBUTED_FUNDING", d.as_str(), now_ms));
+        }
+
+        if !batch.funding_settlements.is_empty()
+            || batch.funding_watermark.is_some()
+            || batch.funding_scan_step.is_some()
+        {
+            self.storage.commit_batch(&batch)?;
+        }
+
+        for &idx in &to_commit_indices {
+            let fs = &items[idx].0;
+            self.funding_ids
+                .entry(fs.account_key())
+                .or_default()
+                .insert(fs.settlement_id.clone());
+        }
+        for p in pos_vec {
+            self.positions.insert(p.pair_id.clone(), p);
+        }
+        Ok(to_commit_indices.len())
+    }
+
+    /// Atomically commit revised funding allocations, revision audit rows, replacement strategy
+    /// sub-ledger entries, exact delta updates to `PairPosition::accrued_funding_usd`, unattributed
+    /// record updates/resolutions, and deletion of processed pending reallocation tasks in ONE
+    /// SQLite IMMEDIATE transaction. Never modifies general-ledger revenue or raw funding vouchers!
+    #[allow(clippy::type_complexity)]
+    pub fn commit_funding_reallocations_atomic(
+        &mut self,
+        revisions: &[(
+            FundingAllocationRecord,
+            FundingAllocationRevision,
+            Vec<StrategySubLedgerEntry>,
+        )],
+        clear_pending_tasks: &[(AccountKey, String)],
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut updated_positions: FxHashMap<String, PairPosition> = FxHashMap::default();
+        let mut unattr_upserts: Vec<(AccountKey, String, String, i64)> = Vec::new();
+        let mut unattr_resolves: Vec<(AccountKey, String, String, i64)> = Vec::new();
+
+        for (alloc, rev, _subs) in revisions {
+            if !alloc.conserves_exact_amount() {
+                return Err(CoreError::InvariantViolation(format!(
+                    "non-conserving revised funding allocation for {}:{}",
+                    alloc.account_key(),
+                    alloc.settlement_id
+                )));
+            }
+            for delta in &rev.leg_deltas {
+                if delta.pair_id.trim().is_empty() || delta.delta_usd.is_zero() {
+                    continue;
+                }
+                if let Some(pos_key) = self
+                    .positions
+                    .values()
+                    .find(|p| p.economic_id == delta.pair_id)
+                    .map(|p| p.pair_id.clone())
+                {
+                    let entry = updated_positions
+                        .entry(pos_key.clone())
+                        .or_insert_with(|| self.positions[&pos_key].clone());
+                    entry.accrued_funding_usd += delta.delta_usd;
+                    entry.updated_ms = now_ms;
+                }
+            }
+            let acct = alloc.account_key();
+            if alloc.unattributed_amount_usd.is_zero() {
+                unattr_resolves.push((
+                    acct,
+                    alloc.settlement_id.clone(),
+                    format!("funding_reallocation_rev_{}", rev.revision),
+                    now_ms,
+                ));
+            } else {
+                let raw_json = serde_json::to_string(alloc).unwrap_or_default();
+                unattr_upserts.push((
+                    acct,
+                    alloc.settlement_id.clone(),
+                    raw_json,
+                    now_ms.max(alloc.settle_ts_ms),
+                ));
+            }
+        }
+
+        let pos_vec: Vec<PairPosition> = updated_positions.into_values().collect();
+        let mut batch = AtomicWriteBatch::default();
+        for (alloc, rev, subs) in revisions {
+            let acct = alloc.account_key();
+            batch.funding_allocations.push(alloc);
+            batch.funding_allocation_revisions.push(rev);
+            batch
+                .replace_funding_subledger_sources
+                .push((acct, alloc.settlement_id.as_str()));
+            for se in subs {
+                batch.strategy_subledger_entries.push(se);
+            }
+        }
+        for p in &pos_vec {
+            batch.positions.push(p);
+        }
+        for (acct, sid, raw_json, ts) in &unattr_upserts {
+            batch.upsert_unattributed.push((
+                "funding_allocation",
+                acct.clone(),
+                sid.as_str(),
+                "unattributed_funding_remainder",
+                raw_json.as_str(),
+                *ts,
+            ));
+        }
+        for (acct, sid, resolved_by, ts) in &unattr_resolves {
+            batch.resolve_unattributed_keys.push((
+                "funding_allocation",
+                acct.clone(),
+                sid.as_str(),
+                resolved_by.as_str(),
+                *ts,
+            ));
+        }
+        for (acct, sym) in clear_pending_tasks {
+            batch
+                .delete_pending_funding_reallocations
+                .push((acct.clone(), sym.as_str()));
+        }
+
+        if !revisions.is_empty() || !clear_pending_tasks.is_empty() {
+            self.storage.commit_batch(&batch)?;
+        }
+        for p in pos_vec {
+            self.positions.insert(p.pair_id.clone(), p);
+        }
+        Ok(())
+    }
+
+    /// Atomically persist an `AccountReconcileReport` and synchronize account-scoped reconcile
+    /// locks (`acct_*|...`) for `report.account` so unexplained discrepancies restrict ONLY the
+    /// affected account's new risk while leaving unrelated accounts and cancel/reduce paths open.
+    pub fn apply_account_reconcile_report(
+        &mut self,
+        report: &AccountReconcileReport,
+        upsert_scoped_locks: &[(String, String)],
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let acct = &report.account;
+        let mut del_locks: Vec<String> = Vec::new();
+        for existing_k in self.reconcile_locks.keys() {
+            if ReconcileLockKey::parse_account_scoped_key(existing_k)
+                .is_some_and(|lock_acct| lock_acct == *acct)
+                && !upsert_scoped_locks.iter().any(|(nk, _)| nk == existing_k)
+            {
+                del_locks.push(existing_k.clone());
+            }
+        }
+
+        let mut batch = AtomicWriteBatch::default();
+        batch.account_reconcile_reports.push(report);
+        for k in &del_locks {
+            batch.delete_locks.push(k.as_str());
+        }
+        for (k, v) in upsert_scoped_locks {
+            batch.upsert_locks.push((k.as_str(), v.as_str(), now_ms));
+        }
         self.storage.commit_batch(&batch)?;
-        self.reconcile_locks.remove(&key);
+
+        for k in del_locks {
+            self.reconcile_locks.remove(&k);
+        }
+        for (k, v) in upsert_scoped_locks {
+            self.reconcile_locks.insert(k.clone(), v.clone());
+        }
         Ok(())
     }
 
     /// Atomically commit a `FundingSettlement` row AND credit `PairPosition::accrued_funding_usd`
     /// in a SINGLE SQLite transaction so a crash can NEVER split ledger vs position funding!
-    /// Idempotent by `(venue, settlement_id)`: duplicate commits never double-credit positions.
+    /// Idempotent by `(environment, venue, account_id, settlement_id)`: duplicate commits never double-credit positions.
     pub fn commit_funding_settlement_atomic(
         &mut self,
         fs: &crate::model::FundingSettlement,
         now_ms: i64,
     ) -> Result<Option<String>, CoreError> {
-        if !crate::ledger::Ledger::is_valid_funding_settlement(fs) {
+        let mut normalized = fs.clone();
+        normalized.normalize_ids();
+        if !crate::ledger::Ledger::is_valid_funding_settlement(&normalized) {
             return Err(CoreError::InvariantViolation(format!(
                 "invalid funding settlement: id='{}' sym='{}' settle_ts={}",
-                fs.settlement_id, fs.symbol, fs.settle_ts_ms
+                normalized.settlement_id, normalized.symbol, normalized.settle_ts_ms
             )));
         }
-        if self.funding_ids[fs.venue.idx()].contains(fs.settlement_id.as_str()) {
-            return Ok(fs.pair_id.clone());
+        let acct = normalized.account_key();
+        let already_committed = self
+            .funding_ids
+            .get(&acct)
+            .is_some_and(|set| set.contains(normalized.settlement_id.as_str()))
+            || (acct == AccountKey::legacy_default(normalized.venue)
+                && self
+                    .funding_ids
+                    .iter()
+                    .filter(|(k, _)| k.venue == normalized.venue)
+                    .count()
+                    == 1
+                && self
+                    .funding_ids
+                    .iter()
+                    .any(|(k, set)| {
+                        k.venue == normalized.venue
+                            && set.contains(normalized.settlement_id.as_str())
+                    }));
+        if already_committed {
+            return Ok(normalized.pair_id.clone());
         }
-        let mut normalized = fs.clone();
-        crate::model::normalize_id(&mut normalized.pair_id);
         let had_explicit_pair_tag = normalized.pair_id.is_some();
         normalized.pair_id = if had_explicit_pair_tag {
             Self::funding_owner(self.positions.values(), &normalized)
@@ -3071,7 +3930,10 @@ impl SingleWriterOms {
         }
         self.storage.commit_batch(&batch)?;
 
-        self.funding_ids[fs.venue.idx()].insert(fs.settlement_id.clone());
+        self.funding_ids
+            .entry(acct)
+            .or_default()
+            .insert(fs.settlement_id.clone());
         if let Some(p) = updated_pos.take() {
             self.positions.insert(p.pair_id.clone(), p);
         }

@@ -399,7 +399,9 @@ fn main() {
             let _ = ledger.ingest_fill(
                 &mut storage,
                 FillRecord {
+                    environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
                     venue: Venue::Bulk,
+                    account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                     fill_id: format!("seed-{i}"),
                     client_order_id: Some("cid-s".into()),
                     exchange_order_id: Some("oid-s".into()),
@@ -415,7 +417,9 @@ fn main() {
             );
         }
         let dup_fill = FillRecord {
+            environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Bulk,
+            account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
             fill_id: "seed-500".into(),
             client_order_id: Some("cid-s".into()),
             exchange_order_id: Some("oid-s".into()),
@@ -451,7 +455,9 @@ fn main() {
                         .ingest_fill(
                             &mut storage,
                             FillRecord {
+                                environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
                                 venue: Venue::Bulk,
+                                account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
                                 fill_id: format!("new-fill-{i}"),
                                 client_order_id: Some("cid-n".into()),
                                 exchange_order_id: Some("oid-n".into()),
