@@ -8,8 +8,9 @@ use crate::model::{
     default_account_env, default_account_id, is_canonical_id, AccountBalanceBaseline,
     AccountCashflowEvent, AccountKey, AccountLedgerEntry, AccountReconcileReport, CoreError,
     FillAttribution, FillRecord, FundingAllocationRecord, FundingAllocationRevision,
-    FundingSettlement, PendingFundingReallocation, StrategyIntent, StrategySubLedgerEntry,
-    TrackedOrder, Venue, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
+    FundingSettlement, OperatorControlReceipt, OperatorControlState, PendingFundingReallocation,
+    StrategyIntent, StrategySubLedgerEntry, TrackedOrder, Venue, DEFAULT_ACCOUNT_ENV,
+    DEFAULT_ACCOUNT_ID,
 };
 use crate::oms::PairPosition;
 use crate::path_guard::{IsolatedSqliteSnapshot, OutputPathGuard};
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Current SQLite schema version (`PRAGMA user_version`).
-pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 /// Programmable fault hook for testing DB commit failures and crash boundaries.
 #[derive(Debug, Default)]
@@ -325,6 +326,8 @@ pub struct AtomicWriteBatch<'a> {
     pub delete_pending_funding_reallocations: Vec<(AccountKey, &'a str)>,
     pub account_balance_baselines: Vec<&'a AccountBalanceBaseline>,
     pub account_reconcile_reports: Vec<&'a AccountReconcileReport>,
+    pub operator_control_receipts: Vec<&'a OperatorControlReceipt>,
+    pub operator_control_state: Option<&'a OperatorControlState>,
     pub history_state: Option<(AccountKey, bool)>,
     pub scan_step: Option<(AccountKey, Option<&'a str>)>,
     pub watermark: Option<&'a VenueWatermark>,
@@ -354,6 +357,8 @@ pub struct RecoveredStorageState {
     pub strategy_subledger_entries: Vec<StrategySubLedgerEntry>,
     pub account_balance_baselines: Vec<AccountBalanceBaseline>,
     pub account_reconcile_reports: Vec<AccountReconcileReport>,
+    pub operator_control_receipts: Vec<OperatorControlReceipt>,
+    pub operator_control_state: Option<OperatorControlState>,
     pub watermarks: Vec<VenueWatermark>,
     pub funding_watermarks: Vec<VenueWatermark>,
     pub stop_loss: Option<PersistedStopLoss>,
@@ -703,6 +708,28 @@ CREATE TABLE IF NOT EXISTS account_balance_baselines (
 );
 ";
 
+const V5_CONTROL_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS operator_control_requests (
+    request_id TEXT PRIMARY KEY,
+    operator TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    accepted_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_operator_control_updated
+    ON operator_control_requests(updated_ms DESC);
+
+CREATE TABLE IF NOT EXISTS operator_control_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    updated_ms INTEGER NOT NULL,
+    json TEXT NOT NULL
+);
+";
+
 fn migrate_trading_core_v1_to_v2(conn: &mut Connection, now_ms: i64) -> Result<(), CoreError> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -766,6 +793,28 @@ fn migrate_trading_core_v3_to_v4(conn: &mut Connection, now_ms: i64) -> Result<(
         .map_err(|e| CoreError::Storage(format!("v3->v4 set user_version: {e}")))?;
     tx.commit()
         .map_err(|e| CoreError::Storage(format!("commit v3->v4 migration: {e}")))?;
+    Ok(())
+}
+
+fn migrate_trading_core_v4_to_v5(conn: &mut Connection, now_ms: i64) -> Result<(), CoreError> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| CoreError::Storage(format!("begin v4->v5 migration tx: {e}")))?;
+    tx.execute_batch(V5_CONTROL_SCHEMA_SQL)
+        .map_err(|e| CoreError::Storage(format!("v4->v5 create operator control tables: {e}")))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (5, ?1, ?2, ?3)",
+        params![
+            "operator_control_plane_v5",
+            now_ms,
+            "added operator_control_requests and operator_control_state tables for idempotent controlled actions"
+        ],
+    )
+    .map_err(|e| CoreError::Storage(format!("v4->v5 record schema_migration: {e}")))?;
+    tx.pragma_update(None, "user_version", 5)
+        .map_err(|e| CoreError::Storage(format!("v4->v5 set user_version: {e}")))?;
+    tx.commit()
+        .map_err(|e| CoreError::Storage(format!("commit v4->v5 migration: {e}")))?;
     Ok(())
 }
 
@@ -1421,6 +1470,8 @@ fn migrate_trading_core_v0_to_v1(
         .map_err(|e| CoreError::Storage(format!("v0->v3 ensure v3 schema: {e}")))?;
     tx.execute_batch(V4_R03_SCHEMA_SQL)
         .map_err(|e| CoreError::Storage(format!("v0->v4 ensure v4 schema: {e}")))?;
+    tx.execute_batch(V5_CONTROL_SCHEMA_SQL)
+        .map_err(|e| CoreError::Storage(format!("v0->v5 ensure v5 schema: {e}")))?;
 
     let details = format!(
         "migrated v0->v1 positions={preserved_positions} orders={preserved_orders} fills={preserved_fills} funding={preserved_funding} watermarks={preserved_watermarks} unattributed={unattributed_count}"
@@ -1453,15 +1504,24 @@ fn migrate_trading_core_v0_to_v1(
     )
     .map_err(|e| CoreError::Storage(format!("v0->v3 record schema_migration: {e}")))?;
     tx.execute(
-        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (4, ?1, ?2, ?3)",
         params![
-            CURRENT_SCHEMA_VERSION,
             "account_balance_baselines_v4",
             opts.now_ms,
             "chained v0->v4 persistent account balance baselines"
         ],
     )
     .map_err(|e| CoreError::Storage(format!("v0->v4 record schema_migration: {e}")))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            CURRENT_SCHEMA_VERSION,
+            "operator_control_plane_v5",
+            opts.now_ms,
+            "chained v0->v5 operator control tables"
+        ],
+    )
+    .map_err(|e| CoreError::Storage(format!("v0->v5 record schema_migration: {e}")))?;
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
         .map_err(|e| CoreError::Storage(format!("v0->v4 set user_version: {e}")))?;
 
@@ -1550,6 +1610,9 @@ impl Storage {
             if user_ver <= 3 {
                 migrate_trading_core_v3_to_v4(&mut conn, opts.now_ms)?;
             }
+            if user_ver <= 4 {
+                migrate_trading_core_v4_to_v5(&mut conn, opts.now_ms)?;
+            }
             let count = |tbl: &str| -> Result<usize, CoreError> {
                 if !table_exists(&conn, tbl)? {
                     return Ok(0);
@@ -1619,6 +1682,8 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("create v3 tables on legacy copy: {e}")))?;
         tx.execute_batch(V4_R03_SCHEMA_SQL)
             .map_err(|e| CoreError::Storage(format!("create v4 tables on legacy copy: {e}")))?;
+        tx.execute_batch(V5_CONTROL_SCHEMA_SQL)
+            .map_err(|e| CoreError::Storage(format!("create v5 tables on legacy copy: {e}")))?;
 
         let mut unattributed_count = 0usize;
         let mut preserved_fills = 0usize;
@@ -1777,6 +1842,9 @@ impl Storage {
             if user_ver <= 3 {
                 migrate_trading_core_v3_to_v4(&mut conn, 0)?;
             }
+            if user_ver <= 4 {
+                migrate_trading_core_v4_to_v5(&mut conn, 0)?;
+            }
         } else {
             conn.execute_batch(V1_SCHEMA_SQL)
                 .map_err(|e| CoreError::Storage(format!("init v1 schema: {e}")))?;
@@ -1786,6 +1854,8 @@ impl Storage {
                 .map_err(|e| CoreError::Storage(format!("init v3 schema: {e}")))?;
             conn.execute_batch(V4_R03_SCHEMA_SQL)
                 .map_err(|e| CoreError::Storage(format!("init v4 schema: {e}")))?;
+            conn.execute_batch(V5_CONTROL_SCHEMA_SQL)
+                .map_err(|e| CoreError::Storage(format!("init v5 schema: {e}")))?;
             if user_ver < CURRENT_SCHEMA_VERSION {
                 conn.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (1, 'account_strategy_ownership_v1', 0, 'fresh_init')",
@@ -1803,10 +1873,15 @@ impl Storage {
                 )
                 .map_err(|e| CoreError::Storage(format!("record fresh v3 schema_migration: {e}")))?;
                 conn.execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, 0, 'fresh_init')",
-                    params![CURRENT_SCHEMA_VERSION, "account_balance_baselines_v4"],
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (4, 'account_balance_baselines_v4', 0, 'fresh_init')",
+                    [],
                 )
                 .map_err(|e| CoreError::Storage(format!("record fresh v4 schema_migration: {e}")))?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_ms, details) VALUES (?1, ?2, 0, 'fresh_init')",
+                    params![CURRENT_SCHEMA_VERSION, "operator_control_plane_v5"],
+                )
+                .map_err(|e| CoreError::Storage(format!("record fresh v5 schema_migration: {e}")))?;
                 conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                     .map_err(|e| CoreError::Storage(format!("set user_version: {e}")))?;
             }
@@ -2535,6 +2610,47 @@ impl Storage {
             .map_err(|e| CoreError::Storage(format!("upsert account_balance_baseline: {e}")))?;
         }
 
+        for rec in &batch.operator_control_receipts {
+            let json = serde_json::to_string(rec)
+                .map_err(|e| CoreError::Storage(format!("serialize operator_control_receipt: {e}")))?;
+            tx.execute(
+                "INSERT INTO operator_control_requests
+                 (request_id, operator, action_type, status, reason, detail, accepted_ms, updated_ms, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(request_id) DO UPDATE SET
+                   status = excluded.status,
+                   detail = excluded.detail,
+                   updated_ms = excluded.updated_ms,
+                   json = excluded.json",
+                params![
+                    rec.request_id,
+                    rec.operator,
+                    rec.action.action_name(),
+                    rec.status.as_str(),
+                    rec.reason,
+                    rec.detail,
+                    rec.accepted_ms,
+                    rec.updated_ms,
+                    json,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("upsert operator_control_request: {e}")))?;
+        }
+
+        if let Some(ctrl_state) = batch.operator_control_state {
+            let json = serde_json::to_string(ctrl_state)
+                .map_err(|e| CoreError::Storage(format!("serialize operator_control_state: {e}")))?;
+            tx.execute(
+                "INSERT INTO operator_control_state (id, updated_ms, json)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET
+                   updated_ms = excluded.updated_ms,
+                   json = excluded.json",
+                params![ctrl_state.updated_ms, json],
+            )
+            .map_err(|e| CoreError::Storage(format!("upsert operator_control_state: {e}")))?;
+        }
+
         for rep in &batch.account_reconcile_reports {
             let json = serde_json::to_string(rep)
                 .map_err(|e| CoreError::Storage(format!("serialize account_reconcile_report: {e}")))?;
@@ -3133,6 +3249,45 @@ impl Storage {
                     CoreError::Storage(format!("parse account_balance_baseline: {e}"))
                 })?;
                 out.account_balance_baselines.push(bl);
+            }
+        }
+
+        if table_exists(&self.conn, "operator_control_requests")? {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT json FROM operator_control_requests
+                     ORDER BY accepted_ms ASC, request_id ASC",
+                )
+                .map_err(|e| CoreError::Storage(format!("prepare operator_control_requests: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(format!("query operator_control_requests: {e}")))?;
+            for r in rows {
+                let raw = r
+                    .map_err(|e| CoreError::Storage(format!("row operator_control_request: {e}")))?;
+                let rec: OperatorControlReceipt = serde_json::from_str(&raw).map_err(|e| {
+                    CoreError::Storage(format!("parse operator_control_request: {e}"))
+                })?;
+                out.operator_control_receipts.push(rec);
+            }
+        }
+
+        if table_exists(&self.conn, "operator_control_state")? {
+            let raw: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT json FROM operator_control_state WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| CoreError::Storage(format!("query operator_control_state: {e}")))?;
+            if let Some(json) = raw {
+                let st: OperatorControlState = serde_json::from_str(&json).map_err(|e| {
+                    CoreError::Storage(format!("parse operator_control_state: {e}"))
+                })?;
+                out.operator_control_state = Some(st);
             }
         }
 

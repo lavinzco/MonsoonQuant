@@ -1,0 +1,464 @@
+"""Phase 5 acceptance tests: Rust v5 read-only ledger queries, strategy PnL -> voucher trace,
+SSE incremental updates, duplicate request_id idempotency, unauthorized rejection, and reconnect recovery.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from config import ConsoleConfig
+from control_bridge import OperatorControlBridge
+from store import ConsoleStore, SseHub
+
+SCALE = 100_000_000
+
+
+def _raw(v: float) -> int:
+    return round(v * SCALE)
+
+
+def _seed_rust_v5_db(db_path: Path, t0: int) -> None:
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA journal_mode = WAL;
+        PRAGMA user_version = 5;
+
+        CREATE TABLE positions (
+            pair_id TEXT PRIMARY KEY, strategy_instance_id TEXT, run_id TEXT,
+            long_leg_id TEXT, short_leg_id TEXT,
+            long_environment TEXT, long_account_id TEXT,
+            short_environment TEXT, short_account_id TEXT,
+            json TEXT, updated_ms INTEGER
+        );
+        CREATE TABLE fills (
+            environment TEXT, venue TEXT, account_id TEXT, fill_id TEXT,
+            client_order_id TEXT, exchange_order_id TEXT, pair_id TEXT,
+            symbol TEXT, fill_source TEXT, json TEXT,
+            settle_ts_ms INTEGER, backfill_ts_ms INTEGER,
+            PRIMARY KEY (environment, venue, account_id, fill_id)
+        );
+        CREATE TABLE fill_attributions (
+            environment TEXT, venue TEXT, account_id TEXT, fill_id TEXT,
+            strategy_instance_id TEXT, pair_id TEXT, leg_id TEXT, currency TEXT,
+            PRIMARY KEY (environment, venue, account_id, fill_id)
+        );
+        CREATE TABLE funding_allocations (
+            environment TEXT, venue TEXT, account_id TEXT, settlement_id TEXT,
+            symbol TEXT, currency TEXT, settle_ts_ms INTEGER,
+            raw_amount_raw TEXT, unattributed_amount_raw TEXT,
+            rule_version TEXT, settlement_mode TEXT,
+            raw_voucher_json TEXT, json TEXT, allocated_ms INTEGER,
+            PRIMARY KEY (environment, venue, account_id, settlement_id)
+        );
+        CREATE TABLE account_ledger_entries (
+            environment TEXT, venue TEXT, account_id TEXT, entry_id TEXT,
+            event_type TEXT, source_event_id TEXT, currency TEXT, amount_raw TEXT,
+            symbol TEXT, event_ts_ms INTEGER, posted_ms INTEGER,
+            raw_voucher_json TEXT, json TEXT,
+            PRIMARY KEY (environment, venue, account_id, entry_id)
+        );
+        CREATE TABLE strategy_subledger_entries (
+            environment TEXT, venue TEXT, account_id TEXT, entry_id TEXT,
+            source_event_type TEXT, source_event_id TEXT,
+            strategy_instance_id TEXT, pair_id TEXT, leg_id TEXT,
+            symbol TEXT, currency TEXT, amount_raw TEXT,
+            event_ts_ms INTEGER, rule_version TEXT, basis_json TEXT, json TEXT,
+            PRIMARY KEY (environment, venue, account_id, entry_id)
+        );
+        CREATE TABLE account_balance_baselines (
+            environment TEXT, venue TEXT, account_id TEXT, currency TEXT,
+            baseline_ts_ms INTEGER, cutoff_ts_ms INTEGER, json TEXT,
+            PRIMARY KEY (environment, venue, account_id, currency)
+        );
+        CREATE TABLE account_reconcile_reports (
+            environment TEXT, venue TEXT, account_id TEXT,
+            checked_ms INTEGER, is_clean INTEGER, new_risk_restricted INTEGER, json TEXT,
+            PRIMARY KEY (environment, venue, account_id)
+        );
+        CREATE TABLE reconcile_locks (lock_key TEXT PRIMARY KEY, reason TEXT, created_ms INTEGER);
+        CREATE TABLE unattributed_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, record_type TEXT, environment TEXT,
+            venue TEXT, account_id TEXT, record_key TEXT, reason TEXT,
+            raw_json TEXT, status TEXT, created_ms INTEGER
+        );
+        CREATE TABLE stop_loss_state (id INTEGER PRIMARY KEY, json TEXT);
+        CREATE TABLE risk_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT, detail TEXT, ts_ms INTEGER);
+        CREATE TABLE operator_control_requests (
+            request_id TEXT PRIMARY KEY, operator TEXT, action_type TEXT,
+            status TEXT, reason TEXT, detail TEXT,
+            accepted_ms INTEGER, updated_ms INTEGER, json TEXT
+        );
+        CREATE TABLE operator_control_state (id INTEGER PRIMARY KEY, updated_ms INTEGER, json TEXT);
+        """
+    )
+
+    # Unhedged live pair SOL:bulk:lighter
+    conn.execute(
+        "INSERT INTO positions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "SOL:bulk:lighter",
+            "strat-alpha",
+            "run-1",
+            "SOL:bulk:lighter:long:bulk",
+            "SOL:bulk:lighter:short:lighter",
+            "mainnet_live",
+            "acct-main",
+            "mainnet_live",
+            "acct-main",
+            json.dumps(
+                {
+                    "symbol": "SOL",
+                    "long_venue": "bulk",
+                    "short_venue": "lighter",
+                    "long_qty": _raw(2.0),
+                    "short_qty": _raw(1.5),
+                    "state": "Hedging",
+                    "unhedged_since_ms": t0 + 1_000,
+                    "accrued_funding_usd": _raw(6.0),
+                }
+            ),
+            t0 + 4_000,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO fills VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "mainnet_live",
+            "bulk",
+            "acct-main",
+            "fill-sol-1",
+            "cid-1",
+            "oid-1",
+            "SOL:bulk:lighter",
+            "SOL",
+            "trade",
+            json.dumps({"side": "Buy", "qty": _raw(2.0), "price": _raw(185.0)}),
+            t0 + 1_000,
+            t0 + 1_010,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO fill_attributions VALUES (?,?,?,?,?,?,?,?)",
+        (
+            "mainnet_live",
+            "bulk",
+            "acct-main",
+            "fill-sol-1",
+            "strat-alpha",
+            "SOL:bulk:lighter",
+            "SOL:bulk:lighter:long:bulk",
+            "USD",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO funding_allocations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "mainnet_live",
+            "bulk",
+            "acct-main",
+            "settle-42",
+            "SOL",
+            "USD",
+            t0 + 2_000,
+            str(_raw(10.0)),
+            str(_raw(4.0)),
+            "v1",
+            "netted_account",
+            '{"exchange_settlement_id":"settle-42","amount":10.0}',
+            json.dumps({"revision": 1}),
+            t0 + 2_005,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO account_ledger_entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "mainnet_live",
+            "bulk",
+            "acct-main",
+            "le-1",
+            "funding_settlement",
+            "settle-42",
+            "USD",
+            str(_raw(10.0)),
+            "SOL",
+            t0 + 2_000,
+            t0 + 2_005,
+            '{"exchange_settlement_id":"settle-42"}',
+            "{}",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO strategy_subledger_entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "mainnet_live",
+            "bulk",
+            "acct-main",
+            "sub-1",
+            "funding_settlement",
+            "settle-42",
+            "strat-alpha",
+            "SOL:bulk:lighter",
+            "SOL:bulk:lighter:long:bulk",
+            "SOL",
+            "USD",
+            str(_raw(6.0)),
+            t0 + 2_000,
+            "v1",
+            "{}",
+            "{}",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO account_balance_baselines VALUES (?,?,?,?,?,?,?)",
+        (
+            "mainnet_live",
+            "bulk",
+            "acct-main",
+            "USD",
+            t0,
+            t0,
+            json.dumps({"baseline_balance": _raw(10_000.0), "basis": "wallet", "scope": "full"}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO account_reconcile_reports VALUES (?,?,?,?,?,?,?)",
+        (
+            "mainnet_live",
+            "bulk",
+            "acct-main",
+            t0 + 3_000,
+            0,
+            1,
+            json.dumps({"balance_status": "mismatch", "discrepancies": [{"kind": "BalanceMismatch"}]}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO risk_events (event_type, detail, ts_ms) VALUES (?,?,?)",
+        ("VENUE_FEED_DISCONNECTED", "lighter ws_eof", t0 + 3_500),
+    )
+    conn.commit()
+    conn.close()
+
+
+class _NoopNotifier:
+    def resolve_url(self, _ch: str) -> str:
+        return ""
+
+    async def close(self) -> None:
+        return None
+
+
+class TestPhase5ConsoleAndControls(unittest.TestCase):
+    def test_readonly_overview_strategy_pnl_trace_and_sse_updates(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                rust_db = root / "trading_core.db"
+                t0 = 1_730_000_000_000
+                _seed_rust_v5_db(rust_db, t0)
+
+                cfg = ConsoleConfig(
+                    host="127.0.0.1",
+                    port=8787,
+                    trades_webhook_url="",
+                    alerts_webhook_url="",
+                    alert_mention="",
+                    alert_cooldown_s=60.0,
+                    push_qfex_fills=False,
+                    qfex_db_path=root / "none_qfex.db",
+                    qfex_stop_loss_path=root / "none_sl.json",
+                    risex_runs_dir=root / "none_runs",
+                    cursor_file=root / "cursor.json",
+                    web_dist_dir=root / "dist",
+                    poll_interval_s=1.0,
+                    trading_core_db_path=rust_db,
+                )
+                sse = SseHub()
+                sub_q = sse.subscribe()
+                store = ConsoleStore(cfg, _NoopNotifier(), sse)  # type: ignore[arg-type]
+
+                # 1. Read-only overview exposes accounts, strategy PnL, pairs, unhedged risk, disconnects & reconcile diffs
+                ov = store.get_arb_overview()
+                self.assertTrue(ov["db_available"])
+                self.assertGreater(ov["data_ts_ms"], 0)
+                self.assertTrue(ov["feed_status"]["disconnected"])
+                self.assertEqual(ov["unhedged_risk"]["count"], 1)
+                self.assertEqual(ov["reconcile_summary"]["restricted_accounts"], 1)
+                self.assertEqual(len(ov["accounts"]), 1)
+                self.assertEqual(ov["accounts"][0]["baselines"][0]["baseline_balance_usd"], 10000.0)
+                self.assertEqual(len(ov["strategies"]), 1)
+                self.assertEqual(ov["strategies"][0]["strategy_instance_id"], "strat-alpha")
+                self.assertEqual(ov["strategies"][0]["settled_funding_usd"], 6.0)
+
+                # 2. Trace from strategy PnL -> exact fill_id & raw funding settlement voucher!
+                trace = store.get_strategy_trace("strat-alpha")
+                self.assertEqual(len(trace["subledger_entries"]), 1)
+                self.assertEqual(len(trace["fills"]), 1)
+                self.assertEqual(trace["fills"][0]["fill_id"], "fill-sol-1")
+                self.assertEqual(len(trace["funding_vouchers"]), 1)
+                self.assertEqual(trace["funding_vouchers"][0]["settlement_id"], "settle-42")
+                self.assertIn("exchange_settlement_id", trace["funding_vouchers"][0]["raw_voucher_json"])
+
+                # 3. SSE incremental tailing emits arb_fill + arb_risk once, then 0 duplicates
+                n1 = await store.poll_once(notify=False)
+                self.assertEqual(n1, 2)
+                events = []
+                while not sub_q.empty():
+                    events.append(sub_q.get_nowait()["type"])
+                self.assertEqual(events, ["arb_fill", "arb_risk"])
+                n2 = await store.poll_once(notify=False)
+                self.assertEqual(n2, 0)
+
+        asyncio.run(_run())
+
+    def test_controlled_ops_idempotency_auth_timeout_unknown_and_reconnect_recovery(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                rust_db = root / "trading_core.db"
+                t0 = 1_730_000_000_000
+                _seed_rust_v5_db(rust_db, t0)
+
+                exec_calls: list[dict] = []
+
+                async def mock_executor(req: dict) -> dict:
+                    exec_calls.append(req)
+                    if req["request_id"] == "req-timeout-1":
+                        await asyncio.sleep(0.2)
+                        return {"status": "succeeded"}
+                    return {"status": "succeeded", "detail": "core_executed_ok"}
+
+                policy = {
+                    "ops-alice": {
+                        "allowed_actions": ["pause_open", "reduce_only", "exit_pair"],
+                        "allowed_environments": ["mainnet_live", "offline_sim"],
+                        "allowed_strategies": ["*"],
+                        "allowed_accounts": [],
+                        "allow_all_accounts": True,
+                    },
+                    "ops-limited": {
+                        "allowed_actions": ["pause_open"],
+                        "allowed_environments": ["offline_sim"],
+                        "allowed_strategies": ["strat-alpha"],
+                        "allowed_accounts": [],
+                        "allow_all_accounts": True,
+                    },
+                }
+
+                sse = SseHub()
+                bridge = OperatorControlBridge(
+                    trading_core_db_path=rust_db,
+                    sse=sse,
+                    policy=policy,
+                    executor=mock_executor,
+                    timeout_s=0.05,
+                    default_environment="mainnet_live",
+                )
+
+                admin_scope = {
+                    "allowed_actions": ["*"],
+                    "allowed_environments": ["*"],
+                    "allowed_strategies": ["*"],
+                    "allowed_accounts": [],
+                    "allow_all_accounts": True,
+                }
+
+                # 1. Unauthorized operator -> 403 & failed, executor NEVER called!
+                r_unauth = await bridge.submit(
+                    {
+                        "request_id": "req-unauth-1",
+                        "operator": "mallory",
+                        "environment": "mainnet_live",
+                        "scope": admin_scope,
+                        "action": {"type": "pause_open"},
+                        "reason": "hack",
+                    }
+                )
+                self.assertEqual(r_unauth.http_status, 403)
+                self.assertEqual(r_unauth.status, "failed")
+                self.assertEqual(len(exec_calls), 0)
+
+                # 2. Out-of-scope action/env for ops-limited -> 403 & failed!
+                r_scope = await bridge.submit(
+                    {
+                        "request_id": "req-scope-1",
+                        "operator": "ops-limited",
+                        "environment": "mainnet_live",
+                        "scope": admin_scope,
+                        "action": {"type": "exit_pair", "pair_id": "SOL:bulk:lighter", "urgent_ioc": True},
+                        "reason": "not allowed",
+                    }
+                )
+                self.assertEqual(r_scope.http_status, 403)
+                self.assertEqual(r_scope.status, "failed")
+                self.assertEqual(len(exec_calls), 0)
+
+                # 3. Valid click + duplicate click with SAME request_id -> executes ONLY ONCE!
+                payload_ok = {
+                    "request_id": "req-pause-1",
+                    "operator": "ops-alice",
+                    "environment": "mainnet_live",
+                    "scope": admin_scope,
+                    "action": {"type": "pause_open"},
+                    "reason": "volatility spike",
+                }
+                r1 = await bridge.submit(payload_ok)
+                r2 = await bridge.submit(payload_ok)
+                self.assertEqual(r1.status, "succeeded")
+                self.assertFalse(r1.duplicate_of_existing)
+                self.assertEqual(r2.status, "succeeded")
+                self.assertTrue(r2.duplicate_of_existing)
+                self.assertEqual(len(exec_calls), 1, "duplicate request_id MUST execute only once")
+
+                # 4. Timeout -> status is `unknown` (never fabricates succeeded/failed);
+                #    once Rust persists `succeeded` in SQLite, reconnect (`get_receipt`/`list_receipts`)
+                #    immediately recovers the true status!
+                r_to = await bridge.submit(
+                    {
+                        "request_id": "req-timeout-1",
+                        "operator": "ops-alice",
+                        "environment": "mainnet_live",
+                        "scope": admin_scope,
+                        "action": {"type": "exit_pair", "pair_id": "SOL:bulk:lighter", "urgent_ioc": True},
+                        "reason": "timeout test",
+                    }
+                )
+                self.assertEqual(r_to.status, "unknown")
+
+                # Simulate Rust core committing authoritative `succeeded` receipt to SQLite v5
+                conn = sqlite3.connect(str(rust_db))
+                conn.execute(
+                    "INSERT INTO operator_control_requests VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        "req-timeout-1",
+                        "ops-alice",
+                        "exit_pair",
+                        "succeeded",
+                        "timeout test",
+                        "pair_confirmed_flat:SOL:bulk:lighter",
+                        t0 + 5_000,
+                        t0 + 5_500,
+                        json.dumps({"action": {"type": "exit_pair", "pair_id": "SOL:bulk:lighter"}}),
+                    ),
+                )
+                conn.commit()
+                conn.close()
+
+                recovered = bridge.get_receipt("req-timeout-1")
+                self.assertIsNotNone(recovered)
+                self.assertEqual(recovered["status"], "succeeded")
+                self.assertIn("pair_confirmed_flat", recovered["detail"])
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

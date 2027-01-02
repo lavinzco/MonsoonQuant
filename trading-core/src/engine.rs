@@ -21,10 +21,11 @@ use crate::model::{
     AccountBalanceBaseline, AccountDiscrepancy, AccountKey, AccountReconcileReport, BalanceBasis,
     BalanceReconcileScope, BalanceReconcileStatus, CoreError, CoreEvent, FeeStatus,
     FillAttribution, FillRecord, FundingAllocationRecord, FundingAllocationRevision,
-    FundingRepairReport, FundingSettlement, FundingVoucher, GatewayError, OrderReport, OrderRole,
-    OrderStatus, OrderType, Side, SnapshotTiming, StrategyIntent, StrategyRequest,
-    TimestampPrecision, Venue, VenueGateway, DEFAULT_ACCOUNT_ENV, DEFAULT_ACCOUNT_ID,
-    DEFAULT_CURRENCY,
+    FundingRepairReport, FundingSettlement, FundingVoucher, GatewayError, OperatorControlAction,
+    OperatorControlPolicy, OperatorControlReceipt, OperatorControlRequest, OperatorControlState,
+    OperatorControlStatus, OrderReport, OrderRole, OrderStatus, OrderType, Side, SnapshotTiming,
+    StrategyIntent, StrategyRequest, TimestampPrecision, Venue, VenueGateway, DEFAULT_ACCOUNT_ENV,
+    DEFAULT_ACCOUNT_ID, DEFAULT_CURRENCY,
 };
 use crate::oms::{ReconcileLockKey, SingleWriterOms};
 use crate::risk::{RiskAction, RiskConfig, RiskDecision, RiskManager};
@@ -46,6 +47,8 @@ pub struct EngineConfig {
     pub run_id: Option<String>,
     /// Core-enforced strategy-to-account authorization policy.
     pub account_authorizations: AccountAuthorizationPolicy,
+    /// Core-enforced operator control authorization policy (fail-closed if empty).
+    pub operator_control_policy: OperatorControlPolicy,
     pub market: MarketConfig,
     pub ems: EmsConfig,
     pub risk: RiskConfig,
@@ -75,6 +78,7 @@ impl EngineConfig {
             strategy_instance_id: None,
             run_id: None,
             account_authorizations: AccountAuthorizationPolicy::default(),
+            operator_control_policy: OperatorControlPolicy::default(),
             market: MarketConfig::default(),
             ems: EmsConfig::default(),
             risk: RiskConfig::default(),
@@ -514,6 +518,9 @@ pub struct TradingEngine {
     strategy_instance_id: String,
     run_id: String,
     account_authorizations: AccountAuthorizationPolicy,
+    operator_control_policy: OperatorControlPolicy,
+    operator_control_state: OperatorControlState,
+    operator_control_receipts: FxHashMap<String, OperatorControlReceipt>,
     order_poll_interval_ms: i64,
     fills_backfill_interval_ms: i64,
     snapshot_reconcile_interval_ms: i64,
@@ -678,6 +685,11 @@ impl TradingEngine {
                 bl.clone(),
             );
         }
+        let mut operator_control_receipts = FxHashMap::default();
+        for rec in &loaded.operator_control_receipts {
+            operator_control_receipts.insert(rec.request_id.clone(), rec.clone());
+        }
+        let operator_control_state = loaded.operator_control_state.clone().unwrap_or_default();
         let ledger = Ledger::rebuild_from_storage(&loaded);
         let mut risk = RiskManager::new(cfg.risk.clone(), loaded.stop_loss);
         let mut oms = SingleWriterOms::recover(storage, now_ms)?;
@@ -708,6 +720,9 @@ impl TradingEngine {
             strategy_instance_id,
             run_id,
             account_authorizations: cfg.account_authorizations,
+            operator_control_policy: cfg.operator_control_policy,
+            operator_control_state,
+            operator_control_receipts,
             order_poll_interval_ms: cfg.order_poll_interval_ms,
             fills_backfill_interval_ms: cfg.fills_backfill_interval_ms,
             snapshot_reconcile_interval_ms: cfg.snapshot_reconcile_interval_ms,
@@ -2534,6 +2549,387 @@ impl TradingEngine {
         Ok(())
     }
 
+    /// Active persisted operator control flags (`pause_open`, `reduce_only`).
+    #[inline]
+    pub fn operator_control_state(&self) -> &OperatorControlState {
+        &self.operator_control_state
+    }
+
+    /// Look up a persisted operator control receipt by `request_id`.
+    #[inline]
+    pub fn operator_control_receipt(&self, request_id: &str) -> Option<&OperatorControlReceipt> {
+        self.operator_control_receipts.get(request_id)
+    }
+
+    /// Return all persisted operator control receipts ordered by `accepted_ms` ascending.
+    pub fn list_operator_control_receipts(&self) -> Vec<OperatorControlReceipt> {
+        let mut list: Vec<OperatorControlReceipt> =
+            self.operator_control_receipts.values().cloned().collect();
+        list.sort_by(|a, b| {
+            a.accepted_ms
+                .cmp(&b.accepted_ms)
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
+        list
+    }
+
+    /// Validate, persist, and execute a controlled operator action (`pause_open`, `reduce_only`,
+    /// `exit_pair`).
+    pub fn submit_operator_control(
+        &mut self,
+        req: OperatorControlRequest,
+        now_ms: i64,
+    ) -> Result<OperatorControlReceipt, CoreError> {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        let now_ms = self.clock_ms;
+
+        let req_id = req.request_id.trim().to_string();
+        if req_id.is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "operator control request_id must be non-empty".into(),
+            ));
+        }
+        // 1. Strict idempotency: duplicate clicks / retries NEVER re-execute!
+        if let Some(existing) = self.operator_control_receipts.get(&req_id) {
+            let mut dup = existing.clone();
+            dup.duplicate_of_existing = true;
+            return Ok(dup);
+        }
+
+        let operator = req.operator.trim().to_string();
+        let reason = req.reason.trim().to_string();
+        if operator.is_empty() || reason.is_empty() {
+            let failed = OperatorControlReceipt {
+                request_id: req_id.clone(),
+                operator,
+                action: req.action.clone(),
+                status: OperatorControlStatus::Failed,
+                reason,
+                detail: "invalid_request: operator and reason must be non-empty".into(),
+                duplicate_of_existing: false,
+                accepted_ms: now_ms,
+                updated_ms: now_ms,
+            };
+            self.persist_operator_control_update(&failed, false, now_ms)?;
+            return Ok(failed);
+        }
+
+        // 2. Resolve target strategy & accounts for authorization check
+        let env_slug = self.execution_env.account_env_slug();
+        let (target_strat, target_accts): (Option<String>, Vec<AccountKey>) = match &req.action {
+            OperatorControlAction::PauseOpen {
+                strategy_instance_id,
+                account,
+            }
+            | OperatorControlAction::SetReduceOnly {
+                strategy_instance_id,
+                account,
+            } => (
+                strategy_instance_id.clone(),
+                account.iter().cloned().collect(),
+            ),
+            OperatorControlAction::ExitPair { pair_id, .. } => {
+                if let Some(pos) = self.oms.position(pair_id) {
+                    let mut accts = Vec::new();
+                    if let Some(la) = pos.account_for_venue(pos.long_venue) {
+                        accts.push(la);
+                    }
+                    if let Some(sa) = pos.account_for_venue(pos.short_venue) {
+                        if !accts.contains(&sa) {
+                            accts.push(sa);
+                        }
+                    }
+                    let strat = if pos.strategy_instance_id.trim().is_empty() {
+                        None
+                    } else {
+                        Some(pos.strategy_instance_id.clone())
+                    };
+                    (strat, accts)
+                } else {
+                    (None, Vec::new())
+                }
+            }
+        };
+
+        if let Err(auth_err) = self.operator_control_policy.check_request(
+            &req,
+            env_slug,
+            target_strat.as_deref(),
+            &target_accts,
+        ) {
+            let failed = OperatorControlReceipt {
+                request_id: req_id.clone(),
+                operator,
+                action: req.action.clone(),
+                status: OperatorControlStatus::Failed,
+                reason,
+                detail: format!("unauthorized_operator_control:{auth_err}"),
+                duplicate_of_existing: false,
+                accepted_ms: now_ms,
+                updated_ms: now_ms,
+            };
+            self.persist_operator_control_update(&failed, false, now_ms)?;
+            return Ok(failed);
+        }
+
+        // 3. Persist initial `Accepted` receipt BEFORE side effects
+        let mut receipt = OperatorControlReceipt {
+            request_id: req_id.clone(),
+            operator: operator.clone(),
+            action: req.action.clone(),
+            status: OperatorControlStatus::Accepted,
+            reason: reason.clone(),
+            detail: "accepted_by_core".into(),
+            duplicate_of_existing: false,
+            accepted_ms: now_ms,
+            updated_ms: now_ms,
+        };
+        self.persist_operator_control_update(&receipt, false, now_ms)?;
+
+        // 4. Execute controlled action
+        match &req.action {
+            OperatorControlAction::PauseOpen {
+                strategy_instance_id,
+                account,
+            } => {
+                match (strategy_instance_id, account) {
+                    (None, None) => self.operator_control_state.open_paused_global = true,
+                    (Some(sid), _) => {
+                        if !self
+                            .operator_control_state
+                            .paused_strategies
+                            .iter()
+                            .any(|s| s == sid)
+                        {
+                            self.operator_control_state
+                                .paused_strategies
+                                .push(sid.clone());
+                        }
+                    }
+                    (None, Some(acct)) => {
+                        if !self
+                            .operator_control_state
+                            .paused_accounts
+                            .iter()
+                            .any(|a| a == acct)
+                        {
+                            self.operator_control_state
+                                .paused_accounts
+                                .push(acct.clone());
+                        }
+                    }
+                }
+                self.operator_control_state.updated_ms = now_ms;
+                receipt.status = OperatorControlStatus::Succeeded;
+                receipt.detail = "open_paused".into();
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, true, now_ms)?;
+            }
+            OperatorControlAction::SetReduceOnly {
+                strategy_instance_id,
+                account,
+            } => {
+                match (strategy_instance_id, account) {
+                    (None, None) => self.operator_control_state.reduce_only_global = true,
+                    (Some(sid), _) => {
+                        if !self
+                            .operator_control_state
+                            .reduce_only_strategies
+                            .iter()
+                            .any(|s| s == sid)
+                        {
+                            self.operator_control_state
+                                .reduce_only_strategies
+                                .push(sid.clone());
+                        }
+                    }
+                    (None, Some(acct)) => {
+                        if !self
+                            .operator_control_state
+                            .reduce_only_accounts
+                            .iter()
+                            .any(|a| a == acct)
+                        {
+                            self.operator_control_state
+                                .reduce_only_accounts
+                                .push(acct.clone());
+                        }
+                    }
+                }
+                self.operator_control_state.updated_ms = now_ms;
+                let cancel_venue = account.as_ref().map(|a| a.venue);
+                match self.ems.cancel_risk_orders(
+                    &mut self.oms,
+                    &self.market,
+                    cancel_venue,
+                    None,
+                    &format!("operator_reduce_only:{req_id}:{reason}"),
+                    self.risk.is_halted(),
+                    now_ms,
+                ) {
+                    Ok(cancelled) => {
+                        let _ = self.flush_execution_fills();
+                        receipt.status = OperatorControlStatus::Succeeded;
+                        receipt.detail = format!(
+                            "reduce_only_enabled_and_risk_orders_cancelled:count={cancelled}"
+                        );
+                    }
+                    Err(e) => {
+                        receipt.status = OperatorControlStatus::Unknown;
+                        receipt.detail = format!("reduce_only_enabled_cancel_uncertain:{e}");
+                    }
+                }
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, true, now_ms)?;
+            }
+            OperatorControlAction::ExitPair {
+                pair_id,
+                urgent_ioc,
+            } => {
+                let Some(pos_before) = self.oms.position(pair_id).cloned() else {
+                    receipt.status = OperatorControlStatus::Failed;
+                    receipt.detail = format!("pair_not_found:{pair_id}");
+                    receipt.updated_ms = now_ms;
+                    self.persist_operator_control_update(&receipt, false, now_ms)?;
+                    return Ok(receipt);
+                };
+                if pos_before.is_confirmed_flat() {
+                    receipt.status = OperatorControlStatus::Succeeded;
+                    receipt.detail = format!("pair_already_flat:{pair_id}");
+                    receipt.updated_ms = now_ms;
+                    self.persist_operator_control_update(&receipt, false, now_ms)?;
+                    return Ok(receipt);
+                }
+                receipt.status = OperatorControlStatus::Executing;
+                receipt.detail = format!("closing_pair:{pair_id}");
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, false, now_ms)?;
+
+                match self.ems.execute_close_pair(
+                    &mut self.oms,
+                    &self.market,
+                    pair_id,
+                    *urgent_ioc,
+                    format!("operator_exit:{req_id}:{reason}"),
+                    now_ms,
+                ) {
+                    Ok(()) => {
+                        let _ = self.flush_execution_fills();
+                        self.evaluate_exit_pair_receipt_status(&mut receipt, pair_id, now_ms);
+                    }
+                    Err(CoreError::Gateway(
+                        GatewayError::TimeoutUnknown(m) | GatewayError::Transport(m),
+                    )) => {
+                        receipt.status = OperatorControlStatus::Unknown;
+                        receipt.detail = format!("exit_pair_status_unknown:{m}");
+                        receipt.updated_ms = now_ms;
+                    }
+                    Err(e) => {
+                        receipt.status = OperatorControlStatus::Failed;
+                        receipt.detail = format!("exit_pair_failed:{e}");
+                        receipt.updated_ms = now_ms;
+                    }
+                }
+                self.persist_operator_control_update(&receipt, false, now_ms)?;
+            }
+        }
+        Ok(receipt)
+    }
+
+    fn evaluate_exit_pair_receipt_status(
+        &self,
+        receipt: &mut OperatorControlReceipt,
+        pair_id: &str,
+        now_ms: i64,
+    ) {
+        let Some(pos) = self.oms.position(pair_id) else {
+            receipt.status = OperatorControlStatus::Succeeded;
+            receipt.detail = format!("pair_closed:{pair_id}");
+            receipt.updated_ms = now_ms;
+            return;
+        };
+        if pos.is_confirmed_flat() {
+            receipt.status = OperatorControlStatus::Succeeded;
+            receipt.detail = format!("pair_confirmed_flat:{pair_id}");
+            receipt.updated_ms = now_ms;
+            return;
+        }
+        let has_unknown = self
+            .oms
+            .active_orders_for_pair(pair_id)
+            .iter()
+            .any(|o| matches!(o.status, OrderStatus::Unknown | OrderStatus::PendingSubmit));
+        if has_unknown {
+            receipt.status = OperatorControlStatus::Unknown;
+            receipt.detail = format!("pair_exit_order_status_unknown:{pair_id}");
+            receipt.updated_ms = now_ms;
+        } else {
+            receipt.status = OperatorControlStatus::Executing;
+            receipt.detail = format!(
+                "pair_exit_in_progress:long={}:short={}",
+                pos.long_qty, pos.short_qty
+            );
+            receipt.updated_ms = now_ms;
+        }
+    }
+
+    fn persist_operator_control_update(
+        &mut self,
+        receipt: &OperatorControlReceipt,
+        include_state: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let detail = format!(
+            "req={} op={} action={} status={} detail={}",
+            receipt.request_id,
+            receipt.operator,
+            receipt.action.action_name(),
+            receipt.status.as_str(),
+            receipt.detail
+        );
+        let mut batch = AtomicWriteBatch::default();
+        batch.operator_control_receipts.push(receipt);
+        if include_state {
+            batch.operator_control_state = Some(&self.operator_control_state);
+        }
+        batch
+            .risk_events
+            .push(("OPERATOR_CONTROL", &detail, now_ms));
+        self.oms.storage_mut().commit_batch(&batch)?;
+        self.operator_control_receipts
+            .insert(receipt.request_id.clone(), receipt.clone());
+        Ok(())
+    }
+
+    /// Refresh any `Executing` or `Unknown` `ExitPair` control receipts after fills/polling.
+    pub fn refresh_operator_controls(&mut self, now_ms: i64) -> Result<(), CoreError> {
+        let pending_ids: Vec<(String, String)> = self
+            .operator_control_receipts
+            .values()
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    OperatorControlStatus::Executing | OperatorControlStatus::Unknown
+                )
+            })
+            .filter_map(|r| match &r.action {
+                OperatorControlAction::ExitPair { pair_id, .. } => {
+                    Some((r.request_id.clone(), pair_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (req_id, pair_id) in pending_ids {
+            let mut rec = self.operator_control_receipts[&req_id].clone();
+            let prev_status = rec.status;
+            self.evaluate_exit_pair_receipt_status(&mut rec, &pair_id, now_ms);
+            if rec.status != prev_status {
+                self.persist_operator_control_update(&rec, false, now_ms)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Supply the local receive time for asynchronous private events. Exchange
     /// timestamps describe evidence and must never age unrelated market data.
     pub fn on_event_at(&mut self, event: CoreEvent, recv_ms: i64) -> Result<(), CoreError> {
@@ -3105,6 +3501,7 @@ impl TradingEngine {
         self.ems
             .drive_closing_pairs(&mut self.oms, &self.market, now_ms)?;
         self.flush_execution_fills()?;
+        self.refresh_operator_controls(now_ms)?;
 
         // 6. Invoke each registered strategy instance via read-only StrategyContext -> graduation
         //    gate -> Account Authorization -> shared-account Risk veto -> EMS, routing every
@@ -3277,6 +3674,27 @@ impl TradingEngine {
                         intent_kind: rej_kind.to_string(),
                         stage: StrategyRejectionStage::AccountUnauthorized,
                         reason,
+                        ts_ms: now_ms,
+                    });
+                    continue;
+                }
+                if let Some(ctrl_reason) = self
+                    .operator_control_state
+                    .is_open_blocked(&strat_id, &[long_acct.clone(), short_acct.clone()])
+                {
+                    let _ = self.oms.storage_mut().record_risk_event(
+                        "OPERATOR_CONTROL_OPEN_BLOCKED",
+                        &format!("strat={strat_id} pair={pair_id} reason={ctrl_reason}"),
+                        now_ms,
+                    );
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::OperatorHeld,
+                        reason: ctrl_reason,
                         ts_ms: now_ms,
                     });
                     continue;

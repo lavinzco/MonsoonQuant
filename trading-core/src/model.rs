@@ -2902,6 +2902,236 @@ pub trait VenueGateway: Send + Sync {
     }
 }
 
+/// Controlled operator action submitted from console/CLI to Rust core.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OperatorControlAction {
+    /// Pause opening new risk positions (global, per-strategy, or per-account).
+    PauseOpen {
+        #[serde(default)]
+        strategy_instance_id: Option<String>,
+        #[serde(default)]
+        account: Option<AccountKey>,
+    },
+    /// Force reduce-only mode: cancel resting non-reduce entry orders and allow only risk reduction.
+    SetReduceOnly {
+        #[serde(default)]
+        strategy_instance_id: Option<String>,
+        #[serde(default)]
+        account: Option<AccountKey>,
+    },
+    /// Exit a specific arbitrage pair (`pair_id`).
+    ExitPair {
+        pair_id: String,
+        #[serde(default)]
+        urgent_ioc: bool,
+    },
+}
+
+impl OperatorControlAction {
+    pub const fn action_name(&self) -> &'static str {
+        match self {
+            OperatorControlAction::PauseOpen { .. } => "pause_open",
+            OperatorControlAction::SetReduceOnly { .. } => "reduce_only",
+            OperatorControlAction::ExitPair { .. } => "exit_pair",
+        }
+    }
+}
+
+/// Five-state operator control execution lifecycle surfaced to Console API and React UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorControlStatus {
+    Accepted,
+    Executing,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+impl OperatorControlStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OperatorControlStatus::Accepted => "accepted",
+            OperatorControlStatus::Executing => "executing",
+            OperatorControlStatus::Succeeded => "succeeded",
+            OperatorControlStatus::Failed => "failed",
+            OperatorControlStatus::Unknown => "unknown",
+        }
+    }
+}
+
+/// Explicit permission scope attached to an operator or control request.
+/// Empty allow-lists fail closed; `"*"` explicitly grants wildcard access for that dimension.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorControlScope {
+    #[serde(default)]
+    pub allowed_actions: Vec<String>,
+    #[serde(default)]
+    pub allowed_environments: Vec<String>,
+    #[serde(default)]
+    pub allowed_strategies: Vec<String>,
+    #[serde(default)]
+    pub allowed_accounts: Vec<AccountKey>,
+    #[serde(default)]
+    pub allow_all_accounts: bool,
+}
+
+impl OperatorControlScope {
+    pub fn permits_action(&self, action: &str) -> bool {
+        self.allowed_actions
+            .iter()
+            .any(|a| a == "*" || a.eq_ignore_ascii_case(action))
+    }
+
+    pub fn permits_environment(&self, env: &str) -> bool {
+        self.allowed_environments
+            .iter()
+            .any(|e| e == "*" || e.eq_ignore_ascii_case(env))
+    }
+
+    pub fn permits_strategy(&self, strat_id: Option<&str>) -> bool {
+        match strat_id {
+            None => self.allowed_strategies.iter().any(|s| s == "*"),
+            Some(id) => self
+                .allowed_strategies
+                .iter()
+                .any(|s| s == "*" || s == id),
+        }
+    }
+
+    pub fn permits_account(&self, acct: Option<&AccountKey>) -> bool {
+        if self.allow_all_accounts {
+            return true;
+        }
+        match acct {
+            None => false,
+            Some(a) => self.allowed_accounts.iter().any(|k| k == a),
+        }
+    }
+}
+
+/// Core-enforced operator authorization policy mapping `operator_id -> OperatorControlScope`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorControlPolicy {
+    pub grants: rustc_hash::FxHashMap<String, OperatorControlScope>,
+}
+
+impl OperatorControlPolicy {
+    pub fn grant(&mut self, operator: impl Into<String>, scope: OperatorControlScope) {
+        self.grants.insert(operator.into(), scope);
+    }
+
+    /// Validate that BOTH the configured policy grant for `req.operator` AND `req.scope`
+    /// authorize the requested action, environment, strategy, and target accounts.
+    pub fn check_request(
+        &self,
+        req: &OperatorControlRequest,
+        env_slug: &str,
+        target_strategy: Option<&str>,
+        target_accounts: &[AccountKey],
+    ) -> Result<(), String> {
+        let op = req.operator.trim();
+        if op.is_empty() {
+            return Err("missing_operator".into());
+        }
+        let Some(policy_scope) = self.grants.get(op) else {
+            return Err(format!("unknown_operator:{op}"));
+        };
+        let act = req.action.action_name();
+        for (label, sc) in [("policy", policy_scope), ("request_scope", &req.scope)] {
+            if !sc.permits_action(act) {
+                return Err(format!("{label}_denies_action:{act}"));
+            }
+            if !sc.permits_environment(env_slug) {
+                return Err(format!("{label}_denies_environment:{env_slug}"));
+            }
+            if !sc.permits_strategy(target_strategy) {
+                return Err(format!(
+                    "{label}_denies_strategy:{}",
+                    target_strategy.unwrap_or("*")
+                ));
+            }
+            if target_accounts.is_empty() {
+                if !sc.permits_account(None) {
+                    return Err(format!("{label}_denies_global_account_scope"));
+                }
+            } else {
+                for acct in target_accounts {
+                    if !sc.permits_account(Some(acct)) {
+                        return Err(format!("{label}_denies_account:{acct}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Controlled operator request validated and executed by Rust `TradingEngine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorControlRequest {
+    pub request_id: String,
+    pub operator: String,
+    pub scope: OperatorControlScope,
+    pub action: OperatorControlAction,
+    pub reason: String,
+    pub requested_ms: i64,
+}
+
+/// Durable execution receipt for an `OperatorControlRequest` (keyed by `request_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorControlReceipt {
+    pub request_id: String,
+    pub operator: String,
+    pub action: OperatorControlAction,
+    pub status: OperatorControlStatus,
+    pub reason: String,
+    pub detail: String,
+    #[serde(default)]
+    pub duplicate_of_existing: bool,
+    pub accepted_ms: i64,
+    pub updated_ms: i64,
+}
+
+/// Persisted active operator control flags surviving restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorControlState {
+    pub open_paused_global: bool,
+    pub paused_strategies: Vec<String>,
+    pub paused_accounts: Vec<AccountKey>,
+    pub reduce_only_global: bool,
+    pub reduce_only_strategies: Vec<String>,
+    pub reduce_only_accounts: Vec<AccountKey>,
+    pub updated_ms: i64,
+}
+
+impl OperatorControlState {
+    pub fn is_open_blocked(&self, strategy_id: &str, accounts: &[AccountKey]) -> Option<String> {
+        if self.reduce_only_global {
+            return Some("operator_reduce_only_global".into());
+        }
+        if self.open_paused_global {
+            return Some("operator_open_paused_global".into());
+        }
+        if self.reduce_only_strategies.iter().any(|s| s == strategy_id) {
+            return Some(format!("operator_reduce_only_strategy:{strategy_id}"));
+        }
+        if self.paused_strategies.iter().any(|s| s == strategy_id) {
+            return Some(format!("operator_open_paused_strategy:{strategy_id}"));
+        }
+        for a in accounts {
+            if self.reduce_only_accounts.iter().any(|x| x == a) {
+                return Some(format!("operator_reduce_only_account:{a}"));
+            }
+            if self.paused_accounts.iter().any(|x| x == a) {
+                return Some(format!("operator_open_paused_account:{a}"));
+            }
+        }
+        None
+    }
+}
+
 /// Unified error type for `trading-core`.
 #[derive(Debug, Error)]
 pub enum CoreError {

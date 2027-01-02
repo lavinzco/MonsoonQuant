@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query
+from fastapi import Body, FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import ConsoleConfig
+from control_bridge import OperatorControlBridge
 from discord_notifier import COLOR_BLUE, DiscordNotifier
 from store import ConsoleStore, SseHub
 
@@ -36,6 +37,18 @@ def create_app(cfg: ConsoleConfig | None = None) -> FastAPI:
     )
     sse = SseHub()
     store = ConsoleStore(config, notifier, sse)
+    policy: dict = {}
+    if config.operator_policy_json:
+        try:
+            policy = json.loads(config.operator_policy_json)
+        except Exception as exc:
+            log.warning("Failed to parse OPERATOR_POLICY_JSON: %s", exc)
+    controls = OperatorControlBridge(
+        trading_core_db_path=config.trading_core_db_path,
+        sse=sse,
+        policy=policy,
+        timeout_s=config.control_timeout_s,
+    )
 
     async def _tail_loop() -> None:
         # Initial silent catch-up if cursor file does not exist yet so we don't spam history on first boot
@@ -80,10 +93,57 @@ def create_app(cfg: ConsoleConfig | None = None) -> FastAPI:
     app.state.store = store
     app.state.notifier = notifier
     app.state.sse = sse
+    app.state.controls = controls
 
     @app.get("/api/overview")
     def api_overview():
         return store.get_overview()
+
+    @app.get("/api/arb/overview")
+    def api_arb_overview():
+        return store.get_arb_overview()
+
+    @app.get("/api/arb/strategies/{strategy_id}/trace")
+    def api_arb_strategy_trace(
+        strategy_id: str,
+        pair_id: str = Query(""),
+        limit: int = Query(200, ge=1, le=500),
+    ):
+        return store.get_strategy_trace(strategy_id, pair_id=pair_id, limit=limit)
+
+    @app.get("/api/arb/vouchers")
+    def api_arb_vouchers(
+        strategy_instance_id: str = Query(""),
+        pair_id: str = Query(""),
+        venue: str = Query(""),
+        limit: int = Query(200, ge=1, le=500),
+    ):
+        return store.get_fills_and_vouchers(
+            strategy_instance_id=strategy_instance_id,
+            pair_id=pair_id,
+            venue=venue,
+            limit=limit,
+        )
+
+    @app.get("/api/arb/controls")
+    def api_arb_controls(limit: int = Query(100, ge=1, le=300)):
+        ov = store.get_arb_overview()
+        return {
+            "control_state": ov["control_state"],
+            "receipts": controls.list_receipts(limit=limit),
+        }
+
+    @app.get("/api/arb/controls/{request_id}")
+    def api_arb_control_status(request_id: str):
+        rec = controls.get_receipt(request_id)
+        if rec is None:
+            return JSONResponse({"error": "not_found", "request_id": request_id}, status_code=404)
+        return rec
+
+    @app.post("/api/arb/controls")
+    async def api_arb_control_submit(payload: dict = Body(...)):
+        rec = await controls.submit(payload)
+        return JSONResponse(rec.to_dict(), status_code=rec.http_status)
 
     @app.get("/api/trades")
     def api_trades(
@@ -119,13 +179,18 @@ def create_app(cfg: ConsoleConfig | None = None) -> FastAPI:
 
         async def _gen() -> AsyncIterator[str]:
             try:
-                yield f"event: hello\ndata: {json.dumps(store.get_overview())}\n\n"
+                hello_payload = {
+                    "overview": store.get_overview(),
+                    "arb_overview": store.get_arb_overview(),
+                    "controls": controls.list_receipts(limit=50),
+                }
+                yield f"event: hello\ndata: {json.dumps(hello_payload)}\n\n"
                 while True:
                     try:
                         msg = await asyncio.wait_for(q.get(), timeout=15.0)
                         yield f"event: {msg['type']}\ndata: {json.dumps(msg)}\n\n"
                     except asyncio.TimeoutError:
-                        yield f"event: heartbeat\ndata: {json.dumps({'ts_ms': store.get_overview()['ts_ms']})}\n\n"
+                        yield f"event: heartbeat\ndata: {json.dumps({'ts_ms': store.get_arb_overview()['ts_ms']})}\n\n"
             finally:
                 sse.unsubscribe(q)
 
