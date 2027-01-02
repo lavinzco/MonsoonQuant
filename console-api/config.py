@@ -23,8 +23,10 @@ class ConsoleConfig:
     poll_interval_s: float
     trading_core_db_path: Path = Path("../data/trading_core.db")
     control_bridge_url: str = ""
+    control_bridge_token: str = ""
     control_timeout_s: float = 5.0
     operator_policy_json: str = ""
+    operator_tokens_json: str = ""
 
     @property
     def effective_trades_webhook(self) -> str:
@@ -59,6 +61,8 @@ class ConsoleConfig:
             poll_interval_s=max(0.5, float(os.environ.get("POLL_INTERVAL_S", "1.5").strip())),
             trading_core_db_path=_resolve("TRADING_CORE_DB_PATH", "../data/trading_core.db"),
             control_bridge_url=os.environ.get("CONTROL_BRIDGE_URL", "").strip(),
+            control_bridge_token=os.environ.get("CONTROL_BRIDGE_TOKEN", "").strip(),
             control_timeout_s=max(0.5, float(os.environ.get("CONTROL_TIMEOUT_S", "5.0").strip())),
             operator_policy_json=os.environ.get("OPERATOR_POLICY_JSON", "").strip(),
+            operator_tokens_json=os.environ.get("OPERATOR_TOKENS_JSON", "").strip(),
         )

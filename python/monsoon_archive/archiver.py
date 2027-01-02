@@ -19,7 +19,7 @@ import math
 import sqlite3
 import time
 from dataclasses import asdict, dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -813,21 +813,40 @@ class MarketAndTradeArchiver:
                             ):
                                 res.gaps_detected += 1
 
-                    mid_raw = (
-                        raw_from_float(payload["mid"])
-                        if payload.get("mid") is not None
-                        else None
-                    )
-                    mark_px_raw = (
-                        raw_from_float(payload["mark_px"])
-                        if payload.get("mark_px") is not None
-                        else None
-                    )
-                    rate_1h_raw = (
-                        raw_from_float(payload["rate_1h_dec"])
-                        if payload.get("rate_1h_dec") is not None
-                        else None
-                    )
+                    try:
+                        mid_raw = (
+                            raw_from_float(payload["mid"])
+                            if payload.get("mid") is not None
+                            else None
+                        )
+                        mark_px_raw = (
+                            raw_from_float(payload["mark_px"])
+                            if payload.get("mark_px") is not None
+                            else None
+                        )
+                        rate_1h_raw = (
+                            raw_from_float(payload["rate_1h_dec"])
+                            if payload.get("rate_1h_dec") is not None
+                            else None
+                        )
+                    except (ValueError, TypeError, ArithmeticError, InvalidOperation) as exc:
+                        res.malformed_lines += 1
+                        if self._record_gap(
+                            cur,
+                            source_id=src_id,
+                            gap_type="malformed_frame",
+                            severity="error",
+                            venue=venue or None,
+                            symbol=symbol or None,
+                            expected_seq=line_no,
+                            actual_seq=seq,
+                            prev_ts_ms=last_ts_ms,
+                            curr_ts_ms=recv_ts_ms,
+                            detail=f"line {line_no}: numeric conversion failed ({exc})",
+                            now_ms=now_ms,
+                        ):
+                            res.gaps_detected += 1
+                        continue
 
                     if proto_ver >= 2 and stream_seq is not None:
                         ev_key = f"{src_id}:v2:{pub_id}:{stream_seq}"
@@ -944,7 +963,45 @@ class MarketAndTradeArchiver:
             return f"non-positive recv_ms={recv_ts_ms}"
         if exchange_ts_ms < 0:
             return f"negative exchange_ts_ms={exchange_ts_ms}"
-        if ev_type == "arb5_funding":
+        if ev_type == "arb5_book":
+            if not str(payload.get("symbol") or "").strip():
+                return "empty symbol on arb5_book"
+            mid = payload.get("mid")
+            if mid is not None:
+                try:
+                    mf = float(mid)
+                except (TypeError, ValueError):
+                    return f"non-numeric mid={mid}"
+                if not math.isfinite(mf) or mf <= 0.0:
+                    return f"invalid mid={mid}"
+            best_bid: float | None = None
+            best_ask: float | None = None
+            for side_name in ("bids", "asks"):
+                levels = payload.get(side_name)
+                if levels is None:
+                    continue
+                if not isinstance(levels, list):
+                    return f"non-list {side_name}"
+                for lvl in levels:
+                    if not isinstance(lvl, (list, tuple)) or len(lvl) < 2:
+                        return f"malformed {side_name} level"
+                    try:
+                        px = float(lvl[0])
+                        qty = float(lvl[1])
+                    except (TypeError, ValueError):
+                        return f"non-numeric {side_name} level"
+                    if not math.isfinite(px) or px <= 0.0 or not math.isfinite(qty) or qty < 0.0:
+                        return f"invalid {side_name} level px={px} qty={qty}"
+                if levels:
+                    if side_name == "bids":
+                        best_bid = float(levels[0][0])
+                    else:
+                        best_ask = float(levels[0][0])
+            if best_bid is not None and best_ask is not None and best_bid >= best_ask:
+                return f"crossed book best_bid={best_bid} >= best_ask={best_ask}"
+        elif ev_type == "arb5_funding":
+            if not str(payload.get("symbol") or "").strip():
+                return "empty symbol on arb5_funding"
             mult = payload.get("contract_multiplier")
             if mult is not None:
                 try:
@@ -954,8 +1011,38 @@ class MarketAndTradeArchiver:
                 if not math.isfinite(mf) or mf <= 0.0:
                     return f"invalid contract_multiplier={mult}"
             iv_sec = payload.get("funding_interval_sec")
-            if iv_sec is not None and int(iv_sec) <= 0:
-                return f"invalid funding_interval_sec={iv_sec}"
+            if iv_sec is not None:
+                try:
+                    iv_i = int(iv_sec)
+                except (TypeError, ValueError):
+                    return f"non-integer funding_interval_sec={iv_sec}"
+                if iv_i <= 0:
+                    return f"invalid funding_interval_sec={iv_sec}"
+            mark_px = payload.get("mark_px")
+            if mark_px is not None:
+                try:
+                    mpf = float(mark_px)
+                except (TypeError, ValueError):
+                    return f"non-numeric mark_px={mark_px}"
+                if not math.isfinite(mpf) or mpf <= 0.0:
+                    return f"invalid mark_px={mark_px}"
+            rate = payload.get("rate_1h_dec")
+            if rate is not None:
+                try:
+                    rf = float(rate)
+                except (TypeError, ValueError):
+                    return f"non-numeric rate_1h_dec={rate}"
+                if not math.isfinite(rf):
+                    return f"non-finite rate_1h_dec={rate}"
+            for dec_field in ("price_decimals", "qty_decimals"):
+                dv = payload.get(dec_field)
+                if dv is not None:
+                    try:
+                        di = int(dv)
+                    except (TypeError, ValueError):
+                        return f"non-integer {dec_field}={dv}"
+                    if di < 0 or di > 18:
+                        return f"out-of-range {dec_field}={dv}"
         return None
 
     # ------------------------------------------------------------------
@@ -967,15 +1054,21 @@ class MarketAndTradeArchiver:
         rust_db_path: str | Path,
         *,
         source_id: str | None = None,
+        lookback_ms: int = 60_000,
+        full_resync: bool = False,
     ) -> RustSyncResult:
         """
         Incrementally archive all authoritative facts from a Rust `trading-core` SQLite DB
-        (schema v1..v4) strictly in read-only mode (`?mode=ro`).
+        (schema v1..v5) strictly in read-only mode (`?mode=ro`).
 
         Guarantees:
         - Pausing Python while Rust keeps trading, then resuming, catches up every fill,
           funding settlement, revised funding allocation, account ledger entry, strategy
           sub-ledger entry, position snapshot, and risk event with ZERO duplicates.
+        - Uses incremental timestamp watermarks with a configurable lookback overlap
+          (`lookback_ms`, default 60s) on subsequent syncs so large historical DBs do not
+          require full-table scans, while still capturing late-arriving fills and R02
+          funding reallocations.
         - Re-running against unchanged or updated Rust DB is 100% idempotent.
         """
         path = Path(rust_db_path)
@@ -997,13 +1090,26 @@ class MarketAndTradeArchiver:
                 max_ts_ms = 0
                 prev_cursor = self.get_cursor(src_id)
                 prev_risk_seq = int(prev_cursor["last_rowid"]) if prev_cursor else 0
+                prev_ts = int(prev_cursor["last_ts_ms"]) if prev_cursor else 0
+                since_ts = (
+                    0
+                    if (full_resync or prev_ts <= 0)
+                    else max(0, prev_ts - max(0, int(lookback_ms)))
+                )
                 max_risk_seq = prev_risk_seq
                 total_new = 0
                 total_dedup = 0
 
-                # 2a. Fills
+                # 2a. Fills (incremental by backfill_ts_ms / settle_ts_ms)
                 if "fills" in tables:
-                    for row in ro.execute("SELECT * FROM fills ORDER BY settle_ts_ms, fill_id"):
+                    if since_ts > 0:
+                        fills_iter = ro.execute(
+                            "SELECT * FROM fills WHERE backfill_ts_ms >= ? OR settle_ts_ms >= ? ORDER BY settle_ts_ms, fill_id",
+                            (since_ts, since_ts),
+                        )
+                    else:
+                        fills_iter = ro.execute("SELECT * FROM fills ORDER BY settle_ts_ms, fill_id")
+                    for row in fills_iter:
                         raw_json = row["json"]
                         parsed = json.loads(raw_json)
                         env = str(row["environment"])
@@ -1012,7 +1118,8 @@ class MarketAndTradeArchiver:
                         qty_raw = int(parsed.get("qty") or 0)
                         price_raw = int(parsed.get("price") or 0)
                         settle_ts = int(row["settle_ts_ms"])
-                        max_ts_ms = max(max_ts_ms, settle_ts)
+                        backfill_ts = int(row["backfill_ts_ms"])
+                        max_ts_ms = max(max_ts_ms, settle_ts, backfill_ts)
                         cur.execute(
                             """
                             INSERT OR IGNORE INTO archived_fills (
@@ -1136,15 +1243,32 @@ class MarketAndTradeArchiver:
                             total_dedup += 1
 
                 # 2d. Funding allocations (idempotent upsert supporting R02 late-fill revisions!)
+                touched_funding_keys: set[tuple[str, str, str, str]] = set()
                 if "funding_allocations" in tables:
-                    for row in ro.execute("SELECT * FROM funding_allocations"):
+                    if since_ts > 0:
+                        alloc_iter = ro.execute(
+                            "SELECT * FROM funding_allocations WHERE allocated_ms >= ? OR settle_ts_ms >= ?",
+                            (since_ts, since_ts),
+                        )
+                    else:
+                        alloc_iter = ro.execute("SELECT * FROM funding_allocations")
+                    for row in alloc_iter:
                         raw_json = row["json"]
                         parsed = json.loads(raw_json)
                         env = str(row["environment"])
                         exec_cls = classify_execution_class(env)
                         rev = int(parsed.get("revision") or 1)
                         settle_ts = int(row["settle_ts_ms"])
-                        max_ts_ms = max(max_ts_ms, settle_ts)
+                        alloc_ms = int(row["allocated_ms"])
+                        max_ts_ms = max(max_ts_ms, settle_ts, alloc_ms)
+                        touched_funding_keys.add(
+                            (
+                                env,
+                                str(row["venue"]),
+                                str(row["account_id"]),
+                                str(row["settlement_id"]),
+                            )
+                        )
                         cur.execute(
                             """
                             INSERT INTO archived_funding_allocations (
@@ -1187,9 +1311,16 @@ class MarketAndTradeArchiver:
                         )
                         res.funding_allocations_upserted += 1
 
-                # 2e. Account cashflows
+                # 2e. Account cashflows (incremental by ts_ms)
                 if "account_cashflows" in tables:
-                    for row in ro.execute("SELECT * FROM account_cashflows"):
+                    if since_ts > 0:
+                        cf_iter = ro.execute(
+                            "SELECT * FROM account_cashflows WHERE ts_ms >= ?",
+                            (since_ts,),
+                        )
+                    else:
+                        cf_iter = ro.execute("SELECT * FROM account_cashflows")
+                    for row in cf_iter:
                         env = str(row["environment"])
                         exec_cls = classify_execution_class(env)
                         ts_ms = int(row["ts_ms"])
@@ -1224,13 +1355,21 @@ class MarketAndTradeArchiver:
                         else:
                             total_dedup += 1
 
-                # 2f. Account general ledger entries
+                # 2f. Account general ledger entries (incremental by posted_ms / event_ts_ms)
                 if "account_ledger_entries" in tables:
-                    for row in ro.execute("SELECT * FROM account_ledger_entries"):
+                    if since_ts > 0:
+                        ale_iter = ro.execute(
+                            "SELECT * FROM account_ledger_entries WHERE posted_ms >= ? OR event_ts_ms >= ?",
+                            (since_ts, since_ts),
+                        )
+                    else:
+                        ale_iter = ro.execute("SELECT * FROM account_ledger_entries")
+                    for row in ale_iter:
                         env = str(row["environment"])
                         exec_cls = classify_execution_class(env)
                         ts_ms = int(row["event_ts_ms"])
-                        max_ts_ms = max(max_ts_ms, ts_ms)
+                        posted_ms = int(row["posted_ms"])
+                        max_ts_ms = max(max_ts_ms, ts_ms, posted_ms)
                         cur.execute(
                             """
                             INSERT OR IGNORE INTO archived_account_ledger_entries (
@@ -1264,12 +1403,53 @@ class MarketAndTradeArchiver:
                         else:
                             total_dedup += 1
 
-                # 2g. Strategy sub-ledger entries (supports R02 revisions cleanly!)
+                # 2g. Strategy sub-ledger entries (supports R02 revisions, including 100% unattributed!)
                 if "strategy_subledger_entries" in tables:
-                    # Collect live keys per funding source from Rust so revised funding reallocations
-                    # never leave stale pre-revision subledger rows behind in archive.
-                    rust_sub_rows = ro.execute("SELECT * FROM strategy_subledger_entries").fetchall()
-                    funding_sources_present: dict[tuple[str, str, str, str], set[str]] = {}
+                    # Pre-seed funding_sources_present with every touched funding_allocation key
+                    # (default empty set) so an R02 reallocation that drops all attributed strategy
+                    # rows to 0 (100% unattributed) still deletes stale archived sub-ledger rows.
+                    funding_sources_present: dict[tuple[str, str, str, str], set[str]] = {
+                        fk: set() for fk in touched_funding_keys
+                    }
+                    if since_ts > 0:
+                        rust_sub_rows = list(
+                            ro.execute(
+                                "SELECT * FROM strategy_subledger_entries WHERE event_ts_ms >= ?",
+                                (since_ts,),
+                            ).fetchall()
+                        )
+                        seen_sub_keys = {
+                            (
+                                str(r["environment"]),
+                                str(r["venue"]),
+                                str(r["account_id"]),
+                                str(r["entry_id"]),
+                            )
+                            for r in rust_sub_rows
+                        }
+                        # Also pull any subledger rows belonging to recently reallocated funding settlements
+                        for env_k, ven_k, acct_k, settle_k in touched_funding_keys:
+                            for r in ro.execute(
+                                """
+                                SELECT * FROM strategy_subledger_entries
+                                WHERE environment = ? AND venue = ? AND account_id = ?
+                                  AND source_event_type = 'funding_settlement'
+                                  AND source_event_id = ?
+                                """,
+                                (env_k, ven_k, acct_k, settle_k),
+                            ).fetchall():
+                                sk = (
+                                    str(r["environment"]),
+                                    str(r["venue"]),
+                                    str(r["account_id"]),
+                                    str(r["entry_id"]),
+                                )
+                                if sk not in seen_sub_keys:
+                                    seen_sub_keys.add(sk)
+                                    rust_sub_rows.append(r)
+                    else:
+                        rust_sub_rows = ro.execute("SELECT * FROM strategy_subledger_entries").fetchall()
+
                     for row in rust_sub_rows:
                         if str(row["source_event_type"]) == "funding_settlement":
                             k = (

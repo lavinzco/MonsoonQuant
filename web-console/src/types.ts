@@ -1,6 +1,11 @@
 export type ExecutionClass = "live" | "simulated";
 
-export type ControlActionType = "pause_open" | "reduce_only" | "exit_pair";
+export type ControlActionType =
+  | "pause_open"
+  | "reduce_only"
+  | "exit_pair"
+  | "resume_open"
+  | "clear_reduce_only";
 
 export type ControlStatus =
   | "accepted"
@@ -84,9 +89,11 @@ export interface OperatorControlState {
   open_paused_global: boolean;
   paused_strategies: string[];
   paused_accounts: Array<Record<string, unknown> | string>;
+  paused_strategy_accounts?: Array<[string, Record<string, unknown> | string]>;
   reduce_only_global: boolean;
   reduce_only_strategies: string[];
   reduce_only_accounts: Array<Record<string, unknown> | string>;
+  reduce_only_strategy_accounts?: Array<[string, Record<string, unknown> | string]>;
   updated_ms: number;
 }
 
@@ -212,6 +219,8 @@ export interface OperatorControlRequestPayload {
   action:
     | { type: "pause_open"; strategy_instance_id?: string | null; account?: string | null }
     | { type: "reduce_only"; strategy_instance_id?: string | null; account?: string | null }
+    | { type: "resume_open"; strategy_instance_id?: string | null; account?: string | null }
+    | { type: "clear_reduce_only"; strategy_instance_id?: string | null; account?: string | null }
     | { type: "exit_pair"; pair_id: string; urgent_ioc: boolean };
   reason: string;
 }

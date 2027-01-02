@@ -546,4 +546,17 @@ func TestArb5Phase4ContractFieldsAndValidation(t *testing.T) {
 	if !ok || st.Reason != "invalid_contract_multiplier" || st.Symbol != "SOL" {
 		t.Fatalf("expected invalid_contract_multiplier status, got %+v", events[2])
 	}
+
+	// R10: Zero-decimal integer precision markets must explicitly serialize price_decimals=0, qty_decimals=0
+	zeroSpec := spec
+	zeroSpec.TickSize = 1.0
+	zeroSpec.StepSize = 1.0
+	zeroSpec.PriceDecimals = 0
+	zeroSpec.QtyDecimals = 0
+	runner.publishFundingWithTs(zeroSpec, 0.0001, 100.0, 100.0, 0, 1_730_000_001_000)
+	evZero := pub.snapshot()[3].(protocol.Arb5FundingEvent)
+	rawZero, _ := json.Marshal(evZero)
+	if !strings.Contains(string(rawZero), `"price_decimals":0`) || !strings.Contains(string(rawZero), `"qty_decimals":0`) {
+		t.Fatalf("expected explicit zero decimals in JSON, got %s", string(rawZero))
+	}
 }

@@ -565,11 +565,20 @@ class ConsoleStore:
 
                 if "operator_control_requests" in tables:
                     last_ctrl_ms = int(self._cursor.get("arb_last_control_updated_ms", 0))
+                    seen_ctrl_list = self._cursor.setdefault("arb_seen_control_keys", [])
+                    seen_ctrl = set(seen_ctrl_list)
                     for cr in arb_conn.execute(
                         "SELECT request_id, operator, action_type, status, reason, detail, accepted_ms, updated_ms, json "
-                        "FROM operator_control_requests WHERE updated_ms > ? ORDER BY updated_ms ASC LIMIT 100",
+                        "FROM operator_control_requests WHERE updated_ms >= ? ORDER BY updated_ms ASC, request_id ASC LIMIT 200",
                         (last_ctrl_ms,),
                     ):
+                        ckey = f"{cr['request_id']}:{int(cr['updated_ms'])}:{cr['status']}"
+                        if ckey in seen_ctrl:
+                            continue
+                        seen_ctrl.add(ckey)
+                        seen_ctrl_list.append(ckey)
+                        if len(seen_ctrl_list) > 1000:
+                            del seen_ctrl_list[: len(seen_ctrl_list) - 1000]
                         self._cursor["arb_last_control_updated_ms"] = max(
                             int(self._cursor.get("arb_last_control_updated_ms", 0)),
                             int(cr["updated_ms"]),
@@ -629,9 +638,11 @@ class ConsoleStore:
                 "open_paused_global": False,
                 "paused_strategies": [],
                 "paused_accounts": [],
+                "paused_strategy_accounts": [],
                 "reduce_only_global": False,
                 "reduce_only_strategies": [],
                 "reduce_only_accounts": [],
+                "reduce_only_strategy_accounts": [],
                 "updated_ms": 0,
             },
             "accounts": [],
@@ -686,9 +697,11 @@ class ConsoleStore:
                         "open_paused_global": bool(cs.get("open_paused_global", False)),
                         "paused_strategies": cs.get("paused_strategies", []),
                         "paused_accounts": cs.get("paused_accounts", []),
+                        "paused_strategy_accounts": cs.get("paused_strategy_accounts", []),
                         "reduce_only_global": bool(cs.get("reduce_only_global", False)),
                         "reduce_only_strategies": cs.get("reduce_only_strategies", []),
                         "reduce_only_accounts": cs.get("reduce_only_accounts", []),
+                        "reduce_only_strategy_accounts": cs.get("reduce_only_strategy_accounts", []),
                         "updated_ms": int(cs_row["updated_ms"]),
                     }
                     max_ts = max(max_ts, int(cs_row["updated_ms"]))
@@ -953,18 +966,46 @@ class ConsoleStore:
                     f"UNHEDGED EXPOSURE ({len(unhedged_pairs)} pair(s), max {max_unhedged_ms}ms)"
                 )
 
-            # 7. Recent feed disconnects from risk_events
+            # 7. Recent unrecovered feed disconnects from risk_events (R13)
             if "risk_events" in tables:
                 disc_rows = []
+                latest_recovery_seq = 0
+                latest_active_disc_seq = 0
+                latest_active_disc_ts = 0
                 for rr in conn.execute(
                     "SELECT seq, event_type, detail, ts_ms FROM risk_events "
-                    "WHERE event_type LIKE '%DISCONNECT%' OR event_type LIKE '%QUARANTINE%' "
-                    "ORDER BY seq DESC LIMIT 20"
+                    "WHERE event_type LIKE '%DISCONNECT%' "
+                    "   OR event_type LIKE '%QUARANTINE%' "
+                    "   OR event_type LIKE '%RECONNECT%' "
+                    "   OR event_type LIKE '%FEED_RECOVER%' "
+                    "ORDER BY seq DESC LIMIT 50"
                 ):
-                    disc_rows.append(dict(rr))
-                    max_ts = max(max_ts, int(rr["ts_ms"]))
+                    et = str(rr["event_type"]).upper()
+                    seq_i = int(rr["seq"])
+                    ts_i = int(rr["ts_ms"])
+                    max_ts = max(max_ts, ts_i)
+                    is_recovery = (
+                        "CLEARED" in et
+                        or "RECONNECT" in et
+                        or "RECOVER" in et
+                    )
+                    if is_recovery:
+                        latest_recovery_seq = max(latest_recovery_seq, seq_i)
+                        continue
+                    if len(disc_rows) < 20:
+                        disc_rows.append(dict(rr))
+                    if seq_i > latest_active_disc_seq:
+                        latest_active_disc_seq = seq_i
+                        latest_active_disc_ts = ts_i
+                ref_ts = max_ts if max_ts > 0 else now_ms
+                recent_window_ms = 300_000
+                active_disconnected = (
+                    latest_active_disc_seq > latest_recovery_seq
+                    and latest_active_disc_ts > 0
+                    and (ref_ts - latest_active_disc_ts) <= recent_window_ms
+                )
                 out["feed_status"] = {
-                    "disconnected": len(disc_rows) > 0,
+                    "disconnected": active_disconnected,
                     "recent_disconnects": disc_rows,
                 }
 
@@ -975,15 +1016,24 @@ class ConsoleStore:
             conn.close()
 
     def get_strategy_trace(
-        self, strategy_instance_id: str, *, pair_id: str = "", limit: int = 200
+        self,
+        strategy_instance_id: str,
+        *,
+        pair_id: str = "",
+        environment: str = "",
+        currency: str = "",
+        limit: int = 200,
     ) -> dict[str, Any]:
         """
         Trace any strategy's PnL directly to its exact sub-ledger postings, dual-leg fills,
-        and raw funding settlement vouchers (`raw_voucher_json`).
+        and raw funding settlement vouchers (`raw_voucher_json`), optionally scoped by
+        `environment`, `currency`, and `pair_id`.
         """
         out: dict[str, Any] = {
             "strategy_instance_id": strategy_instance_id,
             "pair_id_filter": pair_id,
+            "environment_filter": environment,
+            "currency_filter": currency,
             "subledger_entries": [],
             "fills": [],
             "funding_vouchers": [],
@@ -1006,6 +1056,12 @@ class ConsoleStore:
             if pair_id:
                 q.append("AND pair_id = ?")
                 params.append(pair_id)
+            if environment:
+                q.append("AND environment = ?")
+                params.append(environment)
+            if currency:
+                q.append("AND UPPER(currency) = UPPER(?)")
+                params.append(currency)
             q.append("ORDER BY event_ts_ms DESC, entry_id DESC LIMIT ?")
             params.append(limit)
 
@@ -1045,6 +1101,12 @@ class ConsoleStore:
                 if pair_id:
                     aq += " AND pair_id = ?"
                     ap.append(pair_id)
+                if environment:
+                    aq += " AND environment = ?"
+                    ap.append(environment)
+                if currency:
+                    aq += " AND UPPER(currency) = UPPER(?)"
+                    ap.append(currency)
                 for ar in conn.execute(aq, ap):
                     fill_keys.add(
                         (str(ar["environment"]), str(ar["venue"]), str(ar["account_id"]), str(ar["fill_id"]))
@@ -1164,12 +1226,31 @@ class ConsoleStore:
                     )
 
             if "funding_allocations" in tables:
-                vq = ["SELECT * FROM funding_allocations WHERE 1=1"]
+                vq = ["SELECT fa.* FROM funding_allocations fa WHERE 1=1"]
                 vparams: list[Any] = []
                 if venue:
-                    vq.append("AND venue = ?")
+                    vq.append("AND fa.venue = ?")
                     vparams.append(venue.lower())
-                vq.append("ORDER BY settle_ts_ms DESC LIMIT ?")
+                if (strategy_instance_id or pair_id) and "strategy_subledger_entries" in tables:
+                    sub_conds = [
+                        "s.environment = fa.environment",
+                        "s.venue = fa.venue",
+                        "s.account_id = fa.account_id",
+                        "s.source_event_type = 'funding_settlement'",
+                        "s.source_event_id = fa.settlement_id",
+                    ]
+                    if strategy_instance_id:
+                        sub_conds.append("s.strategy_instance_id = ?")
+                        vparams.append(strategy_instance_id)
+                    if pair_id:
+                        sub_conds.append("s.pair_id = ?")
+                        vparams.append(pair_id)
+                    vq.append(
+                        "AND EXISTS (SELECT 1 FROM strategy_subledger_entries s WHERE "
+                        + " AND ".join(sub_conds)
+                        + ")"
+                    )
+                vq.append("ORDER BY fa.settle_ts_ms DESC LIMIT ?")
                 vparams.append(limit)
                 for vr in conn.execute(" ".join(vq), vparams):
                     parsed = json.loads(vr["json"])

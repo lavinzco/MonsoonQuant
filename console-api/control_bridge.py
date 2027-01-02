@@ -12,14 +12,16 @@ Enforces:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import sqlite3
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-VALID_ACTIONS = {"pause_open", "reduce_only", "exit_pair"}
+VALID_ACTIONS = {"pause_open", "reduce_only", "exit_pair", "resume_open", "clear_reduce_only"}
 VALID_STATUSES = {"accepted", "executing", "succeeded", "failed", "unknown"}
 
 
@@ -92,18 +94,102 @@ class OperatorControlBridge:
         trading_core_db_path: Path,
         sse: Any = None,
         policy: dict[str, dict[str, Any]] | None = None,
+        token_to_operator: dict[str, str] | None = None,
+        require_auth: bool = False,
         executor: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         timeout_s: float = 5.0,
         default_environment: str = "offline_sim",
+        max_cache_entries: int = 4096,
     ) -> None:
         self.db_path = Path(trading_core_db_path)
         self.sse = sse
         self.policy: dict[str, dict[str, Any]] = policy or {}
+        self.token_to_operator: dict[str, str] = {
+            str(k): str(v) for k, v in (token_to_operator or {}).items() if str(k).strip()
+        }
+        self.require_auth = bool(require_auth)
         self.executor = executor
         self.timeout_s = timeout_s
         self.default_environment = default_environment
-        self._receipts: dict[str, ControlReceipt] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
+        self.max_cache_entries = max(64, int(max_cache_entries))
+        self._receipts: OrderedDict[str, ControlReceipt] = OrderedDict()
+        self._locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+
+    def _cache_receipt(self, req_id: str, rec: ControlReceipt) -> None:
+        self._receipts[req_id] = rec
+        self._receipts.move_to_end(req_id)
+        while len(self._receipts) > self.max_cache_entries:
+            self._receipts.popitem(last=False)
+
+    def _get_lock(self, req_id: str) -> asyncio.Lock:
+        lock = self._locks.get(req_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[req_id] = lock
+        else:
+            self._locks.move_to_end(req_id)
+        while len(self._locks) > self.max_cache_entries:
+            k, v = next(iter(self._locks.items()))
+            if v.locked():
+                break
+            self._locks.pop(k, None)
+        return lock
+
+    def _authenticate_bearer(self, auth_header: str | None) -> tuple[bool, str | None, str]:
+        """Fail-closed Bearer token verification when auth is required or tokens are configured."""
+        if not self.require_auth and not self.token_to_operator:
+            return True, None, "auth_not_configured"
+        if not self.token_to_operator:
+            return False, None, "unauthenticated: operator tokens not configured"
+        hdr = (auth_header or "").strip()
+        if not hdr.lower().startswith("bearer "):
+            return False, None, "unauthenticated: missing Bearer token"
+        presented = hdr[7:].strip()
+        if not presented:
+            return False, None, "unauthenticated: empty Bearer token"
+        for expected_tok, op_id in self.token_to_operator.items():
+            if hmac.compare_digest(presented, expected_tok):
+                return True, op_id, "ok"
+        return False, None, "unauthenticated: invalid Bearer token"
+
+    def _resolve_pair_scope_target(self, pair_id: str) -> tuple[str | None, list[str]]:
+        """Look up (strategy_instance_id, [long_account_key, short_account_key]) for exit_pair."""
+        if not pair_id or not self.db_path.exists():
+            return None, []
+        uri = f"file:{self.db_path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='positions'"
+            ).fetchone()
+            if not exists:
+                return None, []
+            row = conn.execute(
+                "SELECT strategy_instance_id, long_environment, long_account_id, "
+                "short_environment, short_account_id, json FROM positions WHERE pair_id = ?",
+                (pair_id,),
+            ).fetchone()
+            if row is None:
+                return None, []
+            parsed = json.loads(row["json"])
+            strat = str(row["strategy_instance_id"] or "").strip() or None
+            accts: list[str] = []
+            long_ven = str(parsed.get("long_venue") or "").strip().lower()
+            short_ven = str(parsed.get("short_venue") or "").strip().lower()
+            long_env = str(row["long_environment"] or "").strip()
+            long_aid = str(row["long_account_id"] or "").strip()
+            short_env = str(row["short_environment"] or "").strip()
+            short_aid = str(row["short_account_id"] or "").strip()
+            if long_env and long_ven and long_aid:
+                accts.append(f"{long_env}:{long_ven}:{long_aid}")
+            if short_env and short_ven and short_aid:
+                short_k = f"{short_env}:{short_ven}:{short_aid}"
+                if short_k not in accts:
+                    accts.append(short_k)
+            return strat, accts
+        finally:
+            conn.close()
 
     def _read_rust_receipt(self, request_id: str) -> ControlReceipt | None:
         if not self.db_path.exists():
@@ -188,13 +274,44 @@ class OperatorControlBridge:
         if self.sse is not None:
             self.sse.publish("control_update", rec.to_dict())
 
-    async def submit(self, payload: dict[str, Any]) -> ControlReceipt:
+    async def submit(
+        self, payload: dict[str, Any], *, auth_header: str | None = None
+    ) -> ControlReceipt:
         now_ms = _now_ms()
         req_id = str(payload.get("request_id") or "").strip()
         operator = str(payload.get("operator") or "").strip()
         reason = str(payload.get("reason") or "").strip()
         action = payload.get("action")
         req_scope = payload.get("scope") or {}
+
+        # 0. Authenticate Bearer token BEFORE mutating caches or locks (prevents 401/403 poisoning & OOM)
+        auth_ok, authed_op, auth_reason = self._authenticate_bearer(auth_header)
+        if not auth_ok:
+            return ControlReceipt(
+                request_id=req_id,
+                operator=operator,
+                action=action if isinstance(action, dict) else {},
+                status="failed",
+                reason=reason,
+                detail=auth_reason,
+                accepted_ms=now_ms,
+                updated_ms=now_ms,
+                http_status=401,
+            )
+        if authed_op is not None:
+            if operator and operator != authed_op:
+                return ControlReceipt(
+                    request_id=req_id,
+                    operator=operator,
+                    action=action if isinstance(action, dict) else {},
+                    status="failed",
+                    reason=reason,
+                    detail=f"unauthorized_operator: token belongs to '{authed_op}', not '{operator}'",
+                    accepted_ms=now_ms,
+                    updated_ms=now_ms,
+                    http_status=403,
+                )
+            operator = authed_op
 
         if not req_id:
             return ControlReceipt(
@@ -209,9 +326,87 @@ class OperatorControlBridge:
                 http_status=400,
             )
 
-        lock = self._locks.setdefault(req_id, asyncio.Lock())
+        if not operator or not reason or not isinstance(action, dict):
+            return ControlReceipt(
+                request_id=req_id,
+                operator=operator,
+                action=action if isinstance(action, dict) else {},
+                status="failed",
+                reason=reason,
+                detail="invalid_request: operator, reason, and action are required",
+                accepted_ms=now_ms,
+                updated_ms=now_ms,
+                http_status=400,
+            )
+
+        act_type = str(action.get("type") or "").strip().lower()
+        if act_type not in VALID_ACTIONS:
+            return ControlReceipt(
+                request_id=req_id,
+                operator=operator,
+                action=action,
+                status="failed",
+                reason=reason,
+                detail=f"invalid_action:{act_type}",
+                accepted_ms=now_ms,
+                updated_ms=now_ms,
+                http_status=400,
+            )
+
+        # 1. Fail-closed operator & scope authorization (never caches rejected request_id!)
+        policy_scope = self.policy.get(operator)
+        if policy_scope is None:
+            return ControlReceipt(
+                request_id=req_id,
+                operator=operator,
+                action=action,
+                status="failed",
+                reason=reason,
+                detail=f"unauthorized_operator:{operator}",
+                accepted_ms=now_ms,
+                updated_ms=now_ms,
+                http_status=403,
+            )
+
+        env = str(payload.get("environment") or self.default_environment).strip()
+        if act_type == "exit_pair":
+            pair_id = str(action.get("pair_id") or "").strip()
+            if not pair_id:
+                return ControlReceipt(
+                    request_id=req_id,
+                    operator=operator,
+                    action=action,
+                    status="failed",
+                    reason=reason,
+                    detail="invalid_request: exit_pair requires pair_id",
+                    accepted_ms=now_ms,
+                    updated_ms=now_ms,
+                    http_status=400,
+                )
+            target_strat, target_accts = self._resolve_pair_scope_target(pair_id)
+        else:
+            raw_strat = action.get("strategy_instance_id")
+            target_strat = str(raw_strat).strip() if raw_strat else None
+            target_accts = [str(action["account"]).strip()] if action.get("account") else []
+
+        for label, sc in [("policy", policy_scope), ("request_scope", req_scope)]:
+            ok, why = _scope_permits(sc, act_type, env, target_strat, target_accts)
+            if not ok:
+                return ControlReceipt(
+                    request_id=req_id,
+                    operator=operator,
+                    action=action,
+                    status="failed",
+                    reason=reason,
+                    detail=f"unauthorized_scope:{label}_{why}",
+                    accepted_ms=now_ms,
+                    updated_ms=now_ms,
+                    http_status=403,
+                )
+
+        lock = self._get_lock(req_id)
         async with lock:
-            # 1. Strict idempotency check (Rust authoritative DB first, then local cache)
+            # 2. Strict idempotency check (Rust authoritative DB first, then local cache)
             existing = self._read_rust_receipt(req_id) or self._receipts.get(req_id)
             if existing is not None:
                 dup = ControlReceipt(
@@ -228,78 +423,6 @@ class OperatorControlBridge:
                 )
                 return dup
 
-            if not operator or not reason or not isinstance(action, dict):
-                rec = ControlReceipt(
-                    request_id=req_id,
-                    operator=operator,
-                    action=action if isinstance(action, dict) else {},
-                    status="failed",
-                    reason=reason,
-                    detail="invalid_request: operator, reason, and action are required",
-                    accepted_ms=now_ms,
-                    updated_ms=now_ms,
-                    http_status=400,
-                )
-                self._receipts[req_id] = rec
-                self._publish_sse(rec)
-                return rec
-
-            act_type = str(action.get("type") or "").strip().lower()
-            if act_type not in VALID_ACTIONS:
-                rec = ControlReceipt(
-                    request_id=req_id,
-                    operator=operator,
-                    action=action,
-                    status="failed",
-                    reason=reason,
-                    detail=f"invalid_action:{act_type}",
-                    accepted_ms=now_ms,
-                    updated_ms=now_ms,
-                    http_status=400,
-                )
-                self._receipts[req_id] = rec
-                self._publish_sse(rec)
-                return rec
-
-            # 2. Fail-closed operator & scope authorization
-            policy_scope = self.policy.get(operator)
-            if policy_scope is None:
-                rec = ControlReceipt(
-                    request_id=req_id,
-                    operator=operator,
-                    action=action,
-                    status="failed",
-                    reason=reason,
-                    detail=f"unauthorized_operator:{operator}",
-                    accepted_ms=now_ms,
-                    updated_ms=now_ms,
-                    http_status=403,
-                )
-                self._receipts[req_id] = rec
-                self._publish_sse(rec)
-                return rec
-
-            env = str(payload.get("environment") or self.default_environment).strip()
-            target_strat = action.get("strategy_instance_id")
-            target_accts = [str(action["account"])] if action.get("account") else []
-            for label, sc in [("policy", policy_scope), ("request_scope", req_scope)]:
-                ok, why = _scope_permits(sc, act_type, env, target_strat, target_accts)
-                if not ok:
-                    rec = ControlReceipt(
-                        request_id=req_id,
-                        operator=operator,
-                        action=action,
-                        status="failed",
-                        reason=reason,
-                        detail=f"unauthorized_scope:{label}_{why}",
-                        accepted_ms=now_ms,
-                        updated_ms=now_ms,
-                        http_status=403,
-                    )
-                    self._receipts[req_id] = rec
-                    self._publish_sse(rec)
-                    return rec
-
             # 3. Record `accepted` before dispatching to Rust core
             rec = ControlReceipt(
                 request_id=req_id,
@@ -312,7 +435,7 @@ class OperatorControlBridge:
                 updated_ms=now_ms,
                 http_status=202,
             )
-            self._receipts[req_id] = rec
+            self._cache_receipt(req_id, rec)
             self._publish_sse(rec)
 
             if self.executor is None:
@@ -320,14 +443,14 @@ class OperatorControlBridge:
                 rec.detail = "rust_control_executor_not_configured"
                 rec.updated_ms = _now_ms()
                 rec.http_status = 503
-                self._receipts[req_id] = rec
+                self._cache_receipt(req_id, rec)
                 self._publish_sse(rec)
                 return rec
 
             rec.status = "executing"
             rec.detail = "executing_in_rust_core"
             rec.updated_ms = _now_ms()
-            self._receipts[req_id] = rec
+            self._cache_receipt(req_id, rec)
             self._publish_sse(rec)
 
             try:
@@ -365,6 +488,6 @@ class OperatorControlBridge:
                 rec.updated_ms = _now_ms()
                 rec.http_status = 202
 
-            self._receipts[req_id] = rec
+            self._cache_receipt(req_id, rec)
             self._publish_sse(rec)
             return rec

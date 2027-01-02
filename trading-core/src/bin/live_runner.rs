@@ -20,8 +20,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
-use std::io::{BufReader, Cursor};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -32,7 +32,10 @@ use trading_core::fixed::{Price, Qty};
 use trading_core::live_signers::{
     RealBulkKeychainSigner, RealEntropyEip712Signer, RealLighterFfiSigner, RealOndoHmacSigner,
 };
-use trading_core::model::{CoreEvent, Venue};
+use trading_core::model::{
+    CoreEvent, OperatorControlPolicy, OperatorControlReceipt, OperatorControlRequest,
+    OperatorControlScope, Venue,
+};
 use trading_core::readonly_reconcile::{
     ReadOnlyCredentials, ReadOnlyEndpointPolicy, ReadOnlyVenueGateway,
 };
@@ -78,6 +81,7 @@ struct CliArgs {
     tick_ms: u64,
     max_ticks: Option<u64>,
     http_timeout_ms: u64,
+    control_bind: Option<String>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -102,7 +106,8 @@ fn usage() -> &'static str {
        --markets-json <path>              Per-venue VenueMarketSpec JSON (required in mainnet-live)\n\
        --allow-mainnet-write              First mainnet write switch (required in mainnet-live)\n\
        --confirm-mainnet-token <token>    Second switch: must equal CONFIRM_MAINNET_WRITE_EXPLICIT\n\
-       --native-reduce-only-venues <csv>  Venues empirically verified for native reduce_only (default: none)\n"
+       --native-reduce-only-venues <csv>  Venues empirically verified for native reduce_only (default: none)\n\
+       --control-bind <127.0.0.1:PORT>    Optional loopback HTTP control endpoint (requires CONTROL_API_TOKEN)\n"
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -120,6 +125,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut tick_ms = 1_000u64;
     let mut max_ticks: Option<u64> = None;
     let mut http_timeout_ms = 5_000u64;
+    let mut control_bind: Option<String> = None;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -202,6 +208,12 @@ fn parse_args() -> Result<CliArgs, String> {
                         .map_err(|_| "invalid --max-ticks")?,
                 );
             }
+            "--control-bind" => {
+                let addr = args.next().ok_or("--control-bind requires 127.0.0.1:PORT")?;
+                validate_local_tcp_addr(&addr)
+                    .map_err(|e| format!("invalid --control-bind: {e}"))?;
+                control_bind = Some(addr);
+            }
             other => return Err(format!("unknown argument '{other}'\n{}", usage())),
         }
     }
@@ -230,6 +242,7 @@ fn parse_args() -> Result<CliArgs, String> {
         tick_ms: tick_ms.max(50),
         max_ticks,
         http_timeout_ms: http_timeout_ms.max(500),
+        control_bind,
     })
 }
 
@@ -570,6 +583,177 @@ fn build_venue_gateways(
 enum FeedMsg {
     Event(CoreEvent),
     Disconnected(String),
+    Control {
+        request: OperatorControlRequest,
+        reply: mpsc::SyncSender<Result<OperatorControlReceipt, String>>,
+    },
+}
+
+fn write_http_json(stream: &mut TcpStream, status_line: &str, body_json: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+        body_json.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_control_connection(
+    mut stream: TcpStream,
+    expected_token: &str,
+    tx: &mpsc::SyncSender<FeedMsg>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 || parts[0] != "POST" {
+        write_http_json(
+            &mut stream,
+            "405 Method Not Allowed",
+            r#"{"status":"failed","detail":"method_not_allowed"}"#,
+        );
+        return;
+    }
+
+    let mut content_len: usize = 0;
+    let mut auth_header = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap_or(0);
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vv = v.trim();
+            if kl == "content-length" {
+                content_len = vv.parse::<usize>().unwrap_or(0);
+            } else if kl == "authorization" {
+                auth_header = vv.to_string();
+            }
+        }
+    }
+
+    let expected_hdr = format!("Bearer {expected_token}");
+    let auth_ok = auth_header.len() == expected_hdr.len()
+        && auth_header
+            .bytes()
+            .zip(expected_hdr.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+    if !auth_ok {
+        write_http_json(
+            &mut stream,
+            "401 Unauthorized",
+            r#"{"status":"failed","detail":"unauthenticated_control_bridge_token"}"#,
+        );
+        return;
+    }
+
+    if content_len == 0 || content_len > 65_536 {
+        write_http_json(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"status":"failed","detail":"invalid_content_length"}"#,
+        );
+        return;
+    }
+
+    let mut body = vec![0u8; content_len];
+    if reader.read_exact(&mut body).is_err() {
+        write_http_json(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"status":"failed","detail":"incomplete_request_body"}"#,
+        );
+        return;
+    }
+
+    let request: OperatorControlRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = serde_json::json!({
+                "status": "failed",
+                "detail": format!("invalid_control_json: {e}")
+            });
+            write_http_json(&mut stream, "400 Bad Request", &msg.to_string());
+            return;
+        }
+    };
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if tx
+        .send(FeedMsg::Control {
+            request,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        write_http_json(
+            &mut stream,
+            "503 Service Unavailable",
+            r#"{"status":"unknown","detail":"engine_channel_closed"}"#,
+        );
+        return;
+    }
+
+    match reply_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(receipt)) => {
+            let body_json = serde_json::to_string(&receipt)
+                .unwrap_or_else(|_| r#"{"status":"unknown","detail":"encode_error"}"#.to_string());
+            write_http_json(&mut stream, "200 OK", &body_json);
+        }
+        Ok(Err(e)) => {
+            let msg = serde_json::json!({
+                "status": "failed",
+                "detail": e
+            });
+            write_http_json(&mut stream, "500 Internal Server Error", &msg.to_string());
+        }
+        Err(_) => {
+            write_http_json(
+                &mut stream,
+                "202 Accepted",
+                r#"{"status":"unknown","detail":"engine_control_reply_timeout"}"#,
+            );
+        }
+    }
+}
+
+fn spawn_local_control_server(
+    bind_addr: String,
+    token: String,
+    tx: mpsc::SyncSender<FeedMsg>,
+    stop: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    let listener = TcpListener::bind(&bind_addr)
+        .map_err(|e| format!("bind --control-bind {bind_addr}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking on {bind_addr}: {e}"))?;
+    Ok(std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _peer)) => handle_control_connection(stream, &token, &tx),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }))
 }
 
 fn spawn_feed_reader(
@@ -804,6 +988,21 @@ fn run() -> Result<(), String> {
             now_epoch_ms(),
         )?;
     }
+    if let Ok(policy_json) = std::env::var("OPERATOR_POLICY_JSON") {
+        let trimmed = policy_json.trim();
+        if !trimmed.is_empty() {
+            let parsed: FxHashMap<String, OperatorControlScope> =
+                serde_json::from_str(trimmed)
+                    .map_err(|e| format!("parse OPERATOR_POLICY_JSON: {e}"))?;
+            let count = parsed.len();
+            let mut policy = OperatorControlPolicy::default();
+            for (op, scope) in parsed {
+                policy.grant(op, scope);
+            }
+            engine_cfg.operator_control_policy = policy;
+            eprintln!("[live_runner] loaded operator control policy for {count} operator(s)");
+        }
+    }
     let start_ms = now_epoch_ms();
     let mut engine = TradingEngine::recover(engine_cfg, storage, strategy, start_ms)
         .map_err(|e| format!("recover TradingEngine: {e}"))?
@@ -875,7 +1074,15 @@ fn run() -> Result<(), String> {
 
     let (tx, rx) = mpsc::sync_channel::<FeedMsg>(2048);
     let stop = Arc::new(AtomicBool::new(false));
-    let reader_handle = spawn_feed_reader(cli.feed_source.clone(), tx, stop.clone());
+    let reader_handle = spawn_feed_reader(cli.feed_source.clone(), tx.clone(), stop.clone());
+    let control_handle = if let Some(bind_addr) = cli.control_bind.clone() {
+        let token = require_env("CONTROL_API_TOKEN")?;
+        let h = spawn_local_control_server(bind_addr.clone(), token, tx.clone(), stop.clone())?;
+        eprintln!("[live_runner] local control bridge listening on http://{bind_addr}");
+        Some(h)
+    } else {
+        None
+    };
 
     let tick_dur = Duration::from_millis(cli.tick_ms);
     let mut next_tick = Instant::now() + tick_dur;
@@ -908,6 +1115,13 @@ fn run() -> Result<(), String> {
                     });
                 }
             }
+            Ok(FeedMsg::Control { request, reply }) => {
+                let ts = now_epoch_ms();
+                let res = engine
+                    .submit_operator_control(request, ts)
+                    .map_err(|e| format!("{e}"));
+                let _ = reply.send(res);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -929,6 +1143,9 @@ fn run() -> Result<(), String> {
 
     stop.store(true, Ordering::SeqCst);
     let _ = reader_handle.join();
+    if let Some(h) = control_handle {
+        let _ = h.join();
+    }
     eprintln!("[live_runner] stopped cleanly after {ticks_done} ticks");
     Ok(())
 }

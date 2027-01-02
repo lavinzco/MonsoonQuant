@@ -62,8 +62,8 @@ type Arb5FundingEvent struct {
 	NextFundingMs      int64   `json:"next_funding_ms,omitempty"`
 	TickSize           float64 `json:"tick_size,omitempty"`
 	StepSize           float64 `json:"step_size,omitempty"`
-	PriceDecimals      int     `json:"price_decimals,omitempty"`
-	QtyDecimals        int     `json:"qty_decimals,omitempty"`
+	PriceDecimals      int     `json:"price_decimals"`
+	QtyDecimals        int     `json:"qty_decimals"`
 	MinQty             float64 `json:"min_qty,omitempty"`
 	MinNotional        float64 `json:"min_notional,omitempty"`
 	GrowthMode         bool    `json:"growth_mode,omitempty"`

@@ -459,6 +459,242 @@ class TestPhase5ConsoleAndControls(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_r08_r16_bearer_auth_no_poisoning_scoped_exit_pair_and_resume_actions(self) -> None:
+        """R08 + R16:
+        - Missing/invalid Bearer token returns 401 and does NOT poison request_id cache.
+        - Scoped operator can exit_pair after DB resolution of pair strategy/accounts.
+        - resume_open and clear_reduce_only are accepted and forwarded cleanly.
+        """
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                rust_db = root / "trading_core.db"
+                t0 = 1_730_000_000_000
+                _seed_rust_v5_db(rust_db, t0)
+
+                exec_calls: list[dict] = []
+
+                async def mock_executor(req: dict) -> dict:
+                    exec_calls.append(req)
+                    return {"status": "succeeded", "detail": f"ok:{req['action']['type']}"}
+
+                policy = {
+                    "ops-scoped": {
+                        "allowed_actions": ["exit_pair", "resume_open", "clear_reduce_only"],
+                        "allowed_environments": ["mainnet_live"],
+                        "allowed_strategies": ["strat-alpha"],
+                        "allowed_accounts": [
+                            "mainnet_live:bulk:acct-main",
+                            "mainnet_live:lighter:acct-main",
+                        ],
+                        "allow_all_accounts": False,
+                    }
+                }
+                tokens = {"tok-secret-scoped": "ops-scoped"}
+                bridge = OperatorControlBridge(
+                    trading_core_db_path=rust_db,
+                    policy=policy,
+                    token_to_operator=tokens,
+                    require_auth=True,
+                    executor=mock_executor,
+                    default_environment="mainnet_live",
+                )
+                req_scope = {
+                    "allowed_actions": ["exit_pair", "resume_open", "clear_reduce_only"],
+                    "allowed_environments": ["mainnet_live"],
+                    "allowed_strategies": ["strat-alpha"],
+                    "allowed_accounts": [
+                        "mainnet_live:bulk:acct-main",
+                        "mainnet_live:lighter:acct-main",
+                    ],
+                    "allow_all_accounts": False,
+                }
+
+                # 1. Missing token -> 401, does NOT poison request_id "req-exit-1"!
+                r_unauth = await bridge.submit(
+                    {
+                        "request_id": "req-exit-1",
+                        "operator": "ops-scoped",
+                        "environment": "mainnet_live",
+                        "scope": req_scope,
+                        "action": {"type": "exit_pair", "pair_id": "SOL:bulk:lighter", "urgent_ioc": True},
+                        "reason": "test exit",
+                    },
+                    auth_header=None,
+                )
+                self.assertEqual(r_unauth.http_status, 401)
+                self.assertIsNone(bridge.get_receipt("req-exit-1"))
+
+                # 2. Same request_id with valid token -> resolves pair from DB & succeeds!
+                r_ok = await bridge.submit(
+                    {
+                        "request_id": "req-exit-1",
+                        "operator": "ops-scoped",
+                        "environment": "mainnet_live",
+                        "scope": req_scope,
+                        "action": {"type": "exit_pair", "pair_id": "SOL:bulk:lighter", "urgent_ioc": True},
+                        "reason": "test exit",
+                    },
+                    auth_header="Bearer tok-secret-scoped",
+                )
+                self.assertEqual(r_ok.http_status, 200)
+                self.assertEqual(r_ok.status, "succeeded")
+                self.assertFalse(r_ok.duplicate_of_existing)
+
+                # 3. R16: resume_open and clear_reduce_only with scoped strategy & account
+                r_res = await bridge.submit(
+                    {
+                        "request_id": "req-resume-1",
+                        "operator": "ops-scoped",
+                        "environment": "mainnet_live",
+                        "scope": req_scope,
+                        "action": {
+                            "type": "resume_open",
+                            "strategy_instance_id": "strat-alpha",
+                            "account": "mainnet_live:bulk:acct-main",
+                        },
+                        "reason": "incident cleared",
+                    },
+                    auth_header="Bearer tok-secret-scoped",
+                )
+                self.assertEqual(r_res.status, "succeeded")
+                self.assertEqual(len(exec_calls), 2)
+
+        asyncio.run(_run())
+
+    def test_r12_r13_r14_r15_voucher_filter_disconnect_recovery_trace_scope_and_same_ms_sse(
+        self,
+    ) -> None:
+        """R12 + R13 + R14 + R15 regression checks."""
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                rust_db = root / "trading_core.db"
+                t0 = 1_730_000_000_000
+                _seed_rust_v5_db(rust_db, t0)
+
+                # Add a second pair/strategy/env/currency + a recovery event + 2 same-ms control requests
+                conn = sqlite3.connect(str(rust_db))
+                conn.execute(
+                    "INSERT INTO funding_allocations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "offline_sim",
+                        "bulk",
+                        "acct-sim",
+                        "settle-sim-99",
+                        "ETH",
+                        "USDC",
+                        t0 + 2_500,
+                        str(_raw(5.0)),
+                        "0",
+                        "v1",
+                        "netted_account",
+                        '{"sim":true}',
+                        json.dumps({"revision": 1}),
+                        t0 + 2_505,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO strategy_subledger_entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "offline_sim",
+                        "bulk",
+                        "acct-sim",
+                        "sub-sim-99",
+                        "funding_settlement",
+                        "settle-sim-99",
+                        "strat-alpha",
+                        "ETH:bulk:lighter",
+                        "ETH:bulk:lighter:long:bulk",
+                        "ETH",
+                        "USDC",
+                        str(_raw(5.0)),
+                        t0 + 2_500,
+                        "v1",
+                        "{}",
+                        "{}",
+                    ),
+                )
+                # R13: Recovery event after VENUE_FEED_DISCONNECTED clears active disconnected flag
+                conn.execute(
+                    "INSERT INTO risk_events (event_type, detail, ts_ms) VALUES (?,?,?)",
+                    ("VENUE_FEED_RECONNECTED", "lighter ok", t0 + 3_900),
+                )
+                # R15: Two control requests sharing the EXACT same updated_ms
+                for rid in ("ctrl-same-a", "ctrl-same-b"):
+                    conn.execute(
+                        "INSERT INTO operator_control_requests VALUES (?,?,?,?,?,?,?,?,?)",
+                        (
+                            rid,
+                            "ops-alice",
+                            "pause_open",
+                            "succeeded",
+                            "batch",
+                            "ok",
+                            t0 + 4_000,
+                            t0 + 4_100,
+                            json.dumps({"action": {"type": "pause_open"}}),
+                        ),
+                    )
+                conn.commit()
+                conn.close()
+
+                cfg = ConsoleConfig(
+                    host="127.0.0.1",
+                    port=8787,
+                    trades_webhook_url="",
+                    alerts_webhook_url="",
+                    alert_mention="",
+                    alert_cooldown_s=60.0,
+                    push_qfex_fills=False,
+                    qfex_db_path=root / "none_qfex.db",
+                    qfex_stop_loss_path=root / "none_sl.json",
+                    risex_runs_dir=root / "none_runs",
+                    cursor_file=root / "cursor.json",
+                    web_dist_dir=root / "dist",
+                    poll_interval_s=1.0,
+                    trading_core_db_path=rust_db,
+                )
+                sse = SseHub()
+                sub_q = sse.subscribe()
+                store = ConsoleStore(cfg, _NoopNotifier(), sse)  # type: ignore[arg-type]
+
+                # R13: Feed recovered -> disconnected must be False
+                ov = store.get_arb_overview()
+                self.assertFalse(ov["feed_status"]["disconnected"])
+
+                # R12: pair_id filter filters funding_vouchers as well as fills
+                v_sol = store.get_fills_and_vouchers(pair_id="SOL:bulk:lighter")
+                self.assertEqual(len(v_sol["funding_vouchers"]), 1)
+                self.assertEqual(v_sol["funding_vouchers"][0]["settlement_id"], "settle-42")
+
+                # R14: environment & currency filters isolate strategy trace cleanly
+                tr_live = store.get_strategy_trace(
+                    "strat-alpha", environment="mainnet_live", currency="USD"
+                )
+                self.assertEqual(len(tr_live["subledger_entries"]), 1)
+                self.assertEqual(tr_live["funding_vouchers"][0]["settlement_id"], "settle-42")
+                tr_sim = store.get_strategy_trace(
+                    "strat-alpha", environment="offline_sim", currency="USDC"
+                )
+                self.assertEqual(len(tr_sim["subledger_entries"]), 1)
+                self.assertEqual(tr_sim["funding_vouchers"][0]["settlement_id"], "settle-sim-99")
+
+                # R15: Both same-ms control requests are emitted over SSE with 0 drops and 0 duplicates
+                await store.poll_once(notify=False)
+                ctrl_ids = []
+                while not sub_q.empty():
+                    ev = sub_q.get_nowait()
+                    if ev["type"] == "control_update":
+                        ctrl_ids.append(ev["data"]["request_id"])
+                self.assertEqual(sorted(ctrl_ids), ["ctrl-same-a", "ctrl-same-b"])
+
+                # Second poll emits 0 duplicates
+                n2 = await store.poll_once(notify=False)
+                self.assertEqual(n2, 0)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

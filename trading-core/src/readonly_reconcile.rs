@@ -5223,10 +5223,15 @@ fn decode_ondo_funding_page(raw: &Value, account: &str, since: i64)
             exchange_position_qty,
             raw_voucher_json: row.to_string(),
         });
+        let acct_id = if account.trim().is_empty() {
+            crate::model::DEFAULT_ACCOUNT_ID.to_string()
+        } else {
+            account.trim().to_string()
+        };
         settlements.push(FundingSettlement {
             environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
             venue: Venue::Ondo,
-            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
+            account_id: acct_id,
             settlement_id,
             pair_id: None,
             symbol,

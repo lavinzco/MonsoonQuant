@@ -247,11 +247,51 @@ pub fn normalize_currency(raw: &str) -> String {
 /// (format: `<parent_account>/sub:<subaccount>`), guaranteeing distinct non-null SQLite primary
 /// keys and uniform scoping across gateway routing, risk limits, fill/funding deduplication, and
 /// backfill cursors.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct AccountKey {
     pub environment: String,
     pub venue: Venue,
     pub account_id: String,
+}
+
+impl<'de> serde::Deserialize<'de> for AccountKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum AccountKeyWire {
+            Canonical(String),
+            Struct {
+                #[serde(default = "default_account_env")]
+                environment: String,
+                venue: Venue,
+                #[serde(default = "default_account_id")]
+                account_id: String,
+            },
+        }
+        match AccountKeyWire::deserialize(deserializer)? {
+            AccountKeyWire::Canonical(raw) => {
+                let mut parts = raw.trim().splitn(3, ':');
+                let env = parts
+                    .next()
+                    .ok_or_else(|| serde::de::Error::custom(format!("invalid AccountKey '{raw}'")))?;
+                let ven_str = parts
+                    .next()
+                    .ok_or_else(|| serde::de::Error::custom(format!("invalid AccountKey '{raw}'")))?;
+                let aid = parts
+                    .next()
+                    .ok_or_else(|| serde::de::Error::custom(format!("invalid AccountKey '{raw}'")))?;
+                let venue = Venue::from_str_opt(ven_str).ok_or_else(|| {
+                    serde::de::Error::custom(format!("unknown venue '{ven_str}' in AccountKey '{raw}'"))
+                })?;
+                Ok(AccountKey::normalized(env, venue, aid))
+            }
+            AccountKeyWire::Struct {
+                environment,
+                venue,
+                account_id,
+            } => Ok(AccountKey::normalized(&environment, venue, &account_id)),
+        }
+    }
 }
 
 impl AccountKey {
@@ -2906,15 +2946,29 @@ pub trait VenueGateway: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OperatorControlAction {
-    /// Pause opening new risk positions (global, per-strategy, or per-account).
+    /// Pause opening new risk positions (global, per-strategy, per-account, or `(strategy, account)`).
     PauseOpen {
         #[serde(default)]
         strategy_instance_id: Option<String>,
         #[serde(default)]
         account: Option<AccountKey>,
     },
-    /// Force reduce-only mode: cancel resting non-reduce entry orders and allow only risk reduction.
+    /// Clear a previously applied `PauseOpen` gate (never resets a latched hard stop-loss).
+    ResumeOpen {
+        #[serde(default)]
+        strategy_instance_id: Option<String>,
+        #[serde(default)]
+        account: Option<AccountKey>,
+    },
+    /// Force reduce-only mode: cancel resting non-reduce entry orders in scope and allow only risk reduction.
     SetReduceOnly {
+        #[serde(default)]
+        strategy_instance_id: Option<String>,
+        #[serde(default)]
+        account: Option<AccountKey>,
+    },
+    /// Clear a previously applied `SetReduceOnly` gate (never resets a latched hard stop-loss).
+    ClearReduceOnly {
         #[serde(default)]
         strategy_instance_id: Option<String>,
         #[serde(default)]
@@ -2932,7 +2986,9 @@ impl OperatorControlAction {
     pub const fn action_name(&self) -> &'static str {
         match self {
             OperatorControlAction::PauseOpen { .. } => "pause_open",
+            OperatorControlAction::ResumeOpen { .. } => "resume_open",
             OperatorControlAction::SetReduceOnly { .. } => "reduce_only",
+            OperatorControlAction::ClearReduceOnly { .. } => "clear_reduce_only",
             OperatorControlAction::ExitPair { .. } => "exit_pair",
         }
     }
@@ -3100,9 +3156,13 @@ pub struct OperatorControlState {
     pub open_paused_global: bool,
     pub paused_strategies: Vec<String>,
     pub paused_accounts: Vec<AccountKey>,
+    #[serde(default)]
+    pub paused_strategy_accounts: Vec<(String, AccountKey)>,
     pub reduce_only_global: bool,
     pub reduce_only_strategies: Vec<String>,
     pub reduce_only_accounts: Vec<AccountKey>,
+    #[serde(default)]
+    pub reduce_only_strategy_accounts: Vec<(String, AccountKey)>,
     pub updated_ms: i64,
 }
 
@@ -3121,6 +3181,24 @@ impl OperatorControlState {
             return Some(format!("operator_open_paused_strategy:{strategy_id}"));
         }
         for a in accounts {
+            if self
+                .reduce_only_strategy_accounts
+                .iter()
+                .any(|(s, x)| s == strategy_id && x == a)
+            {
+                return Some(format!(
+                    "operator_reduce_only_strategy_account:{strategy_id}:{a}"
+                ));
+            }
+            if self
+                .paused_strategy_accounts
+                .iter()
+                .any(|(s, x)| s == strategy_id && x == a)
+            {
+                return Some(format!(
+                    "operator_open_paused_strategy_account:{strategy_id}:{a}"
+                ));
+            }
             if self.reduce_only_accounts.iter().any(|x| x == a) {
                 return Some(format!("operator_reduce_only_account:{a}"));
             }

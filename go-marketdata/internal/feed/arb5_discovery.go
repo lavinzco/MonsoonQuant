@@ -388,14 +388,14 @@ func discoverLighter(ctx context.Context, client *http.Client, baseURL string) (
 			continue
 		}
 		sym := NormBase(rawSym)
-		priceDec := int(arb5FirstFloat(m, "price_decimals", "supported_price_decimals"))
-		sizeDec := int(arb5FirstFloat(m, "size_decimals", "supported_size_decimals"))
+		priceDec, hasPriceDec := arb5FirstInt(m, "price_decimals", "supported_price_decimals")
+		sizeDec, hasSizeDec := arb5FirstInt(m, "size_decimals", "supported_size_decimals")
 		tick := 0.0
-		if priceDec > 0 {
+		if hasPriceDec && priceDec >= 0 {
 			tick = math.Pow10(-priceDec)
 		}
 		step := 0.0
-		if sizeDec > 0 {
+		if hasSizeDec && sizeDec >= 0 {
 			step = math.Pow10(-sizeDec)
 		}
 		out = append(out, protocol.Arb5MarketSpec{
@@ -667,6 +667,42 @@ func arb5FirstString(m map[string]any, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func arb5FirstInt(m map[string]any, keys ...string) (int, bool) {
+	if m == nil {
+		return 0, false
+	}
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch t := v.(type) {
+		case float64:
+			return int(math.Round(t)), true
+		case int:
+			return t, true
+		case int64:
+			return int(t), true
+		case json.Number:
+			if i, err := t.Int64(); err == nil {
+				return int(i), true
+			}
+			if f, err := t.Float64(); err == nil {
+				return int(math.Round(f)), true
+			}
+		case string:
+			s := strings.TrimSpace(t)
+			if i, err := strconv.Atoi(s); err == nil {
+				return i, true
+			}
+			if f, err := strconv.ParseFloat(s, 64); err == nil {
+				return int(math.Round(f)), true
+			}
+		}
+	}
+	return 0, false
 }
 
 func arb5FirstFloat(m map[string]any, keys ...string) float64 {

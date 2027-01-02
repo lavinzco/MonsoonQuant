@@ -85,6 +85,8 @@ class PairDailyRow:
     unhedged_duration_ms: int
     valuation_ts_ms: int
     valuation_complete: bool
+    opening_unrealized_pnl_raw: int | None = 0
+    unrealized_pnl_delta_raw: int | None = None
     voucher_links: list[VoucherLink] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -107,8 +109,12 @@ class PairDailyRow:
             "rebates_usd": _fmt_usd(self.rebates_raw),
             "settled_funding_raw": self.settled_funding_raw,
             "settled_funding_usd": _fmt_usd(self.settled_funding_raw),
+            "opening_unrealized_pnl_raw": self.opening_unrealized_pnl_raw,
+            "opening_unrealized_pnl_usd": _fmt_usd(self.opening_unrealized_pnl_raw),
             "unrealized_pnl_raw": self.unrealized_pnl_raw,
             "unrealized_pnl_usd": _fmt_usd(self.unrealized_pnl_raw),
+            "unrealized_pnl_delta_raw": self.unrealized_pnl_delta_raw,
+            "unrealized_pnl_delta_usd": _fmt_usd(self.unrealized_pnl_delta_raw),
             "net_pnl_raw": self.net_pnl_raw,
             "net_pnl_usd": _fmt_usd(self.net_pnl_raw),
             "long_qty": _fmt_usd(self.long_qty_raw),
@@ -132,7 +138,9 @@ class ExecutionClassTotals:
     rebates_raw: int = 0
     settled_funding_raw: int = 0
     unattributed_funding_raw: int = 0
+    opening_unrealized_pnl_raw: int | None = 0
     unrealized_pnl_raw: int | None = 0
+    unrealized_pnl_delta_raw: int | None = 0
     net_pnl_raw: int | None = 0
     total_unhedged_duration_ms: int = 0
     valuation_complete: bool = True
@@ -152,8 +160,12 @@ class ExecutionClassTotals:
             "settled_funding_usd": _fmt_usd(self.settled_funding_raw),
             "unattributed_funding_raw": self.unattributed_funding_raw,
             "unattributed_funding_usd": _fmt_usd(self.unattributed_funding_raw),
+            "opening_unrealized_pnl_raw": self.opening_unrealized_pnl_raw,
+            "opening_unrealized_pnl_usd": _fmt_usd(self.opening_unrealized_pnl_raw),
             "unrealized_pnl_raw": self.unrealized_pnl_raw,
             "unrealized_pnl_usd": _fmt_usd(self.unrealized_pnl_raw),
+            "unrealized_pnl_delta_raw": self.unrealized_pnl_delta_raw,
+            "unrealized_pnl_delta_usd": _fmt_usd(self.unrealized_pnl_delta_raw),
             "net_pnl_raw": self.net_pnl_raw,
             "net_pnl_usd": _fmt_usd(self.net_pnl_raw),
             "total_unhedged_duration_ms": self.total_unhedged_duration_ms,
@@ -222,26 +234,79 @@ def _lookup_mark_price_raw(
     symbol: str,
     valuation_ts_ms: int,
     override_marks: dict[tuple[str, str], int] | None,
+    *,
+    max_mark_staleness_ms: int = 30_000,
 ) -> int | None:
-    key = (venue.lower(), symbol)
+    v_norm = venue.lower()
+    key = (v_norm, symbol)
     if override_marks and key in override_marks:
         return int(override_marks[key])
-    # First prefer latest archived funding mark_px at <= valuation_ts_ms
+
+    min_recv_ts = (
+        valuation_ts_ms - max_mark_staleness_ms
+        if max_mark_staleness_ms > 0
+        else 0
+    )
+
+    # 1. Prefer fresh funding mark_px_raw; fall back to fresh orderbook mid_raw.
+    chosen_px: int | None = None
+    chosen_recv_ts: int | None = None
     row = conn.execute(
         """
-        SELECT mark_px_raw, mid_raw FROM market_events
-        WHERE venue = ? AND symbol = ? AND recv_ts_ms <= ?
-          AND (mark_px_raw IS NOT NULL OR mid_raw IS NOT NULL)
+        SELECT mark_px_raw, recv_ts_ms FROM market_events
+        WHERE venue = ? AND symbol = ? AND recv_ts_ms <= ? AND recv_ts_ms >= ?
+          AND mark_px_raw IS NOT NULL
         ORDER BY recv_ts_ms DESC, id DESC LIMIT 1
         """,
-        (venue.lower(), symbol, valuation_ts_ms),
+        (v_norm, symbol, valuation_ts_ms, min_recv_ts),
     ).fetchone()
-    if row is not None:
-        if row["mark_px_raw"] is not None:
-            return int(row["mark_px_raw"])
-        if row["mid_raw"] is not None:
-            return int(row["mid_raw"])
-    return None
+    if row is not None and row["mark_px_raw"] is not None:
+        chosen_px = int(row["mark_px_raw"])
+        chosen_recv_ts = int(row["recv_ts_ms"])
+    else:
+        row = conn.execute(
+            """
+            SELECT mid_raw, recv_ts_ms FROM market_events
+            WHERE venue = ? AND symbol = ? AND recv_ts_ms <= ? AND recv_ts_ms >= ?
+              AND mid_raw IS NOT NULL
+            ORDER BY recv_ts_ms DESC, id DESC LIMIT 1
+            """,
+            (v_norm, symbol, valuation_ts_ms, min_recv_ts),
+        ).fetchone()
+        if row is not None and row["mid_raw"] is not None:
+            chosen_px = int(row["mid_raw"])
+            chosen_recv_ts = int(row["recv_ts_ms"])
+
+    if chosen_px is None or chosen_recv_ts is None:
+        return None
+
+    # 2. Reject if the venue or symbol suffered a disconnect / invalidation after this quote
+    #    and before valuation_ts_ms (since we already selected the newest quote <= valuation_ts_ms,
+    #    any disconnect after chosen_recv_ts means no fresh quote arrived after the disconnect).
+    inval = conn.execute(
+        """
+        SELECT 1 FROM market_events
+        WHERE event_type = 'feed_status'
+          AND venue = ?
+          AND (symbol = '' OR symbol = ?)
+          AND recv_ts_ms > ?
+          AND recv_ts_ms <= ?
+          AND (
+              connected = 0
+              OR (
+                  symbol != ''
+                  AND LOWER(COALESCE(reason, '')) NOT IN (
+                      '', 'ok', 'healthy', 'ws_connected', 'sim_ready', 'recovered'
+                  )
+              )
+          )
+        LIMIT 1
+        """,
+        (v_norm, symbol, chosen_recv_ts, valuation_ts_ms),
+    ).fetchone()
+    if inval is not None:
+        return None
+    return chosen_px
 
 
 def _reconstruct_fifo_leg_state(
@@ -313,6 +378,8 @@ def generate_daily_pair_report(
     currency: str = "USD",
     valuation_ts_ms: int | None = None,
     mark_prices_raw: dict[tuple[str, str], int] | None = None,
+    opening_mark_prices_raw: dict[tuple[str, str], int] | None = None,
+    max_mark_staleness_ms: int = 30_000,
 ) -> DailyPairReport:
     """
     Generate per-pair daily PnL, exposure, unhedged duration, and raw voucher link report
@@ -499,9 +566,43 @@ def generate_daily_pair_report(
     for bk in sorted(pair_buckets.keys()):
         b = pair_buckets[bk]
         p_fills = fills_by_pair.get(bk, [])
+        open_fills = [f for f in p_fills if int(f["settle_ts_ms"]) < start_ms]
         val_fills = [f for f in p_fills if int(f["settle_ts_ms"]) <= val_ts]
 
-        # Group fills per (venue, account_id, leg_id) for exact per-leg FIFO cost basis
+        # Reconstruct opening unrealized PnL at start_ms (strictly pre-period fills) so
+        # period Net PnL = realized + (closing_unrealized - opening_unrealized) is additive
+        # across consecutive days without double-counting prior-period unrealized gains/losses.
+        open_leg_groups: dict[tuple[str, str, str], list[tuple[int, str, int, int]]] = defaultdict(list)
+        for f in open_fills:
+            leg_key = (
+                str(f["venue"]).lower(),
+                str(f["account_id"]),
+                str(f["attr_leg_id"] or f["venue"]).lower(),
+            )
+            open_leg_groups[leg_key].append(
+                (int(f["settle_ts_ms"]), str(f["side"]), int(f["qty_raw"]), int(f["price_raw"]))
+            )
+
+        opening_unr_sum = 0
+        opening_val_complete = True
+        for (venue, _acct_id, _leg_id), lfills in open_leg_groups.items():
+            _signed_qty, open_lots = _reconstruct_fifo_leg_state(lfills)
+            if open_lots:
+                open_mark_raw = _lookup_mark_price_raw(
+                    conn,
+                    venue,
+                    b["symbol"],
+                    start_ms,
+                    opening_mark_prices_raw,
+                    max_mark_staleness_ms=max_mark_staleness_ms,
+                )
+                if open_mark_raw is None:
+                    opening_val_complete = False
+                else:
+                    for lot_signed_qty, entry_px in open_lots:
+                        opening_unr_sum += _mul_div_scale(open_mark_raw - entry_px, lot_signed_qty)
+
+        # Group fills per (venue, account_id, leg_id) for exact per-leg FIFO cost basis at val_ts
         leg_groups: dict[tuple[str, str, str], list[tuple[int, str, int, int]]] = defaultdict(list)
         for f in val_fills:
             leg_key = (
@@ -517,7 +618,7 @@ def generate_daily_pair_report(
         short_qty_raw = 0
         unrealized_sum = 0
         net_exp_usd_sum = 0
-        val_complete = True
+        closing_val_complete = True
 
         for (venue, _acct_id, _leg_id), lfills in leg_groups.items():
             signed_qty, open_lots = _reconstruct_fifo_leg_state(lfills)
@@ -527,22 +628,30 @@ def generate_daily_pair_report(
                 short_qty_raw += -signed_qty
             if open_lots:
                 mark_raw = _lookup_mark_price_raw(
-                    conn, venue, b["symbol"], val_ts, mark_prices_raw
+                    conn,
+                    venue,
+                    b["symbol"],
+                    val_ts,
+                    mark_prices_raw,
+                    max_mark_staleness_ms=max_mark_staleness_ms,
                 )
                 if mark_raw is None:
-                    val_complete = False
+                    closing_val_complete = False
                 else:
                     for lot_signed_qty, entry_px in open_lots:
                         unrealized_sum += _mul_div_scale(mark_raw - entry_px, lot_signed_qty)
                     net_exp_usd_sum += _mul_div_scale(mark_raw, signed_qty)
 
+        val_complete = opening_val_complete and closing_val_complete
         net_exp_qty_raw = long_qty_raw - short_qty_raw
-        unrealized_out = unrealized_sum if val_complete else None
-        net_exp_usd_out = net_exp_usd_sum if val_complete else None
+        opening_unr_out = opening_unr_sum if opening_val_complete else None
+        unrealized_out = unrealized_sum if closing_val_complete else None
+        unr_delta_out = (unrealized_sum - opening_unr_sum) if val_complete else None
+        net_exp_usd_out = net_exp_usd_sum if closing_val_complete else None
         realized_net = (
             b["trade_pnl_raw"] + b["fees_raw"] + b["rebates_raw"] + b["settled_funding_raw"]
         )
-        net_pnl_out = (realized_net + unrealized_sum) if val_complete else None
+        net_pnl_out = (realized_net + unr_delta_out) if (val_complete and unr_delta_out is not None) else None
 
         unhedged_ms = _compute_unhedged_duration_ms(
             [(int(f["settle_ts_ms"]), str(f["side"]), int(f["qty_raw"])) for f in p_fills],
@@ -565,7 +674,9 @@ def generate_daily_pair_report(
             fees_raw=b["fees_raw"],
             rebates_raw=b["rebates_raw"],
             settled_funding_raw=b["settled_funding_raw"],
+            opening_unrealized_pnl_raw=opening_unr_out,
             unrealized_pnl_raw=unrealized_out,
+            unrealized_pnl_delta_raw=unr_delta_out,
             net_pnl_raw=net_pnl_out,
             long_qty_raw=long_qty_raw,
             short_qty_raw=short_qty_raw,
@@ -588,28 +699,41 @@ def generate_daily_pair_report(
             pair_count=len(rows),
             unattributed_funding_raw=unattr_funding_by_class[exec_cls],
         )
+        open_unr_acc = 0
         unr_acc = 0
+        delta_unr_acc = 0
         for r in rows:
             tot.trade_pnl_raw += r.trade_pnl_raw
             tot.fees_raw += r.fees_raw
             tot.rebates_raw += r.rebates_raw
             tot.settled_funding_raw += r.settled_funding_raw
             tot.total_unhedged_duration_ms += r.unhedged_duration_ms
-            if not r.valuation_complete or r.unrealized_pnl_raw is None:
+            if (
+                not r.valuation_complete
+                or r.unrealized_pnl_raw is None
+                or r.opening_unrealized_pnl_raw is None
+                or r.unrealized_pnl_delta_raw is None
+            ):
                 tot.valuation_complete = False
             else:
+                open_unr_acc += r.opening_unrealized_pnl_raw
                 unr_acc += r.unrealized_pnl_raw
+                delta_unr_acc += r.unrealized_pnl_delta_raw
         if tot.valuation_complete:
+            tot.opening_unrealized_pnl_raw = open_unr_acc
             tot.unrealized_pnl_raw = unr_acc
+            tot.unrealized_pnl_delta_raw = delta_unr_acc
             tot.net_pnl_raw = (
                 tot.trade_pnl_raw
                 + tot.fees_raw
                 + tot.rebates_raw
                 + tot.settled_funding_raw
-                + unr_acc
+                + delta_unr_acc
             )
         else:
+            tot.opening_unrealized_pnl_raw = None
             tot.unrealized_pnl_raw = None
+            tot.unrealized_pnl_delta_raw = None
             tot.net_pnl_raw = None
         return tot
 

@@ -76,8 +76,11 @@ export default function App() {
 
   // Controlled operations form state (v2)
   const [operatorId, setOperatorId] = useState("ops-alice");
+  const [operatorToken, setOperatorToken] = useState("");
   const [targetEnv, setTargetEnv] = useState("offline_sim");
   const [actionType, setActionType] = useState<ControlActionType>("pause_open");
+  const [targetStrategyId, setTargetStrategyId] = useState("");
+  const [targetAccount, setTargetAccount] = useState("");
   const [targetPairId, setTargetPairId] = useState("");
   const [urgentIoc, setUrgentIoc] = useState(true);
   const [reason, setReason] = useState("");
@@ -104,20 +107,30 @@ export default function App() {
     }
   }, [voucherPairFilter, voucherVenueFilter]);
 
-  const loadStrategyTrace = useCallback(async (strategyId: string) => {
-    setSelectedStrategy(strategyId);
-    setTraceLoading(true);
-    try {
-      const r = await fetch(
-        `/api/arb/strategies/${encodeURIComponent(strategyId)}/trace?limit=200`
+  const loadStrategyTrace = useCallback(
+    async (strategyId: string, environment = "", currency = "") => {
+      setSelectedStrategy(
+        environment || currency
+          ? `${strategyId} (${environment || "*"} / ${currency || "*"})`
+          : strategyId
       );
-      if (r.ok) {
-        setTrace(await r.json());
+      setTraceLoading(true);
+      try {
+        const qs = new URLSearchParams({ limit: "200" });
+        if (environment) qs.set("environment", environment);
+        if (currency) qs.set("currency", currency);
+        const r = await fetch(
+          `/api/arb/strategies/${encodeURIComponent(strategyId)}/trace?${qs.toString()}`
+        );
+        if (r.ok) {
+          setTrace(await r.json());
+        }
+      } finally {
+        setTraceLoading(false);
       }
-    } finally {
-      setTraceLoading(false);
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     refreshAll();
@@ -196,6 +209,8 @@ export default function App() {
     setSubmitting(true);
     setSubmitFeedback(`Submitting ${actionType} [${requestId}]...`);
     try {
+      const stratOpt = targetStrategyId.trim() || null;
+      const acctOpt = targetAccount.trim() || null;
       const payload: OperatorControlRequestPayload = {
         request_id: requestId.trim(),
         operator: operatorId.trim(),
@@ -203,22 +218,28 @@ export default function App() {
         scope: {
           allowed_actions: [actionType],
           allowed_environments: [targetEnv.trim()],
-          allowed_strategies: ["*"],
-          allowed_accounts: [],
-          allow_all_accounts: true,
+          allowed_strategies: stratOpt ? [stratOpt] : ["*"],
+          allowed_accounts: acctOpt ? [acctOpt] : [],
+          allow_all_accounts: !acctOpt,
         },
         action:
           actionType === "exit_pair"
             ? { type: "exit_pair", pair_id: targetPairId.trim(), urgent_ioc: urgentIoc }
-            : actionType === "reduce_only"
-            ? { type: "reduce_only", strategy_instance_id: null, account: null }
-            : { type: "pause_open", strategy_instance_id: null, account: null },
+            : {
+                type: actionType,
+                strategy_instance_id: stratOpt,
+                account: acctOpt,
+              },
         reason: reason.trim(),
       };
 
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (operatorToken.trim()) {
+        headers["Authorization"] = `Bearer ${operatorToken.trim()}`;
+      }
       const resp = await fetch("/api/arb/controls", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
       });
       const rec: OperatorControlReceipt = await resp.json();
@@ -293,13 +314,23 @@ export default function App() {
         <div className="card">
           <div className="card-label">Risk & Control Gates</div>
           <div className="card-value">
-            {overview?.stop_loss.latched
-              ? "STOP-LOSS LATCHED"
-              : overview?.control_state.reduce_only_global
-              ? "REDUCE-ONLY"
-              : overview?.control_state.open_paused_global
-              ? "OPEN PAUSED"
-              : "NORMAL"}
+            {(() => {
+              const cs = overview?.control_state;
+              const scopedRoCount =
+                (cs?.reduce_only_strategies.length ?? 0) +
+                (cs?.reduce_only_accounts.length ?? 0) +
+                (cs?.reduce_only_strategy_accounts?.length ?? 0);
+              const scopedPauseCount =
+                (cs?.paused_strategies.length ?? 0) +
+                (cs?.paused_accounts.length ?? 0) +
+                (cs?.paused_strategy_accounts?.length ?? 0);
+              if (overview?.stop_loss.latched) return "STOP-LOSS LATCHED";
+              if (cs?.reduce_only_global) return "REDUCE-ONLY (GLOBAL)";
+              if (scopedRoCount > 0) return `SCOPED REDUCE-ONLY (${scopedRoCount})`;
+              if (cs?.open_paused_global) return "OPEN PAUSED (GLOBAL)";
+              if (scopedPauseCount > 0) return `SCOPED PAUSED (${scopedPauseCount})`;
+              return "NORMAL";
+            })()}
           </div>
           <div className="card-sub">
             Stop-Loss: {overview?.stop_loss.latch_reason ?? "CLEAR"}
@@ -415,7 +446,9 @@ export default function App() {
                   <tr
                     key={`${s.environment}:${s.strategy_instance_id}:${s.currency}`}
                     style={{ cursor: "pointer" }}
-                    onClick={() => loadStrategyTrace(s.strategy_instance_id)}
+                    onClick={() =>
+                      loadStrategyTrace(s.strategy_instance_id, s.environment, s.currency)
+                    }
                   >
                     <td className="mono">{s.strategy_instance_id}</td>
                     <td>
@@ -438,7 +471,7 @@ export default function App() {
                         className="btn secondary"
                         onClick={(e) => {
                           e.stopPropagation();
-                          loadStrategyTrace(s.strategy_instance_id);
+                          loadStrategyTrace(s.strategy_instance_id, s.environment, s.currency);
                         }}
                       >
                         Trace
@@ -583,6 +616,36 @@ export default function App() {
               Refresh
             </button>
           </div>
+          <div className="section-title">Dual-Leg Fills ({vouchers.fills.length})</div>
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Account</th>
+                <th>Fill ID</th>
+                <th>Strategy</th>
+                <th>Pair</th>
+                <th>Side</th>
+                <th>Qty</th>
+                <th>Price</th>
+              </tr>
+            </thead>
+            <tbody>
+              {vouchers.fills.map((f) => (
+                <tr key={`${f.account_key}:${f.fill_id}`}>
+                  <td className="mono">{fmtTime(f.settle_ts_ms)}</td>
+                  <td className="mono">{f.account_key}</td>
+                  <td className="mono">{f.fill_id}</td>
+                  <td className="mono">{f.strategy_instance_id ?? "-"}</td>
+                  <td className="mono">{f.pair_id ?? "-"}</td>
+                  <td>{f.side}</td>
+                  <td className="mono">{f.qty}</td>
+                  <td className="mono">{f.price}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
           <div className="section-title">Funding Vouchers ({vouchers.funding_vouchers.length})</div>
           <table>
             <thead>
@@ -625,6 +688,12 @@ export default function App() {
                 value={operatorId}
                 onChange={(e) => setOperatorId(e.target.value)}
               />
+              <input
+                type="password"
+                placeholder="Bearer Token"
+                value={operatorToken}
+                onChange={(e) => setOperatorToken(e.target.value)}
+              />
               <select value={targetEnv} onChange={(e) => setTargetEnv(e.target.value)}>
                 <option value="offline_sim">offline_sim</option>
                 <option value="paper">paper</option>
@@ -635,9 +704,25 @@ export default function App() {
                 onChange={(e) => setActionType(e.target.value as ControlActionType)}
               >
                 <option value="pause_open">pause_open (暂停开仓)</option>
+                <option value="resume_open">resume_open (恢复开仓)</option>
                 <option value="reduce_only">reduce_only (仅减仓)</option>
+                <option value="clear_reduce_only">clear_reduce_only (解除仅减仓)</option>
                 <option value="exit_pair">exit_pair (退出指定配对)</option>
               </select>
+              {actionType !== "exit_pair" && (
+                <>
+                  <input
+                    placeholder="Optional strategy_instance_id"
+                    value={targetStrategyId}
+                    onChange={(e) => setTargetStrategyId(e.target.value)}
+                  />
+                  <input
+                    placeholder="Optional account (env:venue:acct)"
+                    value={targetAccount}
+                    onChange={(e) => setTargetAccount(e.target.value)}
+                  />
+                </>
+              )}
               {actionType === "exit_pair" && (
                 <>
                   <input

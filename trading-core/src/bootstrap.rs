@@ -202,6 +202,19 @@ pub fn bootstrap_readonly_history_for_accounts<G: VenueGateway>(
         let baseline_ts_ms = snap.ts_ms.max(now_ms);
         let cutoff_ts_ms = max_fill_ts.max(baseline_ts_ms);
 
+        // R07: For `EquityWithUnrealized` gateways, pre-existing open positions mean `snap.equity`
+        // already includes initial unrealized PnL U_0. Never silently persist `baseline_unrealized_pnl = 0`
+        // (which would double-count U_0 on subsequent reconciliation); require flat account or explicit
+        // operator baseline injection.
+        if basis == crate::model::BalanceBasis::EquityWithUnrealized
+            && snap.positions.iter().any(|(_, q)| !q.is_zero())
+        {
+            return Err(CoreError::InvariantViolation(format!(
+                "readonly startup bootstrap on {acct} refused: EquityWithUnrealized account has {} open position(s); flatten first or inject explicit baseline_unrealized_pnl",
+                snap.positions.iter().filter(|(_, q)| !q.is_zero()).count()
+            )));
+        }
+
         match scope {
             BalanceReconcileScope::PerCurrencyBalances => {
                 if gw_balances.is_empty() {

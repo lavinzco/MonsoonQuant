@@ -1074,6 +1074,7 @@ impl RiskManager {
 
         if let StrategyIntent::ScaleIn {
             symbol,
+            venue,
             side,
             qty,
             limit_px,
@@ -1084,13 +1085,30 @@ impl RiskManager {
                 let (by_account, _, inflight_by_account, net_by_acct_sym) =
                     Self::compute_committed_account_exposures(oms);
                 let add_notional = limit_px.mul_qty(*qty);
-                let signed_add = match side {
+                let maker_signed_add = match side {
                     Side::Buy => add_notional,
                     Side::Sell => -add_notional,
                 };
-                for acct in &accounts_to_check {
-                    if let Some(lim) = self.cfg.account_limits.get(*acct) {
-                        let cur = by_account.get(*acct).copied().unwrap_or(Usd::ZERO);
+                // R06: Apply `+add_notional` to the long leg account and `-add_notional` to the
+                // short leg account (matching `OpenPair` leg_slots!) so the opposite hedge leg
+                // net exposure is never inverted/underestimated!
+                let mut leg_slots: Vec<(&AccountKey, Usd, bool)> = Vec::new();
+                if let Some(la) = long_account {
+                    leg_slots.push((la, add_notional, la.venue == *venue));
+                }
+                if let Some(sa) = short_account {
+                    if long_account.is_none_or(|la| la != sa) {
+                        leg_slots.push((sa, -add_notional, sa.venue == *venue));
+                    }
+                }
+                if leg_slots.is_empty() {
+                    for acct in &accounts_to_check {
+                        leg_slots.push((*acct, maker_signed_add, acct.venue == *venue));
+                    }
+                }
+                for (acct, leg_signed_add, is_maker_leg) in leg_slots {
+                    if let Some(lim) = self.cfg.account_limits.get(acct) {
+                        let cur = by_account.get(acct).copied().unwrap_or(Usd::ZERO);
                         if lim.max_account_notional.is_positive()
                             && cur + add_notional > lim.max_account_notional
                         {
@@ -1098,13 +1116,15 @@ impl RiskManager {
                                 "exceeds_max_account_notional:{acct}"
                             ));
                         }
-                        if let Some(max_inflight) = lim.max_inflight_order_notional {
-                            let cur_inflight =
-                                inflight_by_account.get(*acct).copied().unwrap_or(Usd::ZERO);
-                            if cur_inflight + add_notional > max_inflight {
-                                return RiskDecision::Veto(format!(
-                                    "exceeds_max_account_inflight_notional:{acct}"
-                                ));
+                        if is_maker_leg {
+                            if let Some(max_inflight) = lim.max_inflight_order_notional {
+                                let cur_inflight =
+                                    inflight_by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                                if cur_inflight + add_notional > max_inflight {
+                                    return RiskDecision::Veto(format!(
+                                        "exceeds_max_account_inflight_notional:{acct}"
+                                    ));
+                                }
                             }
                         }
                         if let Some(max_net) = lim.max_account_net_notional {
@@ -1112,7 +1132,7 @@ impl RiskManager {
                                 acct,
                                 &net_by_acct_sym,
                                 symbol,
-                                signed_add,
+                                leg_signed_add,
                             );
                             if projected_net > max_net {
                                 return RiskDecision::Veto(format!(
@@ -1121,9 +1141,9 @@ impl RiskManager {
                             }
                         }
                         if let Some(min_free) = lim.min_free_margin_after_order {
-                            if let Some(m) = self.account_margins.get(*acct) {
+                            if let Some(m) = self.account_margins.get(acct) {
                                 let cur_inflight =
-                                    inflight_by_account.get(*acct).copied().unwrap_or(Usd::ZERO);
+                                    inflight_by_account.get(acct).copied().unwrap_or(Usd::ZERO);
                                 let projected_free =
                                     m.available_margin - cur_inflight - add_notional;
                                 if projected_free < min_free {

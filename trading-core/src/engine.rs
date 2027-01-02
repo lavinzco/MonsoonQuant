@@ -2621,7 +2621,15 @@ impl TradingEngine {
                 strategy_instance_id,
                 account,
             }
+            | OperatorControlAction::ResumeOpen {
+                strategy_instance_id,
+                account,
+            }
             | OperatorControlAction::SetReduceOnly {
+                strategy_instance_id,
+                account,
+            }
+            | OperatorControlAction::ClearReduceOnly {
                 strategy_instance_id,
                 account,
             } => (
@@ -2694,7 +2702,7 @@ impl TradingEngine {
             } => {
                 match (strategy_instance_id, account) {
                     (None, None) => self.operator_control_state.open_paused_global = true,
-                    (Some(sid), _) => {
+                    (Some(sid), None) => {
                         if !self
                             .operator_control_state
                             .paused_strategies
@@ -2718,10 +2726,61 @@ impl TradingEngine {
                                 .push(acct.clone());
                         }
                     }
+                    (Some(sid), Some(acct)) => {
+                        if !self
+                            .operator_control_state
+                            .paused_strategy_accounts
+                            .iter()
+                            .any(|(s, a)| s == sid && a == acct)
+                        {
+                            self.operator_control_state
+                                .paused_strategy_accounts
+                                .push((sid.clone(), acct.clone()));
+                        }
+                    }
                 }
                 self.operator_control_state.updated_ms = now_ms;
                 receipt.status = OperatorControlStatus::Succeeded;
                 receipt.detail = "open_paused".into();
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, true, now_ms)?;
+            }
+            OperatorControlAction::ResumeOpen {
+                strategy_instance_id,
+                account,
+            } => {
+                match (strategy_instance_id, account) {
+                    (None, None) => {
+                        self.operator_control_state.open_paused_global = false;
+                        self.operator_control_state.paused_strategies.clear();
+                        self.operator_control_state.paused_accounts.clear();
+                        self.operator_control_state.paused_strategy_accounts.clear();
+                    }
+                    (Some(sid), None) => {
+                        self.operator_control_state
+                            .paused_strategies
+                            .retain(|s| s != sid);
+                        self.operator_control_state
+                            .paused_strategy_accounts
+                            .retain(|(s, _)| s != sid);
+                    }
+                    (None, Some(acct)) => {
+                        self.operator_control_state
+                            .paused_accounts
+                            .retain(|a| a != acct);
+                        self.operator_control_state
+                            .paused_strategy_accounts
+                            .retain(|(_, a)| a != acct);
+                    }
+                    (Some(sid), Some(acct)) => {
+                        self.operator_control_state
+                            .paused_strategy_accounts
+                            .retain(|(s, a)| !(s == sid && a == acct));
+                    }
+                }
+                self.operator_control_state.updated_ms = now_ms;
+                receipt.status = OperatorControlStatus::Succeeded;
+                receipt.detail = "open_resumed".into();
                 receipt.updated_ms = now_ms;
                 self.persist_operator_control_update(&receipt, true, now_ms)?;
             }
@@ -2731,7 +2790,7 @@ impl TradingEngine {
             } => {
                 match (strategy_instance_id, account) {
                     (None, None) => self.operator_control_state.reduce_only_global = true,
-                    (Some(sid), _) => {
+                    (Some(sid), None) => {
                         if !self
                             .operator_control_state
                             .reduce_only_strategies
@@ -2755,14 +2814,26 @@ impl TradingEngine {
                                 .push(acct.clone());
                         }
                     }
+                    (Some(sid), Some(acct)) => {
+                        if !self
+                            .operator_control_state
+                            .reduce_only_strategy_accounts
+                            .iter()
+                            .any(|(s, a)| s == sid && a == acct)
+                        {
+                            self.operator_control_state
+                                .reduce_only_strategy_accounts
+                                .push((sid.clone(), acct.clone()));
+                        }
+                    }
                 }
                 self.operator_control_state.updated_ms = now_ms;
-                let cancel_venue = account.as_ref().map(|a| a.venue);
-                match self.ems.cancel_risk_orders(
+                // R05: Cancel ONLY resting risk-increasing orders strictly matching scope!
+                match self.ems.cancel_risk_orders_scoped(
                     &mut self.oms,
                     &self.market,
-                    cancel_venue,
-                    None,
+                    strategy_instance_id.as_deref(),
+                    account.as_ref(),
                     &format!("operator_reduce_only:{req_id}:{reason}"),
                     self.risk.is_halted(),
                     now_ms,
@@ -2779,6 +2850,47 @@ impl TradingEngine {
                         receipt.detail = format!("reduce_only_enabled_cancel_uncertain:{e}");
                     }
                 }
+                receipt.updated_ms = now_ms;
+                self.persist_operator_control_update(&receipt, true, now_ms)?;
+            }
+            OperatorControlAction::ClearReduceOnly {
+                strategy_instance_id,
+                account,
+            } => {
+                match (strategy_instance_id, account) {
+                    (None, None) => {
+                        self.operator_control_state.reduce_only_global = false;
+                        self.operator_control_state.reduce_only_strategies.clear();
+                        self.operator_control_state.reduce_only_accounts.clear();
+                        self.operator_control_state
+                            .reduce_only_strategy_accounts
+                            .clear();
+                    }
+                    (Some(sid), None) => {
+                        self.operator_control_state
+                            .reduce_only_strategies
+                            .retain(|s| s != sid);
+                        self.operator_control_state
+                            .reduce_only_strategy_accounts
+                            .retain(|(s, _)| s != sid);
+                    }
+                    (None, Some(acct)) => {
+                        self.operator_control_state
+                            .reduce_only_accounts
+                            .retain(|a| a != acct);
+                        self.operator_control_state
+                            .reduce_only_strategy_accounts
+                            .retain(|(_, a)| a != acct);
+                    }
+                    (Some(sid), Some(acct)) => {
+                        self.operator_control_state
+                            .reduce_only_strategy_accounts
+                            .retain(|(s, a)| !(s == sid && a == acct));
+                    }
+                }
+                self.operator_control_state.updated_ms = now_ms;
+                receipt.status = OperatorControlStatus::Succeeded;
+                receipt.detail = "reduce_only_cleared".into();
                 receipt.updated_ms = now_ms;
                 self.persist_operator_control_update(&receipt, true, now_ms)?;
             }
@@ -3800,8 +3912,37 @@ impl TradingEngine {
                     continue;
                 }
                 if let Some(p) = self.oms.position(pair_id) {
-                    risk_long_acct = Some(p.long_account_key());
-                    risk_short_acct = Some(p.short_account_key());
+                    let la = p.long_account_key();
+                    let sa = p.short_account_key();
+                    let mut scale_accts = vec![la.clone(), sa.clone()];
+                    if let Some(ref ta) = target_acct {
+                        if !scale_accts.contains(ta) {
+                            scale_accts.push(ta.clone());
+                        }
+                    }
+                    if let Some(ctrl_reason) = self
+                        .operator_control_state
+                        .is_open_blocked(&strat_id, &scale_accts)
+                    {
+                        let _ = self.oms.storage_mut().record_risk_event(
+                            "OPERATOR_CONTROL_OPEN_BLOCKED",
+                            &format!("strat={strat_id} pair={pair_id} scale_in reason={ctrl_reason}"),
+                            now_ms,
+                        );
+                        self.deliver_strategy_rejection(StrategyRejection {
+                            strategy_instance_id: origin_inst_id,
+                            pair_id: rej_pair_id,
+                            symbol: rej_symbol,
+                            client_order_id: None,
+                            intent_kind: rej_kind.to_string(),
+                            stage: StrategyRejectionStage::OperatorHeld,
+                            reason: ctrl_reason,
+                            ts_ms: now_ms,
+                        });
+                        continue;
+                    }
+                    risk_long_acct = Some(la);
+                    risk_short_acct = Some(sa);
                 }
             }
             if !intent.is_risk_reducing() && self.oms.has_incomplete_terminal_order_fees() {
@@ -4632,7 +4773,10 @@ impl TradingEngine {
                     }
                 }
 
-                let clean = pos_and_orders_clean && scoped_locks.is_empty();
+                // R07: Any discrepancy (including single-account fee_conflict) MUST mark
+                // `report.is_clean = false` & `report.new_risk_restricted = true`.
+                let snapshot_synced = pos_and_orders_clean && scoped_locks.is_empty();
+                let clean = snapshot_synced && discrepancies.is_empty();
                 let report = AccountReconcileReport {
                     account: acct.clone(),
                     checked_ms: check_now,
@@ -4648,7 +4792,7 @@ impl TradingEngine {
                     .apply_account_reconcile_report(&report, &scoped_locks, check_now)?;
                 self.account_reconcile_reports.insert(acct.clone(), report);
 
-                self.account_reconciled.insert(acct.clone(), clean);
+                self.account_reconciled.insert(acct.clone(), snapshot_synced);
                 let all_venue_accts_clean = self
                     .ems
                     .account_gateways()

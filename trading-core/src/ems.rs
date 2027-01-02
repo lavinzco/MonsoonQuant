@@ -2642,10 +2642,10 @@ impl Ems {
         let mut expected_sym_pos = SignedQty::ZERO;
         for pos in oms.positions().values() {
             if pos.symbol == ord.symbol {
-                if pos.long_venue == ord.venue {
+                if pos.long_venue == ord.venue && pos.long_account_key() == ord_acct {
                     expected_sym_pos = expected_sym_pos + pos.long_qty.to_signed();
                 }
-                if pos.short_venue == ord.venue {
+                if pos.short_venue == ord.venue && pos.short_account_key() == ord_acct {
                     expected_sym_pos = expected_sym_pos - pos.short_qty.to_signed();
                 }
             }
@@ -2658,7 +2658,7 @@ impl Ems {
             .unwrap_or(SignedQty::ZERO);
 
         if actual_sym_pos != expected_sym_pos {
-            oms.reconcile_venue_snapshot(&snap, now_ms)?;
+            oms.reconcile_venue_snapshot_for_account(&ord_acct, &snap, now_ms)?;
             oms.update_cancel_state(
                 &ord.client_order_id,
                 true,
@@ -3761,6 +3761,45 @@ impl Ems {
                 }
             })
             .filter(|o| symbol_filter.map(|s| o.symbol == s).unwrap_or(true))
+            .map(|o| o.client_order_id.clone())
+            .collect();
+
+        let count = targets.len();
+        let mut first_error = None;
+        for cid in targets {
+            if let Err(e) = self.request_cancel(oms, market, &cid, reason, risk_halted, now_ms) {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(count), Err)
+    }
+
+    /// R05: Cancel ONLY resting non-reduce risk-increasing orders matching optional
+    /// `(strategy_filter, account_filter)` scope so operator `SetReduceOnly` NEVER touches
+    /// unrelated strategies or other accounts on the same venue!
+    #[allow(clippy::too_many_arguments)]
+    pub fn cancel_risk_orders_scoped(
+        &mut self,
+        oms: &mut SingleWriterOms,
+        market: &MarketState,
+        strategy_filter: Option<&str>,
+        account_filter: Option<&AccountKey>,
+        reason: &str,
+        risk_halted: bool,
+        now_ms: i64,
+    ) -> Result<usize, CoreError> {
+        let targets: Vec<String> = oms
+            .active_orders()
+            .into_iter()
+            .filter(|o| !o.reduce_only && o.role.is_risk_increasing())
+            .filter(|o| match strategy_filter {
+                None => true,
+                Some(sid) => o.strategy_instance_id == sid,
+            })
+            .filter(|o| match account_filter {
+                None => true,
+                Some(acct) => o.account_key() == *acct,
+            })
             .map(|o| o.client_order_id.clone())
             .collect();
 

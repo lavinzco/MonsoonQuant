@@ -7,12 +7,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
 from dotenv import load_dotenv
-from fastapi import Body, FastAPI, Query
+from fastapi import Body, FastAPI, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -43,10 +45,49 @@ def create_app(cfg: ConsoleConfig | None = None) -> FastAPI:
             policy = json.loads(config.operator_policy_json)
         except Exception as exc:
             log.warning("Failed to parse OPERATOR_POLICY_JSON: %s", exc)
+    token_to_operator: dict[str, str] = {}
+    if config.operator_tokens_json:
+        try:
+            raw_toks = json.loads(config.operator_tokens_json)
+            if isinstance(raw_toks, dict):
+                token_to_operator = {str(k): str(v) for k, v in raw_toks.items()}
+        except Exception as exc:
+            log.warning("Failed to parse OPERATOR_TOKENS_JSON: %s", exc)
+
+    executor = None
+    if config.control_bridge_url:
+        bridge_url = config.control_bridge_url
+        bridge_token = config.control_bridge_token
+        timeout_s = config.control_timeout_s
+
+        def _post_to_rust(req_payload: dict) -> dict:
+            data = json.dumps(req_payload).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if bridge_token:
+                headers["Authorization"] = f"Bearer {bridge_token}"
+            http_req = urllib.request.Request(bridge_url, data=data, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(http_req, timeout=timeout_s) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                try:
+                    return json.loads(body)
+                except Exception:
+                    return {"status": "failed", "detail": f"rust_http_{exc.code}:{body}"}
+
+        async def _rust_http_executor(req_payload: dict) -> dict:
+            return await asyncio.to_thread(_post_to_rust, req_payload)
+
+        executor = _rust_http_executor
+
     controls = OperatorControlBridge(
         trading_core_db_path=config.trading_core_db_path,
         sse=sse,
         policy=policy,
+        token_to_operator=token_to_operator,
+        require_auth=True,
+        executor=executor,
         timeout_s=config.control_timeout_s,
     )
 
@@ -107,9 +148,17 @@ def create_app(cfg: ConsoleConfig | None = None) -> FastAPI:
     def api_arb_strategy_trace(
         strategy_id: str,
         pair_id: str = Query(""),
+        environment: str = Query(""),
+        currency: str = Query(""),
         limit: int = Query(200, ge=1, le=500),
     ):
-        return store.get_strategy_trace(strategy_id, pair_id=pair_id, limit=limit)
+        return store.get_strategy_trace(
+            strategy_id,
+            pair_id=pair_id,
+            environment=environment,
+            currency=currency,
+            limit=limit,
+        )
 
     @app.get("/api/arb/vouchers")
     def api_arb_vouchers(
@@ -141,8 +190,11 @@ def create_app(cfg: ConsoleConfig | None = None) -> FastAPI:
         return rec
 
     @app.post("/api/arb/controls")
-    async def api_arb_control_submit(payload: dict = Body(...)):
-        rec = await controls.submit(payload)
+    async def api_arb_control_submit(
+        payload: dict = Body(...),
+        authorization: str | None = Header(default=None),
+    ):
+        rec = await controls.submit(payload, auth_header=authorization)
         return JSONResponse(rec.to_dict(), status_code=rec.http_status)
 
     @app.get("/api/trades")

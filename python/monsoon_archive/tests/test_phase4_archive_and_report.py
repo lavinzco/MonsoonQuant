@@ -934,6 +934,333 @@ class Phase4ArchiveAndReportTests(unittest.TestCase):
             )
             self.assertEqual(rc_rep, 0)
 
+    def test_r09_r17_funding_reallocation_to_100pct_unattributed_deletes_stale_subledger(self) -> None:
+        """R09 + R17: When Rust reallocates a funding settlement from attributed -> 100% unattributed,
+        incremental sync must delete stale archived sub-ledger rows and reconcile cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rust_db = root / "rust.db"
+            archive_db = root / "archive.db"
+            t0 = 1_730_000_000_000
+
+            rconn = _create_rust_v4_db(rust_db)
+            try:
+                # Rev 1: $10 attributed to strat-a
+                rconn.execute(
+                    "INSERT INTO account_ledger_entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "mainnet_live",
+                        "bulk",
+                        "acct-1",
+                        "le-fund-r09",
+                        "funding_settlement",
+                        "settle-r09",
+                        "USD",
+                        str(_usd(10.0)),
+                        "SOL",
+                        t0 + 1_000,
+                        t0 + 1_010,
+                        '{"voucher":"settle-r09"}',
+                        "{}",
+                    ),
+                )
+                rconn.execute(
+                    "INSERT INTO funding_allocations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "mainnet_live",
+                        "bulk",
+                        "acct-1",
+                        "settle-r09",
+                        "SOL",
+                        "USD",
+                        t0 + 1_000,
+                        str(_usd(10.0)),
+                        "0",
+                        "v1",
+                        "netted_account",
+                        '{"voucher":"settle-r09"}',
+                        json.dumps({"revision": 1}),
+                        t0 + 1_010,
+                    ),
+                )
+                rconn.execute(
+                    "INSERT INTO strategy_subledger_entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "mainnet_live",
+                        "bulk",
+                        "acct-1",
+                        "sub-r09-1",
+                        "funding_settlement",
+                        "settle-r09",
+                        "strat-a",
+                        "SOL:bulk:lighter",
+                        "SOL:bulk:lighter:long:bulk",
+                        "SOL",
+                        "USD",
+                        str(_usd(10.0)),
+                        t0 + 1_000,
+                        "v1",
+                        "{}",
+                        "{}",
+                    ),
+                )
+                rconn.commit()
+
+                with MarketAndTradeArchiver(archive_db) as arch:
+                    arch.sync_rust_trading_db(rust_db, source_id="rust_r09")
+                    self.assertEqual(
+                        arch.conn.execute("SELECT COUNT(*) FROM archived_strategy_subledger_entries").fetchone()[0],
+                        1,
+                    )
+
+                    # Rev 2 (much later, outside 60s lookback of settle_ts, bumped allocated_ms!):
+                    # Reallocated to 100% unattributed -> 0 strategy_subledger_entries in Rust!
+                    rconn.execute(
+                        """
+                        UPDATE funding_allocations
+                        SET unattributed_amount_raw = ?, json = '{"revision": 2}', allocated_ms = ?
+                        WHERE settlement_id = 'settle-r09'
+                        """,
+                        (str(_usd(10.0)), t0 + 200_000),
+                    )
+                    rconn.execute("DELETE FROM strategy_subledger_entries WHERE source_event_id = 'settle-r09'")
+                    rconn.commit()
+
+                    # Incremental sync MUST pick up the revised allocation and delete stale sub-ledger row!
+                    arch.sync_rust_trading_db(rust_db, source_id="rust_r09")
+                    self.assertEqual(
+                        arch.conn.execute("SELECT COUNT(*) FROM archived_strategy_subledger_entries").fetchone()[0],
+                        0,
+                    )
+                    rep = generate_daily_pair_report(arch, t0, t0 + 5_000, currency="USD")
+                    rec = reconcile_report_against_rust_ledger(arch, rust_db, rep, execution_class="live")
+                    self.assertTrue(rec.is_clean, f"unexpected diffs: {rec.diffs}")
+                    self.assertEqual(rec.unattributed_total_raw, _usd(10.0))
+            finally:
+                rconn.close()
+
+    def test_r09_multi_day_net_pnl_additive_and_stale_or_disconnected_mark_incomplete(self) -> None:
+        """R09: Multi-day holding uses period unrealized delta so Day1 + Day2 == Full Period,
+        and stale marks or post-quote feed disconnects mark valuation_complete=False."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rust_db = root / "rust.db"
+            archive_db = root / "archive.db"
+            md_file = root / "marks.ndjson"
+            day1_start = 1_730_000_000_000
+            day1_end = day1_start + 86_400_000
+            day2_start = day1_end + 1
+            day2_end = day1_end + 86_400_000
+
+            # Day 1: Open Long 1.0 SOL @ $100 on Bulk, mark at day1_end = $105 (+$5 unrealized)
+            # Day 2: Close Long 1.0 SOL @ $108 on Bulk (+$8 realized trade PnL; Day 2 delta = +$8 - $5 = +$3)
+            # Full period [day1_start, day2_end]: +$8 realized, $0 unrealized => +$8 net!
+            # Day 1 net (+$5) + Day 2 net (+$3) == +$8!
+            md_lines = [
+                {
+                    "type": "arb5_funding",
+                    "venue": "bulk",
+                    "symbol": "SOL",
+                    "raw_symbol": "SOL-USD",
+                    "contract_multiplier": 1.0,
+                    "rate_1h_dec": 0.0,
+                    "mark_px": 105.0,
+                    "funding_interval_sec": 3600,
+                    "recv_ms": day1_end - 5_000,
+                    "seq": 1,
+                },
+                {
+                    "type": "arb5_funding",
+                    "venue": "bulk",
+                    "symbol": "SOL",
+                    "raw_symbol": "SOL-USD",
+                    "contract_multiplier": 1.0,
+                    "rate_1h_dec": 0.0,
+                    "mark_px": 108.0,
+                    "funding_interval_sec": 3600,
+                    "recv_ms": day2_end - 5_000,
+                    "seq": 2,
+                },
+            ]
+            md_file.write_text("\n".join(json.dumps(x) for x in md_lines) + "\n", encoding="utf-8")
+
+            rconn = _create_rust_v4_db(rust_db)
+            try:
+                fills = [
+                    ("f-open", "Buy", 1.0, 100.0, day1_start + 1_000),
+                    ("f-close", "Sell", 1.0, 108.0, day2_start + 1_000),
+                ]
+                for fid, side, qty, px, ts in fills:
+                    rconn.execute(
+                        "INSERT INTO fills VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            "mainnet_live",
+                            "bulk",
+                            "acct-1",
+                            fid,
+                            f"cid-{fid}",
+                            f"oid-{fid}",
+                            "SOL:bulk:lighter",
+                            "SOL",
+                            "trade",
+                            json.dumps({"side": side, "qty": _usd(qty), "price": _usd(px)}),
+                            ts,
+                            ts + 10,
+                        ),
+                    )
+                    rconn.execute(
+                        "INSERT INTO fill_attributions VALUES (?,?,?,?,?,?,?,?)",
+                        (
+                            "mainnet_live",
+                            "bulk",
+                            "acct-1",
+                            fid,
+                            "strat-1",
+                            "SOL:bulk:lighter",
+                            "SOL:bulk:lighter:long:bulk",
+                            "USD",
+                        ),
+                    )
+                rconn.execute(
+                    "INSERT INTO strategy_subledger_entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "mainnet_live",
+                        "bulk",
+                        "acct-1",
+                        "sub-close",
+                        "trade_fill",
+                        "f-close",
+                        "strat-1",
+                        "SOL:bulk:lighter",
+                        "SOL:bulk:lighter:long:bulk",
+                        "SOL",
+                        "USD",
+                        str(_usd(8.0)),
+                        day2_start + 1_000,
+                        "v1",
+                        "{}",
+                        "{}",
+                    ),
+                )
+                rconn.commit()
+
+                with MarketAndTradeArchiver(archive_db) as arch:
+                    arch.ingest_market_feed_file(md_file, source_id="md_r09")
+                    arch.sync_rust_trading_db(rust_db, source_id="rust_r09_2")
+
+                    rep_d1 = generate_daily_pair_report(arch, day1_start, day1_end, currency="USD")
+                    rep_d2 = generate_daily_pair_report(arch, day2_start, day2_end, currency="USD")
+                    rep_all = generate_daily_pair_report(arch, day1_start, day2_end, currency="USD")
+
+                    self.assertEqual(rep_d1.live_totals.net_pnl_raw, _usd(5.0))
+                    self.assertEqual(rep_d2.live_totals.opening_unrealized_pnl_raw, _usd(5.0))
+                    self.assertEqual(rep_d2.live_totals.unrealized_pnl_raw, 0)
+                    self.assertEqual(rep_d2.live_totals.unrealized_pnl_delta_raw, _usd(-5.0))
+                    self.assertEqual(rep_d2.live_totals.net_pnl_raw, _usd(3.0))
+                    self.assertEqual(
+                        rep_d1.live_totals.net_pnl_raw + rep_d2.live_totals.net_pnl_raw,
+                        rep_all.live_totals.net_pnl_raw,
+                    )
+
+                    # Stale mark test: tighten max_mark_staleness_ms to 1_000ms (quote is 5_000ms old) -> incomplete!
+                    rep_stale = generate_daily_pair_report(
+                        arch, day1_start, day1_end, currency="USD", max_mark_staleness_ms=1_000
+                    )
+                    self.assertFalse(rep_stale.live_totals.valuation_complete)
+                    self.assertIsNone(rep_stale.live_totals.net_pnl_raw)
+
+                    # Post-quote disconnect test: append feed_status connected=False at day1_end - 1_000 -> incomplete!
+                    with md_file.open("a", encoding="utf-8", newline="\n") as f:
+                        f.write(
+                            json.dumps(
+                                {
+                                    "type": "feed_status",
+                                    "venue": "bulk",
+                                    "connected": False,
+                                    "reason": "ws_eof",
+                                    "ws_recv_ms": day1_end - 1_000,
+                                    "seq": 3,
+                                }
+                            )
+                            + "\n"
+                        )
+                    arch.ingest_market_feed_file(md_file, source_id="md_r09")
+                    rep_disc = generate_daily_pair_report(arch, day1_start, day1_end, currency="USD")
+                    self.assertFalse(rep_disc.live_totals.valuation_complete)
+                    self.assertIsNone(rep_disc.live_totals.unrealized_pnl_raw)
+            finally:
+                rconn.close()
+
+    def test_r11_malformed_nan_inf_crossed_book_isolated_without_aborting_batch(self) -> None:
+        """R11: NaN/Infinity/crossed-book/empty-symbol frames are quarantined as malformed_frame gaps
+        without raising or rolling back valid frames in the same batch."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive_db = root / "archive.db"
+            md_file = root / "bad_frames.ndjson"
+            t0 = 1_730_000_000_000
+
+            lines = [
+                # Valid book
+                json.dumps(
+                    {
+                        "type": "arb5_book",
+                        "venue": "bulk",
+                        "symbol": "SOL",
+                        "bids": [[100.0, 10.0]],
+                        "asks": [[100.5, 10.0]],
+                        "mid": 100.25,
+                        "recv_ms": t0 + 100,
+                        "seq": 1,
+                    }
+                ),
+                # Bad 1: NaN mid (Python json.loads accepts NaN by default)
+                '{"type":"arb5_book","venue":"bulk","symbol":"SOL","mid":NaN,"recv_ms":'
+                + str(t0 + 200)
+                + ',"seq":2}',
+                # Bad 2: Crossed book (bid >= ask)
+                json.dumps(
+                    {
+                        "type": "arb5_book",
+                        "venue": "bulk",
+                        "symbol": "SOL",
+                        "bids": [[101.0, 10.0]],
+                        "asks": [[100.5, 10.0]],
+                        "mid": 100.75,
+                        "recv_ms": t0 + 300,
+                        "seq": 3,
+                    }
+                ),
+                # Bad 3: Non-finite rate_1h_dec
+                '{"type":"arb5_funding","venue":"bulk","symbol":"SOL","mark_px":100.0,"rate_1h_dec":Infinity,"recv_ms":'
+                + str(t0 + 400)
+                + ',"seq":4}',
+                # Valid funding after bad frames (MUST still be ingested!)
+                json.dumps(
+                    {
+                        "type": "arb5_funding",
+                        "venue": "bulk",
+                        "symbol": "SOL",
+                        "mark_px": 100.5,
+                        "rate_1h_dec": 0.0001,
+                        "price_decimals": 0,
+                        "qty_decimals": 0,
+                        "recv_ms": t0 + 500,
+                        "seq": 5,
+                    }
+                ),
+            ]
+            md_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            with MarketAndTradeArchiver(archive_db) as arch:
+                res = arch.ingest_market_feed_file(md_file, source_id="md_r11")
+                self.assertEqual(res.lines_read, 5)
+                self.assertEqual(res.events_inserted, 2)
+                self.assertEqual(res.malformed_lines, 3)
+                gaps = arch.build_gap_report(source_id="md_r11")[0].gaps
+                malformed_gaps = [g for g in gaps if g.gap_type == "malformed_frame"]
+                self.assertEqual(len(malformed_gaps), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
