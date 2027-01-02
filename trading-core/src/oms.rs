@@ -1217,6 +1217,35 @@ impl SingleWriterOms {
             .collect()
     }
 
+    pub(crate) fn carry_hedge_dust(&mut self, id: &str, now: i64) -> Result<(), CoreError> {
+        let mut p = self.positions[id].clone();
+        let resting = self
+            .active_orders_for_pair(id)
+            .iter()
+            .any(|o| o.role == OrderRole::EntryMaker);
+        let state = if resting {
+            PairState::MakerResting
+        } else {
+            PairState::PairedActive
+        };
+        if p.state == state && p.unhedged_since_ms.is_none() {
+            return Ok(());
+        }
+        // Preserve actual quantities AND pending risk. The next execution recomputes
+        // the cumulative gap and starts a new timer for an actionable hedge.
+        p.state = state;
+        p.unhedged_since_ms = None;
+        if !resting {
+            p.pending_hedge_limit_px = None;
+        }
+        p.updated_ms = now;
+        let mut batch = AtomicWriteBatch::default();
+        batch.positions.push(&p);
+        self.storage.commit_batch(&batch)?;
+        self.positions.insert(id.to_owned(), p);
+        Ok(())
+    }
+
     /// True if there is ANY active (including `PendingSubmit`/`Submitted`/`Unknown`) hedge order for this pair.
     /// Prevents double-hedging across ticks or restarts!
     pub fn has_inflight_hedge(&self, pair_id: &str) -> bool {
@@ -1291,6 +1320,50 @@ impl SingleWriterOms {
         self.reconcile_locks.keys().any(|k| match ReconcileLockKey::parse_account_scoped_key(k) {
             Some(lock_acct) => lock_acct == *acct,
             None => true,
+        })
+    }
+
+    fn is_nonblocking_bulk_flat_exit_lock(&self, key: &str, detail: &str, symbol: &str) -> bool {
+        let Some(affected) = key.strip_prefix("pos_mismatch:bulk:") else {
+            return false;
+        };
+        if affected == symbol || !detail.ends_with(", actual=0") {
+            return false;
+        }
+        self.active_orders().iter().any(|o| {
+            o.venue == Venue::Bulk
+                && o.symbol == affected
+                && o.reduce_only
+                && o.order_type == crate::model::OrderType::Ioc
+                && o.status == OrderStatus::Resting
+                && o.cum_filled_qty.is_zero()
+                && self.positions.get(&o.pair_id).is_some_and(|p| {
+                    p.close_intent_active
+                        && p.symbol == affected
+                        && ((p.long_venue == Venue::Bulk
+                            && p.long_qty == o.qty
+                            && p.short_qty.is_zero())
+                            || (p.short_venue == Venue::Bulk
+                                && p.short_qty == o.qty
+                                && p.long_qty.is_zero()))
+                })
+        })
+    }
+
+    // A zero venue balance with an unresolved reduce-only exit still consumes
+    // the full ledger budget. Keep that symbol blocked. All other locks stay global.
+    pub fn blocks_entry(&self, symbol: &str) -> bool {
+        self.reconcile_locks
+            .iter()
+            .any(|(key, detail)| !self.is_nonblocking_bulk_flat_exit_lock(key, detail, symbol))
+    }
+
+    /// Account-isolated variant of `blocks_entry`: ignores account-scoped (`acct_*|...`) locks
+    /// belonging to unrelated accounts while preserving Bulk flat-exit isolation for global locks.
+    pub fn blocks_global_entry(&self, symbol: &str) -> bool {
+        self.reconcile_locks.iter().any(|(key, detail)| {
+            ReconcileLockKey::parse_account_scoped_key(key).is_none()
+                && !self.is_nonblocking_bulk_flat_exit_lock(key, detail, symbol)
         })
     }
 

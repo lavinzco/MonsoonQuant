@@ -980,6 +980,8 @@ impl RealProtocolWriteGateway {
             ];
             (headers, body)
         };
+        let sent = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as i64;
         let resp = http_request(
             self.is_mainnet,
             &self.host,
@@ -991,7 +993,24 @@ impl RealProtocolWriteGateway {
             self.timeout,
         )?;
         let val = self.handle_write_http_json(Venue::Bulk, resp)?;
-        decode_bulk_place_receipt(req, q_qty, &val, self.now_ms())
+        let result = decode_bulk_place_receipt(req, q_qty, &val, self.now_ms());
+        if self.is_mainnet && req.order_type == OrderType::Ioc
+            && (matches!(&result, Ok(r) if bulk_ioc_needs_history(r.status))
+                || matches!(&result, Err(GatewayError::Malformed(s)) if
+                    s.contains("RECEIPT_FILLED_QTY_CONTRADICTION") || s.contains("RECEIPT_OVERFILL"))) {
+            for delay in [40, 220, 600] {
+                std::thread::sleep(Duration::from_millis(delay));
+                if let Some(r) = self.readonly.verified_bulk_ioc(req, q_qty, q_px, sent) {
+                    validate_place_receipt_consistency(req, q_qty, &r)?;
+                    return Ok(r);
+                }
+            }
+            if matches!(&result, Ok(r) if bulk_ioc_needs_history(r.status)) {
+                // Never bind the acknowledgement ID of an unresolved IOC as a resting order.
+                return Err(GatewayError::TimeoutUnknown("Bulk IOC awaiting terminal evidence".into()));
+            }
+        }
+        result
     }
 
     fn bulk_cancel_order(
@@ -1187,8 +1206,71 @@ impl RealProtocolWriteGateway {
             api_key_index: signer.api_key_index(),
             account_index: signer.account_index(),
         })?;
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
         let val = self.lighter_send_tx(signed.tx_type, &signed.tx_info_json)?;
-        decode_lighter_send_tx_place_receipt(req, client_order_index, &val, self.now_ms())
+        let ack =
+            decode_lighter_send_tx_place_receipt(req, client_order_index, &val, self.now_ms())?;
+        if !self.is_mainnet || req.order_type != OrderType::Ioc {
+            return Ok(ack);
+        }
+        // Submitted is not proof. Never resubmit. Only accept a fresh authenticated
+        // terminal response for the same order; retain the original fence otherwise.
+        let query = OrderQueryRequest {
+            venue: Venue::Lighter,
+            symbol: req.symbol.clone(),
+            client_order_id: req.client_order_id.clone(),
+            exchange_order_id: ack.exchange_order_id.clone(),
+        };
+        let wait = std::time::Instant::now();
+        for delay in [80, 150, 270, 400, 500, 600, 700, 800] {
+            if wait.elapsed() > std::time::Duration::from_millis(3500) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            match self.readonly.query_order(&query) {
+                Ok(OrderQueryReceipt::NotFound) => continue,
+                Ok(OrderQueryReceipt::Found(r)) => {
+                    if !r.status.is_terminal() {
+                        continue;
+                    }
+                    if r.venue != Venue::Lighter
+                        || r.client_order_id != req.client_order_id
+                        || !r
+                            .exchange_order_id
+                            .as_deref()
+                            .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
+                        || r.ts_ms < started
+                        || r.cum_filled_qty > q_qty
+                        || (r.status == OrderStatus::Filled && r.cum_filled_qty != q_qty)
+                        || !matches!(
+                            r.status,
+                            OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Expired
+                        )
+                        || (r.cum_filled_qty.is_positive()
+                            && (!r.avg_fill_px.is_positive()
+                                || (req.side == Side::Buy && r.avg_fill_px > q_px)
+                                || (req.side == Side::Sell && r.avg_fill_px < q_px)))
+                    {
+                        break;
+                    }
+                    return Ok(PlaceOrderReceipt {
+                        client_order_id: r.client_order_id,
+                        exchange_order_id: r.exchange_order_id,
+                        status: r.status,
+                        cum_filled_qty: r.cum_filled_qty,
+                        avg_fill_px: r.avg_fill_px,
+                        fee_status: r.fee_status,
+                        ts_ms: r.ts_ms,
+                        reason: Some("lighter_verified_ioc".into()),
+                    });
+                }
+                _ => break,
+            }
+        }
+        Ok(ack)
     }
 
     fn lighter_cancel_order(
@@ -1471,6 +1553,9 @@ impl RealProtocolWriteGateway {
             Some(body_str.as_bytes()),
             self.timeout,
         )?;
+        if ondo_post_only_rejected(req.order_type, resp.status, &resp.body) {
+            return Err(GatewayError::BusinessError("ondo:post_only_has_match".into()));
+        }
         let val = self.handle_write_http_json(Venue::Ondo, resp)?;
         check_ondo_envelope(&val, account_id_label).map_err(|e| {
             GatewayError::Malformed(format!("ONDO_PLACE_2XX_AMBIGUOUS_ENVELOPE: {e}"))
@@ -2408,5 +2493,38 @@ mod unit_tests {
         .unwrap();
         assert_eq!(format_fixed_1e8(px_alo_buy.raw()), "185.12");
         assert_eq!(format_fixed_1e8(qty_floor.raw()), "1.2");
+    }
+}
+
+fn bulk_ioc_needs_history(status: OrderStatus) -> bool {
+    !status.is_terminal()
+}
+
+#[test]
+fn mon_ioc_resting_ack_is_not_a_live_quote() {
+    assert!(bulk_ioc_needs_history(OrderStatus::Resting));
+    assert!(bulk_ioc_needs_history(OrderStatus::Submitted));
+    assert!(!bulk_ioc_needs_history(OrderStatus::Filled));
+    assert!(bulk_ioc_needs_history(OrderStatus::PartiallyFilled));
+}
+
+fn ondo_post_only_rejected(kind: OrderType, status: u16, body: &[u8]) -> bool {
+    if kind != OrderType::Alo || status != 400 { return false; }
+    let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(body) else { return false };
+    o.get("success") == Some(&Value::Bool(false))
+        && o.get("error_code").and_then(Value::as_str) == Some("post_only_has_match")
+        && o.keys().all(|k| matches!(k.as_str(), "success" | "error" | "error_code"))
+}
+
+#[test]
+fn ondo_post_only_reject_is_definitive_only_for_known_alo_error() {
+    let body = br#"{"success":false,"error":"post only order would generate fill","error_code":"post_only_has_match"}"#;
+    assert!(ondo_post_only_rejected(OrderType::Alo,400,body));
+    for code in [200,429,500] { assert!(!ondo_post_only_rejected(OrderType::Alo,code,body)); }
+    assert!(!ondo_post_only_rejected(OrderType::Ioc,400,body));
+    for b in [r#"{"success":false,"error_code":"post_only_has_match","orderId":"x"}"#,
+              r#"{"success":true,"error_code":"post_only_has_match"}"#,
+              r#"{"success":false,"error_code":"other"}"#, "invalid"] {
+        assert!(!ondo_post_only_rejected(OrderType::Alo,400,b.as_bytes()));
     }
 }

@@ -879,7 +879,7 @@ impl FundingArbStrategy {
                         if (cur_basis - pos.entry_basis_bps).abs() >= self.cfg.max_basis_jump_bps {
                             out_intents.push(StrategyIntent::ClosePair {
                                 pair_id: pos.pair_id.clone(),
-                                urgent_ioc: true,
+                                urgent_ioc: !self.cfg.maker_exit_enabled,
                                 reason: format!("basis_jump_exit:cur_bps={:.2}", cur_basis.to_f64()),
                             });
                             continue;
@@ -936,7 +936,7 @@ impl FundingArbStrategy {
                 if fc >= self.cfg.fast_exit_confirm_ticks {
                     out_intents.push(StrategyIntent::ClosePair {
                         pair_id: pos.pair_id.clone(),
-                        urgent_ioc: true,
+                        urgent_ioc: !self.cfg.maker_exit_enabled,
                         reason: format!("fast_adverse_carry_apr_x100={gross_apr_x100}"),
                     });
                     self.fast_exit_counts.remove(&pos.pair_id);
@@ -986,7 +986,7 @@ impl FundingArbStrategy {
                     && bl.side_depth_usd(Side::Buy) >= self.cfg.min_bottleneck_top5_usd
                     && bs.side_depth_usd(Side::Sell) >= self.cfg.min_bottleneck_top5_usd
                     && !ctx.risk.is_halted()
-                    && !ctx.oms.has_reconcile_locks()
+                    && !ctx.oms.blocks_entry(&pos.symbol)
                     && gross_apr_x100 >= self.cfg.min_net_apr_pct_x100
                     && ctx.oms.active_orders_for_pair(&pos.pair_id).is_empty()
                 {
@@ -1005,7 +1005,10 @@ impl FundingArbStrategy {
                         && ctx.now_ms.saturating_sub(last_si) >= self.cfg.scale_in_cooldown_ms
                         && remaining_notional >= f_long.min_notional.max(f_short.min_notional)
                     {
-                        let add_notional = remaining_notional.min(self.cfg.max_slice_notional);
+                        let total_left = self.cfg.target_pair_notional.min(ctx.risk.cfg.max_pair_notional)
+                            .saturating_sub(cur_notional);
+                        let add_notional = reserve_final_slice(total_left, remaining_notional.min(self.cfg.max_slice_notional),
+                            f_long.min_notional.max(f_short.min_notional));
                         let common_step = Qty::common_step(f_long.step_size, f_short.step_size);
                         let ref_mid = Price::midpoint(ml, ms);
                         let qty = Qty::from_notional_floor(add_notional, ref_mid)
@@ -1144,7 +1147,7 @@ impl FundingArbStrategy {
         ctx: &StrategyContext<'_>,
         out_intents: &mut Vec<StrategyIntent>,
     ) {
-        if ctx.risk.is_halted() || ctx.oms.has_reconcile_locks() {
+        if ctx.risk.is_halted() {
             for counts in &mut self.persistence_counts {
                 counts.clear();
             }
@@ -1165,6 +1168,7 @@ impl FundingArbStrategy {
 
         for (sym_idx, sym) in symbols.iter().enumerate() {
             let sym_str = sym.as_str();
+            if ctx.oms.blocks_entry(sym_str) { continue; }
             if has_positions
                 && ctx.oms.positions().values().any(|p| {
                     p.symbol == sym_str && (p.state != PairState::Flat || p.close_intent_active)
@@ -1564,5 +1568,26 @@ impl Strategy for FundingArbStrategy {
 
     fn config_validation_error(&self) -> Option<&str> {
         self.cfg.config_validation_error.as_deref()
+    }
+}
+
+
+// Leave a tradable final slice when the excess over a full slice is too
+// small for either venue. Never exceed the slice limit or the pair budget.
+fn reserve_final_slice(left: Usd, cap: Usd, minimum: Usd) -> Usd {
+    let next = left.min(cap);
+    let tail = left.saturating_sub(next);
+    let reserve = minimum + Usd::from_dollars(1);
+    if tail > Usd::ZERO && tail < reserve && left >= reserve + reserve {
+        return left.saturating_sub(reserve).min(next);
+    }
+    next
+}
+
+#[test]
+fn brent_top_up_does_not_leave_an_eight_dollar_tail() {
+    let u = Usd::from_dollars;
+    for (left, expected) in [(508,250),(258,207),(51,51),(250,250),(400,250)] {
+        assert_eq!(reserve_final_slice(u(left),u(250),u(50)), u(expected));
     }
 }

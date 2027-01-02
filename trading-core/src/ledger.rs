@@ -664,11 +664,20 @@ impl Ledger {
             self.recompute_all_pair_summaries();
         }
     }
+    pub(crate) fn pending_fills(&self) -> impl Iterator<Item = &FillRecord> {
+        self.pending.values().flat_map(|m| m.values())
+    }
 
     pub(crate) fn is_pending_for_account(&self, acct: &AccountKey, id: &str) -> bool {
         self.pending
             .get(acct)
             .is_some_and(|m| m.contains_key(id))
+    }
+
+    pub(crate) fn venue_pending(&self, v: Venue) -> bool {
+        self.pending
+            .iter()
+            .any(|(k, m)| k.venue == v && !m.is_empty())
     }
 
     pub fn pending_count(&self) -> usize {

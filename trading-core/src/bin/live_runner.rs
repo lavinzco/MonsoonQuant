@@ -808,6 +808,13 @@ fn run() -> Result<(), String> {
     let mut engine = TradingEngine::recover(engine_cfg, storage, strategy, start_ms)
         .map_err(|e| format!("recover TradingEngine: {e}"))?
         .with_wall_clock(Arc::new(now_epoch_ms));
+    engine.ems.live_execution = cli.mode == RunMode::MainnetLive;
+    engine.ems.inventory_recovered_ms = Some(start_ms);
+    if let Ok(symbols) = std::env::var("ARB5_HOLD_SYMBOLS") {
+        engine.ems.held_symbols = symbols.split(',').map(str::trim)
+            .filter(|s| !s.is_empty()).map(str::to_ascii_uppercase).collect();
+        eprintln!("[live_runner] held symbols {:?}", engine.ems.held_symbols);
+    }
 
     let enabled_venues: Vec<Venue> = engine.configured_venues().to_vec();
     if enabled_venues.is_empty() {

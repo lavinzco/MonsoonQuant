@@ -1387,11 +1387,20 @@ pub fn decode_bulk_fills_page(
         .map(normalize_ts_to_ms)
         .filter(|t| *t > 0)
         .ok_or_else(|| GatewayError::Malformed("BULK fill missing/invalid timestamp".into()))?;
+        let maker_role = item.get("isMaker").and_then(Value::as_bool).or_else(|| {
+            let maker = item["maker"].as_str() == Some(expected_account_id);
+            let taker = item["taker"].as_str() == Some(expected_account_id);
+            (maker != taker).then_some(maker)
+        });
         let oid = optional_canonical_id(
             first_present_val(
                 Some(item),
                 None,
-                &["orderId", "oid", "orderIdMaker", "orderIdTaker"],
+                match maker_role {
+                    Some(false) => &["orderIdTaker", "orderId", "oid"],
+                    Some(true) => &["orderIdMaker", "orderId", "oid"],
+                    None => &["orderId", "oid", "orderIdMaker", "orderIdTaker"],
+                },
             ),
             "bulk.fill.oid",
         )?;
@@ -1399,7 +1408,7 @@ pub fn decode_bulk_fills_page(
             first_present_val(Some(item), None, &["clientOrderId", "client_order_id"]),
             "bulk.fill.cid",
         )?;
-        let fee_status = match item.get("isMaker").and_then(Value::as_bool) {
+        let fee_status = match maker_role {
             Some(true) => parse_fee_status(item, &["makerFee", "fee"])?,
             Some(false) => parse_fee_status(item, &["takerFee", "fee"])?,
             None => parse_fee_status(item, &["fee", "takerFee", "makerFee"])?,
@@ -2402,24 +2411,38 @@ pub fn decode_ondo_live_snapshot(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| GatewayError::Malformed("Ondo position missing market".into()))?;
         let sym = normalize_symbol(mkt);
+        let net = p.get("netQuantity").filter(|v| !v.is_null());
         let mut sz_raw = parse_signed_fixed_1e8(
-            first_present_val(Some(p), None, &["size", "baseSize", "quantity"])
+            net.or_else(|| first_present_val(Some(p), None, &["size", "baseSize", "quantity"]))
                 .ok_or_else(|| GatewayError::Malformed("Ondo position missing size".into()))?,
         )?;
         if sz_raw == 0 {
             continue;
         }
-        if let Some(side_s) = p.get("side").and_then(Value::as_str) {
-            match side_s.trim().to_ascii_lowercase().as_str() {
-                "short" | "sell" => sz_raw = -sz_raw.abs(),
-                "long" | "buy" => sz_raw = sz_raw.abs(),
-                _ => {}
+        let mut short = None;
+        for key in ["direction", "side"] {
+            if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                let sign = match v.as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                    "short" | "sell" => true,
+                    "long" | "buy" => false,
+                    _ => return Err(GatewayError::Malformed("Ondo unknown position direction".into())),
+                };
+                if short.replace(sign).is_some_and(|prev| prev != sign) {
+                    return Err(GatewayError::Malformed("Ondo conflicting position directions".into()));
+                }
             }
+        }
+        if net.is_some() && (short.is_none() || (sz_raw < 0 && short == Some(false))) {
+            return Err(GatewayError::Malformed("Ondo missing or inconsistent net direction".into()));
+        }
+        if let Some(is_short) = short {
+            let qty = sz_raw.checked_abs().ok_or_else(|| GatewayError::Malformed("Ondo size overflow".into()))?;
+            sz_raw = if is_short { -qty } else { qty };
         }
         let cur = pos_map.get(&sym).copied().unwrap_or(SignedQty::ZERO);
         pos_map.insert(sym.clone(), cur + SignedQty::from_raw(sz_raw));
 
-        let ep = match first_present_val(Some(p), None, &["entryPrice", "avgEntryPrice"]) {
+        let ep = match first_present_val(Some(p), None, &["averageEntryPrice", "entryPrice", "avgEntryPrice"]) {
             Some(v) if !v.is_null() => Some(
                 Price::from_raw(parse_unsigned_fixed_1e8(v)?)
                     .filter(|px| px.is_positive())
@@ -3806,7 +3829,16 @@ impl VenueGateway for ReadOnlyVenueGateway {
                     EndpointKind::OrderQuery,
                     &json!({"type": "orderHistory", "user": account_pubkey, "limit": 100}),
                 )?;
-                decode_bulk_order_query_receipt(None, Some(&hist_raw), req, account_pubkey, now)
+                let mut result = decode_bulk_order_query_receipt(
+                    None, Some(&hist_raw), req, account_pubkey, now)?;
+                // The live account read just verified absence. The history timestamp
+                // is the event time, not the time of this authenticated observation.
+                if self.use_tls {
+                    if let OrderQueryReceipt::Found(ref mut r) = result {
+                        observe_bulk_cancel(req, r, now);
+                    }
+                }
+                Ok(result)
             }
             ReadOnlyCredentials::Lighter { account_index, .. } => {
                 let active_raw = self.lighter_get(
@@ -3914,11 +3946,20 @@ impl VenueGateway for ReadOnlyVenueGateway {
         &self,
         request_ts_ms: i64,
     ) -> Result<SnapshotObservation, GatewayError> {
+        // A tick can spend hundreds of ms polling other venues before this call.
+        // Measure the actual HTTP interval on live endpoints. Keep the simulated
+        // clock for replay and never use the exchange timestamp as our clock.
+        let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64).unwrap_or(0);
+        let request_ts_ms = if self.use_tls { wall() } else { request_ts_ms };
         self.advance_sim_clock(request_ts_ms);
         let started = Instant::now();
         let snapshot = self.query_live_account_snapshot()?.snapshot;
-        let elapsed_ms = started.elapsed().as_millis() as i64;
-        let response_ts_ms = request_ts_ms.saturating_add(elapsed_ms);
+        let response_ts_ms = if self.use_tls {
+            wall()
+        } else {
+            request_ts_ms.saturating_add(started.elapsed().as_millis() as i64)
+        };
         let exchange_ts_ms = snapshot.ts_ms;
         Ok(SnapshotObservation {
             snapshot,
@@ -4008,7 +4049,21 @@ impl VenueGateway for ReadOnlyVenueGateway {
                 let raw = self.entropy_post_info(EndpointKind::FundingHistory, &payload)?;
                 decode_entropy_funding_page(&raw, user_address, start)
             }
-            ReadOnlyCredentials::Ondo { .. } => Ok(FundingSettlementPage::default()),
+            ReadOnlyCredentials::Ondo { account_id_label, .. } => {
+                let mut path = format!("/v1/perps/funding_fees?limit={}", limit.clamp(1, 100));
+                if let Some(c) = cursor {
+                    path.push_str("&cursor=");
+                    for b in c.bytes() {
+                        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                            path.push(b as char);
+                        } else {
+                            path.push_str(&format!("%{b:02X}"));
+                        }
+                    }
+                }
+                let raw = self.ondo_get_json(EndpointKind::FundingHistory, &path)?;
+                decode_ondo_funding_page(&raw, account_id_label, since_ms)
+            },
         }
     }
 }
@@ -4388,8 +4443,49 @@ impl ReadOnlyVenueGateway {
                         }
                     }
                 }
-                let raw = self.lighter_get(EndpointKind::FillsHistory, "/api/v1/trades", &q, true)?;
-                decode_lighter_fills_page(&raw, *account_index, now)
+                let raw =
+                    self.lighter_get(EndpointKind::FillsHistory, "/api/v1/trades", &q, true)?;
+                let mut page = decode_lighter_fills_page(&raw, *account_index, now)?;
+                // Only authenticated, unchanged standard-tier perp rates can fill an
+                // omitted fee. Preserve explicit fees, older tiers and unknown products.
+                if self.use_tls
+                    && page
+                        .fills
+                        .iter()
+                        .any(|f| f.fee_status == FeeStatus::Missing)
+                {
+                    if let Ok(limits) = self.lighter_get(
+                        EndpointKind::FillsHistory,
+                        "/api/v1/accountLimits",
+                        &format!("account_index={account_index}"),
+                        true,
+                    ) {
+                        for f in &mut page.fills {
+                            if f.fee_status != FeeStatus::Missing
+                                || !standard_zero(&limits, f.settle_ts_ms)
+                            {
+                                continue;
+                            }
+                            let Some(trade) = raw["trades"].as_array().and_then(|ts| {
+                                ts.iter().find(|t| {
+                                    scalar_id(t.get("trade_id")).as_deref()
+                                        == Some(f.fill_id.as_str())
+                                })
+                            }) else {
+                                continue;
+                            };
+                            if trade["market_id"].as_u64().is_some_and(|id| id < 2048)
+                                && trade["type"] == "trade"
+                                && trade.get("integrator_fee").is_none()
+                                && trade.get("taker_integrator_fee").is_none()
+                                && trade.get("maker_integrator_fee").is_none()
+                            {
+                                f.fee_status = FeeStatus::ConfirmedZero;
+                            }
+                        }
+                    }
+                }
+                Ok(page)
             }
             ReadOnlyCredentials::EntropyHl {
                 user_address,
@@ -4912,4 +5008,263 @@ mod account_history_tests {
         assert!(reverse_history(p.next_cursor.as_deref(), |_| Ok(trade(3, ""))).is_err());
         assert!(reverse_history(None, |_| Ok(trade(3, "cycle"))).is_err());
     }
+}
+
+fn standard_zero(v: &Value, ts: i64) -> bool {
+    v["user_tier"] == "standard"
+        && v["current_maker_fee_tick"] == 0
+        && v["current_taker_fee_tick"] == 0
+        && v["user_tier_last_update"]
+            .as_i64()
+            .is_some_and(|t| t > 0 && t < ts / 1000)
+}
+
+#[test]
+fn standard_zero_requires_matching_tier_and_time() {
+    let mut v = serde_json::json!({"user_tier":"standard","current_maker_fee_tick":0,"current_taker_fee_tick":0,"user_tier_last_update":10});
+    assert!(standard_zero(&v, 11000));
+    assert!(!standard_zero(&v, 10000));
+    v["current_taker_fee_tick"] = serde_json::json!(1);
+    assert!(!standard_zero(&v, 11000));
+    assert!(!standard_zero(&Value::Null, 11000));
+}
+
+#[test]
+fn bulk_taker_trade_uses_own_order() {
+    let raw = serde_json::json!({"data":[{
+        "slot":42, "sequence":19, "symbol":"AAPL-USD", "isBuy":false,
+        "maker":"other", "taker":"own", "orderIdMaker":"their-id",
+        "orderIdTaker":"our-id", "amount":"0.184", "price":"338.45",
+        "timestamp":1798705370454i64, "makerFee":"0.001", "takerFee":"-0.003"
+    }],"hasMore":false});
+    let f = decode_bulk_fills_page(&raw, "own", 1798705370500).unwrap();
+    assert_eq!(f.fills[0].exchange_order_id.as_deref(), Some("our-id"));
+}
+
+
+impl ReadOnlyVenueGateway {
+    // Verify an ambiguous Bulk IOC from independent account history. Never
+    // resubmit, and never add together unrelated entries in the POST response.
+    pub(crate) fn verified_bulk_ioc(&self, req: &PlaceOrderRequest, qty: Qty,
+        limit: Price, sent: i64) -> Option<PlaceOrderReceipt> {
+        let ReadOnlyCredentials::Bulk { account_pubkey, .. } = &self.creds else {return None};
+        let history = self.bulk_post(EndpointKind::OrderQuery,
+            &json!({"type":"orderHistory","user":account_pubkey,"limit":100})).ok()?;
+        let mut rows = history.get("data").unwrap_or(&history).as_array()?.iter().filter(|o| {
+            let t = parse_i64_val(o.get("timestamp")).map(normalize_ts_to_ms).unwrap_or(0);
+            t >= sent && t <= sent.saturating_add(5000)
+                && o["reduceOnly"] == req.reduce_only && o["tif"] == "ioc"
+                && matches!(o["status"].as_str(), Some("filled" | "partiallyFilled" | "partially_filled" | "cancelled" | "canceled" | "expired"))
+                && o["symbol"].as_str().is_some_and(|v| normalize_symbol(v) == req.symbol)
+                && parse_side_val(o.get("side"), o.get("isBuy")).ok() == Some(req.side)
+                && parse_unsigned_fixed_1e8(&o["originalSize"]).ok() == Some(qty.raw())
+                && parse_unsigned_fixed_1e8(&o["price"]).ok() == Some(limit.raw())
+        });
+        let row = rows.next()?;
+        if rows.next().is_some() {return None}
+        let oid = row["orderId"].as_str()?;
+        let query = OrderQueryRequest {venue:Venue::Bulk, symbol:req.symbol.clone(),
+            client_order_id:req.client_order_id.clone(), exchange_order_id:Some(oid.to_owned())};
+        let OrderQueryReceipt::Found(r) = decode_bulk_order_query_receipt(
+            None, Some(&history), &query, account_pubkey, sent).ok()? else {return None};
+        let executed = r.cum_filled_qty;
+        if !bulk_ioc_terminal(r.status, executed, qty) {return None}
+        if executed < qty {
+            let account = self.query_account_snapshot().ok()?;
+            if account.account_id != self.account_id()
+                || account.open_orders.iter().any(|o| o.exchange_order_id == oid || o.symbol == req.symbol)
+            {return None}
+        }
+        let page = self.fetch_history_page(None, 100).ok()?;
+        if page.has_missing_fields {return None}
+        let mut parts = Vec::new();
+        for f in page.fills.iter().filter(|f| f.exchange_order_id.as_deref() == Some(oid)) {
+            if f.venue != Venue::Bulk || f.symbol != req.symbol || f.side != req.side
+                || f.settle_ts_ms < sent || f.settle_ts_ms > r.ts_ms
+                || (req.side == Side::Buy && f.price > limit)
+                || (req.side == Side::Sell && f.price < limit) {return None}
+            parts.push((f.fill_id.as_str(), f.qty.raw(), f.price.raw()));
+        }
+        let avg = bulk_verified_average(&parts, executed.raw())?;
+        Some(PlaceOrderReceipt {client_order_id:req.client_order_id.clone(),
+            exchange_order_id:Some(oid.to_owned()), status:r.status, cum_filled_qty:executed,
+            avg_fill_px:Price::from_raw(avg)?, fee_status:FeeStatus::Missing,
+            ts_ms:r.ts_ms, reason:Some("bulk_verified_split_ioc".into())})
+    }
+}
+
+fn bulk_verified_average(parts: &[(&str,i64,i64)], expected: i64) -> Option<i64> {
+    let mut ids = std::collections::HashSet::new();
+    let mut total = 0i64;
+    let mut value = 0i128;
+    for &(id,q,px) in parts {
+        if id.is_empty() || !ids.insert(id) || q <= 0 || px <= 0 {return None}
+        total = total.checked_add(q)?;
+        value = value.checked_add(q as i128 * px as i128)?;
+    }
+    if total != expected || total == 0 {return None}
+    i64::try_from(value / total as i128).ok()
+}
+
+#[test]
+fn split_bulk_exit_requires_exact_unique_fills() {
+    let parts = [("17",145876956,33882900000),("19",66405373,33882800000),("21",83017671,33882500000)];
+    assert!(bulk_verified_average(&parts,295300000).is_some());
+    assert!(bulk_verified_average(&parts[..1],295300000).is_none());
+    assert!(bulk_verified_average(&[parts[0],parts[0]],291753912).is_none());
+    assert!(bulk_verified_average(&parts,145876956).is_none());
+}
+
+
+fn observe_bulk_cancel(req: &OrderQueryRequest, r: &mut OrderReport, observed: i64) {
+    if r.venue == Venue::Bulk && req.venue == Venue::Bulk
+        && r.status == OrderStatus::Cancelled && r.client_order_id == req.client_order_id
+        && req.exchange_order_id.as_deref().is_some_and(|id| is_canonical_id(id) && !id.starts_with("cid:"))
+        && req.exchange_order_id == r.exchange_order_id
+        && r.ts_ms > 0 && r.ts_ms < observed
+    {
+        r.reason = Some(format!("bulk_cancel_history_event_ms={}", r.ts_ms));
+        r.ts_ms = observed;
+    }
+}
+
+#[test]
+fn historic_bulk_cancel_needs_exact_id_and_terminal_status() {
+    let q = OrderQueryRequest { venue: Venue::Bulk, symbol: "BRENT".into(),
+        client_order_id: "scale".into(), exchange_order_id: Some("oid".into()) };
+    let mut r = OrderReport { venue: Venue::Bulk, client_order_id: "scale".into(),
+        exchange_order_id: Some("other".into()), status: OrderStatus::Cancelled,
+        cum_filled_qty: Qty::from_raw(271640000).unwrap(), avg_fill_px: Price::from_raw(8928800000).unwrap(),
+        fee_status: FeeStatus::ConfirmedZero, ts_ms: 100, ts_precision: Default::default(), reason: None };
+    observe_bulk_cancel(&q, &mut r, 60000);
+    assert_eq!(r.ts_ms, 100);
+    r.exchange_order_id = q.exchange_order_id.clone();
+    r.status = OrderStatus::PartiallyFilled;
+    observe_bulk_cancel(&q, &mut r, 60000);
+    assert_eq!(r.ts_ms, 100);
+    r.status = OrderStatus::Cancelled;
+    observe_bulk_cancel(&q, &mut r, 60000);
+    assert_eq!(r.ts_ms, 60000);
+    assert_eq!(r.cum_filled_qty.raw(), 271640000);
+}
+
+#[test]
+fn ondo_net_positions_require_unambiguous_direction() {
+    let decode = |p: Value| decode_ondo_live_snapshot(&json!({"result":{"equity":"500"}}),
+        &json!({"result":[p]}), &json!({"result":[]}), "test", 1000);
+    let mut p = json!({"market":"MU-USD.P","netQuantity":"0.36","direction":"short","averageEntryPrice":"123.45"});
+    let a = decode(p.clone()).unwrap();
+    assert_eq!(a.snapshot.positions, vec![("MU".into(), SignedQty::from_raw(-36000000))]);
+    assert_eq!(a.position_entry_prices[0].1.unwrap().raw(), 12345000000);
+    p["direction"] = json!("long");
+    assert_eq!(decode(p.clone()).unwrap().snapshot.positions[0].1.raw(), 36000000);
+    p["side"] = json!("sell");
+    assert!(decode(p).is_err());
+    assert!(decode(json!({"market":"MU","netQuantity":"1"})).is_err());
+    assert!(decode(json!({"market":"MU","netQuantity":"0"})).unwrap().snapshot.positions.is_empty());
+    assert_eq!(decode(json!({"market":"MU","size":"1","side":"short"})).unwrap().snapshot.positions[0].1.raw(), -100000000);
+}
+
+
+fn bulk_ioc_terminal(status: OrderStatus, executed: Qty, requested: Qty) -> bool {
+    executed.is_positive() && match status {
+        OrderStatus::Filled => executed == requested,
+        OrderStatus::Cancelled | OrderStatus::Expired => executed < requested,
+        _ => false,
+    }
+}
+
+fn decode_ondo_funding_page(raw: &Value, account: &str, since: i64)
+    -> Result<FundingSettlementPage, GatewayError>
+{
+    check_ondo_envelope(raw, account)?;
+    let bad = || GatewayError::Malformed("invalid Ondo funding page".into());
+    let rows = raw.get("result").and_then(Value::as_array).ok_or_else(bad)?;
+    let mut next = match raw.pointer("/pageInfo/nextCursor") {
+        Some(Value::Null) => None,
+        Some(Value::String(c)) if c.is_empty() => None,
+        Some(Value::String(c)) if is_canonical_id(c) => Some(c.clone()),
+        _ => return Err(bad()),
+    };
+    if rows.is_empty() && next.is_some() {return Err(bad());}
+    let mut settlements = Vec::new();
+    let mut vouchers = Vec::new();
+    let mut last = i64::MAX;
+    for row in rows {
+        let market = row["market"].as_str().filter(|m| is_canonical_id(m)).ok_or_else(bad)?;
+        let dt = chrono::DateTime::parse_from_rfc3339(row["time"].as_str().ok_or_else(bad)?)
+            .map_err(|_| bad())?;
+        let ts = dt.timestamp_millis();
+        if ts <= 0 || ts > last {return Err(bad());}
+        last = ts;
+        if ts < since {continue;}
+        // The signed amount already expresses the payment from this account's perspective.
+        let amount = parse_signed_fixed_1e8(&row["amount"])?;
+        let symbol = normalize_symbol(market);
+        if symbol.is_empty() {return Err(bad());}
+        let settlement_id = format!(
+            "account:ondo:{market}:{}:{}",
+            dt.timestamp(),
+            dt.timestamp_subsec_nanos()
+        );
+        let currency = scalar_id(row.get("currency").or_else(|| row.get("asset")))
+            .map(|c| normalize_currency(&c))
+            .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+        let funding_rate = first_present_val(Some(row), None, &["rate", "fundingRate", "funding_rate"])
+            .and_then(|v| parse_signed_fixed_1e8(v).ok())
+            .map(Rate::from_raw);
+        let exchange_position_qty = first_present_val(Some(row), None, &["netQuantity", "size", "positionSize"])
+            .and_then(|v| parse_signed_fixed_1e8(v).ok())
+            .map(SignedQty::from_raw);
+        vouchers.push(FundingVoucher {
+            settlement_id: settlement_id.clone(),
+            currency,
+            funding_rate,
+            exchange_position_qty,
+            raw_voucher_json: row.to_string(),
+        });
+        settlements.push(FundingSettlement {
+            environment: crate::model::DEFAULT_ACCOUNT_ENV.to_string(),
+            venue: Venue::Ondo,
+            account_id: crate::model::DEFAULT_ACCOUNT_ID.to_string(),
+            settlement_id,
+            pair_id: None,
+            symbol,
+            amount_usd: Usd::from_raw(amount as i128),
+            settle_ts_ms: ts,
+        });
+    }
+    if last < since {next = None;}
+    Ok(FundingSettlementPage {
+        has_more: next.is_some(),
+        next_cursor: next,
+        settlements,
+        has_missing_fields: false,
+        vouchers,
+    })
+}
+
+#[test]
+fn cl_partial_ioc_is_terminal_only_with_confirmed_remainder_expiry() {
+    let part = Qty::from_raw(65787038).unwrap();
+    let qty = Qty::from_raw(1187000000).unwrap();
+    assert!(bulk_ioc_terminal(OrderStatus::Cancelled,part,qty));
+    assert!(!bulk_ioc_terminal(OrderStatus::PartiallyFilled,part,qty));
+    assert!(!bulk_ioc_terminal(OrderStatus::Filled,part,qty));
+    assert!(!bulk_ioc_terminal(OrderStatus::Cancelled,qty,qty));
+    assert_eq!(bulk_verified_average(&[("fill",65787038,8429600000)],part.raw()),Some(8429600000));
+}
+
+#[test]
+fn ondo_signed_funding_and_cursor_replay() {
+    let raw=json!({"success":true,"result":[{"market":"WTI-USD.P","time":"2027-01-02T02:00:00.233119006Z","amount":"-0.006104"}],"pageInfo":{"nextCursor":"next"}});
+    let page=decode_ondo_funding_page(&raw,"acct",0).unwrap();
+    assert!(page.has_more);
+    let f=&page.settlements[0];
+    assert_eq!(f.symbol,"CL");
+    assert_eq!(f.amount_usd.raw(),-610400);
+    let again=decode_ondo_funding_page(&raw,"acct",f.settle_ts_ms).unwrap();
+    assert_eq!(again.settlements[0].settlement_id,f.settlement_id);
+    let old=decode_ondo_funding_page(&raw,"acct",f.settle_ts_ms+1).unwrap();
+    assert!(old.settlements.is_empty() && !old.has_more);
 }

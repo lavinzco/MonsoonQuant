@@ -1018,11 +1018,20 @@ impl RiskManager {
             ));
         }
 
-        if check_all_reconcile_locks {
-            if oms.has_reconcile_locks() {
-                return RiskDecision::Veto("unreconciled_locks_active".into());
+        let lock_blocks = if check_all_reconcile_locks {
+            match intent {
+                StrategyIntent::OpenPair { symbol, .. }
+                | StrategyIntent::ScaleIn { symbol, .. } => oms.blocks_entry(symbol),
+                _ => oms.has_reconcile_locks(),
             }
-        } else if oms.has_global_reconcile_locks() {
+        } else {
+            match intent {
+                StrategyIntent::OpenPair { symbol, .. }
+                | StrategyIntent::ScaleIn { symbol, .. } => oms.blocks_global_entry(symbol),
+                _ => oms.has_global_reconcile_locks(),
+            }
+        };
+        if lock_blocks {
             return RiskDecision::Veto("unreconciled_locks_active".into());
         }
 
@@ -1629,14 +1638,17 @@ impl RiskManager {
                 if let Some(&since) = self.missing_valuation_since_ms.get(pid) {
                     if now_ms.saturating_sub(since) >= self.cfg.missing_valuation_timeout_ms {
                         if let Some(pos) = oms.position(pid) {
-                            if (!pos.close_intent_active || !pos.close_urgent_ioc)
+                            // Stale valuation alone must not escalate a paired maker exit.
+                            let urgent = pos.long_qty.is_zero() || pos.short_qty.is_zero()
+                                || self.stop_loss.latched;
+                            if (!pos.close_intent_active || (urgent && !pos.close_urgent_ioc))
                                 && !actions.iter().any(|a| {
                                     matches!(a, RiskAction::ClosePair { pair_id, .. } if pair_id == pid)
                                 })
                             {
                                 actions.push(RiskAction::ClosePair {
                                     pair_id: pid.clone(),
-                                    urgent_ioc: true,
+                                    urgent_ioc: urgent,
                                     reason: format!(
                                         "missing_valuation_timeout:elapsed_ms={}",
                                         now_ms.saturating_sub(since)
