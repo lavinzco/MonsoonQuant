@@ -2497,7 +2497,7 @@ mod unit_tests {
 }
 
 fn bulk_ioc_needs_history(status: OrderStatus) -> bool {
-    !status.is_terminal() && status != OrderStatus::PartiallyFilled
+    !status.is_terminal()
 }
 
 #[test]
@@ -2505,7 +2505,7 @@ fn mon_ioc_resting_ack_is_not_a_live_quote() {
     assert!(bulk_ioc_needs_history(OrderStatus::Resting));
     assert!(bulk_ioc_needs_history(OrderStatus::Submitted));
     assert!(!bulk_ioc_needs_history(OrderStatus::Filled));
-    assert!(!bulk_ioc_needs_history(OrderStatus::PartiallyFilled));
+    assert!(bulk_ioc_needs_history(OrderStatus::PartiallyFilled));
 }
 
 fn ondo_post_only_rejected(kind: OrderType, status: u16, body: &[u8]) -> bool {

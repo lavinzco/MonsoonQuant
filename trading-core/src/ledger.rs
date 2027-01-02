@@ -316,6 +316,10 @@ impl Ledger {
             self.recompute_all_pair_summaries();
         }
     }
+    pub(crate) fn pending_fills(&self) -> impl Iterator<Item = &FillRecord> {
+        self.pending.iter().flat_map(|m| m.values())
+    }
+
     pub(crate) fn is_pending(&self, v: Venue, id: &str) -> bool {
         self.pending[v.idx()].contains_key(id)
     }

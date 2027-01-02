@@ -988,10 +988,11 @@ impl TradingEngine {
     /// Safe to invoke repeatedly (e.g. on startup recovery or replay): produces zero orders/cancels
     /// and never double-counts economic fills or fees.
     pub fn reconcile_unowned_ledger_fills(&mut self, now_ms: i64) -> Result<usize, CoreError> {
-        let candidates: Vec<FillRecord> = self
+        let mut candidates: Vec<FillRecord> = self
             .ledger
             .fills()
             .into_iter()
+            .chain(self.ledger.pending_fills())
             .filter(|f| {
                 !f.fill_id.starts_with("exec:")
                     && f.pair_id.is_none()
@@ -1001,6 +1002,11 @@ impl TradingEngine {
             .cloned()
             .collect();
 
+        // Replay partial fills before later reductions so exposure windows end at the final fill.
+        candidates.sort_by(|a, b| {
+            a.settle_ts_ms.cmp(&b.settle_ts_ms)
+                .then_with(|| a.fill_id.cmp(&b.fill_id))
+        });
         let prev_defer = self.ems.defer_hedges;
         self.ems.defer_hedges = true;
         let mut repaired = 0usize;
