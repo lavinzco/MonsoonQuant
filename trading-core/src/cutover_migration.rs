@@ -71,6 +71,12 @@ pub struct CutoverBackupManifest {
     pub migrated_core_db_path: PathBuf,
     #[serde(default)]
     pub state_db_identity: String,
+    /// Exact canonical fill keys (`env:venue:account_id:fill_id`) present at cutover baseline (P1-02).
+    #[serde(default)]
+    pub baseline_fill_keys: Vec<String>,
+    /// Exact canonical funding settlement keys (`env:venue:account_id:settlement_id`) present at cutover baseline (P1-02).
+    #[serde(default)]
+    pub baseline_funding_keys: Vec<String>,
 }
 
 /// Per-account migration verification summary.
@@ -983,6 +989,25 @@ pub fn drill_import_legacy_copy(
         store.commit_batch(&wb)?;
     }
 
+    let mut baseline_fill_keys: Vec<String> = fills
+        .iter()
+        .map(|f| format!("{}:{}:{}:{}", f.environment, f.venue.as_str(), f.account_id, f.fill_id))
+        .collect();
+    baseline_fill_keys.sort();
+    let mut baseline_funding_keys: Vec<String> = funding_settlements
+        .iter()
+        .map(|f| {
+            format!(
+                "{}:{}:{}:{}",
+                f.environment,
+                f.venue.as_str(),
+                f.account_id,
+                f.settlement_id
+            )
+        })
+        .collect();
+    baseline_funding_keys.sort();
+
     let backup_manifest = CutoverBackupManifest {
         cutover_ts_ms: req.cutover_ts_ms,
         environment: req.environment.clone(),
@@ -994,6 +1019,8 @@ pub fn drill_import_legacy_copy(
         backup_stop_loss_path,
         migrated_core_db_path,
         state_db_identity,
+        baseline_fill_keys,
+        baseline_funding_keys,
     };
     let manifest_path = req.work_dir.join("cutover_backup_manifest.json");
     let manifest_json = serde_json::to_string_pretty(&backup_manifest)
@@ -1070,7 +1097,7 @@ pub fn verify_post_cutover_rollback_safety(
     let manifest = input.manifest;
     let mut blocking_reasons = Vec::new();
 
-    // 1. Verify pre-cutover backup files are untouched
+    // 1. Verify pre-cutover backup files are untouched AND engine matches manifest DB UUID (P1-01)
     let backup_db_ok = fs::read(&manifest.backup_legacy_db_path)
         .map(|b| sha256_hex(&b) == manifest.legacy_db_sha256)
         .unwrap_or(false);
@@ -1081,18 +1108,57 @@ pub fn verify_post_cutover_rollback_safety(
     if !backup_intact {
         blocking_reasons.push("pre_cutover_backup_missing_or_corrupted".into());
     }
+    if !manifest.state_db_identity.trim().is_empty() {
+        let eng_db_id = engine.oms.storage().state_db_identity()?;
+        if eng_db_id != manifest.state_db_identity {
+            blocking_reasons.push(format!(
+                "rollback_engine_state_db_identity_mismatch:engine='{eng_db_id}':manifest='{}'",
+                manifest.state_db_identity
+            ));
+        }
+    }
 
-    // 2. Collect persisted post-cutover fills & funding settlements from engine storage
+    // 2. Collect ALL newly added fills & funding settlements since cutover baseline (P1-02):
+    //    Uses baseline key sets so late-arriving historical backfills with `settle_ts_ms <= cutover_ts_ms`
+    //    are ALWAYS captured in the rollback delta bundle!
     let loaded = engine.oms.storage().load_all()?;
+    let base_fill_set: FxHashSet<&str> = manifest
+        .baseline_fill_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let base_fund_set: FxHashSet<&str> = manifest
+        .baseline_funding_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
     let post_fills: Vec<FillRecord> = loaded
         .fills
         .into_iter()
-        .filter(|f| f.settle_ts_ms > manifest.cutover_ts_ms)
+        .filter(|f| {
+            let k = format!(
+                "{}:{}:{}:{}",
+                f.environment,
+                f.venue.as_str(),
+                f.account_id,
+                f.fill_id
+            );
+            !base_fill_set.contains(k.as_str())
+        })
         .collect();
     let post_funding: Vec<FundingSettlement> = loaded
         .funding_settlements
         .into_iter()
-        .filter(|f| f.settle_ts_ms > manifest.cutover_ts_ms)
+        .filter(|f| {
+            let k = format!(
+                "{}:{}:{}:{}",
+                f.environment,
+                f.venue.as_str(),
+                f.account_id,
+                f.settlement_id
+            );
+            !base_fund_set.contains(k.as_str())
+        })
         .collect();
     let max_post_event_ts = post_fills
         .iter()
@@ -1498,7 +1564,18 @@ pub fn promote_mainnet_core_with_readiness(
     readiness_input: &MainnetCutoverReadinessInput<'_>,
     now_ms: i64,
 ) -> Result<CutoverDecision, CoreError> {
-    let readiness = verify_mainnet_cutover_readiness(readiness_input);
+    // P1-04: Unify readiness evaluation clock to the ACTUAL promotion execution clock (`now_ms`)!
+    if readiness_input.now_ms > now_ms {
+        return Ok(CutoverDecision::Refused {
+            reasons: vec![format!(
+                "readiness_clock_ahead_of_promotion:readiness_now_ms={}:promotion_now_ms={now_ms}",
+                readiness_input.now_ms
+            )],
+        });
+    }
+    let mut unified_readiness_input = readiness_input.clone();
+    unified_readiness_input.now_ms = now_ms;
+    let readiness = verify_mainnet_cutover_readiness(&unified_readiness_input);
     if !readiness.ready_for_cutover {
         return Ok(CutoverDecision::Refused {
             reasons: readiness.blocking_reasons,
@@ -1507,6 +1584,17 @@ pub fn promote_mainnet_core_with_readiness(
 
     let m = &readiness_input.migration_report.backup_manifest;
     let mut cross_reasons = Vec::new();
+
+    // P1-03: Re-verify pre-cutover backup files on disk BEFORE allowing mainnet promotion!
+    let backup_db_ok = fs::read(&m.backup_legacy_db_path)
+        .map(|b| sha256_hex(&b) == m.legacy_db_sha256)
+        .unwrap_or(false);
+    let backup_stop_ok = fs::read(&m.backup_stop_loss_path)
+        .map(|b| sha256_hex(&b) == m.legacy_stop_loss_sha256)
+        .unwrap_or(false);
+    if !backup_db_ok || !backup_stop_ok {
+        cross_reasons.push("pre_cutover_backup_missing_or_corrupted".into());
+    }
 
     // 1. Bind engine's internal SQLite database_uuid + migration_run_id to migration manifest!
     let engine_db_id = engine.oms.storage().state_db_identity()?;
@@ -1622,12 +1710,16 @@ pub fn promote_mainnet_core_with_readiness(
         readiness_verified: true,
         readiness_digest: sha256_hex(digest_payload.as_bytes()),
     };
+    let loaded_baseline = engine.oms.storage().load_all()?;
+    let baseline_ledger_digest =
+        compute_post_cutover_ledger_digest(&loaded_baseline, m.cutover_ts_ms);
     let backup = CutoverBackupBinding {
         cutover_ts_ms: m.cutover_ts_ms,
         backup_legacy_db_path: m.backup_legacy_db_path.clone(),
         legacy_db_sha256: m.legacy_db_sha256.clone(),
         backup_stop_loss_path: m.backup_stop_loss_path.clone(),
         legacy_stop_loss_sha256: m.legacy_stop_loss_sha256.clone(),
+        baseline_ledger_digest,
     };
     coord.attempt_mainnet_cutover_to_core_atomic(engine, preflight, &binding, &backup, now_ms)
 }
