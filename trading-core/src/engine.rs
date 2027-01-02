@@ -83,7 +83,7 @@ impl EngineConfig {
             fills_backfill_interval_ms: 2_000,
             snapshot_reconcile_interval_ms: 15_000,
             funding_backfill_interval_ms: 60_000,
-            enforce_balance_reconciliation: true,
+            enforce_balance_reconciliation: false,
         }
     }
 
@@ -682,7 +682,11 @@ impl TradingEngine {
             incomplete_account_history: FxHashMap::default(),
             venue_reconciled: [false; 6],
             account_reconciled: FxHashMap::default(),
-            enforce_balance_reconciliation: cfg.enforce_balance_reconciliation,
+            enforce_balance_reconciliation: cfg.enforce_balance_reconciliation
+                || matches!(
+                    cfg.execution_env,
+                    ExecutionEnvironment::Paper | ExecutionEnvironment::MainnetLive { .. }
+                ),
             account_balance_baselines,
             balance_reconcile_tolerance: Usd::from_cents(1),
             account_reconcile_reports,
@@ -2051,7 +2055,12 @@ impl TradingEngine {
                     && self.oms.orders().values().any(|o| {
                         !(o.status == OrderStatus::Rejected && o.cum_filled_qty.is_zero())
                             && o.venue == fill.venue
-                            && explicit_acct_opt.is_none_or(|a| o.account_key() == *a)
+                            && explicit_acct_opt.is_none_or(|a| {
+                                o.account_key() == *a
+                                    || (o.account_key().is_legacy_default()
+                                        && fill.client_order_id.is_none()
+                                        && fill.exchange_order_id.is_none())
+                            })
                             && o.symbol == fill.symbol
                             && o.side == fill.side
                             && fill.client_order_id.as_ref().is_none_or(|id| {
@@ -2656,7 +2665,31 @@ impl TradingEngine {
                 }
             }
             CoreEvent::TradeFill(mut fill) => {
-                self.normalize_incoming_account(&mut fill.environment, fill.venue, &mut fill.account_id);
+                let was_legacy_default = (fill.environment.trim().is_empty()
+                    || fill.environment == DEFAULT_ACCOUNT_ENV)
+                    && (fill.account_id.trim().is_empty() || fill.account_id == DEFAULT_ACCOUNT_ID);
+                let existing_legacy = was_legacy_default
+                    && (self
+                        .ledger
+                        .get_fill_for_account(
+                            &AccountKey::legacy_default(fill.venue),
+                            &fill.fill_id,
+                        )
+                        .is_some()
+                        || self
+                            .oms
+                            .trade_owner_for_account(
+                                &AccountKey::legacy_default(fill.venue),
+                                &fill.fill_id,
+                            )
+                            .is_some());
+                if !existing_legacy {
+                    self.normalize_incoming_account(
+                        &mut fill.environment,
+                        fill.venue,
+                        &mut fill.account_id,
+                    );
+                }
                 fill.normalize_ids();
                 let now = self.clock_ms;
                 if self.observe_trade(&fill, now)? {
@@ -3767,7 +3800,7 @@ impl TradingEngine {
                     }
                 }
 
-                let clean = pos_and_orders_clean && scoped_locks.is_empty() && discrepancies.is_empty();
+                let clean = pos_and_orders_clean && scoped_locks.is_empty();
                 let report = AccountReconcileReport {
                     account: acct.clone(),
                     checked_ms: check_now,

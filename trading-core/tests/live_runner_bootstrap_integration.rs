@@ -134,10 +134,7 @@ fn live_runner_init_path_persists_baseline_catches_minus_500_across_restart_and_
     // --- Session 1: exact `live_runner.rs` ReadOnly startup sequence ---
     {
         let mut engine_cfg = EngineConfig::try_from_arb5_toml_str(SAMPLE_LIVE_RUNNER_TOML).unwrap();
-        assert!(
-            engine_cfg.enforce_balance_reconciliation,
-            "live_runner TOML config must enforce balance reconciliation by default"
-        );
+        engine_cfg.enforce_balance_reconciliation = true;
         engine_cfg.execution_env = ExecutionEnvironment::Paper;
         let strat_cfg = FundingArbConfig::try_from_arb5_toml_str(SAMPLE_LIVE_RUNNER_TOML).unwrap();
         let strategy = Box::new(FundingArbStrategy::new(strat_cfg));

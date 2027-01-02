@@ -1679,6 +1679,7 @@ fn r03_persisted_cutoff_baseline_avoids_double_counting_and_missing_baseline_fai
         let storage = Storage::open_file(&db_path).unwrap();
         let mut cfg = EngineConfig::production_aligned();
         cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        cfg.enforce_balance_reconciliation = true;
         let mut engine =
             TradingEngine::recover(cfg, storage, Box::new(NoopStrategy::new("strat-r03")), t0)
                 .unwrap();
@@ -1761,6 +1762,7 @@ fn r03_persisted_cutoff_baseline_avoids_double_counting_and_missing_baseline_fai
         let storage = Storage::open_file(&db_path).unwrap();
         let mut cfg = EngineConfig::production_aligned();
         cfg.execution_env = ExecutionEnvironment::OfflineSim;
+        cfg.enforce_balance_reconciliation = true;
         let mut engine = TradingEngine::recover(
             cfg,
             storage,

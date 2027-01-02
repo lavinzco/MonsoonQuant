@@ -2991,6 +2991,9 @@ fn arb5_live_p0_2_tokyo_incident_unowned_fill_repair_and_replay_idempotency() {
         };
 
         // 5. Stuck Lighter hedge order + unowned raw Lighter fill in SQLite!
+        let lt_acct =
+            trading_core::model::AccountKey::new("offline_sim", Venue::Lighter, "lighter:77")
+                .unwrap();
         let mut hedge_ord = TrackedOrder::new_pending(
             cid.into(),
             "NEAR:bulk:lighter".into(),
@@ -3004,7 +3007,14 @@ fn arb5_live_p0_2_tokyo_incident_unowned_fill_repair_and_replay_idempotency() {
             q(110.0),
             created_ms,
         )
-        .unwrap();
+        .unwrap()
+        .with_ownership(
+            String::new(),
+            String::new(),
+            "NEAR:bulk:lighter:short:lighter",
+            &lt_acct,
+            None,
+        );
         hedge_ord.order_epoch = 1;
         hedge_ord.status = OrderStatus::Submitted;
         hedge_ord.exchange_order_id = Some(format!("cid:{cidx}:0xtxhash4"));
@@ -3030,7 +3040,7 @@ fn arb5_live_p0_2_tokyo_incident_unowned_fill_repair_and_replay_idempotency() {
             "next_cursor": "lt-4871"
         });
         let page = decode_lighter_fills_page(&lighter_trades_json, 77, fill_ts_ms + 100).unwrap();
-        let unowned_lighter_fill = page.fills[0].clone();
+        let unowned_lighter_fill = page.fills[0].clone().with_account(&lt_acct);
         assert_eq!(unowned_lighter_fill.side, Side::Sell);
         assert_eq!(
             unowned_lighter_fill.client_order_id.as_deref(),
@@ -3177,8 +3187,8 @@ fn arb5_live_p0_2_tokyo_incident_unowned_fill_repair_and_replay_idempotency() {
 
     // 4. Replay the exact same trade AND cumulative report TWICE -> 100% idempotent!
     let replay_trade = FillRecord {
-        environment: trading_core::model::DEFAULT_ACCOUNT_ENV.to_string(),
-        account_id: trading_core::model::DEFAULT_ACCOUNT_ID.to_string(),
+        environment: "offline_sim".to_string(),
+        account_id: "lighter:77".to_string(),
         venue: Venue::Lighter,
         fill_id: "4871".into(),
         client_order_id: Some(cidx_str.clone()),

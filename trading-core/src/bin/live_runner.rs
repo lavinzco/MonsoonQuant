@@ -702,6 +702,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("read config {}: {e}", cli.config_path.display()))?;
     let mut engine_cfg = EngineConfig::try_from_arb5_toml_str(&toml_text)
         .map_err(|e| format!("parse EngineConfig: {e}"))?;
+    engine_cfg.enforce_balance_reconciliation = true;
     let strat_cfg = FundingArbConfig::try_from_arb5_toml_str(&toml_text)
         .map_err(|e| format!("parse FundingArbConfig: {e}"))?;
 
