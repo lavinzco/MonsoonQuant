@@ -896,7 +896,7 @@ fn run() -> Result<(), String> {
         allow_mainnet_write: cli.allow_mainnet_write,
         confirmation_token: cli.confirm_mainnet_token.clone(),
     };
-    let (write_policy, readonly_policy, live_coord_opt) = match cli.mode {
+    let (write_policy, readonly_policy) = match cli.mode {
         RunMode::ReadOnly => {
             engine_cfg.execution_env = ExecutionEnvironment::Paper;
             (
@@ -904,7 +904,6 @@ fn run() -> Result<(), String> {
                 ReadOnlyEndpointPolicy {
                     allow_mainnet: true,
                 },
-                None,
             )
         }
         RunMode::MainnetLive => {
@@ -917,16 +916,10 @@ fn run() -> Result<(), String> {
                 .lease_db
                 .as_deref()
                 .ok_or("mainnet-live requires --lease-db <sqlite_lease.db>")?;
-            let coord = CutoverCoordinator::open_existing_promoted_core(lease_path)
-                .map_err(|e| format!("mainnet-live refused lease DB: {e}"))?;
-            let lease = coord.current_lease();
-            if lease.owner != WriterOwner::TradingCore
-                || lease.epoch < 2
-                || lease.external_fence_token == 0
-            {
+            if !lease_path.exists() || !lease_path.is_file() {
                 return Err(format!(
-                    "mainnet-live refused: lease DB owner={:?} epoch={} external_fence_token={} is not formally promoted to TradingCore",
-                    lease.owner, lease.epoch, lease.external_fence_token
+                    "mainnet-live refused: --lease-db '{}' does not exist",
+                    lease_path.display()
                 ));
             }
             engine_cfg.execution_env = ExecutionEnvironment::MainnetLive {
@@ -939,7 +932,6 @@ fn run() -> Result<(), String> {
                 ReadOnlyEndpointPolicy {
                     allow_mainnet: true,
                 },
-                Some(coord),
             )
         }
     };
@@ -1036,6 +1028,12 @@ fn run() -> Result<(), String> {
             }
         }
         RunMode::MainnetLive => {
+            let lease_path = cli
+                .lease_db
+                .as_deref()
+                .ok_or("mainnet-live requires --lease-db <sqlite_lease.db>")?;
+            let mut staged_gateways = Vec::with_capacity(enabled_venues.len());
+            let mut expected_accounts = Vec::with_capacity(enabled_venues.len());
             for &venue in &enabled_venues {
                 let m_opt = markets_by_venue.as_ref().and_then(|m| m.get(&venue));
                 let native_ro = cli.native_reduce_only_venues.contains(&venue);
@@ -1050,21 +1048,37 @@ fn run() -> Result<(), String> {
                     start_ms,
                 )?;
                 let wr = wr_opt.expect("write gateway constructed in MainnetLive");
-                let coord = live_coord_opt.as_ref().expect("lease coordinator open");
-                let epoch = coord.current_lease().epoch;
+                let acct = trading_core::bootstrap::resolve_gateway_account_key(
+                    ExecutionEnvironment::MainnetLive {
+                        confirm_mainnet: true,
+                    },
+                    &wr,
+                )
+                .map_err(|e| format!("resolve live gateway account for {venue}: {e}"))?;
+                expected_accounts.push(acct.clone());
+                staged_gateways.push((venue, acct, wr));
+            }
+            let state_db_id = cli
+                .state_db
+                .canonicalize()
+                .unwrap_or_else(|_| cli.state_db.clone())
+                .to_string_lossy()
+                .to_string();
+            let coord = CutoverCoordinator::open_existing_promoted_core(
+                lease_path,
+                "mainnet_live",
+                &expected_accounts,
+                Some(&state_db_id),
+            )
+            .map_err(|e| format!("mainnet-live refused lease DB: {e}"))?;
+            let epoch = coord.current_lease().epoch;
+            for (venue, acct, wr) in staged_gateways {
                 let fenced = Arc::new(FencedGateway::new(
                     wr,
                     WriterOwner::TradingCore,
                     epoch,
                     coord.fence(),
                 ));
-                let acct = trading_core::bootstrap::resolve_gateway_account_key(
-                    ExecutionEnvironment::MainnetLive {
-                        confirm_mainnet: true,
-                    },
-                    fenced.as_ref(),
-                )
-                .map_err(|e| format!("resolve live gateway account for {venue}: {e}"))?;
                 engine
                     .register_live_fenced_gateway(fenced, &write_auth)
                     .map_err(|e| format!("register live fenced {venue}: {e}"))?;

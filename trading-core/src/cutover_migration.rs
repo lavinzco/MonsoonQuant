@@ -18,7 +18,10 @@
 //!    non-default mainnet account scope, operator policy, external hard isolation (auto-restart
 //!    disabled), dual-switch `MainnetWriteAuthorization`, and zero unresolved discrepancies.
 
-use crate::cutover::ExternalHardIsolationProof;
+use crate::cutover::{
+    CutoverBackupBinding, CutoverCoordinator, CutoverDecision, CutoverPreflightInput,
+    ExternalHardIsolationProof, MainnetPromotionBinding, RollbackPreflightInput,
+};
 use crate::engine::TradingEngine;
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
 use crate::model::{
@@ -1092,8 +1095,9 @@ pub fn verify_post_cutover_rollback_safety(
         .max()
         .unwrap_or(manifest.cutover_ts_ms);
 
-    // 3. Validate snapshot coverage, account_id identity, and freshness
+    // 3. Validate snapshot coverage, uniqueness, account_id identity, and freshness (P1)
     let mut seen_venues: FxHashSet<Venue> = FxHashSet::default();
+    let mut seen_accounts: FxHashSet<AccountKey> = FxHashSet::default();
     let mut snap_pos_by_acct: BTreeMap<(AccountKey, String), SignedQty> = BTreeMap::new();
     let mut snap_pos_by_venue: BTreeMap<(Venue, String), SignedQty> = BTreeMap::new();
     let mut snap_orders_by_acct: BTreeMap<AccountKey, Vec<&crate::model::SnapshotOpenOrder>> =
@@ -1120,6 +1124,13 @@ pub fn verify_post_cutover_rollback_safety(
             }
         }
 
+        let aid_for_key = actual_aid.unwrap_or(DEFAULT_ACCOUNT_ID);
+        let ak = AccountKey::normalized(&manifest.environment, snap.venue, aid_for_key);
+        if !seen_accounts.insert(ak.clone()) {
+            blocking_reasons.push(format!("duplicate_snapshot_for_account:{ak}"));
+            continue;
+        }
+
         if snap.ts_ms <= 0 || snap.ts_ms > input.now_ms {
             blocking_reasons.push(format!(
                 "invalid_snapshot_ts:{}:ts={}:now={}",
@@ -1143,24 +1154,31 @@ pub fn verify_post_cutover_rollback_safety(
             }
         }
 
-        let aid_for_key = actual_aid.unwrap_or(DEFAULT_ACCOUNT_ID);
-        let ak = AccountKey::normalized(&manifest.environment, snap.venue, aid_for_key);
+        let mut seen_syms_in_snap: FxHashSet<&str> = FxHashSet::default();
         for (sym, qty) in &snap.positions {
+            if !seen_syms_in_snap.insert(sym.as_str()) {
+                blocking_reasons.push(format!("duplicate_position_entry_in_snapshot:{ak}:{sym}"));
+                continue;
+            }
             if !qty.is_zero() {
-                let e = snap_pos_by_acct
-                    .entry((ak.clone(), sym.clone()))
-                    .or_insert(SignedQty::ZERO);
-                *e = SignedQty::from_raw(e.raw().saturating_add(qty.raw()));
+                snap_pos_by_acct.insert((ak.clone(), sym.clone()), *qty);
                 let ev = snap_pos_by_venue
                     .entry((snap.venue, sym.clone()))
                     .or_insert(SignedQty::ZERO);
                 *ev = SignedQty::from_raw(ev.raw().saturating_add(qty.raw()));
             }
         }
-        snap_orders_by_acct
-            .entry(ak)
-            .or_default()
-            .extend(snap.open_orders.iter());
+        let mut seen_oids_in_snap: FxHashSet<&str> = FxHashSet::default();
+        for live in &snap.open_orders {
+            if !seen_oids_in_snap.insert(live.exchange_order_id.as_str()) {
+                blocking_reasons.push(format!(
+                    "duplicate_open_order_in_snapshot:{ak}:oid={}",
+                    live.exchange_order_id
+                ));
+                continue;
+            }
+            snap_orders_by_acct.entry(ak.clone()).or_default().push(live);
+        }
     }
 
     for &req_v in input.expected_venue_accounts.keys() {
@@ -1227,7 +1245,12 @@ pub fn verify_post_cutover_rollback_safety(
             });
             match found {
                 Some(o) => {
-                    matched_oms_cids.insert(o.client_order_id.as_str());
+                    if !matched_oms_cids.insert(o.client_order_id.as_str()) {
+                        blocking_reasons.push(format!(
+                            "duplicate_open_order_match_in_snapshot:{ak}:oid={}:cid={}",
+                            live.exchange_order_id, o.client_order_id
+                        ));
+                    }
                 }
                 None => {
                     blocking_reasons.push(format!(
@@ -1320,10 +1343,14 @@ pub fn verify_mainnet_cutover_readiness(
     if input.config_version.trim().is_empty() {
         reasons.push("missing_config_version".into());
     }
+    let mut scope_accts: FxHashSet<&AccountKey> = FxHashSet::default();
     if input.account_scope.is_empty() {
         reasons.push("empty_mainnet_account_scope".into());
     }
     for ak in &input.account_scope {
+        if !scope_accts.insert(ak) {
+            reasons.push(format!("duplicate_account_in_scope:{ak}"));
+        }
         if ak.environment != "mainnet_live" {
             reasons.push(format!("non_mainnet_account_in_scope:{ak}"));
         }
@@ -1347,7 +1374,7 @@ pub fn verify_mainnet_cutover_readiness(
         &mut reasons,
     );
 
-    // Bind migration report environment, freshness, and exact per-account coverage (P1)
+    // Bind migration report environment, freshness, and exact bidirectional account-set equality (P1)
     let mig_env = input.migration_report.backup_manifest.environment.trim();
     if mig_env != "mainnet_live" {
         reasons.push(format!(
@@ -1369,7 +1396,12 @@ pub fn verify_mainnet_cutover_readiness(
     }
     let mut migrated_accts: FxHashSet<&AccountKey> = FxHashSet::default();
     for audit in &input.migration_report.per_account_audits {
-        migrated_accts.insert(&audit.account_key);
+        if !migrated_accts.insert(&audit.account_key) {
+            reasons.push(format!(
+                "duplicate_migrated_account_audit:{}",
+                audit.account_key
+            ));
+        }
         if audit.account_key.environment != "mainnet_live" {
             reasons.push(format!(
                 "non_mainnet_migrated_account_audit:{}",
@@ -1389,6 +1421,11 @@ pub fn verify_mainnet_cutover_readiness(
             reasons.push(format!("missing_migrated_account_audit:{ak}"));
         }
     }
+    for ak in &migrated_accts {
+        if !scope_accts.contains(ak) {
+            reasons.push(format!("migrated_account_omitted_from_mainnet_scope:{ak}"));
+        }
+    }
 
     if input.migration_report.stop_loss_tripped || input.migration_report.stop_loss_latched {
         reasons.push("unresolved_stop_loss_latch_in_migration_report".into());
@@ -1401,7 +1438,9 @@ pub fn verify_mainnet_cutover_readiness(
 
     let mut reconciled_accts: FxHashSet<&AccountKey> = FxHashSet::default();
     for rr in input.account_reconcile_reports {
-        reconciled_accts.insert(&rr.account);
+        if !reconciled_accts.insert(&rr.account) {
+            reasons.push(format!("duplicate_account_reconcile_report:{}", rr.account));
+        }
         if rr.checked_ms <= 0
             || rr.checked_ms > input.now_ms
             || input.now_ms.saturating_sub(rr.checked_ms) > input.max_evidence_age_ms
@@ -1424,6 +1463,11 @@ pub fn verify_mainnet_cutover_readiness(
             reasons.push(format!("missing_account_reconcile_report:{ak}"));
         }
     }
+    for ak in &reconciled_accts {
+        if !scope_accts.contains(ak) {
+            reasons.push(format!("reconciled_account_omitted_from_mainnet_scope:{ak}"));
+        }
+    }
 
     let ready = reasons.is_empty();
     MainnetCutoverReadinessReport {
@@ -1431,4 +1475,96 @@ pub fn verify_mainnet_cutover_readiness(
         new_risk_blocked: !ready,
         blocking_reasons: reasons,
     }
+}
+
+/// Unified mainnet cutover promotion flow (P0):
+/// 1. Runs `verify_mainnet_cutover_readiness` (refuses immediately if not ready).
+/// 2. Calls `coord.attempt_cutover_to_core`.
+/// 3. Persists BOTH `MainnetPromotionBinding` (binding environment, account set, migration run ID,
+///    state DB identity, readiness digest) AND `CutoverBackupBinding` (binding pre-cutover backup
+///    checksums for rollback enforcement) atomically into `lease.db`.
+pub fn promote_mainnet_core_with_readiness(
+    coord: &mut CutoverCoordinator,
+    engine: &TradingEngine,
+    preflight: &CutoverPreflightInput,
+    readiness_input: &MainnetCutoverReadinessInput<'_>,
+    now_ms: i64,
+) -> Result<CutoverDecision, CoreError> {
+    let readiness = verify_mainnet_cutover_readiness(readiness_input);
+    if !readiness.ready_for_cutover {
+        return Ok(CutoverDecision::Refused {
+            reasons: readiness.blocking_reasons,
+        });
+    }
+    let decision = coord.attempt_cutover_to_core(engine, preflight, now_ms)?;
+    if let CutoverDecision::Promoted { new_epoch, .. } = decision {
+        let m = &readiness_input.migration_report.backup_manifest;
+        let state_db_id = m
+            .migrated_core_db_path
+            .canonicalize()
+            .unwrap_or_else(|_| m.migrated_core_db_path.clone())
+            .to_string_lossy()
+            .to_string();
+        let digest_payload = format!(
+            "{}|{}|{}|{}|{}",
+            readiness_input.live_binary_version,
+            readiness_input.config_version,
+            m.run_id,
+            m.legacy_db_sha256,
+            m.legacy_stop_loss_sha256
+        );
+        let binding = MainnetPromotionBinding {
+            environment: m.environment.clone(),
+            accounts: readiness_input.account_scope.clone(),
+            migration_run_id: m.run_id.clone(),
+            state_db_identity: state_db_id,
+            readiness_verified: true,
+            readiness_digest: sha256_hex(digest_payload.as_bytes()),
+        };
+        coord.record_mainnet_promotion_binding(new_epoch, &binding, now_ms)?;
+        coord.record_cutover_backup_binding(
+            new_epoch,
+            &CutoverBackupBinding {
+                cutover_ts_ms: m.cutover_ts_ms,
+                backup_legacy_db_path: m.backup_legacy_db_path.clone(),
+                legacy_db_sha256: m.legacy_db_sha256.clone(),
+                backup_stop_loss_path: m.backup_stop_loss_path.clone(),
+                legacy_stop_loss_sha256: m.legacy_stop_loss_sha256.clone(),
+            },
+            now_ms,
+        )?;
+    }
+    Ok(decision)
+}
+
+/// Unified reconciled rollback flow (P1):
+/// 1. Runs `verify_post_cutover_rollback_safety` (refuses immediately if backup corrupted,
+///    duplicate/stale snapshots, orphan orders, or unreconciled positions).
+/// 2. Records the verified delta bundle digest in `lease.db` (`cutover_backup_bindings`).
+/// 3. Executes `coord.attempt_rollback_to_legacy` (which independently re-checks backup SHA-256
+///    and delta verification).
+pub fn attempt_reconciled_rollback_to_legacy(
+    coord: &mut CutoverCoordinator,
+    engine: &TradingEngine,
+    safety_input: &RollbackSafetyInput<'_>,
+    rollback_input: &RollbackPreflightInput,
+    reason: &str,
+    now_ms: i64,
+) -> Result<(RollbackSafetyReport, CutoverDecision), CoreError> {
+    let safety = verify_post_cutover_rollback_safety(engine, safety_input)?;
+    if !safety.safe_to_rollback {
+        let reasons = safety.blocking_reasons.clone();
+        return Ok((safety, CutoverDecision::Refused { reasons }));
+    }
+    if let Some(ref bundle) = safety.delta_bundle {
+        let digest = sha256_hex(
+            serde_json::to_string(bundle)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let cur_epoch = coord.current_lease().epoch;
+        let _ = coord.record_verified_rollback_delta(cur_epoch, &digest, now_ms);
+    }
+    let dec = coord.attempt_rollback_to_legacy(engine, rollback_input, reason, now_ms)?;
+    Ok((safety, dec))
 }
