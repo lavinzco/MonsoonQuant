@@ -1390,6 +1390,8 @@ struct Arb5BookWire {
     mid: Option<f64>,
     #[serde(default)]
     spread_bps: Option<f64>,
+    #[serde(default)]
+    exchange_ts_ms: Option<i64>,
     recv_ms: i64,
     seq: u64,
 }
@@ -1400,18 +1402,32 @@ struct Arb5FundingWire {
     symbol: String,
     #[serde(default)]
     category: String,
+    #[serde(default)]
+    contract_multiplier: Option<f64>,
     rate_1h_dec: f64,
     mark_px: f64,
     #[serde(default)]
     index_px: Option<f64>,
     #[serde(default)]
+    funding_interval_h: Option<f64>,
+    #[serde(default)]
+    funding_interval_sec: Option<i64>,
+    #[serde(default)]
+    next_funding_ms: Option<i64>,
+    #[serde(default)]
     tick_size: Option<f64>,
     #[serde(default)]
     step_size: Option<f64>,
     #[serde(default)]
+    price_decimals: Option<u32>,
+    #[serde(default)]
+    qty_decimals: Option<u32>,
+    #[serde(default)]
     min_qty: Option<f64>,
     #[serde(default)]
     min_notional: Option<f64>,
+    #[serde(default)]
+    exchange_ts_ms: Option<i64>,
     recv_ms: i64,
     seq: u64,
 }
@@ -1497,7 +1513,10 @@ fn parse_market_payload_value(val: &serde_json::Value) -> ParsedMarketPayload {
                 return ParsedMarketPayload::Malformed;
             };
             let sym = parsed.symbol.trim();
-            if sym.is_empty() || parsed.recv_ms <= 0 {
+            if sym.is_empty()
+                || parsed.recv_ms <= 0
+                || parsed.exchange_ts_ms.is_some_and(|t| t < 0)
+            {
                 return ParsedMarketPayload::Malformed;
             }
             let has_non_finite_or_neg = parsed
@@ -1601,12 +1620,24 @@ fn parse_market_payload_value(val: &serde_json::Value) -> ParsedMarketPayload {
             .into_iter()
             .flatten()
             .any(|v| !v.is_finite() || v < 0.0);
+            let bad_contract = parsed
+                .contract_multiplier
+                .is_some_and(|m| !m.is_finite() || m <= 0.0)
+                || parsed
+                    .funding_interval_h
+                    .is_some_and(|h| !h.is_finite() || h <= 0.0)
+                || parsed.funding_interval_sec.is_some_and(|s| s <= 0)
+                || parsed.next_funding_ms.is_some_and(|t| t < 0)
+                || parsed.exchange_ts_ms.is_some_and(|t| t < 0)
+                || parsed.price_decimals.is_some_and(|d| d > 18)
+                || parsed.qty_decimals.is_some_and(|d| d > 18);
             if sym.is_empty()
                 || parsed.recv_ms <= 0
                 || !parsed.rate_1h_dec.is_finite()
                 || !parsed.mark_px.is_finite()
                 || parsed.mark_px <= 0.0
                 || bad_optional
+                || bad_contract
             {
                 return ParsedMarketPayload::Malformed;
             }

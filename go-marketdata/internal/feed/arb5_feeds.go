@@ -120,6 +120,10 @@ func (r *Arb5VenueRunner) publishSymbolStatus(symbol string, connected bool, rea
 }
 
 func (r *Arb5VenueRunner) publishBook(spec protocol.Arb5MarketSpec, bids, asks [][2]float64) {
+	r.publishBookWithTs(spec, bids, asks, 0)
+}
+
+func (r *Arb5VenueRunner) publishBookWithTs(spec protocol.Arb5MarketSpec, bids, asks [][2]float64, exchangeTsMs int64) {
 	if len(bids) == 0 || len(asks) == 0 {
 		r.publishSymbolStatus(spec.Symbol, true, "book_empty_side")
 		return
@@ -148,61 +152,131 @@ func (r *Arb5VenueRunner) publishBook(spec protocol.Arb5MarketSpec, bids, asks [
 		asks = asks[:r.BookLevels]
 	}
 	_ = r.Pub.Publish(protocol.Arb5BookEvent{
-		Type:      protocol.TypeArb5Book,
-		Venue:     r.Venue,
-		Symbol:    spec.Symbol,
-		RawSymbol: spec.RawSymbol,
-		MarketID:  spec.MarketID,
-		Bids:      bids,
-		Asks:      asks,
-		Mid:       mid,
-		SpreadBps: spreadBps,
-		RecvMs:    time.Now().UnixMilli(),
+		Type:         protocol.TypeArb5Book,
+		Venue:        r.Venue,
+		Symbol:       spec.Symbol,
+		RawSymbol:    spec.RawSymbol,
+		MarketID:     spec.MarketID,
+		Bids:         bids,
+		Asks:         asks,
+		Mid:          mid,
+		SpreadBps:    spreadBps,
+		ExchangeTsMs: protocol.NormalizeExchangeTsMs(exchangeTsMs),
+		RecvMs:       time.Now().UnixMilli(),
 	})
 }
 
 func (r *Arb5VenueRunner) publishFunding(spec protocol.Arb5MarketSpec, rate1hDec, markPx, indexPx float64, nextFundingMs int64) {
+	r.publishFundingWithTs(spec, rate1hDec, markPx, indexPx, nextFundingMs, 0)
+}
+
+func (r *Arb5VenueRunner) publishFundingWithTs(spec protocol.Arb5MarketSpec, rate1hDec, markPx, indexPx float64, nextFundingMs, exchangeTsMs int64) {
 	if math.IsNaN(rate1hDec) || math.IsInf(rate1hDec, 0) {
 		return
 	}
+	mult := spec.ContractMultiplier
+	if math.IsNaN(mult) || math.IsInf(mult, 0) || mult < 0 {
+		r.publishSymbolStatus(spec.Symbol, true, "invalid_contract_multiplier")
+		return
+	}
+	if mult == 0 {
+		mult = 1.0
+	}
+	intervalH := spec.FundingIntervalH
+	if math.IsNaN(intervalH) || math.IsInf(intervalH, 0) || intervalH < 0 {
+		r.publishSymbolStatus(spec.Symbol, true, "invalid_funding_interval")
+		return
+	}
+	intervalSec := spec.FundingIntervalSec
+	if intervalSec <= 0 && intervalH > 0 {
+		intervalSec = int64(math.Round(intervalH * 3600.0))
+	}
+	if intervalSec <= 0 {
+		intervalSec = 3600
+		intervalH = 1.0
+	} else if intervalH == 0 {
+		intervalH = float64(intervalSec) / 3600.0
+	}
+	recvMs := time.Now().UnixMilli()
+	normNextMs := protocol.NormalizeExchangeTsMs(nextFundingMs)
+	if normNextMs == 0 {
+		normNextMs = protocol.NextFundingBoundaryMs(recvMs, intervalSec)
+	}
+	priceDec := spec.PriceDecimals
+	if priceDec == 0 && spec.TickSize > 0 {
+		priceDec = protocol.DecimalsFromIncrement(spec.TickSize)
+	}
+	qtyDec := spec.QtyDecimals
+	if qtyDec == 0 && spec.StepSize > 0 {
+		qtyDec = protocol.DecimalsFromIncrement(spec.StepSize)
+	}
 	_ = r.Pub.Publish(protocol.Arb5FundingEvent{
-		Type:             protocol.TypeArb5Funding,
-		Venue:            r.Venue,
-		Symbol:           spec.Symbol,
-		RawSymbol:        spec.RawSymbol,
-		MarketID:         spec.MarketID,
-		Category:         spec.Category,
-		Rate1hDec:        rate1hDec,
-		MarkPx:           markPx,
-		IndexPx:          indexPx,
-		FundingIntervalH: spec.FundingIntervalH,
-		NextFundingMs:    nextFundingMs,
-		TickSize:         spec.TickSize,
-		StepSize:         spec.StepSize,
-		MinQty:           spec.MinQty,
-		MinNotional:      spec.MinNotional,
-		GrowthMode:       spec.GrowthMode,
-		RecvMs:           time.Now().UnixMilli(),
+		Type:               protocol.TypeArb5Funding,
+		Venue:              r.Venue,
+		Symbol:             spec.Symbol,
+		RawSymbol:          spec.RawSymbol,
+		MarketID:           spec.MarketID,
+		Category:           spec.Category,
+		ContractMultiplier: mult,
+		Rate1hDec:          rate1hDec,
+		MarkPx:             markPx,
+		IndexPx:            indexPx,
+		FundingIntervalH:   intervalH,
+		FundingIntervalSec: intervalSec,
+		NextFundingMs:      normNextMs,
+		TickSize:           spec.TickSize,
+		StepSize:           spec.StepSize,
+		PriceDecimals:      priceDec,
+		QtyDecimals:        qtyDec,
+		MinQty:             spec.MinQty,
+		MinNotional:        spec.MinNotional,
+		GrowthMode:         spec.GrowthMode,
+		ExchangeTsMs:       protocol.NormalizeExchangeTsMs(exchangeTsMs),
+		RecvMs:             recvMs,
 	})
+}
+
+func arb5FirstTsMs(m map[string]any, keys ...string) int64 {
+	if m == nil {
+		return 0
+	}
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		if p := parseInt64Ptr(v); p != nil {
+			if ms := protocol.NormalizeExchangeTsMs(*p); ms > 0 {
+				return ms
+			}
+		}
+		if s, ok := v.(string); ok {
+			if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(s)); err == nil {
+				return parsed.UnixMilli()
+			}
+		}
+	}
+	return 0
 }
 
 // --- 1. BULK Exchange WS ---
 type arb5BulkParsed struct {
-	IsPing  bool
-	Kind    string // "book" | "funding"
-	RawSym  string
-	Bids    [][2]float64
-	Asks    [][2]float64
-	Rate1h  float64
-	MarkPx  float64
-	IndexPx float64
+	IsPing       bool
+	Kind         string // "book" | "funding"
+	RawSym       string
+	Bids         [][2]float64
+	Asks         [][2]float64
+	Rate1h       float64
+	MarkPx       float64
+	IndexPx      float64
+	ExchangeTsMs int64
 }
 
 // ParseBulkWSMessage decodes BULK WS frames where payloads live under data.book / data.ticker
 // (falling back to top-level data when unnested).
 func ParseBulkWSMessage(msg []byte) (arb5BulkParsed, bool) {
 	var env map[string]any
-	if json.Unmarshal(msg, &env) != nil {
+	if decodeJSONUseNumber(msg, &env) != nil {
 		return arb5BulkParsed{}, false
 	}
 	typ := strings.ToLower(arb5FirstString(env, "type", "channel"))
@@ -234,11 +308,16 @@ func ParseBulkWSMessage(msg []byte) (arb5BulkParsed, bool) {
 			bids = arb5ParseGenericSide(payload["bids"], true)
 			asks = arb5ParseGenericSide(payload["asks"], false)
 		}
+		exchTs := arb5FirstTsMs(payload, "timestamp", "ts", "time")
+		if exchTs == 0 {
+			exchTs = arb5FirstTsMs(data, "timestamp", "ts", "time")
+		}
 		return arb5BulkParsed{
-			Kind:   "book",
-			RawSym: rawSym,
-			Bids:   bids,
-			Asks:   asks,
+			Kind:         "book",
+			RawSym:       rawSym,
+			Bids:         bids,
+			Asks:         asks,
+			ExchangeTsMs: exchTs,
 		}, true
 	case "ticker":
 		payload := data
@@ -252,12 +331,17 @@ func ParseBulkWSMessage(msg []byte) (arb5BulkParsed, bool) {
 		if rawSym == "" {
 			return arb5BulkParsed{}, false
 		}
+		exchTs := arb5FirstTsMs(payload, "timestamp", "ts", "time")
+		if exchTs == 0 {
+			exchTs = arb5FirstTsMs(data, "timestamp", "ts", "time")
+		}
 		return arb5BulkParsed{
-			Kind:    "funding",
-			RawSym:  rawSym,
-			Rate1h:  arb5FirstFloat(payload, "fundingRate", "funding_rate"),
-			MarkPx:  arb5FirstFloat(payload, "markPrice", "mark_price"),
-			IndexPx: arb5FirstFloat(payload, "oraclePrice", "indexPrice", "index_price"),
+			Kind:         "funding",
+			RawSym:       rawSym,
+			Rate1h:       arb5FirstFloat(payload, "fundingRate", "funding_rate"),
+			MarkPx:       arb5FirstFloat(payload, "markPrice", "mark_price"),
+			IndexPx:      arb5FirstFloat(payload, "oraclePrice", "indexPrice", "index_price"),
+			ExchangeTsMs: exchTs,
 		}, true
 	default:
 		return arb5BulkParsed{}, false
@@ -312,9 +396,9 @@ func (r *Arb5VenueRunner) runBulkWS(ctx context.Context) error {
 		}
 		switch parsed.Kind {
 		case "book":
-			r.publishBook(spec, parsed.Bids, parsed.Asks)
+			r.publishBookWithTs(spec, parsed.Bids, parsed.Asks, parsed.ExchangeTsMs)
 		case "funding":
-			r.publishFunding(spec, parsed.Rate1h, parsed.MarkPx, parsed.IndexPx, 0)
+			r.publishFundingWithTs(spec, parsed.Rate1h, parsed.MarkPx, parsed.IndexPx, 0, parsed.ExchangeTsMs)
 		}
 	}
 }
@@ -532,7 +616,11 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 				continue
 			}
 			bids, asks := arb5TopNFromOrderbook(book, r.BookLevels)
-			r.publishBook(spec, bids, asks)
+			exchTs := arb5FirstTsMs(ob, "timestamp", "ts")
+			if exchTs == 0 {
+				exchTs = arb5FirstTsMs(env, "timestamp", "ts")
+			}
+			r.publishBookWithTs(spec, bids, asks, exchTs)
 		} else if strings.Contains(channel, "market_stats") {
 			ms, _ := env["market_stats"].(map[string]any)
 			if ms == nil {
@@ -543,8 +631,12 @@ func (r *Arb5VenueRunner) runLighterWS(ctx context.Context) error {
 			rate1hDec := ratePct / 100.0
 			mark := arb5FirstFloat(ms, "mark_price")
 			idx := arb5FirstFloat(ms, "index_price")
-			nextMs := int64(arb5FirstFloat(ms, "funding_timestamp"))
-			r.publishFunding(spec, rate1hDec, mark, idx, nextMs)
+			nextMs := arb5FirstTsMs(ms, "funding_timestamp", "next_funding_timestamp")
+			exchTs := arb5FirstTsMs(ms, "timestamp", "ts")
+			if exchTs == 0 {
+				exchTs = arb5FirstTsMs(env, "timestamp", "ts")
+			}
+			r.publishFundingWithTs(spec, rate1hDec, mark, idx, nextMs, exchTs)
 		}
 	}
 }
@@ -623,7 +715,8 @@ func (r *Arb5VenueRunner) runEntropyHLWS(ctx context.Context) error {
 			if levels, ok := data["levels"].([]any); ok && len(levels) >= 2 {
 				bids := arb5ParseBulkSide(levels[0], true)
 				asks := arb5ParseBulkSide(levels[1], false)
-				r.publishBook(spec, bids, asks)
+				exchTs := arb5FirstTsMs(data, "time", "timestamp", "ts")
+				r.publishBookWithTs(spec, bids, asks, exchTs)
 			}
 		case "activeAssetCtx":
 			ctxMap, _ := data["ctx"].(map[string]any)
@@ -633,7 +726,8 @@ func (r *Arb5VenueRunner) runEntropyHLWS(ctx context.Context) error {
 			rate := arb5FirstFloat(ctxMap, "funding")
 			mark := arb5FirstFloat(ctxMap, "markPx")
 			idx := arb5FirstFloat(ctxMap, "oraclePx")
-			r.publishFunding(spec, rate, mark, idx, 0)
+			exchTs := arb5FirstTsMs(data, "time", "timestamp", "ts")
+			r.publishFundingWithTs(spec, rate, mark, idx, 0, exchTs)
 		}
 	}
 }
@@ -696,7 +790,11 @@ func (r *Arb5VenueRunner) runArcusWS(ctx context.Context) error {
 		}
 		bids := arb5ParseGenericSide(contents["bids"], true)
 		asks := arb5ParseGenericSide(contents["asks"], false)
-		r.publishBook(spec, bids, asks)
+		exchTs := arb5FirstTsMs(contents, "timestamp", "ts", "time")
+		if exchTs == 0 {
+			exchTs = arb5FirstTsMs(env, "timestamp", "ts", "time")
+		}
+		r.publishBookWithTs(spec, bids, asks, exchTs)
 	}
 }
 
@@ -949,7 +1047,11 @@ func (r *Arb5VenueRunner) runRisexWS(ctx context.Context) error {
 			continue
 		}
 		bids, asks := arb5TopNFromOrderbook(book, r.BookLevels)
-		r.publishBook(spec, bids, asks)
+		exchTs := arb5FirstTsMs(data, "timestamp", "ts", "time")
+		if exchTs == 0 {
+			exchTs = arb5FirstTsMs(env, "timestamp", "ts", "time")
+		}
+		r.publishBookWithTs(spec, bids, asks, exchTs)
 	}
 }
 
@@ -1145,21 +1247,23 @@ func arb5AnyFloat(v any) float64 {
 
 // --- 6. ONDO PERPS WS (depthBooksPerps) + REST Funding Poller (/v1/perps/contracts) ---
 type arb5OndoDepthUpdate struct {
-	Market string
-	Bids   [][2]float64
-	Asks   [][2]float64
+	Market       string
+	Bids         [][2]float64
+	Asks         [][2]float64
+	ExchangeTsMs int64
 }
 
 // ParseOndoDepthMessage decodes Ondo Perps `depthBooksPerps` WS frames:
 // `{"type":"update","channel":"depthBooksPerps","data":[{"market":"BTC-USD.P","asks":[...],"bids":[...]}]}`.
 func ParseOndoDepthMessage(msg []byte) []arb5OndoDepthUpdate {
 	var env map[string]any
-	if json.Unmarshal(msg, &env) != nil {
+	if decodeJSONUseNumber(msg, &env) != nil {
 		return nil
 	}
 	if arb5FirstString(env, "channel") != "depthBooksPerps" {
 		return nil
 	}
+	envTs := arb5FirstTsMs(env, "timestamp", "ts", "time")
 	arr, ok := env["data"].([]any)
 	if !ok {
 		return nil
@@ -1176,8 +1280,12 @@ func ParseOndoDepthMessage(msg []byte) []arb5OndoDepthUpdate {
 		}
 		bids := arb5ParseGenericSide(m["bids"], true)
 		asks := arb5ParseGenericSide(m["asks"], false)
+		exchTs := arb5FirstTsMs(m, "timestamp", "ts", "time")
+		if exchTs == 0 {
+			exchTs = envTs
+		}
 		if len(bids) > 0 && len(asks) > 0 {
-			out = append(out, arb5OndoDepthUpdate{Market: mkt, Bids: bids, Asks: asks})
+			out = append(out, arb5OndoDepthUpdate{Market: mkt, Bids: bids, Asks: asks, ExchangeTsMs: exchTs})
 		}
 	}
 	return out
@@ -1229,7 +1337,7 @@ func (r *Arb5VenueRunner) runOndoWS(ctx context.Context) error {
 		updates := ParseOndoDepthMessage(msg)
 		for _, u := range updates {
 			if spec, ok := byRaw[u.Market]; ok {
-				r.publishBook(spec, u.Bids, u.Asks)
+				r.publishBookWithTs(spec, u.Bids, u.Asks, u.ExchangeTsMs)
 			}
 		}
 	}
@@ -1276,8 +1384,9 @@ func (r *Arb5VenueRunner) pollOndoFunding(ctx context.Context) {
 					nextMs = parsed.UnixMilli()
 				}
 			}
+			exchTs := arb5FirstTsMs(m, "timestamp", "updatedAt", "ts")
 			if mark > 0 || idx > 0 {
-				r.publishFunding(spec, rate, mark, idx, nextMs)
+				r.publishFundingWithTs(spec, rate, mark, idx, nextMs, exchTs)
 			}
 		}
 	}
