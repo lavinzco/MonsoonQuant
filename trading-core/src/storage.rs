@@ -1552,6 +1552,104 @@ impl Storage {
         Self::init(conn, Arc::new(StorageFaultHook::new()))
     }
 
+    /// Strict fail-closed opener for `mainnet-live` (P1-01):
+    /// NEVER creates a missing state DB file and requires an existing `db_identity` row.
+    pub fn open_existing_file(path: &Path) -> Result<Self, CoreError> {
+        if !path.exists() || !path.is_file() {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_state_db_missing: '{}' does not exist; mainnet-live refuses to auto-create a fresh state DB",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| CoreError::Storage(format!("open existing sqlite {}: {e}", path.display())))?;
+        let has_id_tbl: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='db_identity'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(format!("check db_identity table: {e}")))?;
+        if has_id_tbl == 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_state_db_missing_identity: '{}' has no db_identity table",
+                path.display()
+            )));
+        }
+        let has_row: i64 = conn
+            .query_row("SELECT COUNT(*) FROM db_identity WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| CoreError::Storage(format!("check db_identity row: {e}")))?;
+        if has_row == 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_state_db_missing_identity_row: '{}' has no db_identity row",
+                path.display()
+            )));
+        }
+        Self::init(conn, Arc::new(StorageFaultHook::new()))
+    }
+
+    /// Return the immutable internal `database_uuid` persisted inside this SQLite DB.
+    pub fn database_uuid(&self) -> Result<String, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT database_uuid FROM db_identity WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(format!("read database_uuid: {e}")))
+    }
+
+    /// Return the immutable `migration_run_id` persisted inside this SQLite DB (empty if not migrated).
+    pub fn migration_run_id(&self) -> Result<String, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT migration_run_id FROM db_identity WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(format!("read migration_run_id: {e}")))
+    }
+
+    /// Bind an immutable `migration_run_id` onto this SQLite DB (idempotent for same run_id;
+    /// refuses overwriting with a different run_id).
+    pub fn set_migration_run_id_once(&mut self, run_id: &str) -> Result<(), CoreError> {
+        let trimmed = run_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "migration_run_id must be non-empty".into(),
+            ));
+        }
+        let cur = self.migration_run_id()?;
+        if !cur.is_empty() {
+            if cur == trimmed {
+                return Ok(());
+            }
+            return Err(CoreError::InvariantViolation(format!(
+                "migration_run_id_immutable: already='{cur}', attempted='{trimmed}'"
+            )));
+        }
+        self.conn
+            .execute(
+                "UPDATE db_identity SET migration_run_id = ?1 WHERE id = 1 AND migration_run_id = ''",
+                params![trimmed],
+            )
+            .map_err(|e| CoreError::Storage(format!("set migration_run_id: {e}")))?;
+        Ok(())
+    }
+
+    /// Canonical internal database identity string (`db_uuid=<uuid>|run_id=<run_id>`),
+    /// independent of filesystem path so replacing the file at the same path always fails checks!
+    pub fn state_db_identity(&self) -> Result<String, CoreError> {
+        let uuid = self.database_uuid()?;
+        let run_id = self.migration_run_id()?;
+        Ok(format!("db_uuid={uuid}|run_id={run_id}"))
+    }
+
     pub fn open_in_memory() -> Result<Self, CoreError> {
         let conn = Connection::open_in_memory()
             .map_err(|e| CoreError::Storage(format!("open in-memory sqlite: {e}")))?;
@@ -1885,6 +1983,40 @@ impl Storage {
                 conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                     .map_err(|e| CoreError::Storage(format!("set user_version: {e}")))?;
             }
+        }
+
+        // Ensure immutable internal database identity (`database_uuid` + `migration_run_id`) exists (P1-01).
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS db_identity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                database_uuid TEXT NOT NULL,
+                migration_run_id TEXT NOT NULL DEFAULT '',
+                created_ms INTEGER NOT NULL
+            );",
+        )
+        .map_err(|e| CoreError::Storage(format!("init db_identity table: {e}")))?;
+        let has_id: i64 = conn
+            .query_row("SELECT COUNT(*) FROM db_identity WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| CoreError::Storage(format!("check db_identity: {e}")))?;
+        if has_id == 0 {
+            static NEXT_DB_UUID_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let seq = NEXT_DB_UUID_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seed = format!("db:{}:{nanos}:{seq}", std::process::id());
+            let uuid = crate::path_guard::sha256_hex(seed.as_bytes());
+            let created_ms = (nanos / 1_000_000) as i64;
+            conn.execute(
+                "INSERT INTO db_identity (id, database_uuid, migration_run_id, created_ms)
+                 VALUES (1, ?1, '', ?2)",
+                params![uuid, created_ms],
+            )
+            .map_err(|e| CoreError::Storage(format!("seed db_identity: {e}")))?;
         }
 
         Ok(Self { conn, fault_hook })

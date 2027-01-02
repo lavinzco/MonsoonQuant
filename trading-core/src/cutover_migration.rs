@@ -19,8 +19,9 @@
 //!    disabled), dual-switch `MainnetWriteAuthorization`, and zero unresolved discrepancies.
 
 use crate::cutover::{
-    CutoverBackupBinding, CutoverCoordinator, CutoverDecision, CutoverPreflightInput,
-    ExternalHardIsolationProof, MainnetPromotionBinding, RollbackPreflightInput,
+    compute_post_cutover_ledger_digest, CutoverBackupBinding, CutoverCoordinator, CutoverDecision,
+    CutoverPreflightInput, ExternalHardIsolationProof, MainnetPromotionBinding,
+    RollbackPreflightInput,
 };
 use crate::engine::TradingEngine;
 use crate::fixed::{Bps, Price, Qty, SignedQty, Usd};
@@ -68,6 +69,8 @@ pub struct CutoverBackupManifest {
     pub backup_legacy_db_path: PathBuf,
     pub backup_stop_loss_path: PathBuf,
     pub migrated_core_db_path: PathBuf,
+    #[serde(default)]
+    pub state_db_identity: String,
 }
 
 /// Per-account migration verification summary.
@@ -906,6 +909,8 @@ pub fn drill_import_legacy_copy(
 
     // 6. Commit all migrated state atomically into fresh trading-core v5 SQLite DB!
     let mut store = Storage::open_file(&migrated_core_db_path)?;
+    store.set_migration_run_id_once(&req.run_id)?;
+    let state_db_identity = store.state_db_identity()?;
     let mut batch = AtomicWriteBatch {
         stop_loss: Some(&stop_report.persisted),
         ..Default::default()
@@ -988,6 +993,7 @@ pub fn drill_import_legacy_copy(
         backup_legacy_db_path,
         backup_stop_loss_path,
         migrated_core_db_path,
+        state_db_identity,
     };
     let manifest_path = req.work_dir.join("cutover_backup_manifest.json");
     let manifest_json = serde_json::to_string_pretty(&backup_manifest)
@@ -1477,12 +1483,14 @@ pub fn verify_mainnet_cutover_readiness(
     }
 }
 
-/// Unified mainnet cutover promotion flow (P0):
+/// Unified, cross-bound, single-transaction mainnet cutover promotion flow (P0-01 & P0-02):
 /// 1. Runs `verify_mainnet_cutover_readiness` (refuses immediately if not ready).
-/// 2. Calls `coord.attempt_cutover_to_core`.
-/// 3. Persists BOTH `MainnetPromotionBinding` (binding environment, account set, migration run ID,
-///    state DB identity, readiness digest) AND `CutoverBackupBinding` (binding pre-cutover backup
-///    checksums for rollback enforcement) atomically into `lease.db`.
+/// 2. Cross-verifies that `engine`, `preflight`, `readiness_input`, and `migration_report` all
+///    belong to the EXACT same `mainnet_live` environment, account set, internal `state_db_identity`
+///    (`database_uuid + migration_run_id`), and `ExternalHardIsolationProof` (P0-01).
+/// 3. Calls `coord.attempt_mainnet_cutover_to_core_atomic` to commit `writer_lease`,
+///    `revoked_instances`, `cutover_audit`, `promotion_bindings`, AND `cutover_backup_bindings`
+///    in ONE single atomic SQLite transaction (P0-02).
 pub fn promote_mainnet_core_with_readiness(
     coord: &mut CutoverCoordinator,
     engine: &TradingEngine,
@@ -1496,53 +1504,141 @@ pub fn promote_mainnet_core_with_readiness(
             reasons: readiness.blocking_reasons,
         });
     }
-    let decision = coord.attempt_cutover_to_core(engine, preflight, now_ms)?;
-    if let CutoverDecision::Promoted { new_epoch, .. } = decision {
-        let m = &readiness_input.migration_report.backup_manifest;
-        let state_db_id = m
-            .migrated_core_db_path
-            .canonicalize()
-            .unwrap_or_else(|_| m.migrated_core_db_path.clone())
-            .to_string_lossy()
-            .to_string();
-        let digest_payload = format!(
-            "{}|{}|{}|{}|{}",
-            readiness_input.live_binary_version,
-            readiness_input.config_version,
-            m.run_id,
-            m.legacy_db_sha256,
-            m.legacy_stop_loss_sha256
-        );
-        let binding = MainnetPromotionBinding {
-            environment: m.environment.clone(),
-            accounts: readiness_input.account_scope.clone(),
-            migration_run_id: m.run_id.clone(),
-            state_db_identity: state_db_id,
-            readiness_verified: true,
-            readiness_digest: sha256_hex(digest_payload.as_bytes()),
-        };
-        coord.record_mainnet_promotion_binding(new_epoch, &binding, now_ms)?;
-        coord.record_cutover_backup_binding(
-            new_epoch,
-            &CutoverBackupBinding {
-                cutover_ts_ms: m.cutover_ts_ms,
-                backup_legacy_db_path: m.backup_legacy_db_path.clone(),
-                legacy_db_sha256: m.legacy_db_sha256.clone(),
-                backup_stop_loss_path: m.backup_stop_loss_path.clone(),
-                legacy_stop_loss_sha256: m.legacy_stop_loss_sha256.clone(),
-            },
-            now_ms,
-        )?;
+
+    let m = &readiness_input.migration_report.backup_manifest;
+    let mut cross_reasons = Vec::new();
+
+    // 1. Bind engine's internal SQLite database_uuid + migration_run_id to migration manifest!
+    let engine_db_id = engine.oms.storage().state_db_identity()?;
+    if m.state_db_identity.trim().is_empty() || engine_db_id != m.state_db_identity {
+        cross_reasons.push(format!(
+            "engine_state_db_identity_mismatch:engine='{engine_db_id}':manifest='{}'",
+            m.state_db_identity
+        ));
     }
-    Ok(decision)
+
+    // 2. Bind preflight isolation proof to readiness isolation proof
+    if preflight.external_isolation != readiness_input.isolation_proof {
+        cross_reasons.push("preflight_isolation_proof_mismatch_with_readiness".into());
+    }
+
+    // 3. Bind preflight expected_venue_accounts & required_venues to exact readiness account_scope
+    let mut scope_set: FxHashSet<AccountKey> = FxHashSet::default();
+    let mut scope_venues: FxHashSet<Venue> = FxHashSet::default();
+    let mut scope_aid_by_venue: BTreeMap<Venue, String> = BTreeMap::new();
+    for ak in &readiness_input.account_scope {
+        scope_set.insert(ak.clone());
+        scope_venues.insert(ak.venue);
+        scope_aid_by_venue.insert(ak.venue, ak.account_id.clone());
+    }
+
+    let mut preflight_accts: FxHashSet<AccountKey> = FxHashSet::default();
+    for (v, aid) in &preflight.expected_venue_accounts {
+        let ak = AccountKey::normalized("mainnet_live", *v, aid);
+        if !preflight_accts.insert(ak.clone()) {
+            cross_reasons.push(format!("preflight_duplicate_expected_account:{ak}"));
+        }
+    }
+    if preflight_accts != scope_set {
+        cross_reasons.push(format!(
+            "preflight_accounts_mismatch_with_readiness:preflight={preflight_accts:?}:readiness={scope_set:?}"
+        ));
+    }
+
+    let preflight_venues: FxHashSet<Venue> = preflight.required_venues.iter().copied().collect();
+    if preflight_venues != scope_venues {
+        cross_reasons.push(format!(
+            "preflight_required_venues_mismatch:preflight={preflight_venues:?}:readiness={scope_venues:?}"
+        ));
+    }
+
+    // 4. Bind every snapshot & registered engine gateway account_id to mainnet readiness scope
+    for snap in &preflight.live_snapshots {
+        let exp_aid = scope_aid_by_venue.get(&snap.venue).map(String::as_str);
+        if snap.account_id.as_deref() != exp_aid {
+            cross_reasons.push(format!(
+                "preflight_snapshot_account_mismatch:{}:snap={:?}:expected={exp_aid:?}",
+                snap.venue, snap.account_id
+            ));
+        }
+    }
+    for (v, exp_aid) in &scope_aid_by_venue {
+        match engine.ems.gateway(*v) {
+            Some(gw) => {
+                if gw.account_id().as_deref() != Some(exp_aid.as_str()) {
+                    cross_reasons.push(format!(
+                        "engine_gateway_account_mismatch:{v}:gateway={:?}:expected={exp_aid}",
+                        gw.account_id()
+                    ));
+                }
+            }
+            None => {
+                cross_reasons.push(format!("engine_missing_gateway_for_mainnet_venue:{v}"));
+            }
+        }
+    }
+
+    // 5. Bind every OMS position & active order to mainnet_live and readiness account_scope
+    for (_, pair) in engine.oms.positions() {
+        for ak in [pair.long_account_key(), pair.short_account_key()] {
+            if ak.environment != "mainnet_live" || !scope_set.contains(&ak) {
+                cross_reasons.push(format!(
+                    "engine_position_outside_mainnet_scope:{}:acct={ak}",
+                    pair.pair_id
+                ));
+            }
+        }
+    }
+    for ord in engine.oms.active_orders() {
+        let ak = ord.account_key();
+        if ak.environment != "mainnet_live" || !scope_set.contains(&ak) {
+            cross_reasons.push(format!(
+                "engine_order_outside_mainnet_scope:{}:acct={ak}",
+                ord.client_order_id
+            ));
+        }
+    }
+
+    if !cross_reasons.is_empty() {
+        return Ok(CutoverDecision::Refused {
+            reasons: cross_reasons,
+        });
+    }
+
+    let digest_payload = format!(
+        "{}|{}|{}|{}|{}|{}",
+        readiness_input.live_binary_version,
+        readiness_input.config_version,
+        m.run_id,
+        engine_db_id,
+        m.legacy_db_sha256,
+        m.legacy_stop_loss_sha256
+    );
+    let binding = MainnetPromotionBinding {
+        environment: m.environment.clone(),
+        accounts: readiness_input.account_scope.clone(),
+        migration_run_id: m.run_id.clone(),
+        state_db_identity: engine_db_id,
+        readiness_verified: true,
+        readiness_digest: sha256_hex(digest_payload.as_bytes()),
+    };
+    let backup = CutoverBackupBinding {
+        cutover_ts_ms: m.cutover_ts_ms,
+        backup_legacy_db_path: m.backup_legacy_db_path.clone(),
+        legacy_db_sha256: m.legacy_db_sha256.clone(),
+        backup_stop_loss_path: m.backup_stop_loss_path.clone(),
+        legacy_stop_loss_sha256: m.legacy_stop_loss_sha256.clone(),
+    };
+    coord.attempt_mainnet_cutover_to_core_atomic(engine, preflight, &binding, &backup, now_ms)
 }
 
-/// Unified reconciled rollback flow (P1):
+/// Unified reconciled rollback flow (P1-02 & P1-03):
 /// 1. Runs `verify_post_cutover_rollback_safety` (refuses immediately if backup corrupted,
 ///    duplicate/stale snapshots, orphan orders, or unreconciled positions).
-/// 2. Records the verified delta bundle digest in `lease.db` (`cutover_backup_bindings`).
+/// 2. Computes the live ledger post-cutover digest (`compute_post_cutover_ledger_digest`) and
+///    records it in `lease.db` (`cutover_backup_bindings`), propagating any storage error.
 /// 3. Executes `coord.attempt_rollback_to_legacy` (which independently re-checks backup SHA-256
-///    and delta verification).
+///    and recomputes the live ledger digest right before committing rollback).
 pub fn attempt_reconciled_rollback_to_legacy(
     coord: &mut CutoverCoordinator,
     engine: &TradingEngine,
@@ -1556,15 +1652,11 @@ pub fn attempt_reconciled_rollback_to_legacy(
         let reasons = safety.blocking_reasons.clone();
         return Ok((safety, CutoverDecision::Refused { reasons }));
     }
-    if let Some(ref bundle) = safety.delta_bundle {
-        let digest = sha256_hex(
-            serde_json::to_string(bundle)
-                .unwrap_or_default()
-                .as_bytes(),
-        );
-        let cur_epoch = coord.current_lease().epoch;
-        let _ = coord.record_verified_rollback_delta(cur_epoch, &digest, now_ms);
-    }
+    let loaded = engine.oms.storage().load_all()?;
+    let live_digest =
+        compute_post_cutover_ledger_digest(&loaded, safety_input.manifest.cutover_ts_ms);
+    let cur_epoch = coord.current_lease().epoch;
+    coord.record_verified_rollback_delta(cur_epoch, &live_digest, now_ms)?;
     let dec = coord.attempt_rollback_to_legacy(engine, rollback_input, reason, now_ms)?;
     Ok((safety, dec))
 }

@@ -944,8 +944,15 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
-    let mut storage = Storage::open_file(&cli.state_db)
-        .map_err(|e| format!("open state DB {}: {e}", cli.state_db.display()))?;
+    let mut storage = match cli.mode {
+        RunMode::MainnetLive => Storage::open_existing_file(&cli.state_db)
+            .map_err(|e| format!("mainnet-live open existing state DB {}: {e}", cli.state_db.display()))?,
+        RunMode::ReadOnly => Storage::open_file(&cli.state_db)
+            .map_err(|e| format!("open state DB {}: {e}", cli.state_db.display()))?,
+    };
+    let state_db_internal_id = storage
+        .state_db_identity()
+        .map_err(|e| format!("read state DB internal identity: {e}"))?;
     let strategy = Box::new(FundingArbStrategy::new(strat_cfg));
     let mut readers: std::collections::BTreeMap<
         trading_core::model::AccountKey,
@@ -1058,17 +1065,11 @@ fn run() -> Result<(), String> {
                 expected_accounts.push(acct.clone());
                 staged_gateways.push((venue, acct, wr));
             }
-            let state_db_id = cli
-                .state_db
-                .canonicalize()
-                .unwrap_or_else(|_| cli.state_db.clone())
-                .to_string_lossy()
-                .to_string();
             let coord = CutoverCoordinator::open_existing_promoted_core(
                 lease_path,
                 "mainnet_live",
                 &expected_accounts,
-                Some(&state_db_id),
+                Some(&state_db_internal_id),
             )
             .map_err(|e| format!("mainnet-live refused lease DB: {e}"))?;
             let epoch = coord.current_lease().epoch;

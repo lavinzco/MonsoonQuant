@@ -1106,13 +1106,7 @@ fn p0_mainnet_lease_refuses_missing_unpromoted_or_sim_lease_and_accepts_bound_ma
         }
     );
 
-    let state_db_id = prod_mig
-        .backup_manifest
-        .migrated_core_db_path
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
+    let state_db_id = prod_mig.backup_manifest.state_db_identity.clone();
     let verified_coord = CutoverCoordinator::open_existing_promoted_core(
         &prod_lease,
         "mainnet_live",
@@ -1124,7 +1118,7 @@ fn p0_mainnet_lease_refuses_missing_unpromoted_or_sim_lease_and_accepts_bound_ma
     assert_eq!(verified_coord.current_lease().epoch, 3);
     assert_eq!(verified_coord.current_lease().external_fence_token, 1);
 
-    // Wrong account set or wrong state DB MUST be refused!
+    // Wrong account set or wrong internal state DB identity MUST be refused!
     assert!(CutoverCoordinator::open_existing_promoted_core(
         &prod_lease,
         "mainnet_live",
@@ -1136,7 +1130,7 @@ fn p0_mainnet_lease_refuses_missing_unpromoted_or_sim_lease_and_accepts_bound_ma
         &prod_lease,
         "mainnet_live",
         &mainnet_accts,
-        Some("/wrong/state.db"),
+        Some("db_uuid=deadbeef|run_id=wrong"),
     )
     .is_err());
 }
@@ -1748,4 +1742,551 @@ fn p1_duplicate_account_snapshot_cannot_mask_position_discrepancy() {
         .blocking_reasons
         .iter()
         .any(|r| r.contains("post_cutover_position_unreconciled")));
+}
+
+#[test]
+fn p0_01_mixed_sim_preflight_and_mainnet_readiness_refused() {
+    let dir = tempdir().unwrap();
+    let (legacy_db, stop_json) = seed_rich_legacy_db(dir.path(), false);
+
+    // 1. Build a SIM engine + SIM snapshots + SIM preflight
+    let mut sim_accts = BTreeMap::new();
+    sim_accts.insert(Venue::Bulk, "sim:bulk".to_string());
+    sim_accts.insert(Venue::Lighter, "sim:lighter".to_string());
+    let sim_mig = drill_import_legacy_copy(&LegacyMigrationDrillRequest {
+        legacy_db_path: legacy_db.clone(),
+        legacy_stop_loss_path: stop_json.clone(),
+        work_dir: dir.path().join("p0_01_sim"),
+        environment: "sim".into(),
+        strategy_instance_id: "funding_arb_5ex".into(),
+        run_id: "run-sim-mix".into(),
+        venue_accounts: sim_accts,
+        cutover_ts_ms: T0,
+    })
+    .unwrap();
+
+    let sim_bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO);
+    let sim_lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+    sim_bulk.set_time(T0 + 200);
+    sim_lighter.set_time(T0 + 200);
+    sim_bulk.set_position("SOL", SignedQty::from_f64_lossy(2.0).unwrap());
+    sim_lighter.set_position("SOL", SignedQty::from_f64_lossy(-2.0).unwrap());
+    let mut snap_b = sim_bulk.query_account_snapshot().unwrap();
+    snap_b
+        .open_orders
+        .push(trading_core::model::SnapshotOpenOrder {
+            exchange_order_id: "oid-rest-b".into(),
+            client_order_id: Some("cid-rest-b".into()),
+            symbol: "SOL".into(),
+            side: Side::Buy,
+            remaining_qty: Qty::from_int(1).unwrap(),
+        });
+    let snap_l = sim_lighter.query_account_snapshot().unwrap();
+
+    let mut sim_engine = TradingEngine::recover(
+        EngineConfig::default(),
+        Storage::open_file(&sim_mig.backup_manifest.migrated_core_db_path).unwrap(),
+        Box::new(DrillObserver),
+        T0 + 200,
+    )
+    .unwrap();
+    sim_engine.register_gateway(Arc::new(sim_bulk)).unwrap();
+    sim_engine.register_gateway(Arc::new(sim_lighter)).unwrap();
+
+    // 2. Build a SEPARATE mainnet_live migration report & readiness input
+    let mut prod_accts = BTreeMap::new();
+    prod_accts.insert(Venue::Bulk, "acct-bulk-main".to_string());
+    prod_accts.insert(Venue::Lighter, "acct-lighter-main".to_string());
+    let prod_mig = drill_import_legacy_copy(&LegacyMigrationDrillRequest {
+        legacy_db_path: legacy_db,
+        legacy_stop_loss_path: stop_json,
+        work_dir: dir.path().join("p0_01_prod"),
+        environment: "mainnet_live".into(),
+        strategy_instance_id: "funding_arb_5ex".into(),
+        run_id: "run-prod-mix".into(),
+        venue_accounts: prod_accts,
+        cutover_ts_ms: T0,
+    })
+    .unwrap();
+
+    let ak_bulk = AccountKey::normalized("mainnet_live", Venue::Bulk, "acct-bulk-main");
+    let ak_lighter = AccountKey::normalized("mainnet_live", Venue::Lighter, "acct-lighter-main");
+    let clean_reports = vec![
+        AccountReconcileReport {
+            account: ak_bulk.clone(),
+            checked_ms: T0 + 200,
+            is_clean: true,
+            new_risk_restricted: false,
+            cancel_and_reduce_allowed: true,
+            balance_status: BalanceReconcileStatus::Verified,
+            balance_basis: BalanceBasis::WalletBalanceRealizedOnly,
+            balance_scope: BalanceReconcileScope::PerCurrencyBalances,
+            discrepancies: vec![],
+        },
+        AccountReconcileReport {
+            account: ak_lighter.clone(),
+            checked_ms: T0 + 200,
+            is_clean: true,
+            new_risk_restricted: false,
+            cancel_and_reduce_allowed: true,
+            balance_status: BalanceReconcileStatus::Verified,
+            balance_basis: BalanceBasis::WalletBalanceRealizedOnly,
+            balance_scope: BalanceReconcileScope::PerCurrencyBalances,
+            discrepancies: vec![],
+        },
+    ];
+    let iso = ExternalHardIsolationProof {
+        isolated_owner: WriterOwner::Legacy,
+        stopped_instance_ids: vec!["legacy-mix-1".into()],
+        process_stopped_and_restart_disabled: true,
+        write_credentials_revoked_or_egress_blocked: true,
+        revocation_receipt_id: "rev-mix-1".into(),
+        external_fencing_token: 1,
+        legacy_stop_loss_checked: true,
+        legacy_stop_loss_tripped: false,
+    };
+
+    let lease_db = dir.path().join("lease_mix.db");
+    let mut coord = CutoverCoordinator::open_file(&lease_db, WriterOwner::Legacy, T0).unwrap();
+    coord.legacy_release_lease(1, "drain", T0 + 100).unwrap();
+
+    // 3. Mix SIM engine/preflight with MAINNET readiness/migration -> MUST BE REFUSED!
+    let dec = promote_mainnet_core_with_readiness(
+        &mut coord,
+        &sim_engine,
+        &CutoverPreflightInput {
+            legacy_drain: LegacyDrainStatus {
+                drain_mode_enabled: true,
+                new_risk_stopped: true,
+                active_writer_released: true,
+                last_legacy_epoch: 1,
+            },
+            expected_positions: vec![
+                (Venue::Bulk, "SOL".into(), SignedQty::from_f64_lossy(2.0).unwrap()),
+                (Venue::Lighter, "SOL".into(), SignedQty::from_f64_lossy(-2.0).unwrap()),
+            ],
+            handover_orders: vec![HandoverOrderEntry {
+                venue: Venue::Bulk,
+                symbol: "SOL".into(),
+                client_order_id: "cid-rest-b".into(),
+                exchange_order_id: Some("oid-rest-b".into()),
+                status: OrderStatus::Resting,
+                remaining_qty: Qty::from_int(1).unwrap(),
+            }],
+            live_snapshots: vec![snap_b, snap_l],
+            required_venues: vec![Venue::Bulk, Venue::Lighter],
+            expected_venue_accounts: vec![
+                (Venue::Bulk, "sim:bulk".into()),
+                (Venue::Lighter, "sim:lighter".into()),
+            ],
+            external_isolation: iso.clone(),
+            max_snapshot_age_ms: 5_000,
+        },
+        &MainnetCutoverReadinessInput {
+            live_binary_version: "trading-core@9f094b7".into(),
+            config_version: "arb5_funding.toml@v5".into(),
+            account_scope: vec![ak_bulk, ak_lighter],
+            write_auth: MainnetWriteAuthorization {
+                allow_mainnet_write: true,
+                confirmation_token: MAINNET_WRITE_CONFIRMATION_TOKEN.into(),
+            },
+            operator_policy_count: 1,
+            isolation_proof: iso,
+            min_external_fence_token: 0,
+            migration_report: &prod_mig,
+            account_reconcile_reports: &clean_reports,
+            now_ms: T0 + 250,
+            max_evidence_age_ms: 60_000,
+        },
+        T0 + 250,
+    )
+    .unwrap();
+    match dec {
+        CutoverDecision::Refused { reasons } => {
+            assert!(reasons
+                .iter()
+                .any(|r| r.contains("engine_state_db_identity_mismatch")));
+            assert!(reasons
+                .iter()
+                .any(|r| r.contains("preflight_accounts_mismatch_with_readiness")));
+        }
+        CutoverDecision::Promoted { .. } => {
+            panic!("mixed sim preflight + mainnet readiness MUST be refused")
+        }
+    }
+    assert_eq!(coord.current_lease().owner, WriterOwner::None);
+    assert_eq!(coord.current_lease().epoch, 2);
+}
+
+#[test]
+fn p0_02_p1_01_p1_02_p1_03_atomic_promotion_uuid_missing_backup_and_stale_delta() {
+    let dir = tempdir().unwrap();
+    let (legacy_db, stop_json) = seed_rich_legacy_db(dir.path(), false);
+    let mut prod_accts = BTreeMap::new();
+    prod_accts.insert(Venue::Bulk, "acct-bulk-main".to_string());
+    prod_accts.insert(Venue::Lighter, "acct-lighter-main".to_string());
+    let prod_mig = drill_import_legacy_copy(&LegacyMigrationDrillRequest {
+        legacy_db_path: legacy_db,
+        legacy_stop_loss_path: stop_json,
+        work_dir: dir.path().join("p0_02_prod"),
+        environment: "mainnet_live".into(),
+        strategy_instance_id: "funding_arb_5ex".into(),
+        run_id: "run-atomic-1".into(),
+        venue_accounts: prod_accts.clone(),
+        cutover_ts_ms: T0,
+    })
+    .unwrap();
+
+    let ak_bulk = AccountKey::normalized("mainnet_live", Venue::Bulk, "acct-bulk-main");
+    let ak_lighter = AccountKey::normalized("mainnet_live", Venue::Lighter, "acct-lighter-main");
+    let mainnet_accts = vec![ak_bulk.clone(), ak_lighter.clone()];
+
+    let prod_bulk = SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::ZERO);
+    let prod_lighter = SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO);
+    prod_bulk.set_account_id(Some("acct-bulk-main"));
+    prod_lighter.set_account_id(Some("acct-lighter-main"));
+    prod_bulk.set_time(T0 + 200);
+    prod_lighter.set_time(T0 + 200);
+    prod_bulk.set_position("SOL", SignedQty::from_f64_lossy(2.0).unwrap());
+    prod_lighter.set_position("SOL", SignedQty::from_f64_lossy(-2.0).unwrap());
+    let mut psb = prod_bulk.query_account_snapshot().unwrap();
+    psb.open_orders.push(trading_core::model::SnapshotOpenOrder {
+        exchange_order_id: "oid-rest-b".into(),
+        client_order_id: Some("cid-rest-b".into()),
+        symbol: "SOL".into(),
+        side: Side::Buy,
+        remaining_qty: Qty::from_int(1).unwrap(),
+    });
+    let psl = prod_lighter.query_account_snapshot().unwrap();
+
+    let mut prod_engine = TradingEngine::recover(
+        EngineConfig::default(),
+        Storage::open_existing_file(&prod_mig.backup_manifest.migrated_core_db_path).unwrap(),
+        Box::new(DrillObserver),
+        T0 + 200,
+    )
+    .unwrap();
+    prod_engine
+        .register_gateway(Arc::new(prod_bulk.clone()))
+        .unwrap();
+    prod_engine
+        .register_gateway(Arc::new(prod_lighter.clone()))
+        .unwrap();
+
+    let iso = ExternalHardIsolationProof {
+        isolated_owner: WriterOwner::Legacy,
+        stopped_instance_ids: vec!["legacy-atomic-1".into()],
+        process_stopped_and_restart_disabled: true,
+        write_credentials_revoked_or_egress_blocked: true,
+        revocation_receipt_id: "rev-atomic-1".into(),
+        external_fencing_token: 1,
+        legacy_stop_loss_checked: true,
+        legacy_stop_loss_tripped: false,
+    };
+    let clean_reports = vec![
+        AccountReconcileReport {
+            account: ak_bulk.clone(),
+            checked_ms: T0 + 200,
+            is_clean: true,
+            new_risk_restricted: false,
+            cancel_and_reduce_allowed: true,
+            balance_status: BalanceReconcileStatus::Verified,
+            balance_basis: BalanceBasis::WalletBalanceRealizedOnly,
+            balance_scope: BalanceReconcileScope::PerCurrencyBalances,
+            discrepancies: vec![],
+        },
+        AccountReconcileReport {
+            account: ak_lighter.clone(),
+            checked_ms: T0 + 200,
+            is_clean: true,
+            new_risk_restricted: false,
+            cancel_and_reduce_allowed: true,
+            balance_status: BalanceReconcileStatus::Verified,
+            balance_basis: BalanceBasis::WalletBalanceRealizedOnly,
+            balance_scope: BalanceReconcileScope::PerCurrencyBalances,
+            discrepancies: vec![],
+        },
+    ];
+    let preflight = CutoverPreflightInput {
+        legacy_drain: LegacyDrainStatus {
+            drain_mode_enabled: true,
+            new_risk_stopped: true,
+            active_writer_released: true,
+            last_legacy_epoch: 1,
+        },
+        expected_positions: vec![
+            (Venue::Bulk, "SOL".into(), SignedQty::from_f64_lossy(2.0).unwrap()),
+            (Venue::Lighter, "SOL".into(), SignedQty::from_f64_lossy(-2.0).unwrap()),
+        ],
+        handover_orders: vec![HandoverOrderEntry {
+            venue: Venue::Bulk,
+            symbol: "SOL".into(),
+            client_order_id: "cid-rest-b".into(),
+            exchange_order_id: Some("oid-rest-b".into()),
+            status: OrderStatus::Resting,
+            remaining_qty: Qty::from_int(1).unwrap(),
+        }],
+        live_snapshots: vec![psb.clone(), psl.clone()],
+        required_venues: vec![Venue::Bulk, Venue::Lighter],
+        expected_venue_accounts: vec![
+            (Venue::Bulk, "acct-bulk-main".into()),
+            (Venue::Lighter, "acct-lighter-main".into()),
+        ],
+        external_isolation: iso.clone(),
+        max_snapshot_age_ms: 5_000,
+    };
+    let readiness_in = MainnetCutoverReadinessInput {
+        live_binary_version: "trading-core@9f094b7".into(),
+        config_version: "arb5_funding.toml@v5".into(),
+        account_scope: mainnet_accts.clone(),
+        write_auth: MainnetWriteAuthorization {
+            allow_mainnet_write: true,
+            confirmation_token: MAINNET_WRITE_CONFIRMATION_TOKEN.into(),
+        },
+        operator_policy_count: 1,
+        isolation_proof: iso,
+        min_external_fence_token: 0,
+        migration_report: &prod_mig,
+        account_reconcile_reports: &clean_reports,
+        now_ms: T0 + 250,
+        max_evidence_age_ms: 60_000,
+    };
+
+    // --- P0-02: Inject SQLite fault on `cutover_backup_bindings` -> ENTIRE promotion MUST roll back! ---
+    let lease_db = dir.path().join("lease_atomic.db");
+    let mut coord = CutoverCoordinator::open_file(&lease_db, WriterOwner::Legacy, T0).unwrap();
+    coord.legacy_release_lease(1, "drain", T0 + 100).unwrap();
+    {
+        let raw = Connection::open(&lease_db).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER fail_backup_bind BEFORE INSERT ON cutover_backup_bindings
+             BEGIN SELECT RAISE(ABORT, 'injected_backup_bind_failure'); END;",
+        )
+        .unwrap();
+    }
+    let failed_dec = promote_mainnet_core_with_readiness(
+        &mut coord,
+        &prod_engine,
+        &preflight,
+        &readiness_in,
+        T0 + 250,
+    )
+    .unwrap();
+    assert!(matches!(failed_dec, CutoverDecision::Refused { .. }));
+    // Lease MUST still be None/2 and mainnet opener MUST refuse!
+    assert_eq!(coord.current_lease().owner, WriterOwner::None);
+    assert_eq!(coord.current_lease().epoch, 2);
+    assert!(CutoverCoordinator::open_existing_promoted_core(
+        &lease_db,
+        "mainnet_live",
+        &mainnet_accts,
+        Some(&prod_mig.backup_manifest.state_db_identity),
+    )
+    .is_err());
+
+    // Drop trigger and complete real atomic promotion -> succeeds!
+    {
+        let raw = Connection::open(&lease_db).unwrap();
+        raw.execute_batch("DROP TRIGGER fail_backup_bind;").unwrap();
+    }
+    let ok_dec = promote_mainnet_core_with_readiness(
+        &mut coord,
+        &prod_engine,
+        &preflight,
+        &readiness_in,
+        T0 + 260,
+    )
+    .unwrap();
+    assert_eq!(
+        ok_dec,
+        CutoverDecision::Promoted {
+            new_owner: WriterOwner::TradingCore,
+            new_epoch: 3
+        }
+    );
+
+    // --- P1-01: Replace state DB at SAME path with fresh empty DB -> MUST be refused by database_uuid! ---
+    let moved_db = dir.path().join("moved_original_state.db");
+    let orig_path = prod_mig.backup_manifest.migrated_core_db_path.clone();
+    drop(prod_engine);
+    // Verify open_existing_file refuses missing path without creating it
+    let missing_state = dir.path().join("missing_state.db");
+    assert!(Storage::open_existing_file(&missing_state).is_err());
+    assert!(!missing_state.exists());
+
+    fs::rename(&orig_path, &moved_db).unwrap();
+    let empty_replacement = Storage::open_file(&orig_path).unwrap();
+    let replacement_id = empty_replacement.state_db_identity().unwrap();
+    assert_ne!(replacement_id, prod_mig.backup_manifest.state_db_identity);
+    assert!(
+        CutoverCoordinator::open_existing_promoted_core(
+            &lease_db,
+            "mainnet_live",
+            &mainnet_accts,
+            Some(&replacement_id),
+        )
+        .is_err(),
+        "empty replacement DB at same path MUST be rejected by internal database_uuid"
+    );
+    drop(empty_replacement);
+    fs::remove_file(&orig_path).unwrap();
+    fs::rename(&moved_db, &orig_path).unwrap();
+
+    // Reopen real engine for P1-03 & P1-02 checks
+    let mut prod_engine = TradingEngine::recover(
+        EngineConfig::default(),
+        Storage::open_existing_file(&orig_path).unwrap(),
+        Box::new(DrillObserver),
+        T0 + 300,
+    )
+    .unwrap();
+    prod_engine
+        .register_gateway(Arc::new(prod_bulk.clone()))
+        .unwrap();
+    prod_engine
+        .register_gateway(Arc::new(prod_lighter.clone()))
+        .unwrap();
+
+    // --- P1-03: Verify delta once (rollback refused because core_new_risk_stopped=false),
+    //     then record a 2nd post-cutover funding settlement -> old delta MUST NOT authorize rollback! ---
+    prod_engine
+        .on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: "mainnet_live".into(),
+            account_id: "acct-bulk-main".into(),
+            venue: Venue::Bulk,
+            settlement_id: "post-fund-1".into(),
+            pair_id: Some("SOL:bulk:lighter".into()),
+            symbol: "SOL".into(),
+            amount_usd: Usd::from_dollars(1),
+            settle_ts_ms: T0 + 400,
+        }))
+        .unwrap();
+    prod_bulk.set_time(T0 + 500);
+    prod_lighter.set_time(T0 + 500);
+    let mut psb2 = prod_bulk.query_account_snapshot().unwrap();
+    psb2.open_orders = psb.open_orders.clone();
+    let psl2 = prod_lighter.query_account_snapshot().unwrap();
+
+    let mut iso_core = ExternalHardIsolationProof {
+        isolated_owner: WriterOwner::TradingCore,
+        stopped_instance_ids: vec!["core-p103".into()],
+        process_stopped_and_restart_disabled: true,
+        write_credentials_revoked_or_egress_blocked: true,
+        revocation_receipt_id: "rev-core-p103".into(),
+        external_fencing_token: 2,
+        legacy_stop_loss_checked: false,
+        legacy_stop_loss_tripped: false,
+    };
+    if let Some(h) = coord.current_lease().holder_instance_id {
+        iso_core.stopped_instance_ids.push(h);
+    }
+    let (_, rb_refused_risk) = attempt_reconciled_rollback_to_legacy(
+        &mut coord,
+        &prod_engine,
+        &RollbackSafetyInput {
+            manifest: &prod_mig.backup_manifest,
+            expected_venue_accounts: &prod_accts,
+            post_cutover_snapshots: &[psb2.clone(), psl2.clone()],
+            now_ms: T0 + 550,
+            max_snapshot_age_ms: 5_000,
+        },
+        &RollbackPreflightInput {
+            core_new_risk_stopped: false, // refuses rollback after recording delta!
+            expected_current_epoch: 3,
+            live_snapshots: vec![psb2.clone(), psl2.clone()],
+            required_venues: vec![Venue::Bulk, Venue::Lighter],
+            expected_venue_accounts: vec![
+                (Venue::Bulk, "acct-bulk-main".into()),
+                (Venue::Lighter, "acct-lighter-main".into()),
+            ],
+            external_isolation: iso_core.clone(),
+            max_snapshot_age_ms: 5_000,
+        },
+        "first_attempt_risk_not_stopped",
+        T0 + 550,
+    )
+    .unwrap();
+    assert!(matches!(rb_refused_risk, CutoverDecision::Refused { .. }));
+
+    // Now a 2nd post-cutover funding settlement arrives!
+    prod_engine
+        .on_event(CoreEvent::FundingSettlement(FundingSettlement {
+            environment: "mainnet_live".into(),
+            account_id: "acct-bulk-main".into(),
+            venue: Venue::Bulk,
+            settlement_id: "post-fund-2".into(),
+            pair_id: Some("SOL:bulk:lighter".into()),
+            symbol: "SOL".into(),
+            amount_usd: Usd::from_dollars(2),
+            settle_ts_ms: T0 + 600,
+        }))
+        .unwrap();
+    prod_bulk.set_time(T0 + 650);
+    prod_lighter.set_time(T0 + 650);
+    let mut psb3 = prod_bulk.query_account_snapshot().unwrap();
+    psb3.open_orders = psb.open_orders.clone();
+    let psl3 = prod_lighter.query_account_snapshot().unwrap();
+
+    // Direct rollback using stale earlier delta verification MUST BE REFUSED!
+    let stale_delta_rb = coord
+        .attempt_rollback_to_legacy(
+            &prod_engine,
+            &RollbackPreflightInput {
+                core_new_risk_stopped: true,
+                expected_current_epoch: 3,
+                live_snapshots: vec![psb3.clone(), psl3.clone()],
+                required_venues: vec![Venue::Bulk, Venue::Lighter],
+                expected_venue_accounts: vec![
+                    (Venue::Bulk, "acct-bulk-main".into()),
+                    (Venue::Lighter, "acct-lighter-main".into()),
+                ],
+                external_isolation: iso_core.clone(),
+                max_snapshot_age_ms: 5_000,
+            },
+            "stale_delta_attempt",
+            T0 + 700,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            stale_delta_rb,
+            CutoverDecision::Refused { ref reasons }
+                if reasons.iter().any(|r| r.contains("post_cutover_delta_stale_ledger_changed"))
+        ),
+        "expected stale delta refusal, got {stale_delta_rb:?}"
+    );
+
+    // --- P1-02: Missing `cutover_backup_bindings` on a promoted mainnet epoch MUST refuse rollback! ---
+    {
+        let raw = Connection::open(&lease_db).unwrap();
+        raw.execute("DELETE FROM cutover_backup_bindings WHERE epoch = 3", [])
+            .unwrap();
+    }
+    let missing_backup_rb = coord
+        .attempt_rollback_to_legacy(
+            &prod_engine,
+            &RollbackPreflightInput {
+                core_new_risk_stopped: true,
+                expected_current_epoch: 3,
+                live_snapshots: vec![psb3, psl3],
+                required_venues: vec![Venue::Bulk, Venue::Lighter],
+                expected_venue_accounts: vec![
+                    (Venue::Bulk, "acct-bulk-main".into()),
+                    (Venue::Lighter, "acct-lighter-main".into()),
+                ],
+                external_isolation: iso_core,
+                max_snapshot_age_ms: 5_000,
+            },
+            "missing_backup_binding_attempt",
+            T0 + 750,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            missing_backup_rb,
+            CutoverDecision::Refused { ref reasons }
+                if reasons.iter().any(|r| r.contains("missing_cutover_backup_binding_for_promoted_core"))
+        ),
+        "expected missing backup binding refusal, got {missing_backup_rb:?}"
+    );
 }
