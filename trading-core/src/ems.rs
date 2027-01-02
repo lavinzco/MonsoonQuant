@@ -114,6 +114,8 @@ pub struct Ems {
     last_not_found_verify_ms: FxHashMap<String, i64>,
     /// Deduplication & periodic summary state for `UNHEDGED_TIMEOUT_WHILE_RECONCILING` keyed by pair generation.
     unhedged_reconcile_alerts: FxHashMap<String, UnhedgedReconcileAlertState>,
+    /// Gateway/exchange order rejections queued for per-instance strategy callback delivery.
+    pending_order_rejections: Vec<crate::strategies::StrategyRejection>,
 }
 
 impl Ems {
@@ -145,7 +147,12 @@ impl Ems {
             pending_ledger_replacements: Vec::new(),
             last_not_found_verify_ms: FxHashMap::default(),
             unhedged_reconcile_alerts: FxHashMap::default(),
+            pending_order_rejections: Vec::new(),
         }
+    }
+
+    pub fn drain_order_rejections(&mut self) -> Vec<crate::strategies::StrategyRejection> {
+        std::mem::take(&mut self.pending_order_rejections)
     }
 
     /// Inject an externally verified independent read-only snapshot & coupling context for
@@ -2064,6 +2071,32 @@ impl Ems {
             return Ok(Some(res));
         }
 
+        if report.status == OrderStatus::Rejected {
+            if let Some(ord) = oms.order(&res.client_order_id) {
+                let strat_id = if !ord.strategy_instance_id.trim().is_empty() {
+                    ord.strategy_instance_id.clone()
+                } else {
+                    oms.position(&res.pair_id)
+                        .map(|p| p.strategy_instance_id.clone())
+                        .unwrap_or_default()
+                };
+                self.pending_order_rejections
+                    .push(crate::strategies::StrategyRejection {
+                        strategy_instance_id: strat_id,
+                        pair_id: Some(res.pair_id.clone()),
+                        symbol: Some(ord.symbol.clone()),
+                        client_order_id: Some(res.client_order_id.clone()),
+                        intent_kind: format!("{:?}", res.role),
+                        stage: crate::strategies::StrategyRejectionStage::ExecutionRejected,
+                        reason: report
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| format!("exchange_rejected:{:?}", res.role)),
+                        ts_ms: now_ms,
+                    });
+            }
+        }
+
         // If HedgeTaker was explicitly rejected, log risk event and cancel any remaining EntryMaker.
         if res.role == OrderRole::HedgeTaker && report.status == OrderStatus::Rejected {
             let _ = oms.storage_mut().record_risk_event(
@@ -2905,8 +2938,27 @@ impl Ems {
             if !self.pair_ready(&pos) {
                 continue;
             }
-            // Guard 1: In-flight or Unknown hedge exists -> reconcile first, NEVER double-hedge!
-            if oms.has_inflight_hedge(&pid) {
+            // Guard 1 (Phase 3): Compute exact hedge shortfall from confirmed cumulative fills,
+            // confirmed hedged qty, and ALL unconfirmed in-flight hedge orders (`Unknown`,
+            // `PendingSubmit`, `Submitted`, `Resting`, `PartiallyFilled`, `PendingCancel`).
+            let Some(shortfall) = oms.compute_net_hedge_shortfall(&pid) else {
+                continue;
+            };
+            if shortfall.net_uncovered_qty.is_zero() || oms.has_inflight_hedge(&pid) {
+                if shortfall.has_unknown_inflight_hedge {
+                    let _ = oms.storage_mut().record_risk_event(
+                        "HEDGE_DEFERRED_UNKNOWN_INFLIGHT",
+                        &format!(
+                            "pair={} confirmed_leading={} confirmed_hedged={} inflight_unconfirmed={} net_uncovered={}",
+                            pid,
+                            shortfall.confirmed_leading_qty,
+                            shortfall.confirmed_hedged_qty,
+                            shortfall.inflight_unconfirmed_hedge_qty,
+                            shortfall.net_uncovered_qty
+                        ),
+                        now_ms,
+                    );
+                }
                 continue;
             }
 
@@ -3012,8 +3064,9 @@ impl Ems {
                 continue;
             };
 
-            // Quantize hedge quantity to hedge venue's step_size (handles sub-step partial Maker fills!).
-            let mut hedge_qty = pos.pending_hedge_qty;
+            // Quantize exact uncovered hedge quantity (`confirmed_leading - confirmed_hedged - inflight_unconfirmed`)
+            // to hedge venue's step_size (handles sub-step partial Maker fills!).
+            let mut hedge_qty = shortfall.net_uncovered_qty.min(pos.pending_hedge_qty);
             if let Some(step) = market.known_step_size(hedge_venue, &pos.symbol) {
                 hedge_qty = hedge_qty.quantize_floor(step);
             }

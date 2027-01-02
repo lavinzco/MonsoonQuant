@@ -94,10 +94,28 @@ impl RollingMaxDeque {
 }
 
 /// Per-account risk limits scoped strictly to `AccountKey = (environment, venue, account_id)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountRiskLimit {
     pub max_account_notional: Usd,
     pub max_concurrent_pairs: Option<usize>,
+    /// Optional cap on aggregate absolute net exposure (`sum_symbol |net_signed_notional|`) on this account.
+    pub max_account_net_notional: Option<Usd>,
+    /// Optional cap on aggregate in-flight risk-increasing order notional on this account.
+    pub max_inflight_order_notional: Option<Usd>,
+    /// Optional minimum free margin that must remain on this account after reserving incoming order notional.
+    pub min_free_margin_after_order: Option<Usd>,
+}
+
+impl AccountRiskLimit {
+    pub fn new(max_account_notional: Usd, max_concurrent_pairs: Option<usize>) -> Self {
+        Self {
+            max_account_notional,
+            max_concurrent_pairs,
+            max_account_net_notional: None,
+            max_inflight_order_notional: None,
+            min_free_margin_after_order: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -784,12 +802,22 @@ impl RiskManager {
         (active_pairs, gross, by_venue)
     }
 
-    /// Compute current committed notional and active pair count scoped per `AccountKey`.
+    /// Compute current committed gross notional, active pair count, inflight risk-increasing order
+    /// notional, and per-(AccountKey, symbol) signed net notional across ALL strategies sharing an account.
+    #[allow(clippy::type_complexity)]
     fn compute_committed_account_exposures(
         oms: &SingleWriterOms,
-    ) -> (FxHashMap<AccountKey, Usd>, FxHashMap<AccountKey, usize>) {
+    ) -> (
+        FxHashMap<AccountKey, Usd>,
+        FxHashMap<AccountKey, usize>,
+        FxHashMap<AccountKey, Usd>,
+        FxHashMap<(AccountKey, String), Usd>,
+    ) {
         let mut by_account: FxHashMap<AccountKey, Usd> = FxHashMap::default();
         let mut pairs_by_account: FxHashMap<AccountKey, usize> = FxHashMap::default();
+        let mut inflight_by_account: FxHashMap<AccountKey, Usd> = FxHashMap::default();
+        let mut net_by_acct_sym: FxHashMap<(AccountKey, String), Usd> = FxHashMap::default();
+
         for p in oms.positions().values() {
             if p.state == PairState::Flat {
                 continue;
@@ -798,6 +826,12 @@ impl RiskManager {
             let short_acct = p.short_account_key();
             *by_account.entry(long_acct.clone()).or_insert(Usd::ZERO) += p.long_notional;
             *by_account.entry(short_acct.clone()).or_insert(Usd::ZERO) += p.short_notional;
+            *net_by_acct_sym
+                .entry((long_acct.clone(), p.symbol.clone()))
+                .or_insert(Usd::ZERO) += p.long_notional;
+            *net_by_acct_sym
+                .entry((short_acct.clone(), p.symbol.clone()))
+                .or_insert(Usd::ZERO) -= p.short_notional;
             *pairs_by_account.entry(long_acct.clone()).or_insert(0) += 1;
             if short_acct != long_acct {
                 *pairs_by_account.entry(short_acct.clone()).or_insert(0) += 1;
@@ -830,7 +864,16 @@ impl RiskManager {
                     } else {
                         Usd::ZERO
                     };
-                    *by_account.entry(hedge_acct).or_insert(Usd::ZERO) += pending_notional;
+                    *by_account.entry(hedge_acct.clone()).or_insert(Usd::ZERO) += pending_notional;
+                    if let Some(hs) = p.pending_hedge_side {
+                        let signed = match hs {
+                            Side::Buy => pending_notional,
+                            Side::Sell => -pending_notional,
+                        };
+                        *net_by_acct_sym
+                            .entry((hedge_acct, p.symbol.clone()))
+                            .or_insert(Usd::ZERO) += signed;
+                    }
                 }
             }
         }
@@ -841,7 +884,17 @@ impl RiskManager {
             if ord.status.is_active() && ord.role.is_risk_increasing() && !ord.reduce_only {
                 let ord_acct = ord.account_key();
                 let rem_notional = ord.price.mul_qty(ord.remaining_qty());
-                *by_account.entry(ord_acct).or_insert(Usd::ZERO) += rem_notional;
+                *by_account.entry(ord_acct.clone()).or_insert(Usd::ZERO) += rem_notional;
+                *inflight_by_account
+                    .entry(ord_acct.clone())
+                    .or_insert(Usd::ZERO) += rem_notional;
+                let signed = match ord.side {
+                    Side::Buy => rem_notional,
+                    Side::Sell => -rem_notional,
+                };
+                *net_by_acct_sym
+                    .entry((ord_acct, ord.symbol.clone()))
+                    .or_insert(Usd::ZERO) += signed;
                 if let Some(p) = oms.position(&ord.pair_id) {
                     let other_acct = if p.long_venue == ord.venue {
                         p.short_account_key()
@@ -852,11 +905,48 @@ impl RiskManager {
                         .price
                         .max(p.pending_hedge_limit_px.unwrap_or(ord.price))
                         .mul_qty(ord.remaining_qty());
-                    *by_account.entry(other_acct).or_insert(Usd::ZERO) += reserved;
+                    *by_account.entry(other_acct.clone()).or_insert(Usd::ZERO) += reserved;
+                    let opp_signed = match ord.side {
+                        Side::Buy => -reserved,
+                        Side::Sell => reserved,
+                    };
+                    *net_by_acct_sym
+                        .entry((other_acct, p.symbol.clone()))
+                        .or_insert(Usd::ZERO) += opp_signed;
                 }
             }
         }
-        (by_account, pairs_by_account)
+        (
+            by_account,
+            pairs_by_account,
+            inflight_by_account,
+            net_by_acct_sym,
+        )
+    }
+
+    fn aggregate_account_abs_net_notional(
+        acct: &AccountKey,
+        net_by_acct_sym: &FxHashMap<(AccountKey, String), Usd>,
+        extra_sym: &str,
+        extra_signed: Usd,
+    ) -> Usd {
+        let mut total = Usd::ZERO;
+        let mut saw_extra = false;
+        for ((a, sym), &signed) in net_by_acct_sym {
+            if a != acct {
+                continue;
+            }
+            if sym == extra_sym {
+                total += (signed + extra_signed).abs();
+                saw_extra = true;
+            } else {
+                total += signed.abs();
+            }
+        }
+        if !saw_extra {
+            total += extra_signed.abs();
+        }
+        total
     }
 
     /// Evaluate a strategy intent against independent hard risk limits, with optional explicit
@@ -905,6 +995,7 @@ impl RiskManager {
         }
 
         if let StrategyIntent::OpenPair {
+            symbol,
             target_notional,
             qty,
             maker_limit_px,
@@ -913,24 +1004,67 @@ impl RiskManager {
         } = intent
         {
             if !accounts_to_check.is_empty() && !self.cfg.account_limits.is_empty() {
-                let (by_account, pairs_by_account) = Self::compute_committed_account_exposures(oms);
+                let (by_account, pairs_by_account, inflight_by_account, net_by_acct_sym) =
+                    Self::compute_committed_account_exposures(oms);
                 let add_notional = (*target_notional)
                     .max(maker_limit_px.mul_qty(*qty))
                     .max(taker_limit_px.mul_qty(*qty));
-                for acct in &accounts_to_check {
-                    if let Some(lim) = self.cfg.account_limits.get(*acct) {
-                        let cur = by_account.get(*acct).copied().unwrap_or(Usd::ZERO);
-                        if cur + add_notional > lim.max_account_notional {
+                let leg_slots: [(Option<&AccountKey>, Usd); 2] =
+                    [(long_account, add_notional), (short_account, -add_notional)];
+                for (acct_opt, signed_leg) in leg_slots {
+                    let Some(acct) = acct_opt else {
+                        continue;
+                    };
+                    if let Some(lim) = self.cfg.account_limits.get(acct) {
+                        let cur = by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                        if lim.max_account_notional.is_positive()
+                            && cur + add_notional > lim.max_account_notional
+                        {
                             return RiskDecision::Veto(format!(
                                 "exceeds_max_account_notional:{acct}"
                             ));
                         }
                         if let Some(max_pairs) = lim.max_concurrent_pairs {
-                            let cur_pairs = pairs_by_account.get(*acct).copied().unwrap_or(0);
+                            let cur_pairs = pairs_by_account.get(acct).copied().unwrap_or(0);
                             if cur_pairs >= max_pairs {
                                 return RiskDecision::Veto(format!(
                                     "exceeds_max_account_concurrent_pairs:{acct}"
                                 ));
+                            }
+                        }
+                        if let Some(max_inflight) = lim.max_inflight_order_notional {
+                            let cur_inflight =
+                                inflight_by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                            if cur_inflight + add_notional > max_inflight {
+                                return RiskDecision::Veto(format!(
+                                    "exceeds_max_account_inflight_notional:{acct}"
+                                ));
+                            }
+                        }
+                        if let Some(max_net) = lim.max_account_net_notional {
+                            let projected_net = Self::aggregate_account_abs_net_notional(
+                                acct,
+                                &net_by_acct_sym,
+                                symbol,
+                                signed_leg,
+                            );
+                            if projected_net > max_net {
+                                return RiskDecision::Veto(format!(
+                                    "exceeds_max_account_net_notional:{acct}"
+                                ));
+                            }
+                        }
+                        if let Some(min_free) = lim.min_free_margin_after_order {
+                            if let Some(m) = self.account_margins.get(acct) {
+                                let cur_inflight =
+                                    inflight_by_account.get(acct).copied().unwrap_or(Usd::ZERO);
+                                let projected_free =
+                                    m.available_margin - cur_inflight - add_notional;
+                                if projected_free < min_free {
+                                    return RiskDecision::Veto(format!(
+                                        "insufficient_account_free_margin:{acct}"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -938,17 +1072,66 @@ impl RiskManager {
             }
         }
 
-        if let StrategyIntent::ScaleIn { qty, limit_px, .. } = intent {
+        if let StrategyIntent::ScaleIn {
+            symbol,
+            side,
+            qty,
+            limit_px,
+            ..
+        } = intent
+        {
             if !accounts_to_check.is_empty() && !self.cfg.account_limits.is_empty() {
-                let (by_account, _) = Self::compute_committed_account_exposures(oms);
+                let (by_account, _, inflight_by_account, net_by_acct_sym) =
+                    Self::compute_committed_account_exposures(oms);
                 let add_notional = limit_px.mul_qty(*qty);
+                let signed_add = match side {
+                    Side::Buy => add_notional,
+                    Side::Sell => -add_notional,
+                };
                 for acct in &accounts_to_check {
                     if let Some(lim) = self.cfg.account_limits.get(*acct) {
                         let cur = by_account.get(*acct).copied().unwrap_or(Usd::ZERO);
-                        if cur + add_notional > lim.max_account_notional {
+                        if lim.max_account_notional.is_positive()
+                            && cur + add_notional > lim.max_account_notional
+                        {
                             return RiskDecision::Veto(format!(
                                 "exceeds_max_account_notional:{acct}"
                             ));
+                        }
+                        if let Some(max_inflight) = lim.max_inflight_order_notional {
+                            let cur_inflight =
+                                inflight_by_account.get(*acct).copied().unwrap_or(Usd::ZERO);
+                            if cur_inflight + add_notional > max_inflight {
+                                return RiskDecision::Veto(format!(
+                                    "exceeds_max_account_inflight_notional:{acct}"
+                                ));
+                            }
+                        }
+                        if let Some(max_net) = lim.max_account_net_notional {
+                            let projected_net = Self::aggregate_account_abs_net_notional(
+                                acct,
+                                &net_by_acct_sym,
+                                symbol,
+                                signed_add,
+                            );
+                            if projected_net > max_net {
+                                return RiskDecision::Veto(format!(
+                                    "exceeds_max_account_net_notional:{acct}"
+                                ));
+                            }
+                        }
+                        if let Some(min_free) = lim.min_free_margin_after_order {
+                            if let Some(m) = self.account_margins.get(*acct) {
+                                let cur_inflight =
+                                    inflight_by_account.get(*acct).copied().unwrap_or(Usd::ZERO);
+                                let projected_free =
+                                    m.available_margin - cur_inflight - add_notional;
+                                if projected_free < min_free {
+                                    return RiskDecision::Veto(format!(
+                                        "insufficient_account_free_margin:{acct}"
+                                    ));
+                                }
+                            }
                         }
                     }
                 }

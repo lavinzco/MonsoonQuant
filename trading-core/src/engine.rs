@@ -30,7 +30,8 @@ use crate::oms::{ReconcileLockKey, SingleWriterOms};
 use crate::risk::{RiskAction, RiskConfig, RiskDecision, RiskManager};
 use crate::storage::{AtomicWriteBatch, Storage};
 use crate::strategies::{
-    check_execution_env_gate, ExecutionEnvironment, Strategy, StrategyContext,
+    check_execution_env_gate, ExecutionEnvironment, Strategy, StrategyContext, StrategyMetadata,
+    StrategyRejection, StrategyRejectionStage,
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -557,12 +558,16 @@ pub struct TradingEngine {
     pub risk: RiskManager,
     pub ledger: Ledger,
     pub ems: Ems,
-    strategy: Box<dyn Strategy>,
+    /// Registered strategy instances indexed in deterministic dispatch order.
+    strategies: Vec<(String, Box<dyn Strategy>)>,
+    /// Bounded audit trail of recent strategy intent/order rejections.
+    recent_strategy_rejections: Vec<StrategyRejection>,
     request_buf: Vec<StrategyRequest>,
 }
 
 impl TradingEngine {
-    /// Open or deterministically recover a `TradingEngine` from SQLite WAL storage.
+    /// Open or deterministically recover a `TradingEngine` from SQLite WAL storage with a single
+    /// strategy instance (convenience wrapper over `recover_multi`).
     ///
     /// Enforces `check_execution_env_gate` immediately on startup (refuses `MainnetLive`
     /// without `confirm_mainnet == true` or for `ReferenceExample` strategies).
@@ -572,24 +577,72 @@ impl TradingEngine {
         strategy: Box<dyn Strategy>,
         now_ms: i64,
     ) -> Result<Self, CoreError> {
+        Self::recover_multi(cfg, storage, vec![strategy], now_ms)
+    }
+
+    /// Open or deterministically recover a `TradingEngine` with one or more strategy instances
+    /// sharing the same single-writer core, risk manager, ledger, and accounts.
+    pub fn recover_multi(
+        cfg: EngineConfig,
+        storage: Storage,
+        strategies_in: Vec<Box<dyn Strategy>>,
+        now_ms: i64,
+    ) -> Result<Self, CoreError> {
         cfg.validate()?;
-        if let Some(err) = strategy.config_validation_error() {
-            return Err(CoreError::InvariantViolation(format!(
-                "invalid Strategy config: {err}"
-            )));
+        if strategies_in.is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "TradingEngine requires at least one registered strategy instance".into(),
+            ));
         }
-        if let Some(strat_caps) = strategy.venue_capabilities() {
-            if strat_caps != cfg.risk.venue_capabilities {
+
+        let mut configured_venues = cfg.configured_venues.clone();
+        let mut strategies: Vec<(String, Box<dyn Strategy>)> =
+            Vec::with_capacity(strategies_in.len());
+        let mut seen_ids = rustc_hash::FxHashSet::default();
+        let single_override = if strategies_in.len() == 1 {
+            cfg.strategy_instance_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+
+        for strategy in strategies_in {
+            if let Some(err) = strategy.config_validation_error() {
+                return Err(CoreError::InvariantViolation(format!(
+                    "invalid Strategy config: {err}"
+                )));
+            }
+            if let Some(strat_caps) = strategy.venue_capabilities() {
+                if strat_caps != cfg.risk.venue_capabilities {
+                    return Err(CoreError::InvariantViolation(
+                        "capability table mismatch between Strategy and EngineConfig (Risk/EMS)"
+                            .into(),
+                    ));
+                }
+            }
+            for v in strategy.configured_venues() {
+                if !configured_venues.contains(&v) {
+                    configured_venues.push(v);
+                }
+            }
+            let meta = strategy.metadata();
+            check_execution_env_gate(&meta, cfg.execution_env)
+                .map_err(CoreError::InvariantViolation)?;
+            let inst_id = single_override
+                .clone()
+                .unwrap_or_else(|| strategy.strategy_instance_id());
+            if inst_id.trim().is_empty() {
                 return Err(CoreError::InvariantViolation(
-                    "capability table mismatch between Strategy and EngineConfig (Risk/EMS)".into(),
+                    "strategy_instance_id must be non-empty".into(),
                 ));
             }
-        }
-        let mut configured_venues = cfg.configured_venues.clone();
-        for v in strategy.configured_venues() {
-            if !configured_venues.contains(&v) {
-                configured_venues.push(v);
+            if !seen_ids.insert(inst_id.clone()) {
+                return Err(CoreError::InvariantViolation(format!(
+                    "duplicate strategy_instance_id '{inst_id}'"
+                )));
             }
+            strategies.push((inst_id, strategy));
         }
         configured_venues.sort();
         configured_venues.dedup();
@@ -597,15 +650,11 @@ impl TradingEngine {
             .venue_capabilities
             .validate_for_venues(&configured_venues)?;
 
-        let meta = strategy.metadata();
-        check_execution_env_gate(&meta, cfg.execution_env)
-            .map_err(CoreError::InvariantViolation)?;
-
         let strategy_instance_id = cfg
             .strategy_instance_id
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| strategy.strategy_instance_id());
+            .unwrap_or_else(|| strategies[0].0.clone());
         let env_slug = cfg.execution_env.account_env_slug();
 
         let loaded = storage.load_all()?;
@@ -699,7 +748,8 @@ impl TradingEngine {
             risk,
             ledger,
             ems,
-            strategy,
+            strategies,
+            recent_strategy_rejections: Vec::new(),
             request_buf: Vec::with_capacity(16),
         };
         // Idempotently repair any already-ingested unowned raw fills that verifiably belong to
@@ -811,14 +861,19 @@ impl TradingEngine {
             .authorize(strategy_instance_id, account);
     }
 
+    fn check_all_strategies_env_gate(&self) -> Result<(), String> {
+        for (_, strat) in &self.strategies {
+            check_execution_env_gate(&strat.metadata(), self.execution_env)?;
+        }
+        Ok(())
+    }
+
     pub fn register_gateway_for_account(
         &mut self,
         account: AccountKey,
         gw: Arc<dyn VenueGateway>,
     ) -> Result<(), CoreError> {
-        if let Err(reason) =
-            check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
-        {
+        if let Err(reason) = self.check_all_strategies_env_gate() {
             let _ = self.oms.storage_mut().record_risk_event(
                 "GATEWAY_REGISTRATION_REJECTED",
                 &format!("account={account} env_gate_failed: {reason}"),
@@ -843,9 +898,7 @@ impl TradingEngine {
     }
 
     pub fn register_gateway(&mut self, gw: Arc<dyn VenueGateway>) -> Result<(), CoreError> {
-        if let Err(reason) =
-            check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
-        {
+        if let Err(reason) = self.check_all_strategies_env_gate() {
             let _ = self.oms.storage_mut().record_risk_event(
                 "GATEWAY_REGISTRATION_REJECTED",
                 &format!("venue={} env_gate_failed: {reason}", gw.venue()),
@@ -917,9 +970,7 @@ impl TradingEngine {
             );
             return Err(CoreError::InvariantViolation(msg));
         }
-        if let Err(reason) =
-            check_execution_env_gate(&self.strategy.metadata(), self.execution_env)
-        {
+        if let Err(reason) = self.check_all_strategies_env_gate() {
             let _ = self.oms.storage_mut().record_risk_event(
                 "LIVE_GATEWAY_REGISTRATION_REJECTED",
                 &format!("venue={v} env_gate_failed: {reason}"),
@@ -1026,8 +1077,80 @@ impl TradingEngine {
             })
     }
 
-    pub fn strategy_metadata(&self) -> crate::strategies::StrategyMetadata {
-        self.strategy.metadata()
+    /// Dynamically register an additional strategy instance on a running engine (enforces
+    /// unique `strategy_instance_id`, capability parity, and environment graduation gate).
+    pub fn register_strategy(&mut self, strategy: Box<dyn Strategy>) -> Result<String, CoreError> {
+        if let Some(err) = strategy.config_validation_error() {
+            return Err(CoreError::InvariantViolation(format!(
+                "invalid Strategy config: {err}"
+            )));
+        }
+        if let Some(strat_caps) = strategy.venue_capabilities() {
+            if strat_caps != self.risk.cfg.venue_capabilities {
+                return Err(CoreError::InvariantViolation(
+                    "capability table mismatch between Strategy and EngineConfig (Risk/EMS)".into(),
+                ));
+            }
+        }
+        check_execution_env_gate(&strategy.metadata(), self.execution_env)
+            .map_err(CoreError::InvariantViolation)?;
+        let inst_id = strategy.strategy_instance_id();
+        if inst_id.trim().is_empty() {
+            return Err(CoreError::InvariantViolation(
+                "strategy_instance_id must be non-empty".into(),
+            ));
+        }
+        if self.strategies.iter().any(|(id, _)| id == &inst_id) {
+            return Err(CoreError::InvariantViolation(format!(
+                "duplicate strategy_instance_id '{inst_id}'"
+            )));
+        }
+        for v in strategy.configured_venues() {
+            if !self.configured_venues.contains(&v) {
+                self.configured_venues.push(v);
+            }
+        }
+        self.configured_venues.sort();
+        self.configured_venues.dedup();
+        self.risk
+            .cfg
+            .venue_capabilities
+            .validate_for_venues(&self.configured_venues)?;
+        self.strategies.push((inst_id.clone(), strategy));
+        Ok(inst_id)
+    }
+
+    pub fn strategy_instance_ids(&self) -> Vec<&str> {
+        self.strategies.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    pub fn recent_strategy_rejections(&self) -> &[StrategyRejection] {
+        &self.recent_strategy_rejections
+    }
+
+    pub fn drain_strategy_rejections(&mut self) -> Vec<StrategyRejection> {
+        std::mem::take(&mut self.recent_strategy_rejections)
+    }
+
+    fn deliver_strategy_rejection(&mut self, rejection: StrategyRejection) {
+        if let Some((_, strat)) = self
+            .strategies
+            .iter_mut()
+            .find(|(id, _)| id == &rejection.strategy_instance_id)
+        {
+            strat.on_intent_rejected(&rejection);
+        } else if self.strategies.len() == 1 && rejection.strategy_instance_id.trim().is_empty() {
+            self.strategies[0].1.on_intent_rejected(&rejection);
+        }
+        self.recent_strategy_rejections.push(rejection);
+        if self.recent_strategy_rejections.len() > 256 {
+            let excess = self.recent_strategy_rejections.len() - 256;
+            self.recent_strategy_rejections.drain(0..excess);
+        }
+    }
+
+    pub fn strategy_metadata(&self) -> StrategyMetadata {
+        self.strategies[0].1.metadata()
     }
 
     /// Inject an externally verified independent read-only snapshot & coupling declaration so
@@ -1185,6 +1308,13 @@ impl TradingEngine {
                 }
             }
             self.ledger.publish_execution(fill);
+        }
+        let order_rejections = self.ems.drain_order_rejections();
+        for mut rej in order_rejections {
+            if rej.strategy_instance_id.trim().is_empty() {
+                rej.strategy_instance_id = self.strategy_instance_id.clone();
+            }
+            self.deliver_strategy_rejection(rej);
         }
         if !affected.is_empty() {
             let now = self.clock_ms;
@@ -2976,8 +3106,10 @@ impl TradingEngine {
             .drive_closing_pairs(&mut self.oms, &self.market, now_ms)?;
         self.flush_execution_fills()?;
 
-        // 6. Invoke strategy via read-only StrategyContext -> graduation gate -> Account Authorization -> Risk veto -> EMS!
-        self.request_buf.clear();
+        // 6. Invoke each registered strategy instance via read-only StrategyContext -> graduation
+        //    gate -> Account Authorization -> shared-account Risk veto -> EMS, routing every
+        //    rejection reason strictly back to the originating strategy instance!
+        let mut dispatched: Vec<(String, bool, StrategyRequest)> = Vec::new();
         {
             let ctx = StrategyContext {
                 now_ms,
@@ -2986,19 +3118,62 @@ impl TradingEngine {
                 ledger: &self.ledger,
                 risk: &self.risk,
             };
-            self.strategy.on_tick_requests(&ctx, &mut self.request_buf);
+            for (inst_id, strat) in &mut self.strategies {
+                self.request_buf.clear();
+                strat.on_tick_requests(&ctx, &mut self.request_buf);
+                let gate_ok = check_execution_env_gate(&strat.metadata(), self.execution_env).is_ok();
+                for req in self.request_buf.drain(..) {
+                    dispatched.push((inst_id.clone(), gate_ok, req));
+                }
+            }
         }
 
-        let requests: Vec<StrategyRequest> = self.request_buf.drain(..).collect();
-        let strategy_gate_ok =
-            check_execution_env_gate(&self.strategy.metadata(), self.execution_env).is_ok();
+        fn intent_meta(intent: &StrategyIntent) -> (Option<String>, Option<String>, &'static str) {
+            match intent {
+                StrategyIntent::OpenPair {
+                    pair_id, symbol, ..
+                } => (Some(pair_id.clone()), Some(symbol.clone()), "open_pair"),
+                StrategyIntent::ScaleIn {
+                    pair_id, symbol, ..
+                } => (Some(pair_id.clone()), Some(symbol.clone()), "scale_in"),
+                StrategyIntent::ClosePair { pair_id, .. } => {
+                    (Some(pair_id.clone()), None, "close_pair")
+                }
+                StrategyIntent::ReduceLeg {
+                    pair_id, symbol, ..
+                } => (Some(pair_id.clone()), Some(symbol.clone()), "reduce_leg"),
+                StrategyIntent::CancelOrder { .. } => (None, None, "cancel_order"),
+            }
+        }
 
-        for req in requests {
+        for (origin_inst_id, strategy_gate_ok, req) in dispatched {
             let strat_id = if req.strategy_instance_id.trim().is_empty() {
-                self.strategy_instance_id.clone()
+                origin_inst_id.clone()
             } else {
                 req.strategy_instance_id.clone()
             };
+            let (rej_pair_id, rej_symbol, rej_kind) = intent_meta(&req.intent);
+            if self.strategies.len() > 1 && strat_id != origin_inst_id {
+                let reason = format!(
+                    "strategy_instance_id_spoofed:origin={origin_inst_id}:claimed={strat_id}"
+                );
+                let _ = self.oms.storage_mut().record_risk_event(
+                    "STRATEGY_INTENT_REJECTED",
+                    &reason,
+                    now_ms,
+                );
+                self.deliver_strategy_rejection(StrategyRejection {
+                    strategy_instance_id: origin_inst_id,
+                    pair_id: rej_pair_id,
+                    symbol: rej_symbol,
+                    client_order_id: None,
+                    intent_kind: rej_kind.to_string(),
+                    stage: StrategyRejectionStage::AccountUnauthorized,
+                    reason,
+                    ts_ms: now_ms,
+                });
+                continue;
+            }
             let intent = req.intent;
 
             // Operator-managed inventory: block ordinary strategy decisions only.
@@ -3017,6 +3192,16 @@ impl TradingEngine {
                     StrategyIntent::CancelOrder { .. } => false,
                 }
             {
+                self.deliver_strategy_rejection(StrategyRejection {
+                    strategy_instance_id: origin_inst_id,
+                    pair_id: rej_pair_id,
+                    symbol: rej_symbol,
+                    client_order_id: None,
+                    intent_kind: rej_kind.to_string(),
+                    stage: StrategyRejectionStage::OperatorHeld,
+                    reason: "operator_held_symbol".into(),
+                    ts_ms: now_ms,
+                });
                 continue;
             }
 
@@ -3035,11 +3220,22 @@ impl TradingEngine {
                 let (long_leg_id, long_acct, short_leg_id, short_acct) =
                     if let Some(ref bindings) = req.leg_bindings {
                         if let Err(err) = bindings.validate(long_venue, short_venue) {
+                            let reason = format!("OpenPair pair_id={pair_id}: {err}");
                             let _ = self.oms.storage_mut().record_risk_event(
                                 "STRATEGY_INTENT_REJECTED",
-                                &format!("OpenPair pair_id={pair_id}: {err}"),
+                                &reason,
                                 now_ms,
                             );
+                            self.deliver_strategy_rejection(StrategyRejection {
+                                strategy_instance_id: origin_inst_id,
+                                pair_id: rej_pair_id,
+                                symbol: rej_symbol,
+                                client_order_id: None,
+                                intent_kind: rej_kind.to_string(),
+                                stage: StrategyRejectionStage::LegBindingInvalid,
+                                reason,
+                                ts_ms: now_ms,
+                            });
                             continue;
                         }
                         (
@@ -3057,36 +3253,70 @@ impl TradingEngine {
                         )
                     };
 
-                let mut unauthorized = false;
+                let mut unauthorized_reason: Option<String> = None;
                 for acct in [&long_acct, &short_acct] {
                     if !self.account_authorizations.is_authorized(&strat_id, acct) {
+                        let reason = format!(
+                            "strategy_instance_id={strat_id} pair_id={pair_id} unauthorized_account={acct}"
+                        );
                         let _ = self.oms.storage_mut().record_risk_event(
                             "STRATEGY_ACCOUNT_UNAUTHORIZED",
-                            &format!(
-                                "strategy_instance_id={strat_id} pair_id={pair_id} unauthorized_account={acct}"
-                            ),
+                            &reason,
                             now_ms,
                         );
-                        unauthorized = true;
+                        unauthorized_reason = Some(reason);
                         break;
                     }
                 }
-                if unauthorized {
+                if let Some(reason) = unauthorized_reason {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::AccountUnauthorized,
+                        reason,
+                        ts_ms: now_ms,
+                    });
                     continue;
                 }
 
-                if [&long_acct, &short_acct].iter().any(|acct| {
-                    !self
+                let mut not_ready_reason: Option<String> = None;
+                for acct in [&long_acct, &short_acct] {
+                    if !self
                         .ems
                         .resolve_gateway_for_account(acct)
                         .is_some_and(|gw| gw.ready())
-                        || !self
-                            .account_reconciled
-                            .get(*acct)
-                            .copied()
-                            .unwrap_or_else(|| self.is_venue_reconciled(acct.venue))
-                        || self.market.funding_fresh(acct.venue, symbol, now_ms).is_none()
-                }) {
+                    {
+                        not_ready_reason = Some(format!("gateway_not_ready:{acct}"));
+                        break;
+                    }
+                    if !self
+                        .account_reconciled
+                        .get(acct)
+                        .copied()
+                        .unwrap_or_else(|| self.is_venue_reconciled(acct.venue))
+                    {
+                        not_ready_reason = Some(format!("account_not_reconciled:{acct}"));
+                        break;
+                    }
+                    if self.market.funding_fresh(acct.venue, symbol, now_ms).is_none() {
+                        not_ready_reason = Some(format!("stale_or_missing_funding:{}:{symbol}", acct.venue));
+                        break;
+                    }
+                }
+                if let Some(reason) = not_ready_reason {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::MarketOrGatewayNotReady,
+                        reason,
+                        ts_ms: now_ms,
+                    });
                     continue;
                 }
                 risk_long_acct = Some(long_acct.clone());
@@ -3104,13 +3334,24 @@ impl TradingEngine {
                 });
                 if let Some(ref acct) = target_acct {
                     if !self.account_authorizations.is_authorized(&strat_id, acct) {
+                        let reason = format!(
+                            "strategy_instance_id={strat_id} pair_id={pair_id} unauthorized_account={acct}"
+                        );
                         let _ = self.oms.storage_mut().record_risk_event(
                             "STRATEGY_ACCOUNT_UNAUTHORIZED",
-                            &format!(
-                                "strategy_instance_id={strat_id} pair_id={pair_id} unauthorized_account={acct}"
-                            ),
+                            &reason,
                             now_ms,
                         );
+                        self.deliver_strategy_rejection(StrategyRejection {
+                            strategy_instance_id: origin_inst_id,
+                            pair_id: rej_pair_id,
+                            symbol: rej_symbol,
+                            client_order_id: None,
+                            intent_kind: rej_kind.to_string(),
+                            stage: StrategyRejectionStage::AccountUnauthorized,
+                            reason,
+                            ts_ms: now_ms,
+                        });
                         continue;
                     }
                 }
@@ -3128,6 +3369,16 @@ impl TradingEngine {
                             .unwrap_or_else(|| self.is_venue_reconciled(p.short_venue))
                 });
                 if !pair_reconciled {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::ReconcileOrFeeBarrier,
+                        reason: format!("pair_not_reconciled:{pair_id}"),
+                        ts_ms: now_ms,
+                    });
                     continue;
                 }
                 if let Some(p) = self.oms.position(pair_id) {
@@ -3136,17 +3387,63 @@ impl TradingEngine {
                 }
             }
             if !intent.is_risk_reducing() && self.oms.has_incomplete_terminal_order_fees() {
+                self.deliver_strategy_rejection(StrategyRejection {
+                    strategy_instance_id: origin_inst_id,
+                    pair_id: rej_pair_id,
+                    symbol: rej_symbol,
+                    client_order_id: None,
+                    intent_kind: rej_kind.to_string(),
+                    stage: StrategyRejectionStage::ReconcileOrFeeBarrier,
+                    reason: "incomplete_terminal_order_fees".into(),
+                    ts_ms: now_ms,
+                });
                 continue;
             }
             if !intent.is_risk_reducing()
                 && (!strategy_gate_ok || !history_ready || self.startup_reconcile_barrier)
             {
+                let (stage, reason) = if !strategy_gate_ok {
+                    (
+                        StrategyRejectionStage::EnvironmentGate,
+                        "strategy_execution_env_gate_blocked".to_string(),
+                    )
+                } else if !history_ready {
+                    (
+                        StrategyRejectionStage::ReconcileOrFeeBarrier,
+                        "history_incomplete".to_string(),
+                    )
+                } else {
+                    (
+                        StrategyRejectionStage::ReconcileOrFeeBarrier,
+                        "startup_reconcile_barrier_active".to_string(),
+                    )
+                };
+                self.deliver_strategy_rejection(StrategyRejection {
+                    strategy_instance_id: origin_inst_id,
+                    pair_id: rej_pair_id,
+                    symbol: rej_symbol,
+                    client_order_id: None,
+                    intent_kind: rej_kind.to_string(),
+                    stage,
+                    reason,
+                    ts_ms: now_ms,
+                });
                 continue;
             }
             if let StrategyIntent::OpenPair { ref symbol, .. }
             | StrategyIntent::ScaleIn { ref symbol, .. } = intent
             {
                 if closing_symbols_this_tick.iter().any(|s| s == symbol) {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::RiskVeto,
+                        reason: format!("symbol_closing_this_tick:{symbol}"),
+                        ts_ms: now_ms,
+                    });
                     continue;
                 }
             }
@@ -3158,14 +3455,24 @@ impl TradingEngine {
                 &self.market,
                 now_ms,
             ) {
-                RiskDecision::Veto(_reason) => {
+                RiskDecision::Veto(reason) => {
+                    self.deliver_strategy_rejection(StrategyRejection {
+                        strategy_instance_id: origin_inst_id,
+                        pair_id: rej_pair_id,
+                        symbol: rej_symbol,
+                        client_order_id: None,
+                        intent_kind: rej_kind.to_string(),
+                        stage: StrategyRejectionStage::RiskVeto,
+                        reason,
+                        ts_ms: now_ms,
+                    });
                     continue;
                 }
                 RiskDecision::Allow => match intent {
                     StrategyIntent::OpenPair { .. } => {
                         let (long_leg_id, long_acct, short_leg_id, short_acct) =
                             resolved_open_legs.unwrap();
-                        self.ems.execute_open_pair_owned(
+                        if let Err(err) = self.ems.execute_open_pair_owned(
                             &mut self.oms,
                             &self.market,
                             intent,
@@ -3177,7 +3484,29 @@ impl TradingEngine {
                             short_acct,
                             self.risk.is_halted(),
                             now_ms,
-                        )?;
+                        ) {
+                            match err {
+                                CoreError::NotFound(msg) | CoreError::InvariantViolation(msg) => {
+                                    let _ = self.oms.storage_mut().record_risk_event(
+                                        "STRATEGY_INTENT_REJECTED",
+                                        &format!("OpenPair: {msg}"),
+                                        now_ms,
+                                    );
+                                    self.deliver_strategy_rejection(StrategyRejection {
+                                        strategy_instance_id: origin_inst_id,
+                                        pair_id: rej_pair_id,
+                                        symbol: rej_symbol,
+                                        client_order_id: None,
+                                        intent_kind: rej_kind.to_string(),
+                                        stage: StrategyRejectionStage::ExecutionInvalid,
+                                        reason: msg,
+                                        ts_ms: now_ms,
+                                    });
+                                    continue;
+                                }
+                                other => return Err(other),
+                            }
+                        }
                     }
                     StrategyIntent::ScaleIn {
                         pair_id,
@@ -3188,7 +3517,7 @@ impl TradingEngine {
                         limit_px,
                         ..
                     } => {
-                        self.ems.execute_scale_in(
+                        if let Err(err) = self.ems.execute_scale_in(
                             &mut self.oms,
                             &self.market,
                             pair_id,
@@ -3199,7 +3528,29 @@ impl TradingEngine {
                             limit_px,
                             self.risk.is_halted(),
                             now_ms,
-                        )?;
+                        ) {
+                            match err {
+                                CoreError::NotFound(msg) | CoreError::InvariantViolation(msg) => {
+                                    let _ = self.oms.storage_mut().record_risk_event(
+                                        "STRATEGY_INTENT_REJECTED",
+                                        &format!("ScaleIn: {msg}"),
+                                        now_ms,
+                                    );
+                                    self.deliver_strategy_rejection(StrategyRejection {
+                                        strategy_instance_id: origin_inst_id,
+                                        pair_id: rej_pair_id,
+                                        symbol: rej_symbol,
+                                        client_order_id: None,
+                                        intent_kind: rej_kind.to_string(),
+                                        stage: StrategyRejectionStage::ExecutionInvalid,
+                                        reason: msg,
+                                        ts_ms: now_ms,
+                                    });
+                                    continue;
+                                }
+                                other => return Err(other),
+                            }
+                        }
                     }
                     StrategyIntent::ClosePair {
                         pair_id,
@@ -3223,6 +3574,16 @@ impl TradingEngine {
                                     &format!("ClosePair pair_id={pair_id}: {msg}"),
                                     now_ms,
                                 );
+                                self.deliver_strategy_rejection(StrategyRejection {
+                                    strategy_instance_id: origin_inst_id,
+                                    pair_id: rej_pair_id,
+                                    symbol: rej_symbol,
+                                    client_order_id: None,
+                                    intent_kind: rej_kind.to_string(),
+                                    stage: StrategyRejectionStage::ExecutionInvalid,
+                                    reason: msg,
+                                    ts_ms: now_ms,
+                                });
                                 continue;
                             }
                             Err(other) => return Err(other),
@@ -3257,6 +3618,16 @@ impl TradingEngine {
                                     &format!("ReduceLeg pair_id={pair_id}: {msg}"),
                                     now_ms,
                                 );
+                                self.deliver_strategy_rejection(StrategyRejection {
+                                    strategy_instance_id: origin_inst_id,
+                                    pair_id: rej_pair_id,
+                                    symbol: rej_symbol,
+                                    client_order_id: None,
+                                    intent_kind: rej_kind.to_string(),
+                                    stage: StrategyRejectionStage::ExecutionInvalid,
+                                    reason: msg,
+                                    ts_ms: now_ms,
+                                });
                                 continue;
                             }
                             Err(other) => return Err(other),
@@ -3284,6 +3655,16 @@ impl TradingEngine {
                                     &format!("CancelOrder cid={client_order_id}: {msg}"),
                                     now_ms,
                                 );
+                                self.deliver_strategy_rejection(StrategyRejection {
+                                    strategy_instance_id: origin_inst_id,
+                                    pair_id: rej_pair_id,
+                                    symbol: rej_symbol,
+                                    client_order_id: Some(client_order_id),
+                                    intent_kind: rej_kind.to_string(),
+                                    stage: StrategyRejectionStage::ExecutionInvalid,
+                                    reason: msg,
+                                    ts_ms: now_ms,
+                                });
                                 continue;
                             }
                             Err(other) => return Err(other),
@@ -3294,6 +3675,7 @@ impl TradingEngine {
             if history_ready {
                 self.guarded_hedges(now_ms)?;
             }
+            self.flush_execution_fills()?;
         }
         self.flush_execution_fills()?;
 

@@ -598,3 +598,215 @@ fn p0_2_unknown_write_blocks_cross_venue_same_holder_self_isolate_and_crashed_pl
         "cancel_only mode MUST reject authorize_write"
     );
 }
+
+/// Phase 3 Acceptance (Restart Recovery for Dual-Leg Unknown Hedge):
+/// Session 1: Maker fills 0.5 -> Hedge #1 (0.5) times out (landed on exchange -> `Unknown`) ->
+/// Maker fills to 1.0 -> crash/restart BEFORE Hedge #1 is resolved!
+/// Session 2: On restart, Core recovers `Unknown` Hedge #1 (0.5) and `UnknownOrder` lock,
+/// refuses to double-cover the unknown 0.5 while query is pending, queries Hedge #1 first,
+/// and once Hedge #1 is confirmed Filled (0.5) supplements ONLY the exact uncovered 0.5!
+#[test]
+fn phase3_restart_recovery_with_maker_10_and_unknown_hedge_05_queries_first_before_supplementing() {
+    use smallvec::smallvec;
+    use std::sync::Arc;
+    use trading_core::engine::{EngineConfig, TradingEngine};
+    use trading_core::fixed::{Rate, Usd};
+    use trading_core::oms::PairState;
+    use trading_core::storage::Storage;
+    use trading_core::strategies::{EvidenceStatus, Strategy, StrategyContext, StrategyMetadata};
+
+    struct OnceOpen(Option<StrategyIntent>);
+    impl Strategy for OnceOpen {
+        fn metadata(&self) -> StrategyMetadata {
+            StrategyMetadata {
+                id: "phase3_restart_hedge",
+                version: "1.0.0",
+                evidence_status: EvidenceStatus::ObservationOnly,
+                edge_hypothesis: "phase3 restart unknown hedge recovery",
+                min_live_trades_required: 50,
+                evidence_bundle: None,
+            }
+        }
+        fn on_tick(&mut self, _ctx: &StrategyContext<'_>, out: &mut Vec<StrategyIntent>) {
+            if let Some(i) = self.0.take() {
+                out.push(i);
+            }
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("phase3_restart_unknown_hedge.db");
+    let pair_id = "SOL:bulk:lighter";
+
+    let bulk = Arc::new(SimExchange::new(Venue::Bulk, Bps::ZERO, Bps::from_tenths(35)));
+    let lighter = Arc::new(SimExchange::new(Venue::Lighter, Bps::ZERO, Bps::ZERO));
+    bulk.set_auto_fill_maker(false);
+    for ex in [&bulk, &lighter] {
+        ex.set_time(T);
+        ex.set_book(
+            "SOL",
+            Price::from_int(100).unwrap(),
+            Price::from_f64_lossy(100.1).unwrap(),
+            Qty::from_int(500).unwrap(),
+        );
+    }
+
+    let seed_mkt = |eng: &mut TradingEngine, ts: i64, seq: u64| {
+        for v in [Venue::Bulk, Venue::Lighter] {
+            eng.on_event(CoreEvent::Funding(FundingSnapshot {
+                venue: v,
+                symbol: "SOL".into(),
+                category: AssetCategory::Crypto,
+                rate_1h: Rate::from_f64_lossy(if v == Venue::Bulk { -0.0001 } else { 0.0003 })
+                    .unwrap(),
+                mark_px: Price::from_int(100).unwrap(),
+                index_px: Price::from_int(100).unwrap(),
+                tick_size: Price::from_f64_lossy(0.01).unwrap(),
+                step_size: Qty::from_f64_lossy(0.1).unwrap(),
+                min_qty: Qty::from_f64_lossy(0.1).unwrap(),
+                min_notional: Usd::from_dollars(10),
+                recv_ms: ts,
+                seq,
+            }))
+            .unwrap();
+            eng.on_event(CoreEvent::Book(BookSnapshot {
+                venue: v,
+                symbol: "SOL".into(),
+                bids: smallvec![BookLevel {
+                    price: Price::from_int(100).unwrap(),
+                    qty: Qty::from_int(500).unwrap(),
+                }],
+                asks: smallvec![BookLevel {
+                    price: Price::from_f64_lossy(100.1).unwrap(),
+                    qty: Qty::from_int(500).unwrap(),
+                }],
+                recv_ms: ts,
+                seq,
+            }))
+            .unwrap();
+        }
+    };
+
+    let h1_cid: String;
+    // --- Session 1: Maker fills 0.5 -> Hedge #1 (0.5) times out (landed) -> Maker fills to 1.0 -> crash! ---
+    {
+        let open_intent = StrategyIntent::OpenPair {
+            pair_id: pair_id.into(),
+            symbol: "SOL".into(),
+            category: AssetCategory::Crypto,
+            long_venue: Venue::Bulk,
+            short_venue: Venue::Lighter,
+            maker_venue: Venue::Bulk,
+            maker_side: Side::Buy,
+            taker_venue: Venue::Lighter,
+            taker_side: Side::Sell,
+            mode: PairExecutionMode::MakerTaker,
+            qty: Qty::from_int(1).unwrap(),
+            maker_limit_px: Price::from_int(100).unwrap(),
+            taker_limit_px: Price::from_int(100).unwrap(),
+            target_notional: Usd::from_dollars(100),
+            entry_basis_bps: Bps::ZERO,
+            reason: "restart_test".into(),
+        };
+        let mut engine = TradingEngine::recover(
+            EngineConfig::default(),
+            Storage::open_file(&db_path).unwrap(),
+            Box::new(OnceOpen(Some(open_intent))),
+            T,
+        )
+        .unwrap();
+        engine.register_gateway(bulk.clone()).unwrap();
+        engine.register_gateway(lighter.clone()).unwrap();
+        seed_mkt(&mut engine, T, 1);
+
+        engine.on_tick(T).unwrap();
+        let mk_cid = bulk.placed_requests()[0].client_order_id.clone();
+
+        lighter.with_faults(|f| {
+            f.push_place(PlaceFault::TimeoutLanded);
+        });
+        bulk.trigger_fill(
+            &mk_cid,
+            Qty::from_f64_lossy(0.5).unwrap(),
+            Price::from_int(100).unwrap(),
+            true,
+        );
+        engine.on_tick(T + 100).unwrap();
+        h1_cid = lighter.placed_requests()[0].client_order_id.clone();
+        assert_eq!(engine.oms.order(&h1_cid).unwrap().status, OrderStatus::Unknown);
+
+        // Keep Lighter query_order & fills_page unavailable while Maker finishes filling to 1.0
+        // before process crashes so Hedge #1 remains genuinely Unknown at crash time!
+        lighter.with_faults(|f| {
+            f.push_query(QueryFault::TransportError("query timeout".into()));
+            f.push_fill_page(trading_core::sim::FillPageFault::Error(
+                "fills api timeout".into(),
+            ));
+        });
+        bulk.trigger_fill(
+            &mk_cid,
+            Qty::from_f64_lossy(0.5).unwrap(),
+            Price::from_int(100).unwrap(),
+            true,
+        );
+        engine.on_tick(T + 200).unwrap();
+        assert_eq!(engine.oms.position(pair_id).unwrap().long_qty, Qty::from_int(1).unwrap());
+        assert_eq!(lighter.placed_requests().len(), 1);
+    }
+
+    // --- Session 2: Restart from SQLite DB -> query first, NEVER double-cover 0.5, then supplement ONLY 0.5! ---
+    {
+        // Keep query_order & fills_page timed out on the very first restart tick to verify Core
+        // does NOT blindly hedge on restart before resolving Unknown Hedge #1!
+        lighter.with_faults(|f| {
+            f.push_query(QueryFault::TransportError("query timeout".into()));
+            f.push_fill_page(trading_core::sim::FillPageFault::Error(
+                "fills api timeout".into(),
+            ));
+        });
+        let mut engine = TradingEngine::recover(
+            EngineConfig::default(),
+            Storage::open_file(&db_path).unwrap(),
+            Box::new(OnceOpen(None)),
+            T + 500,
+        )
+        .unwrap();
+        engine.register_gateway(bulk.clone()).unwrap();
+        engine.register_gateway(lighter.clone()).unwrap();
+        seed_mkt(&mut engine, T + 500, 2);
+
+        let sf = engine.oms.compute_net_hedge_shortfall(pair_id).unwrap();
+        assert_eq!(sf.confirmed_leading_qty, Qty::from_int(1).unwrap());
+        assert_eq!(sf.confirmed_hedged_qty, Qty::ZERO);
+        assert_eq!(sf.inflight_unconfirmed_hedge_qty, Qty::from_f64_lossy(0.5).unwrap());
+        assert!(sf.has_unknown_inflight_hedge);
+        assert_eq!(sf.net_uncovered_qty, Qty::from_f64_lossy(0.5).unwrap());
+
+        // Tick 1 after restart (query still times out): MUST NOT place a duplicate hedge!
+        engine.on_tick(T + 500).unwrap();
+        assert_eq!(
+            lighter.placed_requests().len(),
+            1,
+            "after restart while Hedge #1 is still Unknown, Core must NOT double-hedge"
+        );
+
+        // Tick 2..3 after restart (advancing past 1s transient backoff): query_order succeeds ->
+        // confirms Hedge #1 Filled (0.5) -> Core supplements ONLY the remaining 0.5 -> balanced 1.0 / 1.0!
+        seed_mkt(&mut engine, T + 2_000, 3);
+        engine.on_tick(T + 2_000).unwrap();
+        seed_mkt(&mut engine, T + 3_500, 4);
+        engine.on_tick(T + 3_500).unwrap();
+
+        let pos = engine.oms.position(pair_id).unwrap();
+        assert_eq!(pos.long_qty, Qty::from_int(1).unwrap());
+        assert_eq!(pos.short_qty, Qty::from_int(1).unwrap());
+        assert_eq!(pos.state, PairState::PairedActive);
+        assert_eq!(lighter.placed_requests().len(), 2);
+        assert_eq!(
+            lighter.placed_requests()[1].qty,
+            Qty::from_f64_lossy(0.5).unwrap(),
+            "post-restart supplement hedge must be exact 0.5 (never 1.0)"
+        );
+        assert_eq!(lighter.position("SOL"), -Qty::from_int(1).unwrap().to_signed());
+    }
+}

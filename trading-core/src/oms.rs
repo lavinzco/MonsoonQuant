@@ -32,6 +32,19 @@ pub enum PairState {
     ReconcileRequired,
 }
 
+/// Deterministic hedge quantity breakdown separating confirmed fills, confirmed hedges,
+/// and unconfirmed in-flight hedge orders (`Unknown` / `Submitted` / `Resting` / `PartiallyFilled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HedgeShortfallBreakdown {
+    pub hedge_venue: Venue,
+    pub hedge_side: Side,
+    pub confirmed_leading_qty: Qty,
+    pub confirmed_hedged_qty: Qty,
+    pub inflight_unconfirmed_hedge_qty: Qty,
+    pub has_unknown_inflight_hedge: bool,
+    pub net_uncovered_qty: Qty,
+}
+
 /// Canonical pair position managed exclusively by `SingleWriterOms`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairPosition {
@@ -1253,6 +1266,69 @@ impl SingleWriterOms {
             self.orders.get(cid).is_some_and(|o| {
                 o.pair_id == pair_id && o.role == OrderRole::HedgeTaker && o.status.is_active()
             })
+        })
+    }
+
+    /// True if there is any active hedge order for `pair_id` whose exchange fate is `Unknown`
+    /// (e.g. timed-out place/query requiring query-first or restart reconciliation).
+    pub fn has_unknown_inflight_hedge(&self, pair_id: &str) -> bool {
+        self.active_order_ids.iter().any(|cid| {
+            self.orders.get(cid).is_some_and(|o| {
+                o.pair_id == pair_id
+                    && o.role == OrderRole::HedgeTaker
+                    && matches!(o.status, OrderStatus::Unknown | OrderStatus::PendingSubmit)
+            })
+        })
+    }
+
+    /// Total remaining unconfirmed quantity across ALL active `HedgeTaker` orders on
+    /// `(pair_id, venue, side)`, including `PendingSubmit`, `Submitted`, `Resting`,
+    /// `PartiallyFilled`, `PendingCancel`, and `Unknown`.
+    pub fn inflight_hedge_qty(&self, pair_id: &str, venue: Venue, side: Side) -> Qty {
+        let mut total = Qty::ZERO;
+        for cid in &self.active_order_ids {
+            if let Some(o) = self.orders.get(cid) {
+                if o.pair_id == pair_id
+                    && o.venue == venue
+                    && o.side == side
+                    && o.role == OrderRole::HedgeTaker
+                    && o.status.is_active()
+                {
+                    total = total.saturating_add(o.remaining_qty());
+                }
+            }
+        }
+        total
+    }
+
+    /// Exact dual-leg hedge shortfall decomposition for `pair_id`:
+    /// `net_uncovered_qty = (confirmed_leading_qty - confirmed_hedged_qty) - inflight_unconfirmed_hedge_qty`.
+    ///
+    /// Guarantees an unknown or in-flight hedge order (e.g. first 0.5 hedge in `Unknown` state
+    /// while Maker cumulative fills grow from 0.5 -> 1.0) is NEVER double-covered.
+    pub fn compute_net_hedge_shortfall(&self, pair_id: &str) -> Option<HedgeShortfallBreakdown> {
+        let pos = self.positions.get(pair_id)?;
+        let (hedge_venue, hedge_side, confirmed_leading_qty, confirmed_hedged_qty) =
+            if pos.long_qty > pos.short_qty {
+                (pos.short_venue, Side::Sell, pos.long_qty, pos.short_qty)
+            } else if pos.short_qty > pos.long_qty {
+                (pos.long_venue, Side::Buy, pos.short_qty, pos.long_qty)
+            } else {
+                return None;
+            };
+        let raw_gap = confirmed_leading_qty.saturating_sub(confirmed_hedged_qty);
+        let inflight_unconfirmed_hedge_qty =
+            self.inflight_hedge_qty(pair_id, hedge_venue, hedge_side);
+        let has_unknown_inflight_hedge = self.has_unknown_inflight_hedge(pair_id);
+        let net_uncovered_qty = raw_gap.saturating_sub(inflight_unconfirmed_hedge_qty);
+        Some(HedgeShortfallBreakdown {
+            hedge_venue,
+            hedge_side,
+            confirmed_leading_qty,
+            confirmed_hedged_qty,
+            inflight_unconfirmed_hedge_qty,
+            has_unknown_inflight_hedge,
+            net_uncovered_qty,
         })
     }
 

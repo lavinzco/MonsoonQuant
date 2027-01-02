@@ -349,6 +349,7 @@ fn step1_account_scoped_gateway_routing_risk_limits_authorization_and_run_id_res
         AccountRiskLimit {
             max_account_notional: Usd::from_dollars(400),
             max_concurrent_pairs: Some(1),
+            ..Default::default()
         },
     );
 

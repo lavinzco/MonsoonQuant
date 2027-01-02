@@ -107,6 +107,34 @@ pub struct StrategyContext<'a> {
     pub risk: &'a RiskManager,
 }
 
+/// Stage at which a strategy intent or order was rejected by the trading core or exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategyRejectionStage {
+    LegBindingInvalid,
+    AccountUnauthorized,
+    MarketOrGatewayNotReady,
+    ReconcileOrFeeBarrier,
+    EnvironmentGate,
+    OperatorHeld,
+    RiskVeto,
+    ExecutionRejected,
+    ExecutionInvalid,
+}
+
+/// Structured rejection feedback routed strictly back to the originating strategy instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyRejection {
+    pub strategy_instance_id: String,
+    pub pair_id: Option<String>,
+    pub symbol: Option<String>,
+    pub client_order_id: Option<String>,
+    pub intent_kind: String,
+    pub stage: StrategyRejectionStage,
+    pub reason: String,
+    pub ts_ms: i64,
+}
+
 /// Core Strategy Adapter Contract.
 pub trait Strategy: Send {
     fn metadata(&self) -> StrategyMetadata;
@@ -137,6 +165,10 @@ pub trait Strategy: Send {
             ));
         }
     }
+
+    /// Callback invoked by `TradingEngine` ONLY on the originating strategy instance whenever
+    /// one of its intents or submitted orders is rejected by authorization, risk, barrier, or venue.
+    fn on_intent_rejected(&mut self, _rejection: &StrategyRejection) {}
 
     /// Optional reset hook for deterministic replay harnesses.
     fn reset(&mut self) {}

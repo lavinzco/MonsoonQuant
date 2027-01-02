@@ -16,7 +16,8 @@ use crate::model::{
 };
 use crate::oms::PairState;
 use crate::strategies::{
-    EvidenceStatus, Strategy, StrategyContext, StrategyMetadata, VerifiedEvidenceBundle,
+    EvidenceStatus, Strategy, StrategyContext, StrategyMetadata, StrategyRejection,
+    VerifiedEvidenceBundle,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -745,6 +746,7 @@ impl FundingConfirmCounter {
 /// Cross-venue Funding Arbitrage Strategy.
 pub struct FundingArbStrategy {
     pub cfg: FundingArbConfig,
+    instance_id: Option<String>,
     enabled_venues: SmallVec<[Venue; 6]>,
     persistence_counts: [FxHashMap<String, FundingConfirmCounter>; 36],
     low_carry_counts: FxHashMap<String, FundingConfirmCounter>,
@@ -752,6 +754,7 @@ pub struct FundingArbStrategy {
     stale_funding_since_ms: FxHashMap<String, i64>,
     last_scale_in_ms: FxHashMap<String, i64>,
     evidence_bundle: Option<VerifiedEvidenceBundle>,
+    rejections: Vec<StrategyRejection>,
 }
 
 impl FundingArbStrategy {
@@ -764,6 +767,7 @@ impl FundingArbStrategy {
         }
         Self {
             cfg,
+            instance_id: None,
             enabled_venues,
             persistence_counts: std::array::from_fn(|_| FxHashMap::default()),
             low_carry_counts: FxHashMap::default(),
@@ -771,7 +775,26 @@ impl FundingArbStrategy {
             stale_funding_since_ms: FxHashMap::default(),
             last_scale_in_ms: FxHashMap::default(),
             evidence_bundle: None,
+            rejections: Vec::new(),
         }
+    }
+
+    /// Assign a stable logical `strategy_instance_id` for multi-instance deployment.
+    pub fn with_instance_id(mut self, instance_id: impl Into<String>) -> Self {
+        let id = instance_id.into();
+        if !id.trim().is_empty() {
+            self.instance_id = Some(id);
+        }
+        self
+    }
+
+    /// Inspect rejections routed back to this strategy instance by `TradingEngine`.
+    pub fn rejections(&self) -> &[StrategyRejection] {
+        &self.rejections
+    }
+
+    pub fn drain_rejections(&mut self) -> Vec<StrategyRejection> {
+        std::mem::take(&mut self.rejections)
     }
 
     /// Attach candidate metrics for review. A strategy cannot certify its own live eligibility.
@@ -1540,12 +1563,22 @@ impl Strategy for FundingArbStrategy {
         }
     }
 
+    fn strategy_instance_id(&self) -> String {
+        self.instance_id
+            .clone()
+            .unwrap_or_else(|| self.metadata().id.to_string())
+    }
+
     fn on_tick(&mut self, ctx: &StrategyContext<'_>, out_intents: &mut Vec<StrategyIntent>) {
         if self.cfg.validate().is_err() {
             return;
         }
         self.evaluate_exits_and_scale_in(ctx, out_intents);
         self.evaluate_entries(ctx, out_intents);
+    }
+
+    fn on_intent_rejected(&mut self, rejection: &StrategyRejection) {
+        self.rejections.push(rejection.clone());
     }
 
     fn reset(&mut self) {
@@ -1556,6 +1589,7 @@ impl Strategy for FundingArbStrategy {
         self.fast_exit_counts.clear();
         self.stale_funding_since_ms.clear();
         self.last_scale_in_ms.clear();
+        self.rejections.clear();
     }
 
     fn venue_capabilities(&self) -> Option<VenueCapabilityTable> {

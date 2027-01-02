@@ -831,6 +831,11 @@ impl Ledger {
         out
     }
 
+    #[inline]
+    pub fn funding_settlement_count(&self) -> usize {
+        self.funding_settlements.values().map(|m| m.len()).sum()
+    }
+
     pub fn funding_settlements(&self) -> Vec<&FundingSettlement> {
         let mut out: Vec<&FundingSettlement> = self
             .funding_settlements
