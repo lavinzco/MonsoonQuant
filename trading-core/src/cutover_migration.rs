@@ -103,17 +103,17 @@ fn parse_venue_strict(raw: &str) -> Result<Venue, CoreError> {
         .ok_or_else(|| CoreError::InvariantViolation(format!("unknown legacy venue '{raw}'")))
 }
 
-fn parse_pair_state(raw: &str) -> PairState {
+fn parse_pair_state(raw: &str) -> (PairState, bool) {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "flat" => PairState::Flat,
-        "makerresting" | "maker_resting" => PairState::MakerResting,
-        "hedging" => PairState::Hedging,
-        "pairedactive" | "paired_active" => PairState::PairedActive,
+        "flat" => (PairState::Flat, true),
+        "makerresting" | "maker_resting" => (PairState::MakerResting, true),
+        "hedging" | "hedgingtaker" | "hedging_taker" => (PairState::Hedging, true),
+        "pairedactive" | "paired_active" => (PairState::PairedActive, true),
         "closing" | "closingmaker" | "closing_maker" | "closinghedge" | "closing_hedge" => {
-            PairState::Closing
+            (PairState::Closing, true)
         }
-        "reconcilerequired" | "reconcile_required" => PairState::ReconcileRequired,
-        _ => PairState::PairedActive,
+        "reconcilerequired" | "reconcile_required" => (PairState::ReconcileRequired, true),
+        _ => (PairState::ReconcileRequired, false),
     }
 }
 
@@ -373,7 +373,8 @@ pub fn drill_import_legacy_copy(
             pair.short_leg_id = format!("{}:short:{}", pair.pair_id, short_v.as_str());
             pair.long_account = Some(long_acct.clone());
             pair.short_account = Some(short_acct.clone());
-            pair.state = parse_pair_state(&state_s);
+            let (parsed_state, state_known) = parse_pair_state(&state_s);
+            pair.state = parsed_state;
             pair.long_qty = long_qty;
             pair.short_qty = short_qty;
             pair.long_notional = long_notional;
@@ -393,6 +394,24 @@ pub fn drill_import_legacy_copy(
                 a.position_legs_count += 1;
                 a.total_short_qty_raw += short_qty.raw();
                 a.total_short_notional_raw += short_notional.raw();
+            }
+            if !state_known {
+                let msg = format!("unknown_legacy_pair_state:{pair_id}:{state_s}");
+                audits
+                    .get_mut(&long_acct)
+                    .unwrap()
+                    .discrepancies
+                    .push(msg.clone());
+                blocking_reasons.push(msg);
+            }
+            if matches!(pair.state, PairState::Hedging | PairState::ReconcileRequired) {
+                let msg = format!("unresolved_pair_state:{pair_id}:{:?}", pair.state);
+                audits
+                    .get_mut(&long_acct)
+                    .unwrap()
+                    .discrepancies
+                    .push(msg.clone());
+                blocking_reasons.push(msg);
             }
             if (long_qty.raw() - short_qty.raw()).abs() > 0 && pair.state == PairState::PairedActive
             {
@@ -596,7 +615,9 @@ pub fn drill_import_legacy_copy(
 
             if let FeeStatus::Reported(fee_usd) = fee_status {
                 if !fee_usd.is_zero() {
-                    let fee_amt = Usd::from_raw(-fee_usd.raw().abs());
+                    // Model convention: positive fee_usd = fee paid (negative ledger impact),
+                    // negative fee_usd = maker rebate received (positive ledger impact).
+                    let fee_amt = Usd::from_raw(-fee_usd.raw());
                     acct_ledger_entries.push(AccountLedgerEntry {
                         entry_id: format!("mig:fee:{acct}:{fill_id}"),
                         environment: acct.environment.clone(),
@@ -822,7 +843,47 @@ pub fn drill_import_legacy_copy(
         }
     }
 
-    // 5. Count pending legacy risk events
+    // 5. Check pending legacy deferred hedges in engine_meta & count risk events
+    {
+        let mut stmt = legacy_conn
+            .prepare(
+                "SELECT key, value FROM engine_meta WHERE key IN ('deferred_hedges_json', 'deferred_hedges')",
+            )
+            .map_err(|e| CoreError::Storage(format!("prepare legacy deferred_hedges: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| CoreError::Storage(format!("query legacy deferred_hedges: {e}")))?;
+        for row in rows {
+            let (k, v) =
+                row.map_err(|e| CoreError::Storage(format!("read legacy deferred_hedges: {e}")))?;
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed == "[]" || trimmed == "{}" || trimmed == "null" {
+                continue;
+            }
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(serde_json::Value::Array(arr)) if arr.is_empty() => {}
+                Ok(serde_json::Value::Object(map)) if map.is_empty() => {}
+                Ok(serde_json::Value::Array(arr)) => {
+                    blocking_reasons.push(format!(
+                        "unresolved_deferred_hedges:{k}:count={}",
+                        arr.len()
+                    ));
+                }
+                Ok(serde_json::Value::Object(map)) => {
+                    blocking_reasons.push(format!(
+                        "unresolved_deferred_hedges:{k}:count={}",
+                        map.len()
+                    ));
+                }
+                Ok(_) => {
+                    blocking_reasons.push(format!("unresolved_deferred_hedges:{k}:non_empty"));
+                }
+                Err(_) => {
+                    blocking_reasons.push(format!("malformed_deferred_hedges:{k}"));
+                }
+            }
+        }
+    }
     let pending_risk_events_count: usize = legacy_conn
         .query_row("SELECT COUNT(*) FROM risk_events", [], |r| {
             r.get::<_, i64>(0)
@@ -972,19 +1033,32 @@ pub struct RollbackSafetyReport {
     pub delta_bundle: Option<PostCutoverDeltaBundle>,
 }
 
+/// Inputs for `verify_post_cutover_rollback_safety` enforcing account-scoped position matching,
+/// snapshot freshness, and open/orphan order verification.
+#[derive(Debug, Clone)]
+pub struct RollbackSafetyInput<'a> {
+    pub manifest: &'a CutoverBackupManifest,
+    pub expected_venue_accounts: &'a BTreeMap<Venue, String>,
+    pub post_cutover_snapshots: &'a [AccountSnapshot],
+    pub now_ms: i64,
+    pub max_snapshot_age_ms: i64,
+}
+
 /// Verify that rolling back after `cutover_ts_ms` NEVER blindly overwrites new post-cutover
 /// fills/funding with the old snapshot:
 /// 1. Pre-cutover backup files MUST still match their original SHA-256 checksums.
-/// 2. Live exchange snapshots MUST match `engine.oms` positions for every `(venue, symbol)` —
-///    if new exchange fills occurred after cutover and were NOT yet backfilled & reconciled into
-///    `engine.oms` + `engine.ledger`, rollback is REFUSED.
-/// 3. When clean, returns an explicit `PostCutoverDeltaBundle` containing all flows after
+/// 2. Every venue in `expected_venue_accounts` MUST provide a fresh snapshot (`<= max_snapshot_age_ms`,
+///    `>= cutover_ts_ms`, `>= max_post_cutover_fill_ts`) with exact matching `account_id`.
+/// 3. Live exchange positions MUST match `engine.oms` positions per `(AccountKey, symbol)`.
+/// 4. Live exchange open orders MUST match `engine.oms.active_orders()` per `AccountKey` (zero
+///    orphan exchange orders and zero missing active OMS orders).
+/// 5. When clean, returns an explicit `PostCutoverDeltaBundle` containing all flows after
 ///    `cutover_ts_ms` so the operator can carry them forward cleanly.
 pub fn verify_post_cutover_rollback_safety(
     engine: &TradingEngine,
-    manifest: &CutoverBackupManifest,
-    post_cutover_snapshots: &[AccountSnapshot],
+    input: &RollbackSafetyInput<'_>,
 ) -> Result<RollbackSafetyReport, CoreError> {
+    let manifest = input.manifest;
     let mut blocking_reasons = Vec::new();
 
     // 1. Verify pre-cutover backup files are untouched
@@ -999,56 +1073,7 @@ pub fn verify_post_cutover_rollback_safety(
         blocking_reasons.push("pre_cutover_backup_missing_or_corrupted".into());
     }
 
-    // 2. Compare engine OMS net positions vs post_cutover_snapshots
-    let mut oms_pos: BTreeMap<(Venue, String), SignedQty> = BTreeMap::new();
-    for (_, pair) in engine.oms.positions() {
-        if !pair.long_qty.is_zero() {
-            let e = oms_pos
-                .entry((pair.long_venue, pair.symbol.clone()))
-                .or_insert(SignedQty::ZERO);
-            *e = SignedQty::from_raw(e.raw().saturating_add(pair.long_qty.raw()));
-        }
-        if !pair.short_qty.is_zero() {
-            let e = oms_pos
-                .entry((pair.short_venue, pair.symbol.clone()))
-                .or_insert(SignedQty::ZERO);
-            *e = SignedQty::from_raw(e.raw().saturating_sub(pair.short_qty.raw()));
-        }
-    }
-
-    let mut snap_pos: BTreeMap<(Venue, String), SignedQty> = BTreeMap::new();
-    for snap in post_cutover_snapshots {
-        for (sym, qty) in &snap.positions {
-            if !qty.is_zero() {
-                let e = snap_pos
-                    .entry((snap.venue, sym.clone()))
-                    .or_insert(SignedQty::ZERO);
-                *e = SignedQty::from_raw(e.raw().saturating_add(qty.raw()));
-            }
-        }
-    }
-
-    let all_keys: FxHashSet<(Venue, String)> =
-        oms_pos.keys().chain(snap_pos.keys()).cloned().collect();
-    for (v, sym) in all_keys {
-        let oq = oms_pos
-            .get(&(v, sym.clone()))
-            .copied()
-            .unwrap_or(SignedQty::ZERO);
-        let sq = snap_pos
-            .get(&(v, sym.clone()))
-            .copied()
-            .unwrap_or(SignedQty::ZERO);
-        if oq != sq {
-            blocking_reasons.push(format!(
-                "post_cutover_position_unreconciled:{v}:{sym}:oms={}:snapshot={}",
-                oq.raw(),
-                sq.raw()
-            ));
-        }
-    }
-
-    // 3. Collect all persisted post-cutover fills & funding settlements from engine storage
+    // 2. Collect persisted post-cutover fills & funding settlements from engine storage
     let loaded = engine.oms.storage().load_all()?;
     let post_fills: Vec<FillRecord> = loaded
         .fills
@@ -1060,6 +1085,168 @@ pub fn verify_post_cutover_rollback_safety(
         .into_iter()
         .filter(|f| f.settle_ts_ms > manifest.cutover_ts_ms)
         .collect();
+    let max_post_event_ts = post_fills
+        .iter()
+        .map(|f| f.settle_ts_ms)
+        .chain(post_funding.iter().map(|f| f.settle_ts_ms))
+        .max()
+        .unwrap_or(manifest.cutover_ts_ms);
+
+    // 3. Validate snapshot coverage, account_id identity, and freshness
+    let mut seen_venues: FxHashSet<Venue> = FxHashSet::default();
+    let mut snap_pos_by_acct: BTreeMap<(AccountKey, String), SignedQty> = BTreeMap::new();
+    let mut snap_pos_by_venue: BTreeMap<(Venue, String), SignedQty> = BTreeMap::new();
+    let mut snap_orders_by_acct: BTreeMap<AccountKey, Vec<&crate::model::SnapshotOpenOrder>> =
+        BTreeMap::new();
+
+    for snap in input.post_cutover_snapshots {
+        seen_venues.insert(snap.venue);
+        let expected_aid = input.expected_venue_accounts.get(&snap.venue);
+        let actual_aid = snap
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (expected_aid, actual_aid) {
+            (Some(exp), Some(act)) if exp == act => {}
+            (Some(exp), act) => {
+                blocking_reasons.push(format!(
+                    "snapshot_account_mismatch:{}:expected={exp}:actual={act:?}",
+                    snap.venue
+                ));
+            }
+            (None, _) => {
+                blocking_reasons.push(format!("unexpected_snapshot_venue:{}", snap.venue));
+            }
+        }
+
+        if snap.ts_ms <= 0 || snap.ts_ms > input.now_ms {
+            blocking_reasons.push(format!(
+                "invalid_snapshot_ts:{}:ts={}:now={}",
+                snap.venue, snap.ts_ms, input.now_ms
+            ));
+        } else {
+            let age = input.now_ms.saturating_sub(snap.ts_ms);
+            if age > input.max_snapshot_age_ms {
+                blocking_reasons.push(format!(
+                    "stale_snapshot:{}:age_ms={age}:max_age_ms={}",
+                    snap.venue, input.max_snapshot_age_ms
+                ));
+            }
+            if snap.ts_ms < manifest.cutover_ts_ms || snap.ts_ms < max_post_event_ts {
+                blocking_reasons.push(format!(
+                    "snapshot_predates_post_cutover_flow:{}:snap_ts={}:min_required={}",
+                    snap.venue,
+                    snap.ts_ms,
+                    manifest.cutover_ts_ms.max(max_post_event_ts)
+                ));
+            }
+        }
+
+        let aid_for_key = actual_aid.unwrap_or(DEFAULT_ACCOUNT_ID);
+        let ak = AccountKey::normalized(&manifest.environment, snap.venue, aid_for_key);
+        for (sym, qty) in &snap.positions {
+            if !qty.is_zero() {
+                let e = snap_pos_by_acct
+                    .entry((ak.clone(), sym.clone()))
+                    .or_insert(SignedQty::ZERO);
+                *e = SignedQty::from_raw(e.raw().saturating_add(qty.raw()));
+                let ev = snap_pos_by_venue
+                    .entry((snap.venue, sym.clone()))
+                    .or_insert(SignedQty::ZERO);
+                *ev = SignedQty::from_raw(ev.raw().saturating_add(qty.raw()));
+            }
+        }
+        snap_orders_by_acct
+            .entry(ak)
+            .or_default()
+            .extend(snap.open_orders.iter());
+    }
+
+    for &req_v in input.expected_venue_accounts.keys() {
+        if !seen_venues.contains(&req_v) {
+            blocking_reasons.push(format!("missing_post_cutover_snapshot:{req_v}"));
+        }
+    }
+
+    // 4. Compare engine OMS net positions vs snapshots per (AccountKey, symbol)
+    let mut oms_pos_by_acct: BTreeMap<(AccountKey, String), SignedQty> = BTreeMap::new();
+    for (_, pair) in engine.oms.positions() {
+        if !pair.long_qty.is_zero() {
+            let lak = pair.long_account_key();
+            let e = oms_pos_by_acct
+                .entry((lak, pair.symbol.clone()))
+                .or_insert(SignedQty::ZERO);
+            *e = SignedQty::from_raw(e.raw().saturating_add(pair.long_qty.raw()));
+        }
+        if !pair.short_qty.is_zero() {
+            let sak = pair.short_account_key();
+            let e = oms_pos_by_acct
+                .entry((sak, pair.symbol.clone()))
+                .or_insert(SignedQty::ZERO);
+            *e = SignedQty::from_raw(e.raw().saturating_sub(pair.short_qty.raw()));
+        }
+    }
+
+    let all_pos_keys: FxHashSet<(AccountKey, String)> = oms_pos_by_acct
+        .keys()
+        .chain(snap_pos_by_acct.keys())
+        .cloned()
+        .collect();
+    for (ak, sym) in all_pos_keys {
+        let oq = oms_pos_by_acct
+            .get(&(ak.clone(), sym.clone()))
+            .copied()
+            .unwrap_or(SignedQty::ZERO);
+        let sq = snap_pos_by_acct
+            .get(&(ak.clone(), sym.clone()))
+            .copied()
+            .unwrap_or(SignedQty::ZERO);
+        if oq != sq {
+            blocking_reasons.push(format!(
+                "post_cutover_position_unreconciled:{ak}:{sym}:oms={}:snapshot={}",
+                oq.raw(),
+                sq.raw()
+            ));
+        }
+    }
+
+    // 5. Verify open orders per AccountKey (no orphan exchange orders, no missing active OMS orders)
+    let active_oms_orders = engine.oms.active_orders();
+    let mut matched_oms_cids: FxHashSet<&str> = FxHashSet::default();
+    for (ak, live_orders) in &snap_orders_by_acct {
+        for live in live_orders {
+            let found = active_oms_orders.iter().find(|o| {
+                o.account_key() == *ak
+                    && o.symbol == live.symbol
+                    && o.side == live.side
+                    && o.remaining_qty() == live.remaining_qty
+                    && o.exchange_order_id.as_deref() == Some(live.exchange_order_id.as_str())
+                    && (live.client_order_id.is_none()
+                        || live.client_order_id.as_deref() == Some(o.client_order_id.as_str()))
+            });
+            match found {
+                Some(o) => {
+                    matched_oms_cids.insert(o.client_order_id.as_str());
+                }
+                None => {
+                    blocking_reasons.push(format!(
+                        "orphan_open_order_on_exchange:{ak}:oid={}:sym={}",
+                        live.exchange_order_id, live.symbol
+                    ));
+                }
+            }
+        }
+    }
+    for o in &active_oms_orders {
+        if !matched_oms_cids.contains(o.client_order_id.as_str()) {
+            blocking_reasons.push(format!(
+                "active_order_missing_on_exchange:{}:cid={}",
+                o.account_key(),
+                o.client_order_id
+            ));
+        }
+    }
 
     if !loaded.reconcile_locks.is_empty() {
         blocking_reasons.push(format!(
@@ -1075,7 +1262,10 @@ pub fn verify_post_cutover_rollback_safety(
             backup_legacy_db_sha256: manifest.legacy_db_sha256.clone(),
             post_cutover_fills: post_fills.clone(),
             post_cutover_funding: post_funding.clone(),
-            reconciled_positions: snap_pos.into_iter().map(|((v, s), q)| (v, s, q)).collect(),
+            reconciled_positions: snap_pos_by_venue
+                .into_iter()
+                .map(|((v, s), q)| (v, s, q))
+                .collect(),
         })
     } else {
         None
@@ -1103,6 +1293,8 @@ pub struct MainnetCutoverReadinessInput<'a> {
     pub min_external_fence_token: u64,
     pub migration_report: &'a MigrationDrillReport,
     pub account_reconcile_reports: &'a [AccountReconcileReport],
+    pub now_ms: i64,
+    pub max_evidence_age_ms: i64,
 }
 
 /// Outcome of `verify_mainnet_cutover_readiness`.
@@ -1114,8 +1306,9 @@ pub struct MainnetCutoverReadinessReport {
 }
 
 /// Fail-closed pre-cutover gate checking online version, explicit mainnet account scope,
-/// operator policy, dual-switch mainnet authorization, external hard isolation (no daemon
-/// auto-restart), and zero unresolved position / open-order / stop-loss / reconcile discrepancies.
+/// migration report environment & per-account binding, evidence freshness, operator policy,
+/// dual-switch mainnet authorization, external hard isolation (no daemon auto-restart),
+/// and zero unresolved position / open-order / stop-loss / reconcile discrepancies.
 pub fn verify_mainnet_cutover_readiness(
     input: &MainnetCutoverReadinessInput<'_>,
 ) -> MainnetCutoverReadinessReport {
@@ -1154,6 +1347,49 @@ pub fn verify_mainnet_cutover_readiness(
         &mut reasons,
     );
 
+    // Bind migration report environment, freshness, and exact per-account coverage (P1)
+    let mig_env = input.migration_report.backup_manifest.environment.trim();
+    if mig_env != "mainnet_live" {
+        reasons.push(format!(
+            "migration_environment_mismatch:expected=mainnet_live:actual={mig_env}"
+        ));
+    }
+    let cutover_ts = input.migration_report.backup_manifest.cutover_ts_ms;
+    if cutover_ts <= 0
+        || cutover_ts > input.now_ms
+        || input.now_ms.saturating_sub(cutover_ts) > input.max_evidence_age_ms
+    {
+        reasons.push(format!(
+            "stale_or_invalid_migration_manifest_ts:cutover_ts={cutover_ts}:now_ms={}:max_age_ms={}",
+            input.now_ms, input.max_evidence_age_ms
+        ));
+    }
+    if input.migration_report.per_account_audits.is_empty() {
+        reasons.push("empty_migration_per_account_audits".into());
+    }
+    let mut migrated_accts: FxHashSet<&AccountKey> = FxHashSet::default();
+    for audit in &input.migration_report.per_account_audits {
+        migrated_accts.insert(&audit.account_key);
+        if audit.account_key.environment != "mainnet_live" {
+            reasons.push(format!(
+                "non_mainnet_migrated_account_audit:{}",
+                audit.account_key
+            ));
+        }
+        if !audit.discrepancies.is_empty() {
+            reasons.push(format!(
+                "migrated_account_audit_has_discrepancies:{}:count={}",
+                audit.account_key,
+                audit.discrepancies.len()
+            ));
+        }
+    }
+    for ak in &input.account_scope {
+        if !migrated_accts.contains(ak) {
+            reasons.push(format!("missing_migrated_account_audit:{ak}"));
+        }
+    }
+
     if input.migration_report.stop_loss_tripped || input.migration_report.stop_loss_latched {
         reasons.push("unresolved_stop_loss_latch_in_migration_report".into());
     }
@@ -1166,6 +1402,15 @@ pub fn verify_mainnet_cutover_readiness(
     let mut reconciled_accts: FxHashSet<&AccountKey> = FxHashSet::default();
     for rr in input.account_reconcile_reports {
         reconciled_accts.insert(&rr.account);
+        if rr.checked_ms <= 0
+            || rr.checked_ms > input.now_ms
+            || input.now_ms.saturating_sub(rr.checked_ms) > input.max_evidence_age_ms
+        {
+            reasons.push(format!(
+                "stale_or_invalid_reconcile_report:{}:checked_ms={}:now_ms={}",
+                rr.account, rr.checked_ms, input.now_ms
+            ));
+        }
         if !rr.is_clean || rr.new_risk_restricted {
             reasons.push(format!(
                 "account_reconcile_not_clean:{}:discrepancies={}",

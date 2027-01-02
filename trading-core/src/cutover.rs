@@ -3540,6 +3540,131 @@ impl CutoverCoordinator {
         })
     }
 
+    /// Strict fail-closed opener for `mainnet-live` `TradingCore` startup (P0):
+    /// - NEVER creates a missing lease DB file (refuses if path does not exist or is not a file).
+    /// - Refuses any unpromoted `initial_lease`, `owner != TradingCore`, `epoch < 2`, or
+    ///   `external_fence_token == 0`.
+    /// - Verifies a formal `PROMOTED` cutover audit record with external isolation receipt AND
+    ///   at least one revoked legacy instance at the matching fencing token.
+    /// - Refuses if any orphaned `inflight_write_leases` or `pending_uncertain_writes` exist.
+    pub fn open_existing_promoted_core(path: &Path) -> Result<Self, CoreError> {
+        if !path.exists() || !path.is_file() {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_db_missing: '{}' does not exist; mainnet-live refuses to auto-create a fresh lease DB",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| {
+            CoreError::Storage(format!(
+                "open existing mainnet lease db {}: {e}",
+                path.display()
+            ))
+        })?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))
+            .map_err(|e| CoreError::Storage(format!("busy_timeout: {e}")))?;
+
+        let lease_row: Option<(String, i64, i64, String)> = conn
+            .query_row(
+                "SELECT owner, epoch, external_fence_token, reason FROM writer_lease WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(format!("read existing writer_lease: {e}")))?;
+        let (owner_s, epoch_i, ext_tok_i, reason) = lease_row.ok_or_else(|| {
+            CoreError::InvariantViolation(
+                "mainnet_lease_invalid: writer_lease row id=1 missing".into(),
+            )
+        })?;
+        let owner = WriterOwner::from_str_opt(&owner_s).ok_or_else(|| {
+            CoreError::InvariantViolation(format!(
+                "mainnet_lease_invalid: unknown owner '{owner_s}'"
+            ))
+        })?;
+        if owner != WriterOwner::TradingCore {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_not_core: owner={owner:?} (expected TradingCore)"
+            )));
+        }
+        if epoch_i < 2 || reason.trim() == "initial_lease" || reason.trim().is_empty() {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_not_formally_promoted: epoch={epoch_i} reason='{reason}'"
+            )));
+        }
+        if ext_tok_i <= 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_missing_external_fence_token: external_fence_token={ext_tok_i}"
+            )));
+        }
+
+        let promoted_audit_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cutover_audit
+                 WHERE to_owner = 'trading_core'
+                   AND epoch = ?1
+                   AND outcome = 'PROMOTED'
+                   AND detail LIKE '%receipt=%'",
+                params![epoch_i],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(format!("verify cutover_audit promotion: {e}")))?;
+        if promoted_audit_count == 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_missing_promotion_audit: no PROMOTED cutover_audit record with external isolation receipt for epoch={epoch_i}"
+            )));
+        }
+
+        let revoked_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM revoked_instances WHERE external_fence_token = ?1",
+                params![ext_tok_i],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(format!("verify revoked_instances: {e}")))?;
+        if revoked_count == 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_missing_revoked_instance: no revoked prior instance recorded for external_fence_token={ext_tok_i}"
+            )));
+        }
+
+        let inflight_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM inflight_write_leases", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| CoreError::Storage(format!("check inflight_write_leases: {e}")))?;
+        if inflight_count > 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_has_inflight_writes: count={inflight_count}"
+            )));
+        }
+        let uncertain_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pending_uncertain_writes", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| CoreError::Storage(format!("check pending_uncertain_writes: {e}")))?;
+        if uncertain_count > 0 {
+            return Err(CoreError::InvariantViolation(format!(
+                "mainnet_lease_has_uncertain_writes: count={uncertain_count}"
+            )));
+        }
+        drop(conn);
+
+        let backend = LeaseBackend::File(path.to_path_buf());
+        let fence = Arc::new(WriterFence::new(
+            backend.clone(),
+            generate_non_reusable_instance_id(),
+        ));
+        Ok(Self {
+            backend,
+            fault_hook: Arc::new(StorageFaultHook::new()),
+            fence,
+        })
+    }
+
     pub fn open_in_memory(initial_owner: WriterOwner, now_ms: i64) -> Result<Self, CoreError> {
         let mut conn = Connection::open_in_memory()
             .map_err(|e| CoreError::Storage(format!("open in-memory cutover db: {e}")))?;

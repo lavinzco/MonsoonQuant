@@ -803,7 +803,9 @@ fn spawn_feed_reader(
                     r
                 }
                 Err(err) => {
-                    let _ = tx.send(FeedMsg::Disconnected(err));
+                    if tx.send(FeedMsg::Disconnected(err)).is_err() {
+                        return;
+                    }
                     std::thread::sleep(Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(5_000);
                     continue;
@@ -915,14 +917,16 @@ fn run() -> Result<(), String> {
                 .lease_db
                 .as_deref()
                 .ok_or("mainnet-live requires --lease-db <sqlite_lease.db>")?;
-            let coord =
-                CutoverCoordinator::open_file(lease_path, WriterOwner::TradingCore, now_epoch_ms())
-                    .map_err(|e| format!("open CutoverCoordinator lease DB: {e}"))?;
+            let coord = CutoverCoordinator::open_existing_promoted_core(lease_path)
+                .map_err(|e| format!("mainnet-live refused lease DB: {e}"))?;
             let lease = coord.current_lease();
-            if lease.owner != WriterOwner::TradingCore || lease.epoch == 0 {
+            if lease.owner != WriterOwner::TradingCore
+                || lease.epoch < 2
+                || lease.external_fence_token == 0
+            {
                 return Err(format!(
-                    "mainnet-live refused: lease DB owner={:?} epoch={} is not actively owned by TradingCore",
-                    lease.owner, lease.epoch
+                    "mainnet-live refused: lease DB owner={:?} epoch={} external_fence_token={} is not formally promoted to TradingCore",
+                    lease.owner, lease.epoch, lease.external_fence_token
                 ));
             }
             engine_cfg.execution_env = ExecutionEnvironment::MainnetLive {
@@ -1142,6 +1146,9 @@ fn run() -> Result<(), String> {
     }
 
     stop.store(true, Ordering::SeqCst);
+    // Drop the receiver BEFORE joining background threads so any producer blocked on a full
+    // bounded `sync_channel` immediately unblocks with `SendError` instead of deadlocking (P2).
+    drop(rx);
     let _ = reader_handle.join();
     if let Some(h) = control_handle {
         let _ = h.join();
@@ -1154,5 +1161,59 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("[live_runner] fatal: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_bounded_channel_full_shutdown_does_not_deadlock() {
+        // Bind a local TCP feed server that floods > 2048 valid NDJSON lines so sync_channel fills up.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_c = server_stop.clone();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let line = r#"{"type":"arb5_funding","venue":"bulk","symbol":"SOL","raw_symbol":"SOL-USD","contract_multiplier":1.0,"rate_1h_dec":0.0001,"mark_px":100.0,"index_px":100.0,"funding_interval_sec":3600,"recv_ms":1730000000000,"seq":1}"#;
+                let payload = format!("{line}\n");
+                for _ in 0..4096 {
+                    if server_stop_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if stream.write_all(payload.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (tx, rx) = mpsc::sync_channel::<FeedMsg>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_handle = spawn_feed_reader(
+            FeedSource::LocalTcp { addr },
+            tx,
+            stop.clone(),
+        );
+
+        // Wait briefly for the 4-slot channel to become completely full while reader blocks on send().
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::SeqCst);
+        drop(rx);
+
+        // Join MUST complete promptly without deadlocking!
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = reader_handle.join();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "feed reader deadlocked on full sync_channel during shutdown"
+        );
+        server_stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
     }
 }
