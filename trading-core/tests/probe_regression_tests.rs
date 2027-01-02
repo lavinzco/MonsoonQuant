@@ -4215,3 +4215,35 @@ fn maker_close_survives_timeout_and_hedges_only_executions() {
     assert_eq!(taker.qty, q(0.4));
     assert_eq!(taker.side, Side::Buy);
 }
+
+#[test]
+fn maker_close_survives_adverse_spread_then_resumes() {
+    let (mut e, a, b) = setup(Storage::open_in_memory().unwrap());
+    e.ems.cfg.maker_exit_enabled = true;
+    a.set_auto_fill_maker(true);
+    e.on_tick(T).unwrap();
+    a.set_auto_fill_maker(false);
+    e.ems.live_execution = true;
+    let before = (a.placed_requests().len(), b.placed_requests().len());
+    let wide = |ts, seq| BookSnapshot {
+        venue: Venue::Lighter, symbol: "SOL".into(),
+        bids: smallvec![BookLevel {price:p(185.25),qty:q(500.0)}],
+        asks: smallvec![BookLevel {price:p(185.29),qty:q(500.0)}],
+        recv_ms: ts, seq,
+    };
+    e.market.on_book(wide(T+5, 2));
+    for reason in ["carry_decay", "basis_jump_exit"] {
+        e.ems.execute_close_pair(&mut e.oms, &e.market, "p", false, reason.into(), T+10).unwrap();
+        assert!(!e.oms.position("p").unwrap().close_intent_active);
+        assert_eq!(before, (a.placed_requests().len(), b.placed_requests().len()));
+    }
+    seed_books_and_funding(&mut e, &a, &b, "SOL", 185.0, T+20, 3);
+    e.ems.execute_close_pair(&mut e.oms, &e.market, "p", false, "carry_decay".into(), T+25).unwrap();
+    let mk = a.placed_requests().last().unwrap().clone();
+    assert_eq!(mk.role, OrderRole::CloseMaker);
+    e.market.on_book(wide(T+30, 4));
+    e.ems.drive_closing_pairs(&mut e.oms, &e.market, T+35).unwrap();
+    let o = e.oms.order(&mk.client_order_id).unwrap();
+    assert!(o.cancel_requested || o.status.is_terminal());
+    assert_eq!(before.1, b.placed_requests().len());
+}

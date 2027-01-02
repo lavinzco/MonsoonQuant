@@ -1164,6 +1164,12 @@ impl Ems {
         reason: String,
         now_ms: i64,
     ) -> Result<(), CoreError> {
+        // Do not latch a transient ordinary exit while the spread is adverse.
+        if self.live_execution && !urgent_ioc && oms.position(pair_id).is_some_and(|p| {
+            !p.close_intent_active && !self.exit_spread_ok(p, market, now_ms, None)
+        }) {
+            return Ok(());
+        }
         oms.persist_close_intent(pair_id, urgent_ioc, reason.clone(), now_ms)?;
         let to_cancel: Vec<String> = oms
             .active_orders_for_pair(pair_id)
@@ -2765,6 +2771,50 @@ impl Ems {
     /// Drive `reduce_only` closing orders for all pairs with `close_intent_active == true`.
     // Only change the current decision. Persisting an escalation would make it
     // survive a funding recovery or the end of the settlement window.
+    fn exit_maker(&self, p: &PairPosition) -> Option<Venue> {
+        [p.preferred_maker_venue, Some(p.long_venue), Some(p.short_venue)]
+            .into_iter().flatten().find(|&v| {
+                (v == p.long_venue || v == p.short_venue)
+                    && self.cfg.venue_capabilities.allows_passive_reduce_maker(v)
+            })
+    }
+
+    // Compare current execution prices, not the entry basis. Only the adverse
+    // direction is capped. Integer cross multiplication keeps exactly 5 bps eligible.
+    fn favorable_exit(sell: Price, buy: Price) -> bool {
+        sell.is_positive() && buy.is_positive()
+            && i128::from(buy.raw()) * 10_000 <= i128::from(sell.raw()) * 10_005
+    }
+
+    fn exit_spread_ok(&self, p: &PairPosition, m: &MarketState, now: i64,
+                      resting: Option<(Venue, Price)>) -> bool {
+        if p.close_urgent_ioc || p.long_qty.is_zero() || p.short_qty.is_zero() {
+            return true;
+        }
+        let (Ok(long), Ok(short)) = (
+            m.check_book_usable(p.long_venue, &p.symbol, now),
+            m.check_book_usable(p.short_venue, &p.symbol, now),
+        ) else { return false };
+        let cross = self.exit_decision(p.clone(), m, now).close_urgent_ioc
+            || !self.cfg.maker_exit_enabled;
+        let maker = if cross { None } else if let Some((v, _)) = resting {
+            Some(v)
+        } else {
+            self.exit_maker(p)
+        };
+        let sell = if maker == Some(p.long_venue) {
+            resting.map(|(_, price)| price).or_else(|| long.best_ask())
+        } else {
+            long.vwap_for_qty(Side::Sell, p.long_qty)
+        };
+        let buy = if maker == Some(p.short_venue) {
+            resting.map(|(_, price)| price).or_else(|| short.best_bid())
+        } else {
+            short.vwap_for_qty(Side::Buy, p.short_qty)
+        };
+        matches!((sell, buy), (Some(s), Some(b)) if Self::favorable_exit(s, b))
+    }
+
     fn exit_decision(&self, mut p: PairPosition, m: &MarketState, now: i64) -> PairPosition {
         if self.cfg.maker_exit_enabled && !p.close_urgent_ioc
             && self.cfg.hourly_settlement[p.long_venue.idx()]
@@ -2821,9 +2871,17 @@ impl Ems {
                 }
             }
 
+            // A resting quote may cease to be safe as the opposite book moves.
+            // Cancel only the passive remainder. Never delay hedging a confirmed fill.
+            let adverse = self.live_execution && oms.position(&pid).is_some_and(|p| {
+                let resting = oms.active_orders_for_pair(&pid).into_iter()
+                    .find(|o| o.reduce_only && o.order_type == OrderType::Alo)
+                    .map(|o| (o.venue, o.price));
+                !self.exit_spread_ok(p, market, now_ms, resting)
+            });
             // Emergency takeover must wait for terminal cancel evidence. A cancel may itself
             // deliver fills and recursively drain the residual, so reload before sizing.
-            if pos.close_urgent_ioc || !self.passive_ready(&pos, market, now_ms) {
+            if adverse || pos.close_urgent_ioc || !self.passive_ready(&pos, market, now_ms) {
                 let makers: Vec<_> = oms
                     .active_orders_for_pair(&pid)
                     .into_iter()
@@ -2835,7 +2893,7 @@ impl Ems {
                         oms,
                         market,
                         &cid,
-                        "urgent_exit_takeover",
+                        if adverse { "exit_spread_wait" } else { "urgent_exit_takeover" },
                         true,
                         now_ms,
                     ) {
@@ -2843,12 +2901,21 @@ impl Ems {
                     }
                 }
             }
+            if self.live_execution && oms.position(&pid).is_some_and(|p| {
+                p.long_qty == p.short_qty && adverse
+            }) {
+                continue;
+            }
             let Some(pos) = oms.position(&pid).cloned().map(|p| self.exit_decision(p, market, now_ms)) else {
                 continue;
             };
             if !pos.close_intent_active {
                 continue;
             }
+            // With a confirmed imbalance, only hedge the gap when crossing
+            // both legs would be adverse, including in the settlement window.
+            let mut pos = pos;
+            if adverse { pos.close_urgent_ioc = false; }
             if pos.close_urgent_ioc
                 && oms
                     .active_orders_for_pair(&pid)
@@ -2938,29 +3005,7 @@ impl Ems {
                 let inflight_long = oms.inflight_reduce_qty(&pid, pos.long_venue, Side::Sell);
                 let inflight_short = oms.inflight_reduce_qty(&pid, pos.short_venue, Side::Buy);
                 if inflight_long.is_zero() && inflight_short.is_zero() {
-                    let close_maker_venue_opt = pos
-                        .preferred_maker_venue
-                        .filter(|&v| {
-                            (v == pos.long_venue || v == pos.short_venue)
-                                && self.cfg.venue_capabilities.allows_passive_reduce_maker(v)
-                        })
-                        .or_else(|| {
-                            if self
-                                .cfg
-                                .venue_capabilities
-                                .allows_passive_reduce_maker(pos.long_venue)
-                            {
-                                Some(pos.long_venue)
-                            } else if self
-                                .cfg
-                                .venue_capabilities
-                                .allows_passive_reduce_maker(pos.short_venue)
-                            {
-                                Some(pos.short_venue)
-                            } else {
-                                None
-                            }
-                        });
+                    let close_maker_venue_opt = self.exit_maker(&pos);
                     if let Some(close_maker_venue) = close_maker_venue_opt {
                         let (close_side, leg_qty) = if close_maker_venue == pos.long_venue {
                             (Side::Sell, pos.long_qty)
@@ -3432,6 +3477,40 @@ mod tests {
             seq: 1,
         });
     }
+    #[test]
+    fn live_exit_spread_direction_depth_and_settlement() {
+        let px = |v| Price::from_f64_lossy(v).unwrap();
+        assert!(Ems::favorable_exit(px(100.0), px(100.05)));
+        assert!(!Ems::favorable_exit(px(100.0), px(100.0501)));
+        assert!(Ems::favorable_exit(px(100.0), px(98.0)));
+        assert!(!Ems::favorable_exit(px(95.37), px(95.62)));
+        let now = 3_420_000;
+        let mut m = setup_market(now - 1);
+        let mut e = Ems::new(EmsConfig::default());
+        e.live_execution = true;
+        e.cfg.hourly_settlement = [true; 6];
+        let mut p = PairPosition::new("pair".into(), "SOL".into(), AssetCategory::Crypto,
+            Venue::Bulk, Venue::Lighter, Usd::from_dollars(100), Bps::ZERO, now - 1);
+        p.long_qty = Qty::from_int(1).unwrap();
+        p.short_qty = p.long_qty;
+        p.preferred_maker_venue = Some(Venue::Bulk);
+        let mut f = m.funding_fresh(Venue::Lighter, "SOL", now).unwrap().clone();
+        f.rate_1h = crate::fixed::Rate::from_raw(-10);
+        f.seq += 1;
+        m.on_funding(f);
+        assert!(e.exit_spread_ok(&p, &m, now - 1, None));
+        assert!(!e.exit_spread_ok(&p, &m, now - 1, Some((Venue::Bulk, px(184.80)))));
+        assert!(!e.exit_spread_ok(&p, &m, now, None));
+        assert!(!e.exit_spread_ok(&p, &m, now + 100_000, None));
+        p.short_qty = Qty::from_int(101).unwrap();
+        assert!(!e.exit_spread_ok(&p, &m, now - 1, None));
+        p.close_urgent_ioc = true;
+        assert!(e.exit_spread_ok(&p, &m, now, None));
+        p.close_urgent_ioc = false;
+        p.long_qty = Qty::ZERO;
+        assert!(e.exit_spread_ok(&p, &m, now, None));
+    }
+
     #[test]
     fn paired_exit_rechecks_reversal_freshness_and_hard_stop() {
         let now = 3_420_000;
